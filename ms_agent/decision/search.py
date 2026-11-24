@@ -141,7 +141,10 @@ async def cascade_find(tool, items, coverage, query, keywords, max_results):
                 admitted.append(item)
             if len(admitted) >= min(16, max(8, 2 * max_results)):
                 break
-    passages = [focused_passage(item, weights) for item in admitted]
+    # A keyword peak is a useful preview, not a safe evidence boundary. In a
+    # chunk containing several functions it can exclude the actual definition.
+    # Verify the whole admitted source window; keep preview ranges explicit.
+    passages = admitted
     verdicts = await judge('verification', [tool._state(item) for item in passages],
         'Does the full passage contain the actual implementation or substantive evidence '
         'for at least one part of this query? Mere imports, exports, names and mentions '
@@ -151,8 +154,12 @@ async def cascade_find(tool, items, coverage, query, keywords, max_results):
     saturated = bool(known) and sum(p >= .65 for p in known) / len(known) >= .8
     rows = []
     for index, (item, verdict) in enumerate(zip(passages, verdicts)):
-        row = item.reference(preview=1800)
-        row['snippet_truncated'] = len(item.text) > 1800 or item.truncated
+        row = item.reference(preview=0)
+        preview = focused_passage(item, weights)
+        row.update(snippet=preview.text[:1800], preview_start_line=preview.start_line,
+                   preview_end_line=preview.start_line + preview.text[:1800].count('\n'))
+        row['snippet_truncated'] = (preview.text != item.text or len(preview.text) > 1800
+                                    or item.truncated)
         row['evidence'] = 'full_passage'
         p = probability(verdict)
         if p is None:
@@ -179,7 +186,10 @@ async def cascade_find(tool, items, coverage, query, keywords, max_results):
               'usage': combined_usage(phases, started), 'stages': stages,
               'ranking': 'lexical_fallback' if saturated else 'verified_relevance',
               'results': visible,
-              'next_step': 'Use the returned original ranges; read more around a range only '
+              'next_step': 'The original range is the verified window; preview_start_line and '
+                           'preview_end_line locate the smaller excerpt, which can omit relevant '
+                           'definitions. Read the original range when that excerpt is insufficient. '
+                           'Use the returned original ranges; read more around a range only '
                            'when the evidence is insufficient. Scores are model judgments, '
                            'not proof. Prefer grep for a known symbol.'}
     result.update(tool.artifacts.store_json({**result, 'results': rows,

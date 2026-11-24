@@ -77,6 +77,21 @@ def test_staged_search_respects_budget_and_keeps_unprocessed_evidence(tmp_path):
     asyncio.run(run())
 
 
+def test_search_verifies_full_window_instead_of_silently_dropping_tail(tmp_path):
+    async def run():
+        lines = ['needle ' + 'x' * 60] + ['background ' + 'x' * 60] * 90 + ['actual_definition()']
+        (tmp_path / 'code.py').write_text('\n'.join(lines))
+        judge = Judge()
+        result = await SemanticTools(cfg(tmp_path), judge, options={
+            'search_strategy': 'cascade'}).semantic_find('needle behavior', path='code.py')
+        assert 'actual_definition()' in judge.calls[-1].state['material']['content']
+        row = result['results'][0]
+        assert row['end_line'] == len(lines)
+        assert row['preview_end_line'] < row['end_line']
+        assert row['snippet_truncated']
+    asyncio.run(run())
+
+
 class HistoryJudge:
     def __init__(self):
         self.requests = []
