@@ -89,7 +89,9 @@ class HistoryJudge:
                 'changes': .95, 'confirms': .02, 'unrelated': .02, 'uncertain': .01}}
             answers = {'relation': answer}
         else:
-            answers = {key: {'type': 'noul', 'noul': .9} for key in request.questions}
+            answers = {key: {'type': 'choice', 'choice': 'relevant',
+                            'probabilities': {'relevant': .9, 'unrelated': .05, 'uncertain': .05}}
+                       for key in request.questions}
         return DecisionResponse(answers, 'judge', {'input_tokens': 10})
 
 
@@ -108,7 +110,8 @@ def test_history_retains_both_sides_and_never_promotes_assistant_claim_to_user_o
         assert all(link['earlier_id'] == 'history.jsonl:old' and
                    link['later_id'] == 'history.jsonl:new' and link['requires_source_review']
                    for link in result['possible_overrides'])
-        assert len(judge.requests[0].questions) == 2
+        assert result['relationship_candidates']
+        assert all('relation' in request.questions for request in judge.requests)
         assert all('claim' not in link['earlier_id'] for link in result['possible_overrides'])
         with pytest.raises(ValueError):
             await tool.select_materials('history.jsonl', 'History', format='history', labels={'a': 'A', 'b': 'B'})
@@ -121,4 +124,19 @@ def test_truncated_history_preserves_role_from_original_record(tmp_path):
             {'id': 'long', 'content': 'x' * 10000, 'role': 'user'}))
         items, _ = await MaterialReader(cfg(tmp_path)).read('history.jsonl', format='history')
         assert items[0].truncated and items[0].role == 'user'
+    asyncio.run(run())
+
+
+def test_history_budget_keeps_later_corrections_and_reports_partial_coverage(tmp_path):
+    async def run():
+        rows = [{'id': 'old', 'role': 'user', 'content': 'Deploy to production.'}]
+        rows += [{'id': str(i), 'role': 'assistant', 'content': 'UI discussion.'} for i in range(20)]
+        rows.append({'id': 'new', 'role': 'user', 'content': 'Correction: staging only.'})
+        (tmp_path / 'history.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+        tool = SemanticTools(cfg(tmp_path), HistoryJudge(), options={
+            'history_strategy': 'constraints', 'max_candidates': 2})
+        result = await tool.select_materials('history.jsonl', 'Latest deployment', format='history')
+        assert [row['id'] for row in result['results']] == ['history.jsonl:old', 'history.jsonl:new']
+        assert result['coverage'] == 'partial'
+        assert result['counts']['unprocessed'] == 20
     asyncio.run(run())

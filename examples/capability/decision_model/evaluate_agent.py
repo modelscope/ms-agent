@@ -53,6 +53,7 @@ async def evaluate(args):
     # Full shell capabilities remain available in BOTH arms, but the answer
     # keys, sibling runs, local histories and network are inaccessible to it.
     sandbox = ('(version 1)(allow default)(deny network*)(deny file-write*)'
+               '(allow file-write* (literal "/dev/null"))'
                '(deny file-read* (subpath "/private/tmp") (subpath "/private/var/tmp") '
                '(subpath "/private/var/folders"))'
                f'(deny file-read* file-write* (subpath {json.dumps(str(Path.home()))}))'
@@ -66,8 +67,39 @@ async def evaluate(args):
     async def isolated_shell(command, **kwargs):
         isolated = '/usr/bin/sandbox-exec -p ' + shlex.quote(sandbox)
         isolated += ' /bin/sh -c ' + shlex.quote(command)
+        child_env = dict(kwargs.get('env') or os.environ)
+        for key in list(child_env):
+            if any(part in key.upper() for part in ('API_KEY', 'AUTH_TOKEN', 'ACCESS_TOKEN', 'SECRET')):
+                child_env.pop(key)
+        kwargs['env'] = child_env
         return await original_shell(isolated, **kwargs)
     asyncio.create_subprocess_shell = isolated_shell
+    # Fail before a paid model call if normal shell operations or isolation
+    # differ from the intended contract. Canaries contain no private data.
+    import tempfile
+    canary = output / 'isolation-canary.txt'
+    canary.write_text('outside-workspace')
+    fd, shared_path = tempfile.mkstemp(prefix='ms-agent-eval-', dir='/private/tmp')
+    os.close(fd)
+    probe = (
+        'import os,pathlib; '
+        f'os.chdir({str(workspace)!r}); '
+        "p=pathlib.Path('.tmp/probe'); p.write_text('ok'); assert p.read_text()=='ok'; p.unlink(); "
+        "open('/dev/null','w').write('ok'); "
+        f'blocked={str(canary)!r},{shared_path!r}; '
+        '\nfor p in blocked:\n'
+        ' try: open(p).read()\n'
+        ' except PermissionError: pass\n'
+        " else: raise AssertionError('isolation failed')\n")
+    try:
+        process = await isolated_shell('python3 -c ' + shlex.quote(probe),
+            cwd=str(workspace), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        _, stderr = await process.communicate()
+        if process.returncode:
+            raise RuntimeError('Evaluation sandbox preflight failed: ' + stderr.decode()[:500])
+    finally:
+        canary.unlink(missing_ok=True)
+        Path(shared_path).unlink(missing_ok=True)
     from ms_agent.agent.llm_agent import LLMAgent
     from ms_agent.config.decision import profile
     config = OmegaConf.create({
@@ -90,7 +122,8 @@ async def evaluate(args):
         'execution': {'mode': 'standard' if args.arm == 'baseline' else 'decision'},
     })
     config.prompt.system += ' Use the workspace .tmp directory for scratch files; shared /tmp is unavailable.'
-    retrieval_options = json.loads(Path(args.retrieval_options).read_text()) if args.retrieval_options else {}
+    retrieval_path = getattr(args, 'retrieval_options', None)
+    retrieval_options = json.loads(Path(retrieval_path).read_text()) if retrieval_path else {}
     if args.arm != 'baseline':
         if args.semantic_tools != 'both':
             config.tools.semantic = {'mcp': False, 'include': [
@@ -121,15 +154,18 @@ async def evaluate(args):
     async def observed_generate(messages, tools):
         if not available_tools:
             available_tools.extend(t['tool_name'] for t in tools)
+            system = '\n'.join(m.content or '' for m in messages if m.role == 'system')
+            result['semantic_guidance_present'] = 'Semantic evidence tools:' in system
+            result['compact_guidance_present'] = 'Classification groups are completed delegated work' in system
         return await original_generate(messages, tools)
     agent._generate_response = observed_generate
     started = time.monotonic()
     result = {'arm': args.arm, 'requested_model': args.model, 'status': 'error',
-              'max_candidates': args.max_candidates, 'shell_isolation': 'macos-sandbox-v4-private-tmp',
+              'max_candidates': args.max_candidates, 'shell_isolation': 'macos-sandbox-v5-preflight',
               'retrieval_options': retrieval_options}
     result.update(semantic_tools=args.semantic_tools, routing_threshold=args.routing_threshold)
     result['prompt_sha256'] = hashlib.sha256(prompt.encode()).hexdigest()
-    result['prompt_style'] = args.prompt_style
+    result['prompt_style'] = getattr(args, 'prompt_style', 'natural')
     result['implementation_sha256'] = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
         for name in ('ms_agent/tools/semantic.py', 'ms_agent/decision/search.py',
                      'ms_agent/decision/history.py', 'ms_agent/decision/delivery.py',

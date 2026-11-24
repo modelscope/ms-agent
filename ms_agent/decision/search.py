@@ -17,11 +17,6 @@ def search_words(query, keywords):
     words = set(re.findall(r'[\w-]{3,}', query.lower())) - _STOP
     for keyword in keywords:
         words.update(re.findall(r'[\w-]{3,}', keyword.lower()))
-    # Keep original words as well as common inflections, never stem identifiers away.
-    for word in list(words):
-        for suffix in ('ing', 'ed', 'es', 's'):
-            if word.endswith(suffix) and len(word) - len(suffix) >= 4:
-                words.add(word[:-len(suffix)])
     return words
 
 
@@ -69,7 +64,7 @@ def combined_usage(phases, started):
 
 async def cascade_find(tool, items, coverage, query, keywords, max_results):
     started = time.monotonic()
-    phases, stages = [], []
+    phases, stages, stage_decisions = [], [], []
     budget = tool.options['budget_seconds']
     words = search_words(query, keywords)
     files = defaultdict(list)
@@ -91,6 +86,10 @@ async def cascade_find(tool, items, coverage, query, keywords, max_results):
             budget_seconds=max(0, budget - (time.monotonic() - started)))
         phases.append(stats)
         stages.append({'stage': name, 'items': len(states), **stats})
+        stage_decisions.append({'stage': name, 'items': [
+            {'id': state['source'], 'status': answer['status'],
+             'score': answer.get('answer', {}).get('noul')}
+            for state, answer in zip(states, answers)]})
         return answers
 
     def probability(verdict):
@@ -132,12 +131,15 @@ async def cascade_find(tool, items, coverage, query, keywords, max_results):
         saturated = bool(positive) and sum(p >= .65 for p in positive) / len(positive) >= .8
         order = candidates if saturated else sorted(candidates,
             key=lambda item: -(scores[item.id] if scores[item.id] is not None else .5))
-        admitted = list(candidates[:2])
+        # Two bounded channels: lexical retrieval and semantic admission. Neither
+        # can silently erase the other's strongest candidates.
+        protected = min(8, max_results)
+        admitted = list(candidates[:protected])
         for item in order:
             p = scores[item.id]
             if item not in admitted and (p is None or p >= .35):
                 admitted.append(item)
-            if len(admitted) >= max(8, max_results):
+            if len(admitted) >= min(16, max(8, 2 * max_results)):
                 break
     passages = [focused_passage(item, weights) for item in admitted]
     verdicts = await judge('verification', [tool._state(item) for item in passages],
@@ -157,7 +159,7 @@ async def cascade_find(tool, items, coverage, query, keywords, max_results):
             row.update(status='unprocessed', reason=verdict['reason'])
         else:
             row.update(score=p, status=tool._status(p, item))
-            if row['status'] == 'not_matched' and index < 2 and lexical(item) > 0:
+            if row['status'] == 'not_matched' and index < min(8, max_results) and lexical(item) > 0:
                 row.update(status='uncertain', reason='lexical_semantic_disagreement')
         row['lexical_rank'] = next(i + 1 for i, original in enumerate(ranked) if original.id == item.id)
         rows.append(row)
@@ -180,6 +182,7 @@ async def cascade_find(tool, items, coverage, query, keywords, max_results):
               'next_step': 'Use the returned original ranges; read more around a range only '
                            'when the evidence is insufficient. Scores are model judgments, '
                            'not proof. Prefer grep for a known symbol.'}
-    result.update(tool.artifacts.store_json({**result, 'results': rows}, namespace='semantic'))
+    result.update(tool.artifacts.store_json({**result, 'results': rows,
+        'stage_decisions': stage_decisions}, namespace='semantic'))
     bound_result(result)
     return result

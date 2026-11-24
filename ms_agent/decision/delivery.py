@@ -70,5 +70,6 @@ def bound_result(result, limit=16000):
         result['details_in_artifact'] = True
     if size() > limit:
         result.pop('possible_overrides', None)
+        result.pop('relationship_candidates', None)
         if 'topics' in result:
             result['topic_ids'] = list(result.pop('topics'))

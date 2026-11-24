@@ -4,7 +4,7 @@ import { ToolCallStepCard } from './ToolCallStepCard'
 import SearchIcon from '~/assets/icons/search.svg?react'
 
 type Evidence = { id: string; path: string; start_line: number; end_line: number; snippet?: string; status: string; label?: string }
-type Result = { tool: string; coverage: string; counts: Record<string, number>; results: Evidence[]; groups?: Record<string, string[]> }
+type Result = { tool: string; mode?: string; coverage: string; counts: Record<string, number>; results: Evidence[]; groups?: Record<string, string[]>; group_counts?: Record<string, number>; ready?: boolean }
 
 function parseResult(value: unknown): Result | null {
   try {
@@ -26,23 +26,30 @@ export function SemanticStepCard({ step, onOpenStep, onOpenFile }: {
   const find = String(step.meta.tool ?? '').endsWith('semantic_find')
   if (!running && !result) return <ToolCallStepCard step={step} onOpenStep={onOpenStep} />
   const counts = result?.counts ?? {}
-  const processed = (counts.matched ?? 0) + (counts.uncertain ?? 0) + (counts.not_matched ?? 0)
+  const processed = (counts.classified ?? 0) + (counts.matched ?? 0) + (counts.uncertain ?? 0) + (counts.not_matched ?? 0)
+  const history = result?.mode === 'history'
+  const groups = result?.group_counts ?? Object.fromEntries(Object.entries(result?.groups ?? {})
+    .filter(([label, ids]) => Array.isArray(ids) && (result?.mode === 'classification'
+      || !['uncertain', 'unprocessed', 'not_matched'].includes(label)))
+    .map(([label, ids]) => [label, ids.length]))
   return <section aria-busy={running} className="w-full max-w-2xl overflow-hidden rounded-xl border border-msa-line-1 bg-msa-fill-1">
     <div className="flex items-center gap-2 px-4 py-3 text-sm font-medium text-msa-text-1">
       <SearchIcon className="h-4 w-4 shrink-0 text-msa-primary" />
       <span>{find ? t.decisionMode.semanticFind : t.decisionMode.selectMaterials}</span>
       <span className="ml-auto text-xs font-normal text-msa-text-3">
-        {running ? t.decisionMode.searching : t.decisionMode.reviewed
+        {running ? t.decisionMode.searching : (history ? t.decisionMode.historyReviewed : t.decisionMode.reviewed)
           .replace('{done}', String(processed)).replace('{total}', String(counts.discovered ?? counts.candidates ?? 0))}
       </span>
     </div>
-    {!find && result?.groups && <div className="flex flex-wrap gap-2 px-4 pb-3">
-      {Object.entries(result.groups).filter(([label, ids]) =>
-        Array.isArray(ids) && !['uncertain', 'unprocessed', 'not_matched'].includes(label)
-      ).map(([label, ids]) => <span key={label} className="rounded-md bg-msa-fill-2 px-2 py-1 text-xs text-msa-text-2">
-        {label} <span className="ml-1 font-medium text-msa-text-1">{ids.length}</span>
+    {!find && Object.keys(groups).length > 0 && <div className="flex flex-wrap gap-2 px-4 pb-3">
+      {Object.entries(groups).map(([label, count]) => <span key={label} className="rounded-md bg-msa-fill-2 px-2 py-1 text-xs text-msa-text-2">
+        {label} <span className="ml-1 font-medium text-msa-text-1">{count}</span>
       </span>)}
     </div>}
+    {result?.mode === 'classification' && result.ready && <p className="px-4 pb-2 text-xs text-msa-text-2">{t.decisionMode.classificationReady}</p>}
+    {history && <p className="px-4 pb-2 text-xs text-msa-text-2">{t.decisionMode.historyEvidence
+      .replace('{records}', String(counts.evidence_selected ?? 0))
+      .replace('{pairs}', String(counts.relationship_candidates ?? 0))}</p>}
     {result?.coverage === 'partial' && <p className="px-4 pb-2 text-xs text-msa-text-2">{t.decisionMode.partialResults}</p>}
     {result?.results.slice(0, 3).map(row => <button key={row.id} type="button"
       onClick={() => onOpenFile?.(row.path)} disabled={!onOpenFile}
