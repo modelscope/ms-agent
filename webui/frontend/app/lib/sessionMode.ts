@@ -9,6 +9,8 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
   const [locked, setLocked] = useState(initialLocked)
   const [available, setAvailable] = useState(initialAvailable)
   const [saving, setSaving] = useState(false)
+  const [routedModel, setRoutedModel] = useState<string | null>(null)
+  const [routedModelId, setRoutedModelId] = useState<string | null>(null)
   const selected = useRef(initial)
   const explicit = useRef(false)
   const revision = useRef(0)
@@ -23,6 +25,8 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
     setAvailable(!!settings.decision_available)
     if (version !== revision.current || inFlight.current > 0) return
     if (session) {
+      setRoutedModel(session.routed_model ?? null)
+      setRoutedModelId(session.routed_model_id ?? null)
       setLocked(!!session.execution_mode_locked)
       selected.current = session.execution_mode ?? 'standard'
       setMode(selected.current)
@@ -35,18 +39,21 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
   useEffect(() => {
     const reload = () => { void refresh().catch(() => {}) }
     const bus = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL)
+    const modelBus = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('msa:session-model')
     channel.current = bus
     if (bus) bus.onmessage = reload
+    if (modelBus) modelBus.onmessage = event => { if (event.data === sessionId) reload() }
     window.addEventListener('focus', reload)
     window.addEventListener('msa:session-done', reload)
     reload()
     return () => {
       bus?.close()
+      modelBus?.close()
       channel.current = null
       window.removeEventListener('focus', reload)
       window.removeEventListener('msa:session-done', reload)
     }
-  }, [refresh])
+  }, [refresh, sessionId])
 
   const select = (next: ExecutionMode) => {
     if (locked) return Promise.resolve()
@@ -81,6 +88,6 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
     do { operation = pending.current; await operation } while (operation !== pending.current)
     return selected.current
   }
-  return { mode, locked, available, saving, select, ready }
+  return { mode, locked, available, saving, routedModel, routedModelId, select, ready }
 }
 export type SessionModeSelection = ReturnType<typeof useSessionMode>

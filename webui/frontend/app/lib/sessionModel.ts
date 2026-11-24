@@ -16,6 +16,7 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
   }
   const [saveFailed, setSaveFailed] = useState(false)
   const selected = useRef(initialId)
+  const explicitlySelected = useRef(false)
   const saved = useRef(initialId)
   const pending = useRef<Promise<unknown>>(Promise.resolve())
   const revision = useRef(0)
@@ -49,6 +50,7 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
   }, [enabled, refresh, sessionId])
 
   const select = (providerId: string, nextId: string): Promise<AgentSettings> => {
+    explicitlySelected.current = true
     const version = ++revision.current
     selected.current = nextId
     setModelId(nextId)
@@ -128,7 +130,7 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
 
   const readySelection = async () => {
     const modelId = await ready()
-    return { modelId, reasoningEffort: efforts.current[modelId] }
+    return { modelId, reasoningEffort: efforts.current[modelId], manual: explicitlySelected.current }
   }
   return { modelId, select, ready, readySelection, saveFailed, reasoningEfforts, setThinking }
 }

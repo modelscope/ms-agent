@@ -346,12 +346,14 @@ export function Composer({
     !providedSelection
   )
   const modelSelection = providedSelection ?? draftSelection
+  const displayedModelId = modeSelection?.routedModelId ?? modelSelection.modelId
+  const routedToCandidate = displayedModelId !== modelSelection.modelId
   const selectedProvider =
-    models?.find((m) => m.id === modelSelection.modelId)?.provider_id ?? null
+    models?.find((m) => m.id === displayedModelId)?.provider_id ?? null
   const settings = globalSettings
     ? {
         ...globalSettings,
-        default_model_id: modelSelection.modelId,
+        default_model_id: displayedModelId,
         default_provider_id: selectedProvider
       }
     : null
@@ -1564,7 +1566,7 @@ export function Composer({
                             settings={settings}
                             onSelectModel={selectModel}
                           />
-                          {activeModel ? (
+                          {activeModel && !routedToCandidate ? (
                             <ModelThinkingSelector
                               key={activeModel.id}
                               model={activeModel}
@@ -1574,6 +1576,10 @@ export function Composer({
                                 void updateModelDefaults(id, { reasoning_effort: effort })
                               }}
                             />
+                          ) : routedToCandidate ? (
+                            <Tooltip title={t.decisionMode.routedDefaults}>
+                              <span className="shrink-0 text-xs text-msa-text-3">Auto</span>
+                            </Tooltip>
                           ) : null}
 
                           {/* MCP pill */}

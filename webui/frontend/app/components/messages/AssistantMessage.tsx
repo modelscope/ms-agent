@@ -39,8 +39,10 @@ function groupParts(parts: AgentPart[]): RenderGroup[] {
   const groups: RenderGroup[] = []
   parts.forEach((part, i) => {
     if (part.kind === 'step') {
-      if (part.step.kind === 'context_compaction') {
-        // Upkeep is a plain notice, never a tool accordion or tool count.
+      if (part.step.kind === 'context_compaction' || part.step.kind === 'decision'
+        || (part.step.kind === 'tool_call' && ['semantic---semantic_find', 'semantic---select_materials']
+          .includes(String(part.step.meta.tool ?? '')))) {
+        // Keep source evidence visible. Routing is not a tool invocation.
         groups.push({ kind: 'single', part, endIdx: i })
         return
       }
@@ -199,7 +201,7 @@ export function AssistantMessage({
       }
       const part = g.part
       if (part.kind === 'step') {
-        return <StepCard key={key} step={part.step} />
+        return <StepCard key={key} step={part.step} onOpenStep={onOpenStep} onOpenFile={onOpenFile} isLast={isLast} />
       }
       if (part.kind === 'thought') {
         return (
@@ -267,7 +269,12 @@ export function AssistantMessage({
   const errorParts = processParts.filter(
     (p): p is Extract<AgentPart, { kind: 'error' }> => p.kind === 'error'
   )
-  const foldableParts = processParts.filter((p) => p.kind !== 'error' && p.kind !== 'notice')
+  const isEvidence = (p: AgentPart) => p.kind === 'step' && (
+    p.step.kind === 'decision' || (p.step.kind === 'tool_call' &&
+      ['semantic---semantic_find', 'semantic---select_materials'].includes(String(p.step.meta.tool ?? '')))
+  )
+  const evidenceParts = processParts.filter(isEvidence)
+  const foldableParts = processParts.filter((p) => p.kind !== 'error' && p.kind !== 'notice' && !isEvidence(p))
 
   return (
     <div className="space-y-3">
@@ -294,6 +301,7 @@ export function AssistantMessage({
       {errorParts.map((p, i) => (
         <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} />
       ))}
+      {renderParts(evidenceParts, loopDone)}
       {summary && <Markdown content={summary.text} streaming={false} />}
       {renderParts(trailingNotices, true)}
       {/* The turn's deliverables (files written/edited this loop) close the

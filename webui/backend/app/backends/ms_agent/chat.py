@@ -204,6 +204,8 @@ def _resolve_or_create(req: ChatRequest):
 
     session = session_models.create(project, model_id=req.model_id, execution_mode=req.execution_mode,
                                     reasoning_effort=req.reasoning_effort, request_id=req.input_id)
+    if req.model_selection_manual:
+        sm_for(project).mark_model_manual(session)
     return project, session
 
 
@@ -602,10 +604,10 @@ class _TurnMapper:
                 "arguments_len": int(payload.get("arguments_len") or 0),
             })]
         if t == "decision_activity":
-            if payload.get('action') not in ('intervene', 'degraded'):
+            if payload.get('action') not in ('intervene', 'degraded', 'selected'):
                 return []
             return [ChatChunk(type="step", meta={"kind": "decision", **{
-                key: payload.get(key, '') for key in ('phase', 'action', 'reason', 'evidence_id')
+                key: payload.get(key, '') for key in ('phase', 'action', 'reason', 'evidence_id', 'selected_model')
             }})]
         if t == "image_delivered":
             # What actually happened to one attached image on this request.

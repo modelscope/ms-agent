@@ -293,6 +293,24 @@ class SessionManager:
         if session_dir.exists():
             shutil.rmtree(session_dir)
 
+    def mark_model_manual(self, session: Session) -> None:
+        """An explicit model choice overrides a pending/restored initial route."""
+        log = self.get_session_log(session)
+        log.commit_initial_model_route({**log.initial_model_route, 'manual': True})
+
+    def routed_model_selection(self, session: Session) -> dict | None:
+        """Display the fixed routing result without changing the user's default."""
+        if not (session.execution_profile or {}).get('routing', {}).get('enabled'):
+            return None
+        route = self.get_session_log(session).initial_model_route
+        requested = {'provider': session.model_provider, 'model': session.model}
+        if route.get('manual') or route.get('requested') != requested:
+            return None
+        if route.get('reason') == 'selection_pending':
+            return None
+        selected = route.get('selected') or {}
+        return selected if selected.get('provider') and selected.get('model') else None
+
     def get_session_log(self, session: Session) -> 'SessionLog':
         """Get a SessionLog instance for message read/write.
 

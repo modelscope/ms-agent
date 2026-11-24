@@ -367,6 +367,9 @@ def list_messages(sid: str) -> list[SessionMessage]:
         log = sm.get_session_log(session)
         rows = log.get_all_messages()
         for record in log.records():
+            if record.get('_type') == 'decision_event':
+                extra.append(record)
+                continue
             if record.get('_type') != 'input_event':
                 continue
             item = record.get('input') or {}
@@ -716,9 +719,10 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
         if row.get('decision_feedback') or row.get('context_summary'):
             continue
         if row.get('_type') == 'decision_event':
-            if row.get('action') in ('intervene', 'degraded'):
+            if row.get('action') in ('intervene', 'degraded', 'selected') and row.get('reason') != 'selection_pending':
                 parts.append(SessionPart(kind='step', step=SessionStep(kind='decision', meta={
-                    key: row.get(key, '') for key in ('phase', 'action', 'reason', 'evidence_id')})))
+                    'selected_model': (row.get('selected') or {}).get('model', ''),
+                    **{key: row.get(key, '') for key in ('phase', 'action', 'reason', 'evidence_id')}})))
             continue
         if row.get("_source") == "compaction":
             # Compacted-view re-appends duplicate earlier rows for the LLM

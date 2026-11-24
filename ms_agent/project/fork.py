@@ -126,6 +126,7 @@ def fork_session(manager,
                 'round': point.round,
                 'status': 'idle',
                 'active_model': point.state.get('active_model', ''),
+                'initial_model_route': point.state.get('initial_model_route', {}),
                 'fork_after_seq': after_seq,
             },
             fsync=True)

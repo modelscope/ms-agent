@@ -39,7 +39,7 @@ export interface ChatComposerCtx {
 interface ChatPanelProps {
   sessionId: string | null
   prepareExecutionMode?: () => Promise<'standard' | 'decision'>
-  prepareModel?: () => Promise<{ modelId: string; reasoningEffort?: ReasoningEffort }>
+  prepareModel?: () => Promise<{ modelId: string; reasoningEffort?: ReasoningEffort; manual?: boolean }>
   projectId: string | null
   /**
    * Whether the workspace rail is open in side-by-side (lg) mode. When true
@@ -210,6 +210,7 @@ export function ChatPanel({
       session_id: sid, project_id: effectiveProject,
       execution_mode: sid ? undefined : executionMode,
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
+      model_selection_manual: selection?.manual,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
     if (!sid) {

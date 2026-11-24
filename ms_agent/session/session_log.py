@@ -605,7 +605,7 @@ class SessionLog:
         return {
             **{
                 key: meta[key]
-                for key in ('context_snapshot', 'pending_context') if key in meta
+                for key in ('context_snapshot', 'pending_context', 'initial_model_route') if key in meta
             },
             'session_key': self.session_key,
             'created_at': meta.get('created_at', ''),
@@ -621,6 +621,21 @@ class SessionLog:
     def set_metadata_field(self, key: str, value: Any) -> None:
         """Update a single metadata field (e.g. title, status)."""
         self._update_meta(key, value)
+
+    @property
+    def initial_model_route(self) -> dict:
+        from ms_agent.utils.json_store import read_json
+        return read_json(self._meta_path).get('initial_model_route') or {}
+
+    def commit_initial_model_route(self, value: dict) -> bool:
+        """A manual selection wins over an in-flight automatic result."""
+        from ms_agent.utils.json_store import json_transaction
+        with json_transaction(self._meta_path) as meta:
+            if (meta.get('initial_model_route') or {}).get('manual') and not value.get('manual'):
+                return False
+            meta['initial_model_route'] = value
+            self._metadata = dict(meta)
+        return True
 
     # ------------------------------------------------------------------
     # Cache management
@@ -725,9 +740,13 @@ class SessionLog:
         return self._metadata
 
     def _update_meta(self, key: str, value: Any) -> None:
-        meta = dict(self._read_meta())
-        meta[key] = value
-        self._write_meta(meta)
+        # Interface model selection can update another field while the loop
+        # owns this cached log. Merge from disk so neither update loses the
+        # other's state.
+        from ms_agent.utils.json_store import json_transaction
+        with json_transaction(self._meta_path) as meta:
+            meta[key] = value
+            self._metadata = dict(meta)
 
     def _write_meta(self, meta: Dict[str, Any]) -> None:
         """Atomically persist the sidecar (write temp + os.replace)."""

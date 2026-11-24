@@ -367,3 +367,4 @@ class DecisionActivity(AgentEvent):
     reason: str = ''
     evidence_id: str = ''
     elapsed_ms: float = 0
+    selected_model: str = ''

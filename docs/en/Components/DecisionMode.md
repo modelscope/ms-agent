@@ -1,8 +1,8 @@
 # Decision mode (experimental)
 
-Decision mode adds two helpers for longer tasks: selecting tool outputs when context approaches its limit, and checking evidence when execution appears repetitive or the agent is about to finish. The main model still interprets the task, calls tools and writes the answer. The decision model answers predefined questions; it cannot execute commands or grant permissions.
+Decision mode’s core helpers cover selecting tool outputs when context approaches its limit, and checking evidence when execution appears repetitive or the agent is about to finish. The main model still interprets the task, calls tools and writes the answer. The decision model answers predefined questions; it cannot execute commands or grant permissions.
 
-This is intended for tasks with substantial tool output and verification work. Short conversations usually make no decision calls. It does not guarantee correctness or lower latency: decisions, summaries, cache changes and original-output reads all have a cost.
+This is intended for tasks with substantial tool output and verification work. Without initial selection or semantic-tool calls, short conversations usually make no decision calls. It does not guarantee correctness or lower latency: decisions, summaries, cache changes and original-output reads all have a cost.
 
 ## Enable it in WebUI
 
@@ -55,6 +55,45 @@ compaction:
 Model catalog limits, explicit context settings and the generation output limit determine the shared input budget. `reserved_buffer` is a legacy compression trigger, not the output reserve. The decision target can tighten this budget but cannot enlarge it. Direct SDK/YAML use takes its mode from explicit configuration. WebUI uses the SDK's `SessionManager.prepare_execution()` for session locking. TUI uses the selected session's mode and freezes its decision profile when starting that session.
 
 `DecisionSettings` validates configuration without probing the service. Decision mode requires session logging and reports an error if it is disabled. Supervision can operate independently when context compaction is disabled.
+
+## Semantic tools and initial model selection (v2)
+
+Enable both semantic tools in decision settings before creating a conversation. Candidate material is sent to the configured decision provider. The tools are registered only with a local filesystem backend and honor workspace boundaries, ignore rules and read permissions.
+
+- `semantic_find(query, path, keywords?, format?, ids?, max_results?)` locates code or evidence from a behavior description, such as “where is request body size limited?” Use grep for known exact symbols.
+- `select_materials(source, instruction, labels?, format?, ids?)` filters or classifies a known collection, such as CI logs grouped into infrastructure, assertion, configuration and dependency failures. Use scripts for exact matches, arithmetic and dates.
+
+Both tools are available together. Pass original IDs returned by either tool to the other's `ids`, keeping the same source and format. JSONL preserves record boundaries; `format: history` preserves Markdown or JSONL user/assistant turns. Check later corrections and retractions in transcripts: relevance does not establish that a statement remains valid. Summaries are not additional independent evidence.
+
+Results include source paths, original line numbers, content hashes, counts, usage and states such as `matched`, `uncertain` and `unprocessed`. Invalid responses, timeouts, truncation and unprocessed material are never silently treated as irrelevant. Large results are stored under workspace `.ms_agent/artifacts/` and linked through `artifact_path`. UI cards open the original file and result details. Search covers enumerated candidates; it does not prove repository-wide absence.
+
+Initial selection is off by default. Configure one candidate and its task scope. Catalog metadata supplies known capabilities; unlisted models need verified tool support and context capacity. Missing information, oversized tasks or decision failures retain the current model. Selection occurs before the first generation and is reused for tool loops, follow-ups and restoration. Manual model selection wins. Records contain no credentials. If a pinned candidate becomes unavailable, restoration reports an error instead of silently switching models. A candidate is not inherently cheaper; verify your own provider and plan.
+
+When routing selects a different model, it uses that provider’s default generation settings, preserving only the shared output limit and streaming flag. Reasoning parameters from the default model are not copied. The WebUI model menu shows the actual model; select it manually before customizing its reasoning settings.
+
+Set `decision.policy_version: v2` in the existing YAML and add:
+
+```yaml
+  retrieval:
+    enabled: true
+    search_candidates: 48
+    max_candidates: 128
+    concurrency: 8
+    budget_seconds: 45
+  routing:
+    enabled: false
+    economy_provider: your-chat-provider
+    economy_model: your-candidate-model
+    economy_description: Bounded lookups, classification and small changes with clear acceptance criteria
+    threshold: 0.75
+    # Override only verified capabilities; 0/false still consult the catalog.
+    context_limit: 0
+    supports_tools: false
+```
+
+`search_candidates` limits location only; batch selection uses `max_candidates`, with excess records explicitly unprocessed. Each material is judged independently with bounded concurrency; stopping cancels outstanding requests. Default match/reject thresholds are 0.65/0.10; intermediate results require review. Scores are not calibrated correctness probabilities. Set `tools.semantic.include: [semantic_find]` or `[select_materials]` with `mcp: false` to expose only one. Both are exposed by default, without requiring every task to call or compose them.
+
+Existing v1 conversations keep their original behavior. Compare a fixed default model, fixed candidate and initial routing, including decision calls, cache usage, failures and retries. Faster individual tool calls do not establish faster complete tasks.
 
 ## Input and output
 

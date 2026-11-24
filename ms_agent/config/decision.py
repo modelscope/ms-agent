@@ -43,7 +43,7 @@ def profile(value: dict) -> dict:
     for key in ('provider', 'model', 'base_url', 'protocol', 'policy_version'):
         if key in value:
             result[key] = value[key]
-    if result['protocol'] != 'systemone' or result['policy_version'] != 'v1':
+    if result['protocol'] != 'systemone' or result['policy_version'] not in ('v1', 'v2'):
         raise ValueError('Unsupported decision protocol or policy version')
     if result.get('base_url'):
         from urllib.parse import urlsplit
@@ -78,8 +78,50 @@ def profile(value: dict) -> dict:
         raise ValueError('Invalid keep probability threshold')
     if not 0.5 <= result['supervision']['intervention_threshold'] <= 1:
         raise ValueError('Invalid intervention threshold')
-    if not (context['enabled'] or result['supervision']['enabled']):
+    if result['policy_version'] == 'v2':
+        result.update(_v2_options(value))
+    elif 'retrieval' in value or 'routing' in value:
+        raise ValueError('Semantic tools and routing require policy_version v2')
+    if not (context['enabled'] or result['supervision']['enabled']
+            or result.get('retrieval', {}).get('enabled')
+            or result.get('routing', {}).get('enabled')):
         raise ValueError('Decision mode needs at least one enabled capability')
+    return result
+
+
+def _v2_options(value):
+    from ms_agent.decision.policy import RETRIEVAL_DEFAULTS, ROUTING_DEFAULTS
+    result = {}
+    bounds = {
+        'concurrency': (1, 32), 'timeout_seconds': (1, 30),
+        'budget_seconds': (1, 120), 'max_candidates': (1, 512),
+        'search_candidates': (1, 512),
+        'max_files': (1, 2000), 'window_chars': (1000, 20000),
+        'max_input_chars': (1000, 40000), 'context_limit': (0, 2_000_000),
+    }
+    for name, defaults in (('retrieval', RETRIEVAL_DEFAULTS),
+                           ('routing', ROUTING_DEFAULTS)):
+        options = value.get(name) or {}
+        if not isinstance(options, dict) or set(options) - set(defaults):
+            raise ValueError(f'Unknown {name} option')
+        merged = {**defaults, **options}
+        for key, entry in merged.items():
+            if isinstance(defaults[key], bool):
+                valid = type(entry) is bool
+            elif key in bounds:
+                valid = type(entry) is int and bounds[key][0] <= entry <= bounds[key][1]
+            elif key.endswith('threshold'):
+                valid = type(entry) in (float, int) and 0 <= entry <= 1
+            else:
+                valid = isinstance(entry, str) and len(entry) <= 2000
+            if not valid:
+                raise ValueError(f'Invalid {name} option: {key}')
+        result[name] = merged
+    if result['retrieval']['reject_threshold'] >= result['retrieval']['match_threshold']:
+        raise ValueError('Reject threshold must be below match threshold')
+    if result['routing']['enabled'] and not all(result['routing'][key]
+            for key in ('economy_provider', 'economy_model')):
+        raise ValueError('Configure an economy provider and model for routing')
     return result
 
 

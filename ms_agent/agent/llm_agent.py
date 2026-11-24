@@ -303,6 +303,7 @@ class LLMAgent(Agent):
         # Conditional system-prompt segment; set by _register_memory_tool once
         # the memory tool actually registered (never mutates config.prompt).
         self._memory_guidance = ''
+        self._semantic_guidance = ''
         self._rollback_messages: Optional[List[Message]] = None
 
         # Skill runtime (initialized in prepare_skills)
@@ -479,6 +480,8 @@ class LLMAgent(Agent):
 
         if self._memory_guidance:
             content += '\n\n' + self._memory_guidance
+        if getattr(self, '_semantic_guidance', ''):
+            content += '\n\n' + self._semantic_guidance
 
         if self._skill_injector:
             # Through the runtime when present: in update_notice mode it pins
@@ -2128,6 +2131,9 @@ class LLMAgent(Agent):
 
     def _checkpoint_state(self) -> dict:
         state = {'active_model': self.session_log.active_model}
+        route = self.session_log.initial_model_route
+        if route:
+            state['initial_model_route'] = route
         for name in ('prompt_surface', 'skill_surface'):
             try:
                 state[name] = json.loads(
@@ -2167,6 +2173,33 @@ class LLMAgent(Agent):
             cfg = settings.snapshot(value=cfg)
         self._decision_client = ManagedDecisionClient(
             lambda: settings.client(cfg))
+        self._decision_profile = cfg
+        self._initial_router = None
+        self._initial_route_checked = False
+        if cfg.get('routing', {}).get('enabled'):
+            from ms_agent.decision.routing import InitialModelRouter
+            self._initial_router = InitialModelRouter(
+                self._decision_client, cfg['routing'], self.session_log,
+                emit=self._emit_decision, usage=self._record_semantic_usage)
+        if cfg.get('retrieval', {}).get('enabled'):
+            from ms_agent.tools.filesystem_tool import FileSystemTool
+            from ms_agent.tools.semantic import SemanticTools
+            # Only expose local reads where the ordinary local filesystem
+            # backend is available; never reinterpret sandbox paths on host.
+            if any(isinstance(t, FileSystemTool)
+                   for t in self.tool_manager.extra_tools):
+                semantic = SemanticTools(
+                    self.config, self._decision_client, options=cfg['retrieval'],
+                    safety=self.tool_manager._safety_guard,
+                    permissions=self.tool_manager._permission_enforcer,
+                    emit=self._record_semantic_usage)
+                self.tool_manager.register_tool(semantic)
+                await self.tool_manager.index_extra_tool(semantic)
+                from ms_agent.tools.semantic import semantic_guidance
+                schemas = await semantic.get_tools()
+                self._semantic_guidance = semantic_guidance({
+                    t['tool_name'].split('---')[-1] for group in schemas.values()
+                    for t in group})
         self._decision_supervisor = DecisionSupervisor(
             self._decision_client,
             cfg['supervision'],
@@ -2187,11 +2220,63 @@ class LLMAgent(Agent):
                     emit=self._emit_decision)
             ]
 
+    def _record_semantic_usage(self, payload):
+        # Decision requests need their own identity, not the active generation
+        # model's usage scope. Raw materials never enter the usage journal.
+        if self.session_log is not None:
+            from uuid import uuid4
+            from ms_agent.llm.cost import normalize_usage, estimate_cost
+            usage = payload.get('usage', {})
+            normalized = normalize_usage({
+                'prompt_tokens': usage.get('input_tokens'),
+                'completion_tokens': usage.get('output_tokens', 0)})
+            entry = {'record_id': uuid4().hex, 'model': payload.get('model', ''),
+                     'protocol': 'systemone', 'usage': normalized,
+                     'raw_usage': usage, 'usage_available': 'input_tokens' in usage,
+                     'usage_status': 'complete' if 'input_tokens' in usage else 'unknown',
+                     'cost': estimate_cost(None, normalized),
+                     'operation': payload.get('phase', 'retrieval')}
+            self.session_log.record_usage(entry)
+
+    async def _apply_initial_model_route(self, messages):
+        router = getattr(self, '_initial_router', None)
+        if router is None or getattr(self, '_initial_route_checked', False):
+            return
+        from ms_agent.llm.runtime_token import llm_runtime_token
+        token = llm_runtime_token(self.config)
+        selected = await router.choose(
+            self.config, messages, tools=await self.tool_manager.get_tools(),
+            is_current=lambda: not self.runtime.should_stop
+            and token == llm_runtime_token(self.config))
+        self._initial_route_checked = True
+        if selected is not self.config:
+            # Construct before changing live configuration. A bad candidate
+            # must not leave the default client paired with another model ID.
+            try:
+                rebuilt = LLM.from_config(selected)
+            except Exception:
+                from ms_agent.decision.routing import identity
+                router._save(identity(self.config), identity(self.config),
+                             'candidate_initialization_failed')
+                return
+            self.config.llm = selected.llm
+            self.config.generation_config = selected.generation_config
+            rebuilt.config = self.config
+            self.llm = rebuilt
+            self._llm_fp = llm_runtime_token(self.config)
+            self.runtime.llm = self.llm
+            self._bind_memory_llm()
+            if self.context_assembler:
+                for strategy in self.context_assembler.strategies:
+                    if hasattr(strategy, 'llm'):
+                        strategy.llm = self.llm
+
     def _emit_decision(self, payload):
         from ms_agent.ui.events import DecisionActivity
         if self._event_sink is not None:
             self._event_sink.emit(
                 DecisionActivity(
+                    selected_model=(payload.get('selected') or {}).get('model', ''),
                     **{
                         key: payload[key]
                         for key in ('phase', 'action', 'reason', 'evidence_id',
@@ -3657,6 +3742,7 @@ class LLMAgent(Agent):
                         messages, len(messages))
                     if self.runtime.should_stop:
                         break
+                await self._apply_initial_model_route(messages)
                 # Rebuild context view from SessionLog (non-destructive
                 # compression). This is the canonical history for the round, so
                 # it must run before the per-round augmentations below.

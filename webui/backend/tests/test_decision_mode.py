@@ -68,6 +68,75 @@ def test_legacy_history_is_locked_and_chat_cannot_override(client):
         _resolve_or_create(ChatRequest(session_id=session.id, execution_mode='decision'))
 
 
+def test_routing_history_and_actual_model_survive_reload(client):
+    from app.backends.ms_agent.mapping import encode_model_id
+
+    client.patch('/api/agent-settings', json={
+        'decision_provider_id': 'fixture', 'decision_model': 'decision-model-preview',
+        'decision_routing_enabled': True,
+        'decision_economy_model_id': encode_model_id('fixture', 'chat'),
+        'decision_economy_context_limit': 64000,
+        'decision_economy_supports_tools': True,
+    })
+    source = client.post('/api/sessions', json={
+        'title': 'Routing', 'execution_mode': 'decision'}).json()['data']
+    project, session, manager = common.find_session(source['id'])
+    session, _ = session_models.prepare(project, session)
+    log = manager.get_session_log(session)
+    selected = {'provider': session.model_provider, 'model': session.model}
+    log.commit_initial_model_route({'requested': selected, 'selected': selected})
+    log.append({'role': 'user', 'content': 'Find it'})
+    for reason in ('selection_pending', 'initial_selection'):
+        log.record_decision({'phase': 'routing', 'action': 'selected',
+                             'reason': reason, 'selected': selected})
+    log.append({'role': 'assistant', 'content': 'Found it'})
+    endpoint = f'/api/sessions/{session.id}'
+    restored = client.get(endpoint).json()['data']
+    assert restored['routed_model_id'] == encode_model_id(**{
+        'provider_id': selected['provider'], 'name': selected['model']})
+    history = client.get(endpoint + '/messages').json()['data']
+    decisions = [p['step'] for m in history for p in m.get('parts', [])
+                 if p['kind'] == 'step' and p['step']['kind'] == 'decision']
+    assert len(decisions) == 1
+    assert decisions[0]['meta']['selected_model'] == selected['model']
+    manager.mark_model_manual(session)
+    assert client.get(endpoint).json()['data']['routed_model_id'] is None
+
+
+def test_v2_tools_and_explicit_candidate_capabilities_round_trip(client):
+    from app.backends.ms_agent.mapping import encode_model_id
+    response = client.patch('/api/agent-settings', json={
+        'decision_provider_id': 'fixture', 'decision_model': 'decision-model-preview',
+        'decision_tools_enabled': True, 'decision_routing_enabled': True,
+        'decision_economy_model_id': encode_model_id('fixture', 'chat'),
+        'decision_economy_context_limit': 64000,
+        'decision_economy_supports_tools': True,
+        'decision_economy_description': 'Bounded lookups with original citations',
+    })
+    assert response.status_code == 200
+    data = response.json()['data']
+    assert data['decision_tools_enabled'] and data['decision_routing_enabled']
+    assert data['decision_economy_context_limit'] == 64000
+    assert 'secret-fixture-key' not in response.text
+    source = client.post('/api/sessions', json={'title': 'V2', 'execution_mode': 'decision'}).json()['data']
+    _, session, manager = common.find_session(source['id'])
+    manager.prepare_execution(session.id)
+    assert manager.get(session.id).execution_profile['policy_version'] == 'v2'
+    assert client.patch('/api/agent-settings', json={
+        'decision_economy_context_limit': -1}).status_code == 422
+    client.patch('/api/agent-settings', json={'decision_economy_model_id': None})
+    assert not client.get('/api/agent-settings').json()['data']['decision_routing_enabled']
+
+
+def test_explicit_new_chat_model_choice_disables_initial_route(client):
+    from app.backends.ms_agent.chat import _resolve_or_create
+    from app.schemas.chat import ChatRequest
+    from app.backends.ms_agent.mapping import encode_model_id
+    project, session = _resolve_or_create(ChatRequest(
+        model_id=encode_model_id('fixture', 'chat'), model_selection_manual=True))
+    assert common.sm_for(project).get_session_log(session).initial_model_route['manual']
+
+
 def test_first_start_races_selection_without_partial_profile(client):
     DecisionSettings(common.home()).update(decision={'provider': 'fixture', 'model': 'decision-model-preview'})
     source = client.post('/api/sessions', json={'title': 'New'}).json()['data']

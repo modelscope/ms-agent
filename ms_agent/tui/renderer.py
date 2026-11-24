@@ -422,7 +422,10 @@ class RichEventSink:
             f'[{self.theme.notice_info}]· context compacted{detail} ·[/]')
 
     def _on_decision_activity(self, ev) -> None:
-        if ev.action == 'intervene':
+        if ev.action == 'selected':
+            from rich.text import Text
+            self._print(Text(f'· Initial model: {ev.selected_model} ·', style='dim'))
+        elif ev.action == 'intervene':
             self._print('[dim]· checking execution evidence ·[/]')
         elif ev.action == 'degraded':
             self._print(

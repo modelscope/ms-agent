@@ -344,7 +344,7 @@ def test_mode_lock_and_default_isolation(tmp_path):
 }, {
     'protocol': 'chat'
 }, {
-    'policy_version': 'v2'
+    'policy_version': 'v3'
 }])
 def test_invalid_configuration(patch):
     with pytest.raises(ValueError):

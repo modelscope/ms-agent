@@ -10,6 +10,7 @@ import type { AgentStep } from '~/lib/agentProvider'
 import type { OnOpenStep, OnOpenFile } from './types'
 import { TerminalStepCard } from './steps/TerminalStepCard'
 import { ToolCallStepCard } from './steps/ToolCallStepCard'
+import { SemanticStepCard } from './steps/SemanticStepCard'
 import { ArtifactStepCard } from './steps/ArtifactStepCard'
 import { StepCardShell, StepInProgressRow } from './steps/StepCardShell'
 import { AuthConfirmStepCard } from './steps/AuthConfirmStepCard'
@@ -164,6 +165,11 @@ export function StepCard({
   const open = () => onOpenStep?.(step)
   const running = meta.status === 'running'
 
+  if (step.kind === 'tool_call' && /(?:^|---)(semantic_find|select_materials)$/.test(String(meta.tool ?? meta.name ?? ''))
+      && meta.state !== 'pending' && meta.status !== 'error' && meta.status !== 'skipped') {
+    return <SemanticStepCard step={step} onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
+  }
+
   if (meta.status === 'skipped') {
     return <button type="button" onClick={open}
       className="flex min-h-9 items-center gap-2 text-left text-xs text-msa-text-3">
@@ -175,7 +181,7 @@ export function StepCard({
   switch (step.kind) {
     case 'decision':
       return <StepCardShell icon={<MemoryIcon className="h-4 w-4" />}>
-        {meta.action === 'degraded' ? t.decisionMode.degraded : meta.action === 'compacted' ? t.decisionMode.compacted : t.decisionMode.intervened}
+        {meta.action === 'selected' ? `${t.decisionMode.selectedModel} · ${String(meta.selected_model ?? '')}` : meta.action === 'degraded' ? t.decisionMode.degraded : meta.action === 'compacted' ? t.decisionMode.compacted : t.decisionMode.intervened}
       </StepCardShell>
 
     case 'context_compaction': {

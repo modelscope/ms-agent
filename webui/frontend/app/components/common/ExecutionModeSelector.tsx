@@ -15,7 +15,7 @@ export function ExecutionModeSelector({ selection, disabled }: { selection: Sess
       <div className="mt-1 whitespace-normal text-xs text-msa-text-3">{labels[`${mode}Description`]}</div>
     </div>
   }))
-  return <div className="flex items-center gap-2">
+  return <div className="flex min-w-0 flex-wrap items-center gap-2">
     {!selection.available && !selection.locked && <Link className="text-xs text-msa-text-3" to="/settings/personalization">{labels.configure}</Link>}
     <Tooltip title={selection.locked ? labels.locked : labels.title}>
       <span><Dropdown trigger={['click']} disabled={disabled || selection.locked || selection.saving}
@@ -26,5 +26,10 @@ export function ExecutionModeSelector({ selection, disabled }: { selection: Sess
         </Button>
       </Dropdown></span>
     </Tooltip>
+    {selection.routedModel && <Tooltip title={labels.routingFixed}>
+      <span className="max-w-[240px] truncate rounded-full bg-msa-fill-2 px-2 py-1 text-xs text-msa-text-2">
+        {labels.selectedModel} · {selection.routedModel}
+      </span>
+    </Tooltip>}
   </div>
 }
