@@ -30,6 +30,22 @@ class ArtifactManager:
         self.preview_tail_chars = preview_tail_chars
         self._artifact_root = self._root / artifact_subdir
 
+    def store_json(self, payload: Any, *, namespace: str = 'semantic') -> dict[str, Any]:
+        """Publish an inspectable JSON result through the shared artifact store."""
+        from ms_agent.utils.atomic_file import atomic_write_bytes
+
+        if not namespace or any(c not in 'abcdefghijklmnopqrstuvwxyz_-' for c in namespace):
+            raise ValueError('Invalid artifact namespace')
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False,
+                         separators=(',', ':')).encode('utf-8')
+        digest = hashlib.sha256(raw).hexdigest()
+        path = self._artifact_root / namespace / f'{digest}.json'
+        if not path.resolve().is_relative_to(self._root):
+            raise ValueError('Artifact path is outside the workspace')
+        atomic_write_bytes(path, raw)
+        return {'artifact_path': path.relative_to(self._root).as_posix(),
+                'artifact_bytes': len(raw), 'artifact_format': 'json'}
+
     def store_image(self, encoded: str, media_type: str) -> dict[str, Any]:
         """Persist tool pixels as a workspace reference, shared by session forks.
 

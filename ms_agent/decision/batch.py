@@ -18,23 +18,32 @@ class DecisionBatchRunner:
         self.emit = emit
 
     async def run(self, items, question, *, budget_seconds=45):
+        requests = [DecisionRequest(state={'material': item},
+                                    questions={'result': question}) for item in items]
+        results, usage = await self.run_requests(requests, budget_seconds=budget_seconds)
+        for result in results:
+            if result['status'] == 'processed':
+                result['answer'] = result.pop('answers')['result']
+        return results, usage
+
+    async def run_requests(self, requests, *, budget_seconds=45):
+        """Multiple questions may concern ONE source; unrelated records stay separate."""
         results = [{'status': 'unprocessed', 'reason': 'budget_exhausted'}
-                   for _ in items]
+                   for _ in requests]
         usage = []
         attempted = 0
         started = time.monotonic()
 
-        async def judge(index, item):
+        async def judge(index, request):
             nonlocal attempted
             async with self.limiter:
                 attempted += 1
                 try:
                     response = await self.client.decide(
-                        DecisionRequest(state={'material': item},
-                                        questions={'result': question}),
+                        request,
                         timeout=self.timeout)
                     results[index] = {'status': 'processed',
-                                      'answer': response.answers['result']}
+                                      'answers': response.answers}
                     usage.append(response.usage)
                     if self.emit:
                         self.emit({'phase': 'retrieval', 'action': 'judged',
@@ -45,7 +54,7 @@ class DecisionBatchRunner:
                     results[index] = {'status': 'unprocessed',
                                       'reason': 'decision_unavailable'}
 
-        tasks = [asyncio.create_task(judge(i, item)) for i, item in enumerate(items)]
+        tasks = [asyncio.create_task(judge(i, request)) for i, request in enumerate(requests)] if budget_seconds > 0 else []
         try:
             if tasks:
                 _, pending = await asyncio.wait(tasks, timeout=budget_seconds)

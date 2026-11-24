@@ -4,6 +4,9 @@ RETRIEVAL_DEFAULTS = {
     'budget_seconds': 45, 'max_candidates': 128, 'search_candidates': 48, 'max_files': 200,
     'window_chars': 8000, 'match_threshold': 0.65,
     'reject_threshold': 0.10,
+    # Promote each independently only after fixed-model end-to-end comparisons.
+    'selection_delivery': 'legacy', 'search_strategy': 'legacy',
+    'history_strategy': 'legacy',
 }
 
 ROUTING_DEFAULTS = {

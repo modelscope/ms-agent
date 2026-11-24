@@ -2199,7 +2199,7 @@ class LLMAgent(Agent):
                 schemas = await semantic.get_tools()
                 self._semantic_guidance = semantic_guidance({
                     t['tool_name'].split('---')[-1] for group in schemas.values()
-                    for t in group})
+                    for t in group}, cfg['retrieval'])
         self._decision_supervisor = DecisionSupervisor(
             self._decision_client,
             cfg['supervision'],

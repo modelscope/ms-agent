@@ -27,12 +27,16 @@ class Material:
     text: str
     content_hash: str
     truncated: bool = False
+    role: str = ''
 
     def reference(self, *, preview=400):
-        return {'id': self.id, 'path': self.path,
+        result = {'id': self.id, 'path': self.path,
                 'start_line': self.start_line, 'end_line': self.end_line,
                 'content_hash': self.content_hash,
                 'snippet': self.text[:preview], 'truncated': self.truncated}
+        if self.role:
+            result['role'] = self.role
+        return result
 
 
 class MaterialReader:
@@ -132,11 +136,21 @@ class MaterialReader:
                 kind = 'jsonl' if path.suffix == '.jsonl' else 'text'
             try:
                 parts = list(split_material(text, kind, window_chars))
+                source_lines = text.splitlines() if kind == 'jsonl' else []
                 for ident, lo, hi, body, cut in parts:
+                    role = ''
+                    if kind == 'jsonl':
+                        role = json.loads(source_lines[lo - 1]).get('role', '')
+                    elif kind == 'history':
+                        heading = re.match(r'^#{1,4}\s+(user|assistant|用户|助手)\b', body, re.I)
+                        if heading:
+                            role = {'用户': 'user', '助手': 'assistant'}.get(
+                                heading[1].lower(), heading[1].lower())
+                    role = role if role in ('user', 'assistant', 'tool', 'system') else ''
                     materials.append(Material(
                         id=f'{relative}:{ident}', path=relative,
                         start_line=lo, end_line=hi, text=body,
-                        content_hash=digest, truncated=cut))
+                        content_hash=digest, truncated=cut, role=role))
             except ValueError:
                 skipped.append({'path': relative, 'reason': 'invalid_records'})
         return materials, {'discovered_files': len(paths),

@@ -106,7 +106,12 @@ def _v2_options(value):
             raise ValueError(f'Unknown {name} option')
         merged = {**defaults, **options}
         for key, entry in merged.items():
-            if isinstance(defaults[key], bool):
+            strategies = {'selection_delivery': ('legacy', 'compact'),
+                          'search_strategy': ('legacy', 'cascade'),
+                          'history_strategy': ('legacy', 'constraints')}
+            if key in strategies:
+                valid = entry in strategies[key]
+            elif isinstance(defaults[key], bool):
                 valid = type(entry) is bool
             elif key in bounds:
                 valid = type(entry) is int and bounds[key][0] <= entry <= bounds[key][1]
