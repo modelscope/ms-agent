@@ -138,6 +138,9 @@ Configure a System One provider and model under **Settings â†’ Personalization â
 Decision mode selects tool outputs when needed while keeping originals recoverable, and reviews evidence when execution looks repetitive or the agent is about to finish. Insufficient selection falls back to an LLM summary. Chat models and tool permissions remain separate. Benefits depend on the task and model; this experimental feature does not guarantee better speed or accuracy. See [SDK configuration, execution boundaries and validation](../docs/en/Components/DecisionMode.md).
 
 New conversations can also enable **semantic location and material selection** together, and optionally **initial model selection**, in the same settings panel. The tools return original evidence and explicit uncertain/unprocessed items. Routing selects once between your default and a configured candidate; manual model choices take precedence. Existing conversations keep their saved policy.
+
+Optional SDK strategies add compact classification receipts, staged code search and chronological handoff evidence. They remain opt-in; see [tool revision settings](../docs/en/Components/DecisionMode.md#optional-tool-revisions). Tool cards show the original judgment, while the agent's final deliverable includes any subsequent corrections.
+
 ## Add input during a task
 
 Keep typing, attaching files or selecting skills while the agent works. New

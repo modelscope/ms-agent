@@ -95,6 +95,22 @@ Set `decision.policy_version: v2` in the existing YAML and add:
 
 Existing v1 conversations keep their original behavior. Compare a fixed default model, fixed candidate and initial routing, including decision calls, cache usage, failures and retries. Faster individual tool calls do not establish faster complete tasks.
 
+### Optional tool revisions
+
+The following `decision.retrieval` options can be tried independently. All default to `legacy`; existing conversations are not automatically upgraded. Compare accuracy, complete-task latency and cost on your own tasks and provider before enabling them.
+
+| Option | Trial value | Behavior |
+| --- | --- | --- |
+| `selection_delivery` | `compact` | Returns `classified` groups, `review_ids` and a complete JSON receipt, showing pending source records first. Successful classification means neither relevance nor guaranteed correctness. |
+| `search_strategy` | `cascade` | Uses lexical retrieval, then filename, sketch and full-window judgments as needed. Small scopes go directly to verification. Preview line ranges are distinct from the complete candidate window. |
+| `history_strategy` | `constraints` | Preserves user instructions and chronology, recalls records by topic and suggests potentially related pairs of user instructions. It does not declare which instruction applies or whether work is complete. |
+
+Classification receipts contain `assignments` (full source ID to label), `groups`, `review_ids`, source references and all judgments. `ready` means only that enumeration is complete and no items await review. Tool cards show the judgment at that call; later corrections belong to the agent's final deliverable. Even confident labels can be wrong, particularly with ambiguous classes or category descriptions rewritten by the agent.
+
+With `constraints`, call, for example, `select_materials(source="history.jsonl", instruction="Prepare a handoff", format="history", topics={"release": "Which deployment environment is now authorized", "migration": "Are actual database migrations allowed"})`. Topics may overlap; do not replace them with mutually exclusive labels. Results distinguish user instructions from assistant reports. Review original evidence for every relationship, including pairs judged unrelated. When the candidate budget is exceeded, later user instructions take priority and coverage is explicitly partial. Evidence omitted from the preview remains in the JSON receipt. Read truncated originals before concluding; omission does not establish absence.
+
+These options target repeated work within particular steps. They do not guarantee tool adoption, and fewer decision tokens do not establish end-to-end gains. The `legacy` paths remain available for rollback and comparison.
+
 ## Input and output
 
 The initial adapter supports Bailian's compatible System One endpoint. It posts JSON to `base_url + /systemone`, without Chat Completions messages, text streaming or tool calls:
