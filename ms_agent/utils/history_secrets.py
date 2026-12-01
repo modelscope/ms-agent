@@ -13,7 +13,7 @@ from typing import Optional
 
 def blank_config_secrets(node) -> None:
     """Blank secret values in a plain config tree. Never writes ``***``."""
-    from ms_agent.agent_hub._workspace import (
+    from ms_agent.utils.secret_redaction import (
         SECRET_BAG_KEYS,
         is_secret_key,
         scrub_url_secrets,
