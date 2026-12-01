@@ -134,7 +134,6 @@ class SubAgentStreamWriter:
                         'total_messages': self._last_written_count,
                         'ts': _now_iso(),
                     })
-                    self._file.flush()
                     self._file.close()
                 except Exception as exc:
                     logger.warning(
@@ -164,7 +163,6 @@ class SubAgentStreamWriter:
                         'total_messages': self._last_written_count,
                         'ts': _now_iso(),
                     })
-                    self._file.flush()
                     self._file.close()
                 except Exception:
                     pass
