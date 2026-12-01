@@ -16,8 +16,8 @@ and WebUI interfaces.
   connections. Keep discovery, configuration and runtime lifecycle separate.
 - `ms_agent/ui/`: shared interaction events and input contracts; `cli/`, `tui/`
   and `webui/backend/` adapt them to their interfaces.
-- `ms_agent/agent_hub/`: agent configuration and memory conversion between
-  frameworks.
+- `ms_agent/agent_hub/`: facade re-exporting poly-core's `poly_core.agenthub`
+  (agent configuration and memory conversion between frameworks).
 - `webui/`: FastAPI API and React Router frontend. See `webui/AGENTS.md` for UI
   conventions and request/stream handling.
 - `projects/`, `examples/`, `tests/`, `docs/`: applications, examples, tests and
