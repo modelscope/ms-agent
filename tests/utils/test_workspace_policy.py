@@ -76,3 +76,79 @@ def test_artifact_manager_spill(tmp_path):
     )
     assert packed.get('truncated') is True
     assert 'artifact_path' in packed
+
+
+def test_default_git_deny_glob_blocks_root_and_nested_git(tmp_path):
+    from ms_agent.utils.workspace_policy import iter_files_under
+
+    (tmp_path / '.git' / 'hooks').mkdir(parents=True)
+    (tmp_path / '.git' / 'config').write_text('[core]\n', encoding='utf-8')
+    (tmp_path / '.git' / 'hooks' / 'pre-commit').write_text('echo hi\n', encoding='utf-8')
+    (tmp_path / 'sub' / '.git').mkdir(parents=True)
+    (tmp_path / 'sub' / '.git' / 'HEAD').write_text('ref: refs/heads/main\n', encoding='utf-8')
+    (tmp_path / '.github' / 'workflows').mkdir(parents=True)
+    (tmp_path / '.github' / 'workflows' / 'ci.yml').write_text('name: ci\n', encoding='utf-8')
+    (tmp_path / 'src.py').write_text('x = 1\n', encoding='utf-8')
+
+    k = WorkspacePolicyKernel(tmp_path)
+    assert not k.path_is_allowed(tmp_path / '.git')
+    assert not k.path_is_allowed(tmp_path / '.git' / 'config')
+    assert not k.path_is_allowed(tmp_path / 'sub' / '.git' / 'HEAD')
+    assert k.path_is_allowed(tmp_path / '.github' / 'workflows' / 'ci.yml')
+    with pytest.raises(WorkspacePolicyError):
+        k.resolve_under_roots('.git')
+    with pytest.raises(WorkspacePolicyError):
+        k.resolve_under_roots('.git/hooks/pre-commit')
+
+    walked = {
+        p.relative_to(tmp_path).as_posix()
+        for p in iter_files_under(tmp_path, deny_globs=k.deny_globs)
+    }
+    assert walked == {'src.py', '.github/workflows/ci.yml'}
+
+
+@pytest.mark.asyncio
+async def test_filesystem_glob_and_grep_honor_recursive_deny_globs(
+        tmp_path, monkeypatch):
+    import json
+    from omegaconf import OmegaConf
+    from ms_agent.tools.filesystem_tool import FileSystemTool
+
+    (tmp_path / '.git').mkdir()
+    (tmp_path / '.git' / 'config').write_text('SECRET_TOKEN = 1\n', encoding='utf-8')
+    (tmp_path / 'sub' / '.git').mkdir(parents=True)
+    (tmp_path / 'sub' / '.git' / 'config').write_text('SECRET_TOKEN = 2\n', encoding='utf-8')
+    (tmp_path / '.env').write_text('SECRET_TOKEN = 3\n', encoding='utf-8')
+    (tmp_path / 'app.py').write_text('SECRET_TOKEN = 4\n', encoding='utf-8')
+
+    cfg = OmegaConf.create({
+        'output_dir': str(tmp_path),
+        'tools': {
+            'workspace_policy': {
+                'deny_globs': ['**/.git/**', '**/*.env'],
+            },
+            'file_system': {},
+        },
+    })
+    tool = FileSystemTool(cfg)
+
+    glob_outer = json.loads(await tool.glob('**/*'))
+    glob_res = json.loads(glob_outer['output'])
+    assert glob_res['filenames'] == ['app.py']
+
+    grep_rg_outer = json.loads(
+        await tool.grep(pattern='SECRET_TOKEN', output_mode='content'))
+    assert 'SECRET_TOKEN = 4' in grep_rg_outer['output']
+    assert '.git' not in grep_rg_outer['output']
+    assert '.env' not in grep_rg_outer['output']
+
+    monkeypatch.setattr('shutil.which', lambda _name: None)
+    grep_py_outer = json.loads(
+        await tool.grep(pattern='SECRET_TOKEN', output_mode='content'))
+    assert 'SECRET_TOKEN = 4' in grep_py_outer['output']
+    assert '.git' not in grep_py_outer['output']
+    assert '.env' not in grep_py_outer['output']
+
+    denied_file_outer = json.loads(
+        await tool.grep(pattern='SECRET_TOKEN', path='.env'))
+    assert denied_file_outer['output'] == ''
