@@ -4,6 +4,8 @@ Check environment, services, model, tools, then state. Change one condition at a
 
 ## Startup and environment
 
+For PowerShell execution policy, Python Launcher, pnpm PATH and Windows file errors, see the [Windows troubleshooting table](../get-started/windows.md#common-problems). Use `.cmd`/`.exe` wrappers instead of changing execution policy.
+
 | Symptom | Check/action |
 | --- | --- |
 | ms-agent not found | Activate the Python environment used for installation |

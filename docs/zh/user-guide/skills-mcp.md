@@ -1,5 +1,7 @@
 # 技能与 MCP
 
+Windows 可执行文件或参数路径包含空格时，在 JSON 编辑器中分别填写 `command` 和 `args`。参见 [Windows MCP 示例](../get-started/windows.md#4-windows-mcp-配置)。
+
 技能提供任务知识，MCP提供外部工具连接。把技能导入列表不等于已连接其要求的服务；连接成功也不意味着所有技能已启用。
 
 ## 使用一个技能

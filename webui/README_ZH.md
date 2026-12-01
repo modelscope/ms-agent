@@ -10,6 +10,8 @@
 
 ## 快速开始
 
+**Windows PowerShell 用户：**请使用[完整的 Windows 指南](../docs/zh/get-started/windows.md)，涵盖安装、首次使用、MCP 路径、重启与源码开发。下方其余命令使用 macOS/Linux 语法。
+
 以下从 PyPI 安装 MS-Agent 1.7.0 并启动 WebUI。参与开发请看[从源码运行与开发](#从源码运行与开发)。
 
 ### 1. 准备环境

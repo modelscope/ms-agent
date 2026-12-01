@@ -1,5 +1,7 @@
 # Quick start
 
+For Windows PowerShell, follow [Install and use the WebUI on Windows](windows.md), with complete commands for installation, first use, restart and source development.
+
 Install MS-Agent 1.7.0 from PyPI using either the WebUI or terminal path below. Python application developers can finish terminal installation and continue with the [Python SDK](python-sdk.md).
 
 ## Choose an interface

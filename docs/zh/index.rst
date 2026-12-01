@@ -57,6 +57,7 @@ MS-Agent 文档
 
    get-started/introduction
    get-started/quick-start
+   get-started/windows
    get-started/python-sdk
 
 .. toctree::
