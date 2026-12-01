@@ -127,7 +127,7 @@ def _entry(pid: str, root: Path, target: Path) -> WorkspaceFile:
     is_dir = target.is_dir()
     return WorkspaceFile(
         project_id=pid,
-        path=str(target.relative_to(root)),
+        path=target.relative_to(root).as_posix(),
         kind="folder" if is_dir else "file",
         # A directory's own inode size is meaningless to a user, so it reports
         # the RECURSIVE total of the files it contains (see `_fill_dir_sizes` /

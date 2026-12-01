@@ -206,10 +206,12 @@ def save_history(output_dir: str, task: str, config: DictConfig,
     from ms_agent.config.secrets import secret_home, write_managed_config
     from ms_agent.utils.atomic_file import atomic_write_json
     from .history_secrets import config_for_history_disk
-    write_managed_config(config_file, config_for_history_disk(config),
-                         home=secret_home(config))
-    atomic_write_json(message_file, [message.to_dict() for message in messages],
-                      indent=4, fsync=True)
+    write_managed_config(
+        config_file, config_for_history_disk(config), home=secret_home(config))
+    atomic_write_json(
+        message_file, [message.to_dict() for message in messages],
+        indent=4,
+        fsync=True)
 
 
 def read_history(output_dir: str, task: str):
@@ -760,7 +762,15 @@ def extract_code_blocks(
 @contextmanager
 def file_lock(lock_dir: str, filename: str, timeout: float = 120.0):
     os.makedirs(lock_dir, exist_ok=True)
-    lock_file_name = filename.replace(os.sep, '_') + '.lock'
+    if os.name == 'nt':
+        # Absolute plan paths can exceed MAX_PATH when repeated in a lock name,
+        # and Windows rejects drive colons. Equivalent Windows spellings must
+        # share a lock even though the digest itself is case-sensitive.
+        key = os.path.normcase(os.fsdecode(filename))
+        lock_file_name = hashlib.sha256(os.fsencode(key)).hexdigest() + '.lock'
+    else:
+        # Keep the existing POSIX naming and filesystem alias behavior.
+        lock_file_name = filename.replace(os.sep, '_') + '.lock'
     lock_file_path = os.path.join(lock_dir, lock_file_name)
 
     # Acquire lock with timeout

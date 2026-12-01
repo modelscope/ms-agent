@@ -85,6 +85,18 @@ def test_listing_carries_content_type():
     assert files["data.json"].content_type == "application/json"
 
 
+def test_nested_unicode_paths_and_folder_sizes():
+    pid = _new_project("ws-windows-paths")
+    content = "Windows 中文 path".encode()
+    saved = workspace.save_upload(pid, "资料 空格/子目录/中文 笔记.txt", content)
+    assert saved.path == "资料 空格/子目录/中文 笔记.txt"
+    files = {f.path: f for f in workspace.list_files(pid)}
+    assert all("\\" not in path for path in files)
+    assert files["资料 空格"].size == len(content)
+    assert files["资料 空格/子目录"].size == len(content)
+    assert workspace.get_file(pid, saved.path).content == content.decode()
+
+
 def test_archive_is_never_inlined_as_text_even_if_decodable():
     # Regression: an archive whose bytes happen to be valid UTF-8 (e.g. one
     # corrupted into a lossy text blob by an older buggy upload) must still be

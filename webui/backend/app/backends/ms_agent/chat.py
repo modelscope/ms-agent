@@ -5,6 +5,8 @@ SessionLog, so we only forward the latest user message. Events map to the
 frontend's ChatChunk contract (frontend/app/lib/agentProvider.ts)."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import asyncio
 import json
 import logging
@@ -1167,7 +1169,7 @@ def _plan_md_path(rt, rendered_target: str | None = None) -> str | None:
         raw = str(getattr(tool_cfg, "plan_md_filename", "") or "plan.md")
         base = str(getattr(cfg, "output_dir", "") or "")
         if base or os.path.isabs(raw):
-            return os.path.join(base, raw)
+            return Path(os.path.join(base, raw)).as_posix()
     except Exception:
         pass
     # Fallback: an explicit render target, when the canonical path is unresolvable.
@@ -1175,7 +1177,7 @@ def _plan_md_path(rt, rendered_target: str | None = None) -> str | None:
         try:
             ws = _ws_root(rt)
             if ws or os.path.isabs(rendered_target):
-                return os.path.normpath(os.path.join(ws or "", rendered_target))
+                return Path(os.path.normpath(os.path.join(ws or "", rendered_target))).as_posix()
         except Exception:
             pass
     return None

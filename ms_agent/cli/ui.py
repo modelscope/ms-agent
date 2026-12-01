@@ -229,6 +229,33 @@ def _exec_launcher(python, webui, arguments, *, installed, skip_install=False):
     else:
         env.pop('MS_AGENT_WEBUI_INSTALLED', None)
     os.chdir(webui / 'backend')
+    if IS_WINDOWS:
+        # Windows execve spawns a replacement and exits the caller, unlike
+        # POSIX exec. Keep the CLI alive so Ctrl-C and exit codes remain tied
+        # to the supervised stack (including noninteractive callers).
+        from app.processes import (_spawn, _terminate_process_tree,
+                                   interruptible)
+
+        with interruptible():
+            process = _spawn([str(python), '-m', 'app.launcher', *arguments],
+                             cwd=webui / 'backend',
+                             env=env)
+            try:
+                while True:
+                    try:
+                        code = process.wait(timeout=0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+            except KeyboardInterrupt:
+                _terminate_process_tree(process)
+                code = process.wait()
+            finally:
+                if process.poll() is None:
+                    _terminate_process_tree(process)
+        if code:
+            raise SystemExit(code)
+        return
     # Replace the preparation process: the shared launcher owns all service
     # supervision and signal handling, without a second SDK supervisor.
     os.execve(

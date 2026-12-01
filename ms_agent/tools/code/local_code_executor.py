@@ -1,5 +1,4 @@
 import asyncio
-import asyncio.subprocess as ai_subprocess
 import inspect
 import json
 import os
@@ -13,6 +12,7 @@ from ms_agent.tools.base import ToolBase
 from ms_agent.utils import get_logger
 from ms_agent.utils.artifact_manager import ArtifactManager
 from ms_agent.utils.package_env import PACKAGE_ENV_PASSTHROUGH
+from ms_agent.utils.shell_process import start_shell
 from ms_agent.utils.workspace_context import WorkspaceContext
 
 logger = get_logger()
@@ -256,9 +256,11 @@ class LocalCodeExecutionTool(ToolBase):
         self._initialized = True
 
     async def cleanup(self) -> None:
-        for t in list(self._watcher_tasks):
+        watchers = list(self._watcher_tasks)
+        for t in watchers:
             if not t.done():
                 t.cancel()
+        await asyncio.gather(*watchers, return_exceptions=True)
         self._watcher_tasks.clear()
         self._initialized = False
 
@@ -438,10 +440,8 @@ class LocalCodeExecutionTool(ToolBase):
                     indent=2,
                 )
             try:
-                process = await asyncio.create_subprocess_shell(
+                process = await start_shell(
                     shell_cmd,
-                    stdout=ai_subprocess.PIPE,
-                    stderr=ai_subprocess.PIPE,
                     cwd=str(self._ws.root),
                     env=self.shell_env,
                 )
@@ -459,7 +459,6 @@ class LocalCodeExecutionTool(ToolBase):
                 task_type='shell',
                 tool_name='shell_executor',
                 description=command[:200],
-                proc=process,
             )
 
             async def _watcher() -> None:
@@ -485,12 +484,6 @@ class LocalCodeExecutionTool(ToolBase):
                     logger.warning(
                         f'Shell command timed out after {exec_timeout} seconds (task {task_id})'
                     )
-                    try:
-                        process.kill()
-                        await process.communicate()
-                    except Exception as exc:  # noqa: B902
-                        logger.error(
-                            f'Process cleanup failed: {exc}', exc_info=True)
                     if self._task_manager:
                         await self._task_manager.fail(
                             task_id,
@@ -500,10 +493,21 @@ class LocalCodeExecutionTool(ToolBase):
                     logger.error(f'Watcher task failed: {exc}', exc_info=True)
                     if self._task_manager:
                         await self._task_manager.fail(task_id, str(exc))
+                finally:
+                    await process.close()
 
             t = asyncio.create_task(_watcher())
+            self._task_manager.get_task(task_id).proc = t
             self._watcher_tasks.add(t)
             t.add_done_callback(self._watcher_tasks.discard)
+            # Let the watcher enter its try/finally before returning its ID.
+            # A synchronous TaskManager.kill immediately afterwards is safe.
+            try:
+                await asyncio.sleep(0)
+            except asyncio.CancelledError:
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
+                raise
 
             return json.dumps(
                 {
@@ -517,10 +521,8 @@ class LocalCodeExecutionTool(ToolBase):
             )
 
         try:
-            process = await asyncio.create_subprocess_shell(
+            process = await start_shell(
                 shell_cmd,
-                stdout=ai_subprocess.PIPE,
-                stderr=ai_subprocess.PIPE,
                 cwd=str(self._ws.root),
                 env=self.shell_env,
             )
@@ -541,11 +543,6 @@ class LocalCodeExecutionTool(ToolBase):
             logger.warning(
                 f'Shell command timed out after {exec_timeout} seconds (call {call_id})'
             )
-            process.kill()
-            try:
-                await process.communicate()
-            except Exception as exc:  # noqa: B902
-                logger.error(f'Process cleanup failed: {exc}', exc_info=True)
             return json.dumps(
                 {
                     'success':
@@ -556,6 +553,8 @@ class LocalCodeExecutionTool(ToolBase):
                 ensure_ascii=False,
                 indent=2,
             )
+        finally:
+            await process.close()
 
         stdout_text = _coerce_str(stdout).strip('\n')
         stderr_text = _coerce_str(stderr).strip('\n')

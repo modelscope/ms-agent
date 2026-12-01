@@ -20,15 +20,53 @@ on:
         default: ''
   push:
     branches: [main, 'release/**', 'feat/**', 'fix/**']
-    paths: ['ms_agent/**', 'webui/**', 'requirements/**', 'tests/cli/**', 'tests/ui/**', 'tests/release/**', '.dev_scripts/webui/**', 'setup.py', 'setup.cfg', 'MANIFEST.in', 'README*', '.github/workflows/webui-*.yaml', '.github/workflows/publish.yaml']
+    paths: ['ms_agent/**', 'webui/**', 'requirements/**', 'tests/cli/**', 'tests/tools/**', 'tests/utils/**', 'tests/ui/**', 'tests/release/**', '.dev_scripts/webui/**', 'setup.py', 'setup.cfg', 'MANIFEST.in', 'README*', '.github/workflows/webui-*.yaml', '.github/workflows/publish.yaml']
   pull_request:
-    paths: ['ms_agent/**', 'webui/**', 'requirements/**', 'tests/cli/**', 'tests/ui/**', 'tests/release/**', '.dev_scripts/webui/**', 'setup.py', 'setup.cfg', 'MANIFEST.in', 'README*', '.github/workflows/webui-*.yaml', '.github/workflows/publish.yaml']
+    paths: ['ms_agent/**', 'webui/**', 'requirements/**', 'tests/cli/**', 'tests/tools/**', 'tests/utils/**', 'tests/ui/**', 'tests/release/**', '.dev_scripts/webui/**', 'setup.py', 'setup.cfg', 'MANIFEST.in', 'README*', '.github/workflows/webui-*.yaml', '.github/workflows/publish.yaml']
 
 permissions:
   contents: read
   actions: read
 
 jobs:
+  compatibility:
+    name: Platform compatibility (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-2022]
+    env:
+      MS_AGENT_MODEL_CATALOG: bundled
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.12.8'
+      - name: Install locked backend and SDK dependencies
+        run: uv sync --project webui/backend --locked --inexact
+      - name: Shell lifecycle, atomic writes and launcher dispatch
+        env:
+          MS_AGENT_HOME: ${{ runner.temp }}/ms-agent-compat-home
+        run: >-
+          uv run --project webui/backend --no-sync python -m pytest
+          tests/tools/test_shell_cancellation.py tests/tools/test_shell_environment.py
+          tests/tools/test_local_code_executor_windows.py tests/utils/test_atomic_file.py
+          tests/utils/test_legacy_file_lock.py
+          tests/cli/test_ui.py -q
+      - name: Workspace paths and MCP argument roundtrips
+        working-directory: webui/backend
+        env:
+          MS_AGENT_HOME: ${{ runner.temp }}/ms-agent-compat-home
+        run: >-
+          uv run --no-sync python -m pytest tests/test_workspace.py
+          tests/test_mcp_windows_paths.py tests/test_mcp_env.py -q
   check:
     runs-on: ubuntu-22.04
     timeout-minutes: 35
