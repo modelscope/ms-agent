@@ -235,8 +235,8 @@ def _mcp_display_scalar(key: str, value, *, bag: bool = False) -> str:
     that itself looks like a credential does too. An ordinary field such as
     ``url`` keeps the host and only replaces the credential inside it.
     """
-    from ms_agent.agent_hub._secrets import redact_text
-    from ms_agent.agent_hub._workspace import is_secret_key
+    from ms_agent.utils.secret_redaction import redact_text
+    from ms_agent.utils.secret_redaction import is_secret_key
     from ms_agent.command.usage import contains_secret
 
     if value is None:

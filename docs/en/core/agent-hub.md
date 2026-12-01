@@ -46,4 +46,4 @@ Check instruction meaning, complete skill resources, and memory scope, then run 
 
 Keep `$DEMO` to inspect the source files, or remove only that directory after confirming it belongs to this example. Do not clear the original Agent home.
 
-Next: [Skills](skills.md), [Memory](memory.md), [CLI reference](../development/cli-reference.md). Implementation: `agent_hub/`, `cli/agent.py`.
+Next: [Skills](skills.md), [Memory](memory.md), [CLI reference](../development/cli-reference.md). Implementation: provided by poly-core's `poly_core.agenthub`, re-exported through the `ms_agent/agent_hub/` facade; the CLI entry lives in `cli/agent.py`.
