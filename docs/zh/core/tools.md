@@ -35,6 +35,20 @@ tools:
 
 可用项取决于依赖、配置和动态装配，不是全部默认启用。LSP目录检查当前只索引文件，不能替代类型检查或测试。大结果可能被裁剪/落盘，按返回路径读取，不要求模型重复调用。
 
+## 使用 WebRouter 搜索
+
+在 Python 3.11 或更新版本上运行 `pip install 'ms-agent[webrouter]'` 安装可选搜索引擎，再在智能体配置中选择它。
+
+```yaml
+tools:
+  web_search:
+    mcp: false
+    engine: webrouter
+    fetch_content: false
+```
+
+当搜索提供商不可用或未返回结果时，WebRouter 可以在同一次调用中尝试其他提供商。默认无需密钥，查询可能会发送给多个提供商。如果要让此引擎使用 Tavily 凭据，请在智能体配置中设置 `tools.web_search.webrouter_tavily_api_key`。WebRouter 会忽略环境中的提供商凭据。将 `fetch_content` 设为 `true` 可以使用 MS-Agent 配置的网页抓取器。
+
 ## 自定义工具
 
 保存为配置目录中的 `tools/custom_tool.py`：
