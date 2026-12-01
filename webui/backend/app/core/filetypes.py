@@ -23,6 +23,8 @@ _TEXT_TYPE_OVERRIDES = {
     ".ts": "text/typescript",
     ".mts": "text/typescript",
     ".cts": "text/typescript",
+    # Windows registry entries commonly override this with x-zip-compressed.
+    ".zip": "application/zip",
 }
 
 # Extensions whose contents are always binary and must not be inlined as text.
