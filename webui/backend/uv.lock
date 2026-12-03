@@ -5,8 +5,8 @@ resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
     "python_full_version >= '3.14' and sys_platform != 'win32'",
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform != 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version < '3.13' and sys_platform != 'win32'",
 ]
 
@@ -1609,11 +1609,12 @@ wheels = [
 
 [[package]]
 name = "ms-agent"
-version = "1.6.0"
+version = "1.7.0"
 source = { editable = "../../" }
 dependencies = [
     { name = "aiohttp" },
     { name = "croniter" },
+    { name = "cryptography" },
     { name = "dotenv" },
     { name = "httpx" },
     { name = "json5" },
@@ -1645,21 +1646,24 @@ requires-dist = [
     { name = "agent-client-protocol", marker = "extra == 'all'", specifier = ">=0.9.0" },
     { name = "aiohttp" },
     { name = "aiohttp", marker = "extra == 'all'" },
-    { name = "anthropic", marker = "extra == 'all'", specifier = ">=0.117.0" },
-    { name = "anthropic", marker = "extra == 'webui'", specifier = ">=0.117.0" },
+    { name = "anthropic", marker = "extra == 'all'", specifier = ">=0.117.0,<1" },
+    { name = "anthropic", marker = "extra == 'webui'", specifier = ">=0.117.0,<1" },
     { name = "arxiv", marker = "extra == 'all'" },
     { name = "arxiv", marker = "extra == 'research'" },
     { name = "beautifulsoup4", marker = "extra == 'all'" },
     { name = "beautifulsoup4", marker = "extra == 'webui'" },
     { name = "croniter", specifier = ">=1.3.0" },
     { name = "croniter", marker = "extra == 'all'", specifier = ">=1.3.0" },
+    { name = "cryptography", specifier = ">=43.0.0" },
+    { name = "cryptography", marker = "extra == 'all'", specifier = ">=43.0.0" },
+    { name = "cryptography", marker = "extra == 'webui'", specifier = ">=43.0.0" },
     { name = "docker", marker = "extra == 'all'" },
     { name = "docker", marker = "extra == 'code'" },
     { name = "docling", marker = "extra == 'all'", specifier = "<=2.38.1" },
     { name = "docling", marker = "extra == 'research'", specifier = "<=2.38.1" },
     { name = "docling-core", marker = "extra == 'all'", specifier = "<=2.38.2" },
     { name = "docling-core", marker = "extra == 'research'", specifier = "<=2.38.2" },
-    { name = "docutils", marker = "extra == 'docs'", specifier = ">=0.16.0" },
+    { name = "docutils", marker = "extra == 'docs'", specifier = "==0.22.4" },
     { name = "dotenv" },
     { name = "dotenv", marker = "extra == 'all'" },
     { name = "edge-tts", marker = "extra == 'all'" },
@@ -1679,6 +1683,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "httpx", marker = "extra == 'all'", specifier = ">=0.28.1" },
     { name = "httpx", marker = "extra == 'webui'", specifier = ">=0.28.1" },
+    { name = "jieba", marker = "extra == 'docs'", specifier = "==0.42.1" },
     { name = "json5" },
     { name = "json5", marker = "extra == 'all'" },
     { name = "json5", marker = "extra == 'research'" },
@@ -1696,8 +1701,9 @@ requires-dist = [
     { name = "matplotlib" },
     { name = "matplotlib", marker = "extra == 'all'" },
     { name = "mcp", specifier = "<2" },
+    { name = "mcp", marker = "extra == 'all'" },
     { name = "mcp", marker = "extra == 'all'", specifier = "<2" },
-    { name = "mcp", marker = "extra == 'research'", specifier = "<2" },
+    { name = "mcp", marker = "extra == 'research'" },
     { name = "mem0ai", marker = "extra == 'all'" },
     { name = "mem0ai", marker = "extra == 'all'", specifier = ">=2.0.12" },
     { name = "mem0ai", marker = "extra == 'code'" },
@@ -1710,7 +1716,7 @@ requires-dist = [
     { name = "modelscope-hub", marker = "extra == 'all'", specifier = ">=0.4.0" },
     { name = "moviepy", marker = "extra == 'all'" },
     { name = "moviepy", marker = "extra == 'cinema'" },
-    { name = "myst-parser", marker = "extra == 'docs'" },
+    { name = "myst-parser", marker = "extra == 'docs'", specifier = "==5.2.0" },
     { name = "numpy" },
     { name = "numpy", marker = "extra == 'all'" },
     { name = "omegaconf" },
@@ -1734,7 +1740,6 @@ requires-dist = [
     { name = "pytz", marker = "extra == 'all'" },
     { name = "pyyaml" },
     { name = "pyyaml", marker = "extra == 'all'" },
-    { name = "recommonmark", marker = "extra == 'docs'" },
     { name = "requests" },
     { name = "requests", marker = "extra == 'all'" },
     { name = "requests", marker = "extra == 'research'" },
@@ -1747,13 +1752,10 @@ requires-dist = [
     { name = "socksio", marker = "extra == 'all'" },
     { name = "socksio", marker = "extra == 'all'", specifier = ">=1.0.0" },
     { name = "socksio", marker = "extra == 'webui'", specifier = ">=1.0.0" },
-    { name = "sphinx", marker = "extra == 'docs'", specifier = ">=5.3.0" },
-    { name = "sphinx-book-theme", marker = "extra == 'docs'" },
-    { name = "sphinx-copybutton", marker = "extra == 'docs'" },
-    { name = "sphinx-design", marker = "extra == 'docs'" },
-    { name = "sphinx-markdown-tables", marker = "extra == 'docs'" },
-    { name = "sphinxawesome-theme", marker = "extra == 'docs'" },
-    { name = "sphinxcontrib-mermaid", marker = "extra == 'docs'" },
+    { name = "sphinx", marker = "extra == 'docs'", specifier = "==9.1.1" },
+    { name = "sphinx-design", marker = "extra == 'docs'", specifier = "==0.8.0" },
+    { name = "sphinxawesome-theme", marker = "extra == 'docs'", specifier = "==6.0.6" },
+    { name = "sphinxcontrib-mermaid", marker = "extra == 'docs'", specifier = "==2.1.1" },
     { name = "sse-starlette", marker = "extra == 'all'", specifier = ">=3.4.5" },
     { name = "sse-starlette", marker = "extra == 'webui'", specifier = ">=3.4.5" },
     { name = "typing-extensions" },
@@ -1774,6 +1776,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
     { name = "beautifulsoup4" },
+    { name = "cryptography" },
     { name = "exa-py" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -1801,8 +1804,9 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anthropic", specifier = ">=0.117.0" },
+    { name = "anthropic", specifier = ">=0.117.0,<1" },
     { name = "beautifulsoup4" },
+    { name = "cryptography", specifier = ">=43.0.0" },
     { name = "exa-py", specifier = ">=2.16.0" },
     { name = "fastapi", specifier = ">=0.139.0" },
     { name = "fastembed", marker = "extra == 'local-embed'", specifier = ">=0.8" },
@@ -2106,8 +2110,8 @@ version = "11.3.0"
 source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }
 resolution-markers = [
     "python_full_version == '3.13.*' and sys_platform == 'win32'",
-    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version == '3.13.*' and sys_platform != 'win32'",
+    "python_full_version < '3.13' and sys_platform == 'win32'",
     "python_full_version < '3.13' and sys_platform != 'win32'",
 ]
 sdist = { url = "https://mirrors.aliyun.com/pypi/packages/f3/0d/d0d6dea55cd152ce3d6767bb38a8fc10e33796ba4ba210cbab9354b6d238/pillow-11.3.0.tar.gz", hash = "sha256:3828ee7586cd0b2091b6209e5ad53e20d0649bbe87164a459d0676e035e8f523" }

@@ -17,7 +17,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from ms_agent.llm.utils import Tool, ToolCall
 from ms_agent.tools.arg_coercion import coerce_arguments
 from ms_agent.tools.agent_tool import AgentTool
-from ms_agent.tools.base import ToolBase
+from ms_agent.tools.ask_user_tool import AskUserTool
+from ms_agent.tools.base import SELF_MANAGED_TIMEOUT, ToolBase
 from ms_agent.tools.code import CodeExecutionTool, LocalCodeExecutionTool
 from ms_agent.tools.filesystem_tool import FileSystemTool
 from ms_agent.tools.image_generator import ImageGenerator
@@ -37,6 +38,58 @@ from ms_agent.utils import get_logger
 from ms_agent.utils.constants import TOOL_PLUGIN_NAME
 
 logger = get_logger()
+
+
+def _must_propagate(exc: BaseException) -> bool:
+    """Cancellation and unknown base exceptions still leave the tool call.
+
+    An ExceptionGroup from a dead MCP transport is not one of those: it used
+    to escape ``except Exception`` and end the turn as a generic failure.
+    """
+    if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit,
+                        GeneratorExit)):
+        return True
+    if type(exc).__name__ in ('ExceptionGroup', 'BaseExceptionGroup'):
+        members = getattr(exc, 'exceptions', None)
+        if isinstance(members, tuple) and members:
+            return all(_must_propagate(item) for item in members)
+        return False
+    return not isinstance(exc, Exception)
+
+
+def _config_key(tool: ToolBase) -> Optional[str]:
+    """The ``tools.<key>`` name /tools lists, when this object has one."""
+    named = getattr(tool, 'SERVER_NAME', None)
+    if isinstance(named, str) and named:
+        return named
+    return {
+        'FileSystemTool': 'file_system',
+        'CodeExecutionTool': 'code_executor',
+        'LocalCodeExecutionTool': 'code_executor',
+        'ImageReaderTool': 'image_reader',
+        'ImageGenerator': 'image_generator',
+        'VideoGenerator': 'video_generator',
+        'LocalSearchTool': 'local_search',
+    }.get(type(tool).__name__)
+
+
+def _connect_failure_text(tool: ToolBase, exc: BaseException) -> str:
+    """One line for /tools. Package installs stay on the search sentence."""
+    if type(tool).__name__ == 'WebSearchTool':
+        from ms_agent.config.search_settings import requires_key
+        from ms_agent.tools.search.availability import notices_for_engines
+        notice = notices_for_engines(
+            getattr(tool, '_engine_types', ()) or (),
+            getattr(tool, '_api_keys', {}) or {},
+            requires_key,
+        )
+        if notice:
+            return notice
+    line = ' '.join(str(exc).split())
+    if len(line) > 120:
+        line = line[:119] + '…'
+    return f'UNAVAILABLE: {line}'
+
 
 MAX_TOOL_NAME_LEN = int(os.getenv('MAX_TOOL_NAME_LEN', 64))
 # Default wait around each tool invocation (seconds). Override via config.tool_call_timeout or TOOL_CALL_TIMEOUT.
@@ -152,6 +205,7 @@ class ToolManager:
             read_policy: str = 'loose',
             hook_runtime=None,
             permission_config=None,
+            question_handler=None,
             mcp_callable_check: Optional[Callable[[str], bool]] = None,
             mcp_failure_handler: Optional[Callable[
                 [str, str, str, Optional[str]], Awaitable[None]]] = None,
@@ -167,12 +221,16 @@ class ToolManager:
         self._permission_mode = permission_mode
         self._read_policy = read_policy
         self._hook_runtime = hook_runtime
+        self._question_handler = question_handler
         self.mcp_callable_check = mcp_callable_check
         self.mcp_failure_handler = mcp_failure_handler
         self.mcp_unavailable_detail = mcp_unavailable_detail
         self.mcp_success_handler = mcp_success_handler
 
         self.extra_tools: List[ToolBase] = []
+        # config key -> one-line reason. /tools reads this. MCP servers are
+        # not recorded here; /mcp list already shows those.
+        self.connect_failures: Dict[str, str] = {}
         self.has_split_task_tool = False
         if hasattr(config, 'tools') and hasattr(config.tools,
                                                 'image_generator'):
@@ -225,6 +283,15 @@ class ToolManager:
                 self.extra_tools.append(agent_tool)
         if _tool_on(config, 'todo_list'):
             self.extra_tools.append(TodoListTool(config))
+        # Registered only when a front-end can actually put the question to
+        # someone. Withholding the tool is stronger than exposing it and
+        # failing the call: a tool the model cannot see costs no round trip to
+        # discover, and an agent with no way to ask has to decide — which is
+        # what a headless run wants anyway.
+        if _tool_on(config, 'ask_user') and getattr(
+                question_handler, 'supports_questions', False):
+            self.extra_tools.append(
+                AskUserTool(config, question_handler=question_handler))
         if _tool_on(config, 'web_search'):
             self.extra_tools.append(WebSearchTool(config))
         if hasattr(config, 'tools') and hasattr(config.tools, 'cron'):
@@ -346,11 +413,12 @@ class ToolManager:
                     self.mcp_config = self.servers.mcp_config
         elif MCPClient is not None:
             self.servers = MCPClient(self.mcp_config, self.config)
-            await self.servers.connect()
+            await self.servers.connect(failure_policy='skip')
         elif (isinstance(self.mcp_config, dict)
               and self.mcp_config.get('mcpServers')):
             logger.warning_once(
                 'mcp package not installed; MCP tools disabled for this run')
+        self.connect_failures = {}
         for tool in self.extra_tools:
             try:
                 await tool.connect()
@@ -358,6 +426,10 @@ class ToolManager:
                 logger.warning(
                     f'Tool {getattr(tool, "name", type(tool).__name__)} '
                     f'failed to connect: {e}; disabling.')
+                key = _config_key(tool)
+                if key:
+                    self.connect_failures[key] = _connect_failure_text(
+                        tool, e)
 
         # reindex_tool() self-gates its MCP portion on _skip_mcp_reindex, so it
         # is always safe to call here: extra tools get indexed in every path,
@@ -372,13 +444,13 @@ class ToolManager:
         if self._managed_client and self.servers:
             try:
                 await self.servers.cleanup()
-            except Exception:  # noqa
+            except (asyncio.CancelledError, Exception):  # noqa
                 pass
         self.servers = None
         for tool in self.extra_tools:
             try:
                 await tool.cleanup()
-            except Exception:  # noqa
+            except (asyncio.CancelledError, Exception):  # noqa
                 pass
 
     def _clear_mcp_index_entries(self) -> None:
@@ -428,25 +500,44 @@ class ToolManager:
         """Map what the model asked for onto a registered tool.
 
         Some models reach for the server segment alone — ``code_executor``
-        instead of ``code_executor---shell_executor`` — and used to get an
-        AssertionError wrapped in a traceback, which says nothing about what
-        the name should have been. When the shorthand picks out exactly one
-        tool there is no ambiguity to resolve, so the call proceeds and the
-        result carries a note; otherwise it is reported as not found, with
-        candidates.
+        instead of ``code_executor---shell_executor`` — or for the tool
+        segment alone — ``skills_list`` instead of ``skills---skills_list``.
+        When that shorthand picks out exactly one registered name, the call
+        proceeds and the result carries a note. A fuzzy neighbour is not
+        renamed.
 
         Returns ``(resolved_name, note)``; ``resolved_name`` is ``None`` when
         nothing matched.
         """
         if tool_name in self._tool_index:
             return tool_name, ''
-        prefix = f'{tool_name}{self.TOOL_SPLITER}'
+        splitter = self.TOOL_SPLITER
+        prefix = f'{tool_name}{splitter}'
         matches = [key for key in self._tool_index if key.startswith(prefix)]
         if len(matches) == 1:
-            return matches[0], (
-                f'Note: "{tool_name}" was resolved to "{matches[0]}". '
-                'Use the exact tool name in subsequent calls.')
+            return matches[0], self._resolved_note(tool_name, matches[0])
+        # A unique prefix is the only shorthand that may have several tools
+        # under one server. A written name that is exactly one registered
+        # suffix (``skills_list`` → ``skills---skills_list``) is the same
+        # kind of correction. Anything else, including a fuzzy neighbour,
+        # stays an error.
+        if not matches:
+            # Same segment call_tool receives: everything after the first
+            # separator. A tool id may itself contain ``---``.
+            suffix_matches = [
+                key for key in self._tool_index
+                if splitter in key and self._registered_tool_suffix(
+                    key, splitter) == tool_name
+            ]
+            if len(suffix_matches) == 1:
+                return suffix_matches[0], self._resolved_note(
+                    tool_name, suffix_matches[0])
         return None, ''
+
+    @staticmethod
+    def _resolved_note(asked: str, resolved: str) -> str:
+        return (f'Note: "{asked}" was resolved to "{resolved}". '
+                'Use the exact tool name in subsequent calls.')
 
     def _unknown_tool_message(self, tool_name: str) -> str:
         """Say what to call instead, rather than how the lookup failed."""
@@ -666,7 +757,7 @@ class ToolManager:
                                     f'Blocked by safety policy (requires confirmation): {resolved.reason}',
                                     'is_error': True
                                 }
-                            # interactive mode: force the enforcer to confirm with
+                            # ask mode: force the enforcer to confirm with
                             # the user; whitelist/memory must not bypass a safety
                             # ask (REVIEW P1-2) — except for the categories a
                             # user can reasonably settle once for a project,
@@ -737,6 +828,13 @@ class ToolManager:
                     call_args = dict(tool_args or {})
                     call_id = tool_info.get('id') or str(uuid.uuid4())
                     call_args['__call_id'] = call_id
+                elif isinstance(tool_ins, AskUserTool):
+                    # The ask carries its gating call_id so a front-end can
+                    # render the question on the SAME card as the tool call it
+                    # belongs to (and pair the answer back to it on replay).
+                    call_args = dict(tool_args or {})
+                    call_args['__call_id'] = tool_info.get('id') or str(
+                        uuid.uuid4())
                 elif isinstance(tool_ins,
                                 LocalCodeExecutionTool) and tool_name.endswith(
                                     f'{self.TOOL_SPLITER}shell_executor'):
@@ -746,13 +844,26 @@ class ToolManager:
                     # Align subprocess wait with the host wait (after cap) so inner
                     # ``communicate`` does not expire before the outer ``wait_for``.
                     call_args['timeout'] = int(math.ceil(wait_sec))
-                response = await asyncio.wait_for(
-                    tool_ins.call_tool(
+                if getattr(tool_ins, 'call_timeout',
+                           None) == SELF_MANAGED_TIMEOUT:
+                    # A tool that waits for a PERSON is not computing, so the
+                    # generic budget does not apply to it: at the default it
+                    # would kill a question while the user is still reading it
+                    # and report a timeout to the model. The tool (through its
+                    # handler) owns the deadline. See ToolBase.call_timeout.
+                    response = await tool_ins.call_tool(
                         server_name,
                         tool_name=self._registered_tool_suffix(
                             tool_name, self.TOOL_SPLITER),
-                        tool_args=call_args),
-                    timeout=wait_sec)
+                        tool_args=call_args)
+                else:
+                    response = await asyncio.wait_for(
+                        tool_ins.call_tool(
+                            server_name,
+                            tool_name=self._registered_tool_suffix(
+                                tool_name, self.TOOL_SPLITER),
+                            tool_args=call_args),
+                        timeout=wait_sec)
 
                 # Truncate excessively long tool outputs to prevent context
                 # window explosion — unless the tool declared its own budget or
@@ -831,7 +942,9 @@ class ToolManager:
                     'is_error':
                     True,
                 }
-            except Exception as e:
+            except BaseException as e:
+                if _must_propagate(e):
+                    raise
                 import traceback
                 tb_str = traceback.format_exc()
                 logger.warning(tb_str)

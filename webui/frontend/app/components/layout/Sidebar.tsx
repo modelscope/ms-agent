@@ -24,7 +24,7 @@ import {
 import { useT } from '~/lib/i18n'
 import { usePresence } from '~/lib/presenceContext'
 import { useUrlPath } from '~/lib/useUrlPath'
-import type { Project, Session } from '~/lib/types'
+import type { Project, Session, Skill } from '~/lib/types'
 import SidebarToggleIcon from '~/assets/icons/sidebar-toggle.svg?react'
 import McpIcon from '~/assets/icons/mcp.svg?react'
 import SkillIcon from '~/assets/icons/skill.svg?react'
@@ -36,13 +36,13 @@ import NewProjectIcon from '~/assets/icons/new-project.svg?react'
 import MoreIcon from '~/assets/icons/more.svg?react'
 import ExpandIcon from '~/assets/icons/expand.svg?react'
 import GithubIcon from '~/assets/icons/github.svg?react'
-import SpinnerIcon from '~/assets/icons/generating.svg?react'
 
 const REPO_URL = 'https://github.com/modelscope/ms-agent'
 
 interface AppLoaderData {
   projects: Project[]
   sessions: Session[]
+  globalSkills: Skill[]
 }
 
 const DEFAULT_PROJECT_ID = 'default'
@@ -288,6 +288,11 @@ export function Sidebar({
                 <SidebarNavItem
                   to="/settings/mcp-skills?tab=skills"
                   label={t.nav.skillManage}
+                  count={
+                    data?.globalSkills.filter(
+                      (skill) => skill.update?.remote_status === 'available'
+                    ).length
+                  }
                   icon={<SkillIcon className="h-5 w-5" />}
                   onNavigate={onNavigate}
                 />
@@ -407,13 +412,15 @@ function SidebarNavItem({
   label,
   icon,
   onNavigate,
-  className
+  className,
+  count
 }: {
   to: string
   label: string
   icon: React.ReactNode
   onNavigate?: () => void
   className?: string
+  count?: number
 }) {
   return (
     <NavLink
@@ -423,6 +430,11 @@ function SidebarNavItem({
     >
       <span className="shrink-0 flex items-center">{icon}</span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
+      {!!count && (
+        <span className="rounded-md bg-msa-fill-3 px-1.5 text-xs text-msa-text-2">
+          {count}
+        </span>
+      )}
     </NavLink>
   )
 }
@@ -1059,13 +1071,24 @@ function SessionItem({
             strands the indicator against the right edge, far from the words it
             refers to. The wrapper still absorbs the same slack, so the more-menu
             stays pinned right. */}
-        <span className="flex min-w-0 flex-1 items-center gap-1">
+        <span className="flex min-w-0 flex-1 items-center gap-2">
           <span className="min-w-0 truncate">{session.title}</span>
-          {/* Spinner while the turn runs, dot once it has finished unwatched —
-              the same slot, never both: the dot exists precisely because the
-              spinner went away with nothing left to say the answer arrived. */}
           {isRunning ? (
-            <SpinnerIcon className="h-3 w-3 shrink-0 animate-spin text-msa-text-brand1" />
+            <span
+              role="img"
+              aria-label={t.chat.authExecuting}
+              className="flex h-3 w-3 shrink-0 items-center justify-between text-msa-text-brand1"
+            >
+              <span
+                className="h-[3px] w-[3px] rounded-full bg-current opacity-60 motion-safe:animate-msa-session-dot"
+                style={{ animationDelay: '-0.32s' }}
+              />
+              <span
+                className="h-[3px] w-[3px] rounded-full bg-current opacity-60 motion-safe:animate-msa-session-dot"
+                style={{ animationDelay: '-0.16s' }}
+              />
+              <span className="h-[3px] w-[3px] rounded-full bg-current opacity-60 motion-safe:animate-msa-session-dot" />
+            </span>
           ) : session.unread ? (
             <UnreadDot spinnerSlot label={t.sidebar.unreadSession} />
           ) : null}

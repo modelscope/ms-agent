@@ -83,6 +83,10 @@ class UserMessage(AgentEvent):
     EVENT_TYPE: ClassVar[str] = 'user_message'
     turn_id: str = ''
     text: str = ''
+    # True when the text was interjected into a running turn (steering) instead of
+    # submitted at an idle prompt. A terminal already echoes an idle prompt's typed
+    # line, so a TUI renders only steered echoes; a WebUI may render both.
+    steered: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,16 @@ class TurnCompleted(AgentEvent):
     EVENT_TYPE: ClassVar[str] = 'turn_completed'
     turn_id: str = ''
     usage: Optional[UsageInfo] = None
+
+
+@dataclass(frozen=True)
+class InputDelivered(AgentEvent):
+    """A durable user input entered the current logical task."""
+    EVENT_TYPE: ClassVar[str] = 'input_delivered'
+    input_id: str = ''
+    turn_id: str = ''
+    segment_id: str = ''
+    message: dict = field(default_factory=dict)
 
 
 # ── assistant output ──────────────────────────────────────────────────────
@@ -196,6 +210,9 @@ class ToolCallCompleted(AgentEvent):
     result: str = ''
     error: Optional[str] = None
     duration_s: Optional[float] = None
+    attachments: List[dict] = field(default_factory=list)
+    execution_status: str = 'completed'
+    skip_reason: Optional[str] = None
 
 
 # ── plan / todo ───────────────────────────────────────────────────────────
@@ -230,6 +247,27 @@ class PermissionResolved(AgentEvent):
     action: str = ''  # e.g. allow_once | deny | allow_always
 
 
+# ── question (model-initiated, human-in-the-loop) ─────────────────────────
+
+
+@dataclass(frozen=True)
+class QuestionRequested(AgentEvent):
+    """Request user input with serialized Question contracts."""
+    EVENT_TYPE: ClassVar[str] = 'question_requested'
+    request_id: str = ''
+    call_id: str = ''
+    questions: List[dict] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class QuestionResolved(AgentEvent):
+    """Broadcast an outcome so clients close the matching call_id card."""
+    EVENT_TYPE: ClassVar[str] = 'question_resolved'
+    call_id: str = ''
+    status: str = ''  # answered | skipped | cancelled | timeout | unavailable
+    answers: List[dict] = field(default_factory=list)
+
+
 # ── context / system notices ──────────────────────────────────────────────
 
 
@@ -239,6 +277,16 @@ class ContextCompacted(AgentEvent):
     EVENT_TYPE: ClassVar[str] = 'context_compacted'
     before_tokens: int = 0
     after_tokens: int = 0
+    operation_id: str = ''
+    trigger: str = 'auto'
+    memory_status: str = 'skipped'
+
+
+@dataclass(frozen=True)
+class ContextUpdated(AgentEvent):
+    """Current input estimate and limits; no token calculation in interfaces."""
+    EVENT_TYPE: ClassVar[str] = 'context_updated'
+    snapshot: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -247,6 +295,7 @@ class Notice(AgentEvent):
     EVENT_TYPE: ClassVar[str] = 'notice'
     level: str = 'info'  # info | success | warning
     text: str = ''
+    code: str = ''  # Optional stable code for localized UI context.
 
 
 @dataclass(frozen=True)

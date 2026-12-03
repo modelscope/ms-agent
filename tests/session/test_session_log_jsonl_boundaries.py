@@ -42,6 +42,7 @@ def test_sequence_continues_after_unicode_message(tmp_path, separator):
     ('record_error', 'get_errors', 'message'),
     ('record_permission', 'get_permissions', 'tool_name'),
     ('record_loop_end', 'get_loop_ends', 'message'),
+    ('record_question', 'get_questions', 'question'),
     ('record_skill_invocation', 'get_skill_invocations', 'original_text'),
 ])
 def test_event_readers_preserve_unicode(tmp_path, separator, writer, reader,
@@ -57,3 +58,21 @@ def test_event_readers_preserve_unicode(tmp_path, separator, writer, reader,
     assert events[0][key] == content
     assert reopened.get_all_messages() == []
     assert reopened.append({'role': 'user', 'content': 'next'}) == 1
+
+
+@pytest.mark.parametrize('separator', ['\u0085', '\u2028', '\u2029'])
+@pytest.mark.parametrize('writer,reader,id_key', [
+    ('record_context_operation', 'get_context_operations', 'id'),
+    ('record_memory_flush', 'get_memory_flushes', 'id'),
+    ('record_usage', 'get_usage_records', 'record_id'),
+])
+def test_journal_readers_preserve_unicode(tmp_path, separator, writer, reader,
+                                          id_key):
+    payload = {id_key: 'example', 'description': f'before{separator}after'}
+    log = SessionLog(tmp_path, 'unicode')
+    getattr(log, writer)(payload)
+
+    reopened = SessionLog(tmp_path, 'unicode')
+    records = getattr(reopened, reader)()
+    assert len(records) == 1
+    assert records[0]['description'] == payload['description']
