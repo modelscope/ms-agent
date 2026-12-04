@@ -13,6 +13,7 @@ import { ToolCallStepCard } from './steps/ToolCallStepCard'
 import { ArtifactStepCard } from './steps/ArtifactStepCard'
 import { StepCardShell, StepInProgressRow } from './steps/StepCardShell'
 import { AuthConfirmStepCard } from './steps/AuthConfirmStepCard'
+import { QuestionStepCard } from './steps/QuestionStepCard'
 import LoadSkillIcon from '~/assets/icons/load-skill.svg?react'
 import SearchIcon from '~/assets/icons/search.svg?react'
 import MemoryIcon from '~/assets/icons/memory.svg?react'
@@ -164,7 +165,36 @@ export function StepCard({
   const open = () => onOpenStep?.(step)
   const running = meta.status === 'running'
 
+  if (meta.status === 'skipped') {
+    return <button type="button" onClick={open}
+      className="flex min-h-9 items-center gap-2 text-left text-xs text-msa-text-3">
+      <span>{String(meta.tool ?? step.kind)}</span>
+      <span>· {t.followUp.skipped}</span>
+    </button>
+  }
+
   switch (step.kind) {
+    case 'context_compaction': {
+      const before = meta.before_tokens
+      const after = meta.after_tokens
+      const hasUsage =
+        typeof before === 'number' && Number.isSafeInteger(before) && before > 0 &&
+        typeof after === 'number' && Number.isSafeInteger(after) && after >= 0
+      return (
+        <div className="text-xs leading-5 text-msa-text-3">
+          {t.chat.contextCompacted}
+          {meta.trigger === 'manual' || meta.trigger === 'slash' ? ` · ${t.context.manual}` : meta.trigger === 'auto' ? ` · ${t.context.automatic}` : ''}
+          {hasUsage ? (
+            <span className="ml-2 tabular-nums">
+              {t.chat.contextCompactedTokens
+                .replace('{before}', String(before))
+                .replace('{after}', String(after))}
+            </span>
+          ) : null}
+          {meta.memory_status === 'failed' && <div>{t.context.memoryFailed}</div>}
+        </div>
+      )
+    }
     case 'terminal':
       return (
         <TerminalStepCard step={step} onOpenStep={onOpenStep} isLast={isLast} />
@@ -180,6 +210,11 @@ export function StepCard({
       if (authState === 'approved' && !meta.request_id) return null
       return <AuthConfirmStepCard step={step} isLast={isLast} />
     }
+    case 'question':
+      // Always rendered, in every state. Unlike an approved authorization there
+      // is no neighbouring tool card that repeats the information: the ask tool
+      // renders none, and the answers went only to the model.
+      return <QuestionStepCard key={String(meta.call_id ?? meta.request_id ?? '')} step={step} isLast={isLast} />
     case 'tool_call':
       return (
         <ToolCallStepCard step={step} onOpenStep={onOpenStep} isLast={isLast} />

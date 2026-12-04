@@ -17,7 +17,8 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from ms_agent.llm.utils import Tool, ToolCall, ToolResult
 from ms_agent.tools.agent_tool import AgentTool
 from ms_agent.tools.arg_coercion import coerce_arguments
-from ms_agent.tools.base import ToolBase
+from ms_agent.tools.ask_user_tool import AskUserTool
+from ms_agent.tools.base import SELF_MANAGED_TIMEOUT, ToolBase
 from ms_agent.tools.code import CodeExecutionTool, LocalCodeExecutionTool
 from ms_agent.tools.filesystem_tool import FileSystemTool
 from ms_agent.tools.image_generator import ImageGenerator
@@ -204,6 +205,7 @@ class ToolManager:
             read_policy: str = 'loose',
             hook_runtime=None,
             permission_config=None,
+            question_handler=None,
             mcp_callable_check: Optional[Callable[[str], bool]] = None,
             mcp_failure_handler: Optional[Callable[
                 [str, str, str, Optional[str]], Awaitable[None]]] = None,
@@ -219,6 +221,7 @@ class ToolManager:
         self._permission_mode = permission_mode
         self._read_policy = read_policy
         self._hook_runtime = hook_runtime
+        self._question_handler = question_handler
         self.mcp_callable_check = mcp_callable_check
         self.mcp_failure_handler = mcp_failure_handler
         self.mcp_unavailable_detail = mcp_unavailable_detail
@@ -280,6 +283,15 @@ class ToolManager:
                 self.extra_tools.append(agent_tool)
         if _tool_on(config, 'todo_list'):
             self.extra_tools.append(TodoListTool(config))
+        # Registered only when a front-end can actually put the question to
+        # someone. Withholding the tool is stronger than exposing it and
+        # failing the call: a tool the model cannot see costs no round trip to
+        # discover, and an agent with no way to ask has to decide — which is
+        # what a headless run wants anyway.
+        if _tool_on(config, 'ask_user') and getattr(
+                question_handler, 'supports_questions', False):
+            self.extra_tools.append(
+                AskUserTool(config, question_handler=question_handler))
         if _tool_on(config, 'web_search'):
             self.extra_tools.append(WebSearchTool(config))
         if hasattr(config, 'tools') and hasattr(config.tools, 'cron'):
@@ -401,7 +413,7 @@ class ToolManager:
                     self.mcp_config = self.servers.mcp_config
         elif MCPClient is not None:
             self.servers = MCPClient(self.mcp_config, self.config)
-            await self.servers.connect()
+            await self.servers.connect(failure_policy='skip')
         elif (isinstance(self.mcp_config, dict)
               and self.mcp_config.get('mcpServers')):
             logger.warning_once(
@@ -416,8 +428,7 @@ class ToolManager:
                     f'failed to connect: {e}; disabling.')
                 key = _config_key(tool)
                 if key:
-                    self.connect_failures[key] = _connect_failure_text(
-                        tool, e)
+                    self.connect_failures[key] = _connect_failure_text(tool, e)
 
         # reindex_tool() self-gates its MCP portion on _skip_mcp_reindex, so it
         # is always safe to call here: extra tools get indexed in every path,
@@ -513,9 +524,8 @@ class ToolManager:
             # Same segment call_tool receives: everything after the first
             # separator. A tool id may itself contain ``---``.
             suffix_matches = [
-                key for key in self._tool_index
-                if splitter in key and self._registered_tool_suffix(
-                    key, splitter) == tool_name
+                key for key in self._tool_index if splitter in key
+                and self._registered_tool_suffix(key, splitter) == tool_name
             ]
             if len(suffix_matches) == 1:
                 return suffix_matches[0], self._resolved_note(
@@ -532,7 +542,8 @@ class ToolManager:
         import difflib
 
         available = sorted(self._tool_index)
-        close = difflib.get_close_matches(tool_name, available, n=3, cutoff=0.4)
+        close = difflib.get_close_matches(
+            tool_name, available, n=3, cutoff=0.4)
         if not close:
             prefix = f'{tool_name}{self.TOOL_SPLITER}'
             close = [k for k in available if k.startswith(prefix)][:3]
@@ -693,8 +704,9 @@ class ToolManager:
                 # index; leaving a quoted number quoted just moves the failure
                 # to the tool, which reports it in terms of its own validator.
                 if isinstance(tool_args, dict):
-                    coerced = coerce_arguments(
-                        tool_args, (tool_spec or {}).get('parameters'))
+                    coerced = coerce_arguments(tool_args,
+                                               (tool_spec
+                                                or {}).get('parameters'))
                     if coerced is not tool_args:
                         tool_args = coerced
                         tool_info['arguments'] = tool_args
@@ -816,6 +828,13 @@ class ToolManager:
                     call_args = dict(tool_args or {})
                     call_id = tool_info.get('id') or str(uuid.uuid4())
                     call_args['__call_id'] = call_id
+                elif isinstance(tool_ins, AskUserTool):
+                    # The ask carries its gating call_id so a front-end can
+                    # render the question on the SAME card as the tool call it
+                    # belongs to (and pair the answer back to it on replay).
+                    call_args = dict(tool_args or {})
+                    call_args['__call_id'] = tool_info.get('id') or str(
+                        uuid.uuid4())
                 elif isinstance(tool_ins,
                                 LocalCodeExecutionTool) and tool_name.endswith(
                                     f'{self.TOOL_SPLITER}shell_executor'):
@@ -825,22 +844,34 @@ class ToolManager:
                     # Align subprocess wait with the host wait (after cap) so inner
                     # ``communicate`` does not expire before the outer ``wait_for``.
                     call_args['timeout'] = int(math.ceil(wait_sec))
-                response = await asyncio.wait_for(
-                    tool_ins.call_tool(
+                if getattr(tool_ins, 'call_timeout',
+                           None) == SELF_MANAGED_TIMEOUT:
+                    # A tool that waits for a PERSON is not computing, so the
+                    # generic budget does not apply to it: at the default it
+                    # would kill a question while the user is still reading it
+                    # and report a timeout to the model. The tool (through its
+                    # handler) owns the deadline. See ToolBase.call_timeout.
+                    response = await tool_ins.call_tool(
                         server_name,
                         tool_name=self._registered_tool_suffix(
                             tool_name, self.TOOL_SPLITER),
-                        tool_args=call_args),
-                    timeout=wait_sec)
+                        tool_args=call_args)
+                else:
+                    response = await asyncio.wait_for(
+                        tool_ins.call_tool(
+                            server_name,
+                            tool_name=self._registered_tool_suffix(
+                                tool_name, self.TOOL_SPLITER),
+                            tool_args=call_args),
+                        timeout=wait_sec)
 
                 # Truncate excessively long tool outputs to prevent context
                 # window explosion — unless the tool declared its own budget or
                 # said it bounds itself (see ToolBase.max_output_chars).
                 if isinstance(response, str):
                     response = _truncate_tool_output(response, tool_ins)
-                elif (tool_ins is self.servers and isinstance(response, dict)
+                elif (isinstance(response, dict)
                       and 'structuredContent' in response):
-                    # Bound model text while retaining the original MCP data.
                     response = dict(response)
                     response['result'] = _truncate_tool_output(
                         ToolResult.from_raw(response).text, tool_ins)

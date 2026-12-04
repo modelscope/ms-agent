@@ -84,7 +84,8 @@ def create_session(body: SessionCreate) -> Session:
             None)  # unknown id -> default (mock is lenient)
     from app.backends.ms_agent import session_models
 
-    session = session_models.create(project, name=body.title, model_id=body.model_id)
+    session = session_models.create(project, name=body.title, model_id=body.model_id,
+                                    reasoning_effort=body.reasoning_effort)
     if body.preview:
         sidecar.merge("sessions", session.id, {"preview": body.preview})
     return session_to_schema(session)
@@ -127,6 +128,7 @@ def _history_step(
     project=None,
     *,
     has_auth_card: bool = False,
+    attachments: dict[str, list] | None = None,
 ) -> SessionStep | None:
     """Map one persisted assistant tool_call to a step card, or None to drop it.
 
@@ -158,6 +160,8 @@ def _history_step(
     call_id = str(tc.get("id") or "")
     if call_id and call_id in results:
         meta["result"] = results[call_id]
+    if attachments and attachments.get(call_id):
+        meta["attachments"] = attachments[call_id]
     if call_id and call_id in durations:
         meta["duration_ms"] = durations[call_id]
     if call_id and call_id in errored:
@@ -238,6 +242,21 @@ def _permission_step(row: dict) -> SessionStep | None:
     if kind != "authorization" and state == "approved":
         return None
     return SessionStep(kind=kind, meta=meta)
+
+
+def _question_step(row: dict) -> SessionStep | None:
+    """Map recorded questions and outcomes to a question card."""
+    questions = row.get("questions")
+    answers = row.get("answers")
+    return SessionStep(
+        kind="question",
+        meta={
+            "state": str(row.get("status") or "answered"),
+            "call_id": str(row.get("call_id") or ""),
+            "questions": questions if isinstance(questions, list) else [],
+            "answers": answers if isinstance(answers, list) else [],
+        },
+    )
 
 
 def _plan_entries(tc: dict, results: dict[str, str]) -> list | None:
@@ -358,17 +377,37 @@ def list_messages(sid: str) -> list[SessionMessage]:
     try:
         log = sm.get_session_log(session)
         rows = log.get_all_messages()
+        for record in log.records():
+            if record.get('_type') != 'input_event':
+                continue
+            item = record.get('input') or {}
+            if item.get('command_delivered'):
+                content = item['request']['message']['content']
+                extra.append({'role': 'user', 'seq': record['seq'],
+                              'content': content, 'message_id': item['input_id'],
+                              'turn_id': item.get('turn_id')})
+            reply = record.get('command_reply')
+            if reply:
+                extra.append({**reply, 'role': 'assistant', 'seq': record['seq'],
+                              'segment_id': reply['message_id']})
         # Display-only records (excluded from the LLM context) are read
         # separately and merged back into the timeline by seq: error records
-        # (API/turn errors) and permission records (restricted-mode auth cards).
+        # (API/turn errors), permission records (restricted-mode auth cards) and
+        # question records (what the model asked and what was chosen).
         if hasattr(log, "get_errors"):
             extra += log.get_errors()
+        if hasattr(log, "get_notices"):
+            extra += log.get_notices()
         if hasattr(log, "get_permissions"):
             extra += log.get_permissions()
+        if hasattr(log, "get_questions"):
+            extra += log.get_questions()
         if hasattr(log, "get_skill_invocations"):
             extra += log.get_skill_invocations()
         if hasattr(log, "get_loop_ends"):
             extra += log.get_loop_ends()
+        if hasattr(log, "get_compaction_events"):
+            extra += log.get_compaction_events()
     except Exception:
         rows, extra = [], []
     stream = sorted([*rows, *extra], key=lambda r: r.get("seq", 0))
@@ -544,7 +583,10 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
     the synthetic summary row) are skipped: history shows the original
     timeline. ``system`` and plain ``tool`` rows are otherwise dropped.
     """
-    from app.backends.ms_agent.chat import is_placeholder_content
+    from app.backends.ms_agent.chat import (
+        _context_compaction_meta,
+        is_placeholder_content,
+    )
 
     # Saved context copies must not replace original tool results in the UI.
     rows = [row for row in rows if row.get("_source") != "compaction"]
@@ -560,12 +602,28 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
         str(r.get("tool_call_id") or ""): str(r.get("content") or "")
         for r in rows if r.get("role") == "tool"
     }
+    attachments = {
+        str(r.get("tool_call_id") or ""): r["attachments"]
+        for r in rows if r.get("role") == "tool" and r.get("attachments")
+    }
     # Persisted tool elapsed time by call id (display only), for the step card.
     durations: dict[str, int] = {
         str(r.get("tool_call_id") or ""): int(r.get("duration_ms"))
         for r in rows if r.get("role") == "tool"
         and isinstance(r.get("duration_ms"), (int, float))
     }
+
+    # Outcomes may persist before or after tool calls; restore position by call_id.
+    question_records = {
+        str(row.get('call_id')): row for row in rows
+        if row.get('_type') == 'question' and row.get('call_id')
+    }
+    question_calls = {
+        str(call.get('id')) for row in rows if row.get('role') == 'assistant'
+        for call in row.get('tool_calls') or [] if isinstance(call, dict)
+        and str(call.get('id')) in question_records
+    }
+    rendered_questions: set[str] = set()
 
     # Workspace root + the session's plan-file locations (reported by the todo
     # tool in these rows), for classifying file writes into the changed-files
@@ -602,6 +660,10 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
     # ``plan_file``), set when the turn rewrote the todo list.
     turn_plan_file: str | None = None
     turn_log_seq: int | None = None
+    segment_id: str | None = None
+    logical_turn: str | None = None
+    skipped = {str(r.get('tool_call_id')) for r in rows
+               if r.get('execution_status') == 'skipped'}
 
     def _perm_key(tool: str, args) -> str:
         # Normalize dict or JSON-string arguments to a canonical form so a
@@ -636,7 +698,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
 
     def flush() -> None:
         nonlocal parts, pending_perms, turn_changed, turn_changed_seen
-        nonlocal turn_duration_ms, turn_plan_file, turn_log_seq
+        nonlocal turn_duration_ms, turn_plan_file, turn_log_seq, segment_id
         # Any authorization that never matched a tool step (unusual) still
         # renders, appended in record order so nothing is dropped.
         for rec in pending_perms:
@@ -650,6 +712,8 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                                      "error") for p in parts):
             messages.append(
                 SessionMessage(role="assistant",
+                               message_id=segment_id,
+                               turn_id=logical_turn,
                                log_seq=turn_log_seq,
                                content=content,
                                parts=parts,
@@ -662,6 +726,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
         turn_duration_ms = None
         turn_plan_file = None
         turn_log_seq = None
+        segment_id = None
 
     def append_text(text: str) -> None:
         # Merge consecutive answer rows into the current text block; start a new
@@ -672,7 +737,28 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
         else:
             parts.append(SessionPart(kind="text", text=text))
 
+    compaction_parts: dict[str, SessionPart] = {}
     for row in rows:
+        if row.get("_source") == "compaction":
+            # Compacted-view re-appends duplicate earlier rows for the LLM
+            # window only; replaying them would double the timeline.
+            continue
+        if row.get("_type") == "compaction_event":
+            meta = _context_compaction_meta(row)
+            if meta is not None:
+                # Keep the marker at its seq within the CURRENT turn. Flushing
+                # here would split the answer from its user/loop_end metadata.
+                kind = meta.pop("kind")
+                operation_id = meta.get("operation_id")
+                prior = compaction_parts.get(operation_id) if operation_id else None
+                if prior is not None:
+                    prior.step.meta.update({k: v for k, v in meta.items() if k != "before_tokens"})
+                else:
+                    part = SessionPart(kind="step", step=SessionStep(kind=kind, meta=meta))
+                    parts.append(part)
+                    if operation_id:
+                        compaction_parts[operation_id] = part
+            continue
         if row.get("_type") == "loop_end":
             # Persisted loop boundary: carries the wall-clock duration for this
             # turn (its seq lands after the turn's rows, before the next user
@@ -701,11 +787,22 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                     recoverable=bool(row.get("recoverable", False)),
                 ))
             continue
+        if row.get("_type") == "notice":
+            parts.append(SessionPart(kind="notice", text=str(row.get("text") or ""),
+                                     code=str(row.get("code") or "")))
+            continue
         if row.get("_type") == "permission":
             # Buffer until its matching tool_call step is emitted (see
             # pending_perms above); keeps the auth card adjacent to the tool it
             # authorized, matching the live frame order.
             pending_perms.append(row)
+            continue
+        if row.get("_type") == "question":
+            # Linked records render with their tool calls; keep orphan records here.
+            if str(row.get('call_id') or '') not in question_calls:
+                qstep = _question_step(row)
+                if qstep is not None:
+                    parts.append(SessionPart(kind="step", step=qstep))
             continue
         if row.get("_type") == "skill_invocation":
             # A slash-skill turn persists the EXPANDED prompt as the user row
@@ -778,11 +875,15 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                 messages.append(
                     SessionMessage(
                         role="user",
+                        message_id=row.get('message_id') or f"user-{row.get('seq')}",
+                        turn_id=row.get('turn_id'),
                         content=text,
                         files=files,
                         segments=segments,
                     ))
         elif role == "assistant":
+            segment_id = segment_id or row.get('segment_id') or f"assistant-{row.get('seq')}"
+            logical_turn = row.get('turn_id')
             turn_log_seq = row.get("seq")
             # An interrupted round's unsigned partial reasoning is persisted
             # under a display-only key (replaying it would 400 on Anthropic);
@@ -824,7 +925,8 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                     # Accumulate this loop's written/edited files (plus
                     # "plan.md" for todo writes) for the turn's changed-files
                     # summary.
-                    wpath = _changed_entry(tc, ws, plan_paths)
+                    was_skipped = str(tc.get('id') or '') in skipped
+                    wpath = None if was_skipped else _changed_entry(tc, ws, plan_paths)
                     if wpath and wpath not in turn_changed_seen:
                         turn_changed_seen.add(wpath)
                         turn_changed.append(wpath)
@@ -833,7 +935,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                     # never refreshed in place) — mirrors the live stream, where
                     # every plan update adds a new frozen block. The composer's
                     # pinned panel is the live/aggregated view.
-                    entries = _plan_entries(tc, results)
+                    entries = None if was_skipped else _plan_entries(tc, results)
                     if entries is not None:
                         parts.append(_plan_part(entries))
                         continue
@@ -857,13 +959,25 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                             pstep.meta["group"] = group_seq
                             parts.append(
                                 SessionPart(kind="step", step=pstep))
+                    call_id = str(tc.get('id') or '')
+                    if call_id in question_records:
+                        if call_id not in rendered_questions:
+                            qstep = _question_step(question_records[call_id])
+                            qstep.meta['group'] = group_seq
+                            parts.append(SessionPart(kind='step', step=qstep))
+                            rendered_questions.add(call_id)
+                        continue
                     step = _history_step(tc,
                                          errored,
                                          results,
                                          durations,
                                          project,
+                                         attachments=attachments,
                                          has_auth_card=perm is not None)
                     if step is not None:
+                        if was_skipped:
+                            step.meta['status'] = 'skipped'
+                            step.meta.pop('error', None)
                         step.meta["group"] = group_seq
                         parts.append(SessionPart(kind="step", step=step))
             else:
@@ -1094,10 +1208,13 @@ def changed_files_in_rows(
         plan_paths = plan_paths_in_rows(rows, workspace)
     ordered: list[str] = []
     seen: set[str] = set()
+    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
     for row in rows:
         if row.get("role") != "assistant":
             continue
         for tc in row.get("tool_calls") or []:
+            if tc.get('id') in skipped:
+                continue
             path = _changed_entry(tc, workspace, plan_paths)
             if path and path not in seen:
                 seen.add(path)
@@ -1152,10 +1269,13 @@ def list_artifacts(sid: str) -> list[Artifact]:
 
     ordered: list[str] = []
     seen: set[str] = set()
+    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
     for row in rows:
         if row.get("role") != "assistant":
             continue
         for tc in row.get("tool_calls") or []:
+            if tc.get('id') in skipped:
+                continue
             rel = _changed_entry(tc, ws, plan_paths)
             if rel and rel != "plan.md" and rel not in seen:
                 seen.add(rel)
@@ -1199,3 +1319,12 @@ def update_session_model(sid: str, model_id: str) -> dict:
     with manager.transaction_lock(), settings_lock():
         saved = session_models.change(project, sid, model_id)
         return {"session": session_to_schema(saved), "settings": agent_settings.get_settings()}
+
+
+def update_session_thinking(sid: str, model_id: str, effort: str) -> Session:
+    from app.backends.ms_agent import session_models
+    found = find_session(sid)
+    if not found:
+        raise NotFound('Conversation not found.')
+    project, _, _ = found
+    return session_to_schema(session_models.change_thinking(project, sid, model_id, effort))

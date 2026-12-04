@@ -64,7 +64,9 @@ def test_bootstrap_migrates_only_legacy_builtin_display_names(
     bootstrap._migrate_provider_brand_names(str(tmp_path))
 
     migrated = json.loads(settings_path.read_text(encoding="utf-8"))
-    providers = migrated["providers"]
+    from ms_agent.config.secrets import resolve_config_secrets
+    assert migrated["providers"]["kimi"]["api_key"].startswith("enc:v1:")
+    providers = resolve_config_secrets(migrated, home=tmp_path)["providers"]
     assert providers["kimi"] == {
         **original["providers"]["kimi"],
         "name": "Kimi (Moonshot AI)",
@@ -134,14 +136,13 @@ def test_available_models_returns_the_discovered_ids(monkeypatch):
     assert seen["base_url"] and seen["protocol"] == "openai"
 
 
-def test_available_models_passes_through_the_empty_degraded_case(monkeypatch):
-    """Discovery is best-effort: fetch_model_ids answers [] for a missing key /
-    network error / non-standard endpoint, and that [] must reach the client as a
-    valid empty response (the UI then offers free-form entry)."""
+def test_available_models_is_empty_when_both_sources_are_unavailable(monkeypatch):
     from app.api.providers import available_models
     from app.core import model_discovery
 
     monkeypatch.setattr(model_discovery, "fetch_model_ids",
+                        lambda *_a, **_k: [])
+    monkeypatch.setattr("ms_agent.llm.model_catalog.list_model_ids",
                         lambda *_a, **_k: [])
     assert available_models("modelscope") == []
 

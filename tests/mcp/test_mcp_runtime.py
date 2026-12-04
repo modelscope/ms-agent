@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import ExceptionGroup
 
 from ms_agent.config.mcp_schema import ResolvedMCPConfig
 from ms_agent.llm.utils import Tool
@@ -435,6 +439,18 @@ async def test_record_success_resets_transient_counter():
     assert runtime.get_server('fetch').status == 'connected'
 
 
+@pytest.mark.parametrize('error_type', [TimeoutError, asyncio.TimeoutError])
+def test_timeout_types_keep_their_diagnostic_and_failure_kind(error_type):
+    from ms_agent.mcp.runtime import short_connect_reason
+    from ms_agent.tools.mcp_client import safe_mcp_error
+
+    error = error_type()
+    assert classify_mcp_failure(error) == 'transient'
+    assert is_connection_error(error)
+    assert short_connect_reason(error, .05) == '0.05秒内没有连上'
+    assert safe_mcp_error(error) == 'MCP startup timed out.'
+
+
 def test_classify_mcp_failure():
     assert classify_mcp_failure(TimeoutError()) == 'transient'
     assert classify_mcp_failure(ConnectionError('x')) == 'hard'
@@ -794,7 +810,7 @@ async def test_apply_config_does_not_reprobe_a_recorded_failure():
     assert client.connect_calls.count('bad') == 1
     assert client.is_connected('extra')
     assert runtime.get_server('bad').status == 'error'
-    assert runtime.get_server('bad').last_error == 'connect failed: bad'
+    assert runtime.get_server('bad').last_error == 'Could not connect to the MCP service.'
 
 
 @pytest.mark.asyncio
@@ -1014,7 +1030,7 @@ async def test_a_failed_reconnect_stays_failed_until_retry():
     state = runtime.get_server('box')
     assert state.status == 'error'
     assert state.process_exited is True
-    assert state.last_error == 'gone'
+    assert state.last_error == 'Could not connect to the MCP service.'
     assert not runtime.is_callable('box')
     failed = client.connect_calls.count('box')
     await runtime.refresh_for_turn()

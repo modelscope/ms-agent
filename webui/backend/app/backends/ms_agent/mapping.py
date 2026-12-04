@@ -108,6 +108,9 @@ def session_to_schema(session) -> SessionSchema:
         unread=bool(meta.get("unread", False)),
         category=meta.get("category", ""),
         model_id=encode_model_id(*key) if key else "",
+        reasoning_efforts={encode_model_id(provider, model): effort
+                           for provider, models in getattr(session, 'reasoning_efforts', {}).items()
+                           for model, effort in models.items()},
     )
 
 
@@ -118,6 +121,9 @@ def builtin_provider_to_schema(spec, override: dict | None = None) -> ProviderSc
     """A registry ProviderSpec, optionally merged with a settings.json custom
     entry of the same id (how a user sets creds for a built-in provider)."""
     override = override or {}
+    from ms_agent.config.secrets import credential_view
+    from app.backends.ms_agent.common import home
+    key_status, key_masked = credential_view(override.get("api_key"), home=home())
     meta = sidecar.get("providers", spec.name, {}) or {}
     # Honor a user's protocol override (e.g. pointing a built-in provider at
     # another vendor's Anthropic-compatible endpoint); fall back to the spec's
@@ -136,7 +142,8 @@ def builtin_provider_to_schema(spec, override: dict | None = None) -> ProviderSc
         # this, `name` was the odd one out.
         name=override.get("name") or spec.display_name or spec.name,
         base_url=override.get("base_url") or spec.default_base_url,
-        api_key_masked=_mask(override.get("api_key", "")),
+        api_key_masked=key_masked,
+        api_key_status=key_status,
         protocol=protocol,
         enabled=meta.get("enabled", True),
         default_generation_params=meta.get("default_generation_params", {}),
@@ -147,6 +154,9 @@ def builtin_provider_to_schema(spec, override: dict | None = None) -> ProviderSc
 
 def custom_provider_to_schema(pid: str, entry: dict) -> ProviderSchema:
     entry = entry or {}
+    from ms_agent.config.secrets import credential_view
+    from app.backends.ms_agent.common import home
+    key_status, key_masked = credential_view(entry.get("api_key"), home=home())
     meta = sidecar.get("providers", pid, {}) or {}
     proto = entry.get("protocol")
     protocol = proto if proto in ("openai", "anthropic") else "openai"
@@ -155,7 +165,8 @@ def custom_provider_to_schema(pid: str, entry: dict) -> ProviderSchema:
         kind="custom",
         name=entry.get("name", pid),
         base_url=entry.get("base_url", ""),
-        api_key_masked=_mask(entry.get("api_key", "")),
+        api_key_masked=key_masked,
+        api_key_status=key_status,
         protocol=protocol,
         enabled=meta.get("enabled", True),
         default_generation_params=meta.get("default_generation_params", {}),
@@ -177,8 +188,12 @@ def decode_model_id(model_id: str) -> tuple[str, str]:
 
 
 def model_to_schema(provider_id: str, name: str) -> ModelSchema:
+    from app.backends.ms_agent.models import generation_defaults
+    from app.backends.ms_agent.config import _KNOWN_EMBED_MODELS
+
     mid = encode_model_id(provider_id, name)
     meta = sidecar.get("models", mid, {}) or {}
+    defaults = generation_defaults(provider_id, name)
     return ModelSchema(
         id=mid,
         provider_id=provider_id,
@@ -186,7 +201,13 @@ def model_to_schema(provider_id: str, name: str) -> ModelSchema:
         display_name=meta.get("display_name") or name,
         is_builtin=False,
         advanced_params=meta.get("advanced_params", {}),
-        # Absent in the sidecar => None => "unset", not False (see the schema).
+        purpose=meta.get("purpose") or (
+            "embedding" if _KNOWN_EMBED_MODELS.get(provider_id) == name else "unknown"),
         supports_vision=meta.get("supports_vision"),
+        effective_supports_vision=defaults.effective_supports_vision,
+        context_limit=meta.get("context_limit"),
+        catalog=defaults.catalog,
+        context_budget=defaults.context_budget,
+        generation_defaults=defaults,
         created_at=_now(),
     )

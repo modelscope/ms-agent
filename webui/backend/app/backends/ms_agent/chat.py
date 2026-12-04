@@ -12,6 +12,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from mimetypes import guess_type
 
 from app.backends.ms_agent.common import (
@@ -198,7 +199,9 @@ def _resolve_or_create(req: ChatRequest):
         project = resolve_project(None)  # unknown id -> default project
     from app.backends.ms_agent import session_models
 
-    session = session_models.create(project, model_id=req.model_id)
+    session = session_models.create(project, model_id=req.model_id,
+                                    reasoning_effort=req.reasoning_effort,
+                                    request_id=req.input_id)
     return project, session
 
 
@@ -333,6 +336,9 @@ def _tool_step_meta(name: str, args: dict) -> dict | None:
     leaf alone, per the tool taxonomy.
 
     - todo_list / task_control -> None (plan machinery; shown as the task list).
+    - ask_user                 -> None (the question CARD is authored from the
+      question_requested event, which is the only thing carrying the questions;
+      a tool card beside it would be a second, emptier copy of the same step).
     - file_system read          -> file_read (with a path).
     - file_system write_file    -> file_write; edit_file -> file_edit (distinct
       cards: a full-content write vs an in-place edit render differently).
@@ -348,7 +354,7 @@ def _tool_step_meta(name: str, args: dict) -> dict | None:
       rendered by its unified tool name.
     """
     base, _, leaf = name.partition("---")
-    if base in ("todo_list", "task_control"):
+    if base in ("todo_list", "task_control", "ask_user"):
         return None
     if base == "file_system":
         if leaf in ("grep", "glob"):
@@ -447,6 +453,32 @@ def _inline_auth_meta(meta: dict, tool: str, args: dict) -> dict:
     return {**meta, **step}
 
 
+def _context_compaction_meta(payload: dict) -> dict | None:
+    """Display-only completion, shared by live events and SessionLog replay.
+
+    Logs use tokens_before/tokens_after; UI events use before_tokens/after_tokens.
+    Older successful records have no status, and older UI events default both
+    counts to zero. Never turn a retained/failed attempt into a success notice
+    or present those default counts as measured usage.
+    """
+    if payload.get("status") not in (None, "", "completed", "success"):
+        return None
+    if payload.get("error") or payload.get("is_error") or payload.get("success") is False:
+        return None
+    meta: dict = {"kind": "context_compaction"}
+    before = payload.get("before_tokens", payload.get("tokens_before"))
+    after = payload.get("after_tokens", payload.get("tokens_after"))
+    if type(before) is int and before > 0 and type(after) is int and after >= 0:
+        meta.update(before_tokens=before, after_tokens=after)
+    for key in ('operation_id', 'trigger'):
+        if payload.get(key):
+            meta[key] = payload[key]
+    memory = payload.get('memory_status') or (payload.get('memory') or {}).get('status')
+    if memory:
+        meta['memory_status'] = memory
+    return meta
+
+
 class _TurnMapper:
     """Assemble the frontend's ordered-parts view-model (agentProvider.ts) from
     the SDK's flat semantic event stream. Stateful per turn: streams reasoning as
@@ -456,13 +488,17 @@ class _TurnMapper:
     in stream order; a todo plan (plan_updated) emits `task` frames rendered as a
     plain plan list — steps are no longer nested under tasks."""
 
-    def __init__(self, session_id: str = "", resolved_permissions: list[dict] | None = None, model_key=None) -> None:
+    def __init__(self, session_id: str = "", resolved_permissions: list[dict] | None = None,
+                 model_key=None, resolved_questions: list[dict] | None = None) -> None:
         self._session_id = session_id
         from app.backends.ms_agent.mapping import encode_model_id
         self._model_id = encode_model_id(*model_key) if model_key and all(model_key) else ""
         # Pre-resolved permissions (for attach replay only). Each entry has
         # {tool_name, arguments, state}. Consumed in order (FIFO per tool_name).
         self._resolved_perms: list[dict] = list(resolved_permissions or [])
+        # Same idea for questions: a replayed ask must show what was chosen
+        # rather than buttons for a decision already taken. Matched by call_id.
+        self._resolved_questions: list[dict] = list(resolved_questions or [])
         self._reason_start: float | None = None
         # Reasoning blocks are identified like tool calls are by call_id: every
         # `thought` frame carries its block, so the frontend never has to guess
@@ -514,6 +550,8 @@ class _TurnMapper:
         "tool_call_completed",
         "permission_request",
         "permission_resolved",
+        "question_requested",
+        "question_resolved",
         "error",
     })
 
@@ -531,6 +569,8 @@ class _TurnMapper:
         return chunks
 
     def _map(self, payload: dict, t: str | None, now: float) -> list[ChatChunk]:
+        if t == 'input_delivered':
+            return [*self.flush(), ChatChunk(type='input', meta=payload)]
         if t == "content_delta":
             return [ChatChunk(type="text", content=payload.get("text", ""))]
         if t == "reasoning_started":
@@ -619,12 +659,24 @@ class _TurnMapper:
             return self._permission_step(payload)
         if t == "permission_resolved":
             return self._permission_resolved_step(payload)
+        if t == "question_requested":
+            return self._question_step(payload)
+        if t == "question_resolved":
+            return self._question_resolved_step(payload)
+        if t == "context_compacted":
+            # Informational only: no tool group, thought seal or turn boundary.
+            meta = _context_compaction_meta(payload)
+            return [ChatChunk(type="step", meta=meta)] if meta is not None else []
+        if t == "notice":
+            return [ChatChunk(type="notice", content=payload.get("text", ""),
+                              meta={"level": payload.get("level", "info"),
+                                    "code": payload.get("code", "")})]
         if t == "error":
             return [ChatChunk(type="error", meta={
                 "message": payload.get("message", ""),
                 "recoverable": bool(payload.get("recoverable", False)),
             })]
-        # user_message / turn_started / content_end / context_compacted -> none.
+        # user_message / turn_started / content_end -> none.
         return []
 
     def _tool_running_step(self, name: str, args: dict, group: int,
@@ -666,12 +718,17 @@ class _TurnMapper:
         meta = {**meta, "tool": name, "arguments": args, "group": group,
                 "call_id": call_id}
         result = payload.get("result")
+        if payload.get("attachments"):
+            meta["attachments"] = payload["attachments"]
         if result is not None:
             meta["result"] = _stringify(result)
         duration_s = payload.get("duration_s")
         if isinstance(duration_s, (int, float)):
             meta["duration_ms"] = int(duration_s * 1000)
-        if payload.get("error"):
+        if payload.get('execution_status') == 'skipped':
+            meta['status'] = 'skipped'
+            meta['skip_reason'] = payload.get('skip_reason')
+        elif payload.get("error"):
             meta = {**meta, "status": "error", "error": str(payload.get("error"))}
         return [ChatChunk(type="step", meta=meta)]
 
@@ -795,6 +852,50 @@ class _TurnMapper:
         if reason:
             meta["reason"] = reason
         return [ChatChunk(type="step", meta=_inline_auth_meta(meta, tool, args))]
+
+    def _question_step(self, payload: dict) -> list[ChatChunk]:
+        """Map a question and its state to a question card."""
+        call_id = str(payload.get("call_id") or "")
+        questions = payload.get("questions")
+        questions = questions if isinstance(questions, list) else []
+        state = "pending"
+        answers: list = []
+        idx = next(
+            (i for i, r in enumerate(self._resolved_questions)
+             if call_id and str(r.get("call_id") or "") == call_id),
+            None,
+        )
+        if idx is not None:
+            record = self._resolved_questions.pop(idx)
+            state = str(record.get("status") or "pending")
+            raw = record.get("answers")
+            answers = raw if isinstance(raw, list) else []
+        pend = self._pending.get(call_id)
+        group = pend[2] if pend else (self._group_seq or 1)
+        meta = {
+            "kind": "question",
+            "state": state,
+            # Present only while the ask is live; its absence is what tells the
+            # frontend to render an outcome rather than inputs.
+            "request_id": str(payload.get("request_id") or "") if state == "pending" else "",
+            "call_id": call_id,
+            "session_id": self._session_id,
+            "questions": questions,
+            "answers": answers,
+            "group": group,
+        }
+        return [ChatChunk(type="step", meta=meta)]
+
+    def _question_resolved_step(self, payload: dict) -> list[ChatChunk]:
+        """Synchronize outcomes so clients close stale inputs."""
+        raw = payload.get("answers")
+        return [ChatChunk(type="step", meta={
+            "kind": "question",
+            "state": str(payload.get("status") or "cancelled"),
+            "call_id": str(payload.get("call_id") or ""),
+            "session_id": self._session_id,
+            "answers": raw if isinstance(raw, list) else [],
+        })]
 
     def flush(self) -> list[ChatChunk]:
         """Close an open thought block and emit any pending (interrupted) tool calls
@@ -1358,7 +1459,7 @@ async def _apply_title(project, session_id: str, text: str) -> dict | None:
 
 
 async def _start_turn(project, session, user_msg, prompt: str,
-                      attachments: list[dict] | None):
+                      attachments: list[dict] | None, prepared=None):
     """Acquire the turn lock, then get this turn onto the runtime's queue.
 
     Lives outside the stream so it can run under `asyncio.shield`. On a cold
@@ -1380,12 +1481,25 @@ async def _start_turn(project, session, user_msg, prompt: str,
     Returns `(rt, enqueued, intro, sent)`. `enqueued` False means no turn was
     started and the lock is already back — `intro` then carries a non-turn reply
     for the caller to stream in its place. `sent` is the prompt AS ENQUEUED
-    (slash expansion and the skill notice rewrite it in here), which the caller
+    (slash expansion rewrites it here), which the caller
     needs to seal a failed turn: the typed text would persist the wrong user row.
     """
     rt = None
     marker: dict | None = None
     started = False
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.management.io import complete_io
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.backends.ms_agent.common import home
+
+    manager = SkillsConfigManager(home())
+    lease = SkillUseLease([manager.global_skills_tree(),
+                           manager.project_skills_tree(project.path)])
+    try:
+        await complete_io(lease.__enter__)
+    except BaseException:
+        lease.close()
+        raise
     # Declare the turn running from HERE rather than from the enqueue. Acquiring
     # the runtime below takes seconds on a cold session and only ends by taking
     # `turn_lock`, so that whole stretch used to read as idle to presence,
@@ -1395,28 +1509,20 @@ async def _start_turn(project, session, user_msg, prompt: str,
     registry.mark_starting(session.id, project.id)
     try:
         rt = await _acquire_live_runtime(project, session)
+        # The host lock outlives SSE disconnects and owns the accepted turn.
+        # Tests may supply a plain Lock; production runtimes use SkillTurnLock.
+        if hasattr(rt.turn_lock, "skill_lease"):
+            rt.turn_lock.skill_lease = lease
         # The lock is ours, so the previous turn's question is history now and
         # this turn's is not known until the enqueue below. Anything reading
         # `turn_user` in between must see nothing rather than the last turn's.
         rt.turn_user = None
+        if prepared is not None:
+            attachments = prepared.get('attachments')
+        # Admission may precede execution by many turns or a process restart.
+        # Expand the original request against the current catalog under the
+        # turn lease, never the skill body frozen in prepared['prompt'].
         _sync_runtime_skills(rt, project)
-
-        # Skill-update notice (tail-only sync): compare the freshly-synced
-        # catalog against what this session was last told (skill_surface.json)
-        # and, on drift, prefix this turn's prompt with a <system-reminder>
-        # carrying the full current list. The sidecar is committed only after
-        # the turn is actually enqueued — an intro-only reply or a failed
-        # enqueue re-fires the notice next turn instead of losing it.
-        notice: str | None = None
-        commit_notice = None
-        catalog0 = _catalog_for(rt)
-        if catalog0 is not None:
-            try:
-                from app.backends.ms_agent.skill_notice import pending_notice
-
-                notice, commit_notice = pending_notice(catalog0, project, session)
-            except Exception:
-                logger.debug("skill notice check failed", exc_info=True)
         user_typed = prompt  # pre-expansion text, for the display marker
 
         # Slash-skill invocation, two tiers (Route A doesn't route commands,
@@ -1436,35 +1542,20 @@ async def _start_turn(project, session, user_msg, prompt: str,
                     return rt, False, content, ""
                 prompt = content  # "submit": run the enriched skill prompt as the turn
 
-        if notice:
-            # Prepend AFTER expansion so token stripping never sees the
-            # notice. The model reads the notice; the UI shows the typed text
-            # via the display marker (same mechanism as slash expansion).
-            prompt = notice + "\n\n" + prompt
-            if marker is None:
-                marker = {"original_text": user_typed, "skill_ids": []}
+        # The SDK appends internal notices at delivery. Preserve the original
+        # bubble even for ordinary text; managed inputs already persist their
+        # display marker through SessionInputController.
+        if marker is None:
+            marker = {"original_text": user_typed, "skill_ids": []}
 
-        if marker is not None and isinstance(
-            getattr(user_msg, "content", None), list
-        ):
+        if isinstance(getattr(user_msg, "content", None), list):
             # Persist the configuration-style segments AS SENT (skill id +
             # display name + text) so history replays exactly what the user
             # saw in the composer (pills with readable names, not raw ids).
             marker["segments"] = [s.model_dump() for s in user_msg.content]
-        elif marker is None and isinstance(
-            getattr(user_msg, "content", None), list
-        ) and any(s.type == "skill" for s in user_msg.content):
-            # Skill pills were sent but nothing expanded (e.g. the skill was
-            # deleted): still persist a display marker so the echo keeps the
-            # pills instead of silently dropping them.
-            marker = {
-                "original_text": user_typed,
-                "skill_ids": [],
-                "segments": [s.model_dump() for s in user_msg.content],
-            }
-
         rt.sink.new_turn()  # this turn owns the event buffer from here
-        await rt.enqueue(prompt, marker=marker, attachments=attachments)
+        await rt.enqueue(prompt, marker=marker if prepared is None else None,
+                         attachments=attachments)
         # The turn's user message, for viewers that join before the SDK appends
         # it to the session log (see SessionRuntime.turn_user). The pre-expansion
         # text, and the composer's segments when there were any — i.e. exactly
@@ -1482,14 +1573,14 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # (e.g. "was plan.json written during THIS turn" in sessions.read_plan).
         rt.turn_started_wall = time.time()
         started = True
-        if notice and commit_notice is not None:
-            commit_notice()  # the model has now been told — persist the surface
         return rt, True, "", prompt
     finally:
         # Running-state goes back to `turn_lock`, which a started turn is already
         # holding — seamless for anything polling it. A turn that never started
         # leaves nothing behind, which is what readers should see.
         registry.clear_starting(session.id)
+        if not started or not hasattr(getattr(rt, "turn_lock", None), "skill_lease"):
+            lease.close()
         # The lock is handed to whoever will see the turn end (the live stream's
         # finally, or the drain). Released here only when no turn was started:
         # an intro-only reply, or a failure anywhere above.
@@ -1519,7 +1610,72 @@ async def _adopt_unwatched_turn(prep: "asyncio.Future", session_id: str) -> None
 
 
 async def stream(req: ChatRequest) -> AsyncIterator[dict]:
-    project, session = await asyncio.to_thread(_resolve_or_create, req)
+    """Legacy one-turn SSE, backed by the same durable input controller."""
+    from app.backends.ms_agent.conversations import get, submit
+    from fastapi import HTTPException
+    from ms_agent.config.secrets import SecretError
+    try:
+        receipt = await submit(req)
+    except (SecretError, HTTPException) as exc:
+        message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        yield _delta(ChatChunk(type="error", meta={"message": message, "recoverable": True}))
+        yield _delta(ChatChunk(type="done"))
+        return
+    conversation = get(receipt['session_id'])
+    input_id = receipt['input']['input_id']
+    yield _delta(ChatChunk(type='session', meta={
+        'session_id': receipt['session_id'], 'project_id': receipt['project_id']}))
+    previous = receipt['input']
+    if (previous['state'] == 'cancelled' or (
+            previous['state'] == 'delivered'
+            and previous.get('turn_id') != conversation.turn_id)):
+        yield _delta(ChatChunk(type='done', meta={
+            'session_id': receipt['session_id'], 'already_delivered': True}))
+        return
+    target = None
+    cursor = None if previous['state'] == 'delivered' else receipt['cursor']
+    async with aclosing(conversation.subscribe(cursor)) as subscription:
+        async for event in subscription:
+            payload = json.loads(event['data'])
+            if payload['type'] == 'snapshot':
+                chunks = payload['frames']
+            elif payload['type'] == 'chunk':
+                chunks = [payload['chunk']]
+            elif payload['type'] == 'failure':
+                yield _delta(ChatChunk(type='error', meta={'message': payload['message']}))
+                yield _delta(ChatChunk(type='done', meta={'session_id': receipt['session_id']}))
+                return
+            else:
+                chunks = []
+            for chunk in chunks:
+                if chunk['type'] == 'input' and chunk['meta']['input_id'] == input_id:
+                    target = chunk['meta']['turn_id']
+                if target:
+                    yield {'data': json.dumps(chunk, separators=(',', ':'))}
+                    if chunk['type'] == 'done':
+                        return
+            # A snapshot may replace expired input/done frames. Only use durable
+            # completion there: older buffered events must still replay in order.
+            current = conversation.controller.inputs[input_id]
+            if current['state'] == 'cancelled' or (
+                    payload['type'] == 'snapshot' and current['state'] == 'delivered'
+                    and current.get('turn_id') != conversation.turn_id):
+                yield _delta(ChatChunk(type='done', meta={
+                    'session_id': receipt['session_id'],
+                    'already_delivered': current['state'] == 'delivered'}))
+                return
+
+
+async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
+    from fastapi import HTTPException
+    from ms_agent.config.secrets import SecretError
+    try:
+        project, session = await asyncio.to_thread(_resolve_or_create, req)
+    except (SecretError, HTTPException) as exc:
+        message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        yield _delta(ChatChunk(type="error", meta={"message": message, "recoverable": True}))
+        yield _delta(ChatChunk(type="done"))
+        return
     session_id = session.id
 
     user_msg = req.message
@@ -1577,15 +1733,30 @@ async def stream(req: ChatRequest) -> AsyncIterator[dict]:
     # take effect only once the enqueue had landed; everything before that was
     # a hole where navigating away dropped the turn outright.
     prep = asyncio.ensure_future(
-        _start_turn(project, session, user_msg, prompt, attachments)
+        _start_turn(project, session, user_msg, prompt, attachments, prepared)
     )
     try:
-        rt, enqueued, intro, sent = await asyncio.shield(prep)
+        # Managed conversations outlive viewers already. Their cancellation is
+        # an explicit Stop/shutdown and must cancel startup as well.
+        rt, enqueued, intro, sent = await (
+            prep if prepared is not None else asyncio.shield(prep))
+    except (SecretError, HTTPException) as exc:
+        if title_task is not None:
+            title_task.cancel()
+            await asyncio.gather(title_task, return_exceptions=True)
+        message = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        yield _delta(ChatChunk(type="error", meta={"message": message, "recoverable": True}))
+        yield _delta(ChatChunk(type="done", meta={"session_id": session_id, "project_id": project.id}))
+        return
     except asyncio.CancelledError:
         # This stream dies here; the enqueue behind the shield does not. Hand
         # whatever it starts to the background drain — with no one left to reach
         # the turn boundary, nothing else would release the lock or flag the row.
-        asyncio.create_task(_adopt_unwatched_turn(prep, session_id))
+        if prepared is None:
+            asyncio.create_task(_adopt_unwatched_turn(prep, session_id))
+        if title_task is not None:
+            title_task.cancel()
+            await asyncio.gather(title_task, return_exceptions=True)
         raise
     if not enqueued:
         # A command that only prints: no turn was started, lock already back.
@@ -1619,7 +1790,8 @@ async def stream(req: ChatRequest) -> AsyncIterator[dict]:
         # once all of this turn's plan reports are known.
         for c in chunks:
             meta = getattr(c, "meta", None) or {}
-            if c.type == "step" and meta.get("kind") in ("file_write", "file_edit"):
+            if (c.type == "step" and meta.get("kind") in ("file_write", "file_edit")
+                    and meta.get('status') not in ('running', 'skipped', 'error')):
                 p = str(meta.get("path") or "")
                 if p and p not in changed_seen:
                     changed_seen.add(p)
@@ -1794,6 +1966,9 @@ async def stream(req: ChatRequest) -> AsyncIterator[dict]:
                 last_turn_sync = time.monotonic()
     finally:
         rt.watchers -= 1  # this live consumer is gone (finished or left)
+        if prepared is not None and not completed and title_task is not None:
+            title_task.cancel()
+            await asyncio.gather(title_task, return_exceptions=True)
         if completed:
             if rt.turn_lock.locked():
                 rt.turn_lock.release()
@@ -1894,7 +2069,39 @@ async def attach(session_id: str) -> AsyncIterator[dict]:
                 })
     except Exception:
         pass
-    mapper = _TurnMapper(session_id, resolved_permissions=resolved_perms, model_key=getattr(rt, "model_key", None))
+    # Replay actual pending state on reconnect; never infer an answer.
+    resolved_questions: list[dict] = []
+    try:
+        buf = list(rt.sink._events)
+        ask_events = [ev for ev in buf if ev.get('type') == 'question_requested']
+        qhandler = getattr(rt, 'question_handler', None)
+        awaiting = getattr(qhandler, 'awaiting_request_ids', None)
+        pending_ids = set(awaiting()) if awaiting else set()
+        log = getattr(rt.agent, 'session_log', None)
+        records = list(log.get_questions()) if hasattr(log, 'get_questions') else []
+        for ev in ask_events:
+            if ev.get('request_id') in pending_ids:
+                continue
+            call_id = str(ev.get('call_id') or '')
+            rec = next((r for r in reversed(buf)
+                        if r.get('type') == 'question_resolved'
+                        and call_id and r.get('call_id') == call_id), None)
+            if rec is None:
+                rec = next((r for r in records
+                            if call_id and r.get('call_id') == call_id), None)
+            resolved_questions.append({
+                'call_id': call_id,
+                'status': str((rec or {}).get('status') or 'cancelled'),
+                'answers': (rec or {}).get('answers') or [],
+            })
+    except Exception:
+        pass
+    mapper = _TurnMapper(
+        session_id,
+        resolved_permissions=resolved_perms,
+        resolved_questions=resolved_questions,
+        model_key=getattr(rt, "model_key", None),
+    )
     pos = 0
     try:
         # The rejoining client (a reload, or a second viewer) has no idea when

@@ -53,6 +53,7 @@ export interface Session {
   category?: string
   // The model this session last ran on; reopening it selects that model again.
   model_id?: string
+  reasoning_efforts?: Record<string, ReasoningEffort>
 }
 
 export interface ForkOrigin {
@@ -76,8 +77,9 @@ export interface SessionMessage {
   // meta.status="error"; a kind:"error" part is an API/turn error
   // (recoverable=false).
   parts?: {
-    kind: 'text' | 'thought' | 'tasks' | 'error'
+    kind: 'text' | 'thought' | 'tasks' | 'notice' | 'error'
     text?: string
+    code?: string
     recoverable?: boolean
     tasks?: {
       id: string
@@ -103,7 +105,12 @@ export interface SessionMessage {
   }[]
   // Configuration-style content echo (user rows only): same segment shape the
   // composer sends, rebuilt by the backend so skill pills re-render on replay.
-  segments?: { type: 'text' | 'skill'; text?: string; id?: string; name?: string }[]
+  segments?: {
+    type: 'text' | 'skill'
+    text?: string
+    id?: string
+    name?: string
+  }[]
 }
 
 /** One item of a session's live todo plan, read from the workspace plan.json
@@ -152,6 +159,7 @@ export interface Mcp {
   /** stdio env vars / remote auth headers (ms_agent backend round-trips these). */
   env?: Record<string, string>
   headers?: Record<string, string>
+  startup_timeout?: number | null
   created_at: string
 }
 
@@ -159,7 +167,10 @@ export interface McpHealth {
   id: string
   name: string
   scope: string
-  healthy: boolean
+  healthy: boolean | null
+  level: 'command' | 'connection'
+  checked_at: number
+  expires_at: number
   error?: string | null
 }
 
@@ -173,6 +184,140 @@ export interface Skill {
   created_at: string
   origin: 'managed' | 'legacy-path' | 'standard' | 'external' | 'content'
   removable: boolean
+  installation?: {
+    id: string
+    source: SkillSource
+    version_label?: string | null
+    revision_short?: string
+    updated_at?: string
+    backup_at?: string | null
+  } | null
+  update?: {
+    remote_status:
+      | 'unchecked'
+      | 'current'
+      | 'available'
+      | 'failed'
+      | 'unsupported'
+      | 'pinned'
+    local_status: 'clean' | 'modified' | 'unknown' | 'missing'
+    checked_at?: string | null
+    stale?: boolean
+    error?: SkillManagementError | null
+  } | null
+  capabilities?: {
+    can_check?: boolean
+    can_update?: boolean
+    can_restore?: boolean
+    can_link?: boolean
+  }
+}
+
+export interface SkillSource {
+  provider: 'github' | 'modelscope'
+  repository: string
+  ref: string
+  revision: string
+  selector_kind: 'branch' | 'tag' | 'commit'
+  subdir: string
+  url: string
+  registry_id?: string | null
+}
+
+export interface SkillManagementError {
+  code: string
+  message: string
+  retry_after?: number | null
+}
+
+export interface SkillSourcePreview {
+  id: string
+  source: SkillSource | {
+    kind: 'collection'
+    provider: 'modelscope'
+    repository: string
+    title: string
+    url: string
+  }
+  expires_at: string
+  candidates: {
+    id: string
+    name: string
+    description: string
+    subdir: string
+    runtime_skill_id: string
+    version_label?: string | null
+    conflict?: string | null
+    source?: SkillSource | null
+    source_label?: string | null
+    error?: SkillManagementError | null
+  }[]
+}
+
+export interface SkillPlanItem {
+  id: string
+  name: string
+  runtime_skill_id: string
+  source: SkillSource
+  local_status: 'clean' | 'modified' | 'unknown' | 'missing'
+  version_label?: string | null
+  previous_version?: string | null
+  conflict?: string | null
+  changes: {
+    path: string
+    kind: 'added' | 'removed' | 'modified'
+    old_size: number
+    new_size: number
+    binary: boolean
+  }[]
+  safety?: {
+    risk_level: string
+    findings: {
+      category: string
+      severity: string
+      description: string
+      evidence: string
+    }[]
+  } | null
+}
+
+export interface SkillPlan {
+  id: string
+  kind: 'install' | 'update' | 'restore' | 'link'
+  items: SkillPlanItem[]
+  expires_at: string
+}
+
+export interface SkillItemResult {
+  item_id: string
+  status: 'succeeded' | 'failed'
+  installation_id?: string | null
+  runtime_skill_id?: string | null
+  error?: SkillManagementError | null
+}
+
+export interface SkillOperation<T = unknown> {
+  id: string
+  kind: string
+  status:
+    | 'queued'
+    | 'running'
+    | 'succeeded'
+    | 'partial'
+    | 'failed'
+    | 'cancelled'
+    | 'interrupted'
+  result: T | null
+  error: SkillManagementError | null
+  completed: number
+  total: number | null
+}
+
+export interface SkillDiff {
+  path: string
+  binary: boolean
+  diff: string | null
+  truncated: boolean
 }
 
 export interface MemoryItem {
@@ -275,51 +420,92 @@ export interface Provider {
   name: string
   base_url: string
   api_key_masked: string
+  api_key_status?: 'unset' | 'configured' | 'unavailable'
   protocol: Protocol
   enabled: boolean
   default_generation_params: Record<string, unknown>
   created_at: string
 }
 
+export type ModelPurpose = 'unknown' | 'chat' | 'embedding'
+
+export interface MemoryProviderOption {
+  id: string
+  credentials_available: boolean
+  endpoint_available: boolean
+  embedding_models: string[]
+}
+
+export interface MemoryModelCheckResult {
+  valid: boolean
+  verified: boolean
+  embedder: MemoryEmbedderInfo | null
+  errors: MemoryErrorInfo[]
+}
+
+export type ReasoningEffort =
+  | 'auto' | 'off' | 'on' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export interface CatalogMetadata {
+  source: 'models.dev'
+  revision: string
+  provider_id: string
+  context_limit: number | null
+  input_limit: number | null
+  output_limit: number | null
+  input_modalities: string[]
+  output_modalities: string[]
+  reasoning: boolean | null
+  tool_call: boolean | null
+}
+
+export interface ContextBudget {
+  context_limit: number
+  model_context_limit: number | null
+  input_limit: number | null
+  output_reserve: number
+  compression_threshold: number
+  compression_ratio: number
+}
+
 export interface Model {
+  purpose?: ModelPurpose
   id: string
   provider_id: string
   name: string
   display_name: string
   is_builtin: boolean
   advanced_params: Record<string, unknown>
-  /**
-   * Whether this model may be shown image attachments. Tri-state: `null` means
-   * nobody has said, and the SDK decides (provider capability, then learning
-   * from a refusal). Not a boolean — collapsing "unset" into `false` would make
-   * a vision-capable model silently ignore attachments.
-   */
+  /** User override only; null leaves capability resolution to the SDK. */
   supports_vision: boolean | null
+  effective_supports_vision: boolean
+  context_limit: number | null
+  catalog: CatalogMetadata | null
+  context_budget: ContextBudget | null
+  generation_defaults: GenerationDefaults | null
   created_at: string
 }
 
-/**
- * Read-only preview of what the runtime will send for a provider/model before
- * the user overrides anything. Only about thinking on purpose: sampling knobs
- * are ignored by reasoning models, so surfacing them would advertise settings
- * that do nothing.
- */
+/** SDK-resolved capabilities and saved defaults, also available for unsaved IDs. */
 export interface GenerationDefaults {
-  /** Canonical knob value currently in effect (`auto` unless configured). */
   effort: string
-  /** Accepted values, weakest to strongest. */
-  effort_options: string[]
-  /** `effort` after clamping to what this endpoint supports. */
+  /** Only these values may be offered by normal thinking controls. */
+  effort_options: ReasoningEffort[]
   effective: string
-  /** What actually goes on the wire; `{}` means the model's own default. */
   wire_params: Record<string, unknown>
-  /** Endpoint dialect: `dashscope`, `deepseek`, `unknown`, ... */
   family: string
-  /** Raw keys this endpoint also accepts, shown as an example. */
   extra_hint: string
+  reasoning: boolean | null
+  reasoning_control: 'effort' | 'toggle' | 'budget' | 'none' | 'unknown'
+  raw_override: boolean
+  configuration_error: string
+  catalog: CatalogMetadata | null
+  context_budget: ContextBudget | null
+  effective_supports_vision: boolean
 }
 
 export interface AgentSettings {
+  follow_up_behavior?: 'queue' | 'steer'
   default_provider_id: string | null
   default_model_id: string | null
   default_memory_enabled: boolean
@@ -354,6 +540,7 @@ export interface SearchProvider {
  * config only: a key the SDK might pick up from the environment is not counted,
  * since this page can neither show nor clear one. */
 export interface SearchSettings {
+  key_status?: 'unset' | 'configured' | 'unavailable'
   enabled: boolean
   provider: string
   has_key: boolean
@@ -366,4 +553,37 @@ export interface SearchSettingsUpdate {
   provider: string
   /** Omit to keep the stored key, '' to clear it, text to replace it. */
   api_key?: string
+}
+
+export interface CatalogVersion {
+  revision: string | null
+  fetched_at: string | null
+  location?: 'cache' | 'bundled'
+  available?: boolean
+}
+export interface CatalogStatus {
+  active: CatalogVersion
+  pending: CatalogVersion | null
+  policy: 'auto' | 'local' | 'bundled'
+  result?: string
+  updating: boolean
+}
+
+export interface ContextStatus {
+  pending?: { id: string; status: string } | null
+  resuming?: boolean
+  snapshot: {
+    estimated: boolean
+    input_tokens: number
+    context_limit: number
+    input_limit: number | null
+    output_reserve: number
+    compression_threshold: number | null
+    ratio: number | null
+    buckets: Record<string, number>
+    measured_at: string
+  } | null
+  operation: { id?: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'interrupted' | 'not_needed'; trigger?: string; memory_status?: string } | null
+  can_compact: boolean
+  busy?: boolean
 }

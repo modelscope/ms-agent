@@ -1,6 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """MCP tool results must survive normalization into agent tool messages."""
 import asyncio
+import base64
+import io
 import json
 import sys
 from types import SimpleNamespace
@@ -10,6 +12,7 @@ import pytest
 from mcp.types import (CallToolResult, EmbeddedResource, ImageContent,
                        TextContent, TextResourceContents)
 from omegaconf import OmegaConf
+from PIL import Image
 
 from ms_agent.agent.llm_agent import LLMAgent
 from ms_agent.llm.utils import Message, ToolResult
@@ -50,16 +53,34 @@ async def test_structured_result_without_readable_text(payload, content):
 
 @pytest.mark.asyncio
 async def test_structured_result_preserves_image_attachment(tmp_path):
+    image = io.BytesIO()
+    Image.new('RGB', (2, 2), 'red').save(image, format='PNG')
+    png = image.getvalue()
     response = CallToolResult(
-        content=[ImageContent(type='image', data='AA==', mimeType='image/png')],
+        content=[ImageContent(type='image', data=base64.b64encode(png).decode(),
+                              mimeType='image/png')],
         structuredContent=PAYLOAD)
     result = ToolResult.from_raw(await call_result(response, tmp_path))
     structured_text, media_text = result.text.split('\n\n', 1)
     assert json.loads(structured_text) == PAYLOAD
-    assert 'Image returned' in media_text
+    assert 'Image 1:' in media_text
     assert result.extra['structuredContent'] == PAYLOAD
     assert result.attachments[0]['media_type'] == 'image/png'
-    assert (tmp_path / result.attachments[0]['path']).read_bytes() == b'\x00'
+    assert (tmp_path / result.attachments[0]['path']).read_bytes() == png
+
+
+@pytest.mark.asyncio
+async def test_structured_result_preserves_invalid_image_error(tmp_path):
+    response = CallToolResult(
+        content=[ImageContent(type='image', data='AA==', mimeType='image/png')],
+        structuredContent=PAYLOAD)
+    result = ToolResult.from_raw(await call_result(response, tmp_path))
+    structured_text, error_text = result.text.split('\n\n', 1)
+    assert json.loads(structured_text) == PAYLOAD
+    assert result.extra['structuredContent'] == PAYLOAD
+    assert 'Could not read tool image' in error_text
+    assert result.is_error
+    assert not result.attachments
 
 
 @pytest.mark.asyncio

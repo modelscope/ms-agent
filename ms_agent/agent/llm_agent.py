@@ -25,6 +25,7 @@ from ms_agent.llm.llm import LLM
 from ms_agent.llm.message_text import (append_text, flatten_message_text,
                                        prepend_text)
 from ms_agent.llm.utils import Message, ToolResult
+from ms_agent.llm.vision import _as_bool
 from ms_agent.memory import Memory, get_memory_meta_safe, memory_mapping
 from ms_agent.memory.memory_manager import SharedMemoryManager
 from ms_agent.personalization.injector import PersonalizationInjector
@@ -34,7 +35,6 @@ from ms_agent.project.paths import global_home
 from ms_agent.prompting import workspace_files
 from ms_agent.prompting.builtin import (BASE_AGENT_PROMPT, LIVE_FILES_HINT,
                                         MEMORY_TOOL_GUIDANCE)
-from ms_agent.llm.vision import _as_bool
 from ms_agent.prompting.model_switch import (capability_signature,
                                              render_capability_change_notice)
 from ms_agent.rag.base import RAG
@@ -318,6 +318,11 @@ class LLMAgent(Agent):
         # _select_permission_handler() picks by mode + interactivity.
         self._permission_handler = kwargs.get('permission_handler', None)
 
+        # Optional injected QuestionHandler (TUI/WebUI/Server) — the seam the
+        # ask_user_question tool consults. When None nobody can be asked, and
+        # the tool is not registered at all (see ToolManager).
+        self._question_handler = kwargs.get('question_handler', None)
+
         # Structured event sink — the UI-agnostic output seam (ms_agent.ui).
         # When set, the agent emits semantic AgentEvents (content / reasoning /
         # tool / ...) that a TUI renders and a WebUI backend forwards. When
@@ -331,6 +336,7 @@ class LLMAgent(Agent):
         # the terminal — the enabling seam for the native (route-A) lifecycle.
         # When None, the legacy sync console_io / input() path is used.
         self._input_source = kwargs.get('input_source', None)
+        self._input_controller = kwargs.get('input_controller', None)
 
         # Attachments belonging to the FIRST user turn, parked between the
         # interactive read in run_loop and create_messages (whose input is a
@@ -353,6 +359,32 @@ class LLMAgent(Agent):
         self._on_user_turn = None
         self._llm_fp: Optional[str] = None
         self._mcp_fp: Optional[str] = None
+
+    async def _acquire_skill_usage(self):
+        from ms_agent.config.skills_manager import SkillsConfigManager
+        from ms_agent.skill.management.io import complete_io
+        from ms_agent.skill.management.usage import SkillUseLease
+        from ms_agent.utils.workspace_context import resolve_workspace_root
+
+        if getattr(self, '_skill_usage', None) is not None:
+            return
+        manager = SkillsConfigManager(str(global_home()))
+        lease = SkillUseLease([
+            manager.global_skills_tree(),
+            manager.project_skills_tree(str(resolve_workspace_root(self.config))),
+        ])
+        try:
+            await complete_io(lease.__enter__)
+        except BaseException:
+            lease.close()
+            raise
+        self._skill_usage = lease
+
+    def _release_skill_usage(self):
+        lease = getattr(self, '_skill_usage', None)
+        if lease is not None:
+            lease.close()
+            self._skill_usage = None
 
     async def prepare_skills(self):
         """Initialize the skill system from config.skills.
@@ -485,7 +517,8 @@ class LLMAgent(Agent):
             if self._skill_runtime is not None:
                 skill_section = self._skill_runtime.build_skill_section()
             else:
-                skill_section = self._skill_injector.build_skill_prompt_section()
+                skill_section = self._skill_injector.build_skill_prompt_section(
+                )
             if skill_section:
                 content += '\n\n' + skill_section
 
@@ -501,10 +534,10 @@ class LLMAgent(Agent):
         would be false. The directory-existence check is only the fallback for
         callers that run without a session log.
         """
-        from ms_agent.prompting.builtin import (TRANSCRIPTS_INSIDE,
-                                                TRANSCRIPTS_OUTSIDE,
+        from ms_agent.prompting.builtin import (FORK_PLAN_HINT,
                                                 SESSION_PLAN_HINT,
-                                                FORK_PLAN_HINT,
+                                                TRANSCRIPTS_INSIDE,
+                                                TRANSCRIPTS_OUTSIDE,
                                                 WORKSPACE_RECORDS_HINT)
         from ms_agent.utils.workspace_context import resolve_workspace_root
 
@@ -540,9 +573,10 @@ class LLMAgent(Agent):
             session_dir = Path(directory).name if directory else None
             if not session_dir:
                 session_dir = getattr(self.runtime, 'session_id', None)
-            transcripts_where = TRANSCRIPTS_INSIDE.format(session_line=(
-                f' This conversation is `sessions/{session_dir}/`.'
-                if session_dir else ''))
+            transcripts_where = TRANSCRIPTS_INSIDE.format(
+                session_line=(
+                    f' This conversation is `sessions/{session_dir}/`.'
+                    if session_dir else ''))
         else:
             transcripts_where = TRANSCRIPTS_OUTSIDE.format(
                 session_dir=str(Path(directory)))
@@ -554,13 +588,16 @@ class LLMAgent(Agent):
             plan_json = getattr(todo, 'plan_filename', None)
             plan_md = getattr(todo, 'plan_md_filename', None)
             if plan_json and plan_md:
-                output_dir = str(getattr(self.config, 'output_dir', workspace_root))
+                output_dir = str(
+                    getattr(self.config, 'output_dir', workspace_root))
                 section += '\n\n' + SESSION_PLAN_HINT.format(
-                    plan_json=os.path.abspath(os.path.join(output_dir, plan_json)),
+                    plan_json=os.path.abspath(
+                        os.path.join(output_dir, plan_json)),
                     plan_md=os.path.abspath(os.path.join(output_dir, plan_md)))
                 get_metadata = getattr(
                     getattr(self, 'session_log', None), 'get_metadata', None)
-                if get_metadata and get_metadata().get('fork_after_seq') is not None:
+                if get_metadata and get_metadata().get(
+                        'fork_after_seq') is not None:
                     section += ' ' + FORK_PLAN_HINT
         return section
 
@@ -807,6 +844,9 @@ class LLMAgent(Agent):
         await self.loop_callback('on_tool_call', messages)
 
     async def after_tool_call(self, messages: List[Message]):
+        if await self._consume_steering(messages):
+            await self.loop_callback('after_tool_call', messages)
+            return
         assistant = messages[-1]
         would_stop = assistant.role == 'assistant' and not assistant.tool_calls
 
@@ -832,11 +872,82 @@ class LLMAgent(Agent):
             apply_hook_result_to_messages(messages, stop, hook_event='Stop')
 
         if would_stop:
+            # Stop hooks can await arbitrary work. Recheck after that await,
+            # then close admission synchronously with the final decision.
+            if await self._consume_steering(messages):
+                await self.loop_callback('after_tool_call', messages)
+                return
+            controller = getattr(self, '_input_controller', None)
+            if controller is not None:
+                controller.finish()
+                await self.add_memory(messages, add_type='add_after_step')
             self.runtime.should_stop = True
             if self.session_log is not None:
                 self.session_log.record_turn_checkpoint(
                     self.runtime.round, self._checkpoint_state())
         await self.loop_callback('after_tool_call', messages)
+
+    def _prepare_controlled_input(self, messages):
+        controller = getattr(self, '_input_controller', None)
+        if not controller or not controller.active_input or not messages:
+            return
+        message = messages[-1]
+        item = controller.inputs[controller.active_input]
+        if (message.role != 'user' or item['state'] != 'pending'
+                or getattr(message, 'input_id', None)):
+            return
+        message.input_id = item['input_id']
+        message._input_prepared = True
+        from ms_agent.hooks.context import HookAttachment
+        message.hook_attachments = [
+            HookAttachment(**a)
+            for a in item['prepared'].get('hook_attachments', [])
+        ]
+
+    def _append_session_message(self, message):
+        controller = getattr(self, '_input_controller', None)
+        row = self._msg_to_dict(message)
+        if controller is not None:
+            seq = controller.append_message(row)
+            input_id = getattr(message, 'input_id', None)
+            if seq is not None and input_id and self._event_sink is not None:
+                from ms_agent.ui.events import InputDelivered
+                self._event_sink.emit(
+                    InputDelivered(
+                        input_id=input_id,
+                        turn_id=controller.active_turn,
+                        segment_id=controller.segment_id,
+                        message=controller.inputs[input_id]['request']
+                        ['message']))
+            return seq
+        return self.session_log.append(row)
+
+    async def _consume_steering(self, messages):
+        controller = getattr(self, '_input_controller', None)
+        if controller is None or not controller.has_steering():
+            return False
+        from uuid import uuid4
+
+        from ms_agent.hooks.context import HookAttachment
+        items = controller.take_steering()
+        for item in items:
+            prepared = item['prepared']
+            message = Message(
+                role='user',
+                content=prepared['prompt'],
+                attachments=prepared.get('attachments') or [])
+            message.input_id = item['input_id']
+            message._input_prepared = True
+            message.hook_attachments = [
+                HookAttachment(**a)
+                for a in prepared.get('hook_attachments', [])
+            ]
+            messages.append(message)
+            await self._attach_memory_recall(messages)
+            controller.segment_id = uuid4().hex
+            self._append_session_message(message)
+        self.runtime.should_stop = False
+        return True
 
     async def loop_callback(self, point, messages: List[Message]):
         """
@@ -906,7 +1017,8 @@ class LLMAgent(Agent):
             messages.append(results[index])
         return messages
 
-    def _emit_tool_completed(self, message: Message, duration_s: float) -> None:
+    def _emit_tool_completed(self, message: Message,
+                             duration_s: float) -> None:
         """Report one finished tool call to the UI (and the plan it may carry)."""
         if self._event_sink is None:
             return
@@ -919,8 +1031,14 @@ class LLMAgent(Agent):
                 call_id=str(getattr(message, 'tool_call_id', '') or ''),
                 name=str(getattr(message, 'name', '') or ''),
                 result=content or '',
+                attachments=list(message.attachments or []),
                 error=(content or 'tool call failed') if is_error else None,
-                duration_s=round(duration_s, 3)))
+                duration_s=round(duration_s, 3),
+                execution_status=getattr(message, 'execution_status',
+                                         'completed'),
+                skip_reason=getattr(message, 'skip_reason', None)))
+        if getattr(message, 'execution_status', None) == 'skipped':
+            return
         # todo/split_task tool results drive the plan panel.
         plan = self._extract_plan_from_tool_result(message)
         if plan is not None:
@@ -1007,6 +1125,19 @@ class LLMAgent(Agent):
         """Inject a custom PermissionHandler (TUI/WebUI/Server) before run."""
         self._permission_handler = handler
 
+    def _select_question_handler(self):
+        """Use host interaction for main agents; subagents cannot ask directly."""
+        from ms_agent.interaction import AutoQuestionHandler
+        if getattr(self.config, 'ms_agent_subagent', False):
+            return AutoQuestionHandler()
+        if self._question_handler is not None:
+            return self._question_handler
+        return AutoQuestionHandler()
+
+    def set_question_handler(self, handler) -> None:
+        """Inject the question handler before preparing tools."""
+        self._question_handler = handler
+
     def set_permission_mode(self, mode: str) -> str:
         """Change the permission mode at runtime; returns the normalized mode.
 
@@ -1016,6 +1147,7 @@ class LLMAgent(Agent):
         normalize to ``ask``; ``strict`` normalizes to ``full-access``.
         """
         from dataclasses import replace
+
         from ms_agent.permission.config import normalize_permission_mode
 
         mode = normalize_permission_mode(mode)
@@ -1028,7 +1160,8 @@ class LLMAgent(Agent):
             enf = getattr(tm, '_permission_enforcer', None)
             if enf is not None and getattr(enf, '_config', None) is not None:
                 enf._config = replace(enf._config, mode=mode)
-                if (mode == 'auto' and getattr(enf, '_provider', None) is None):
+                if (mode == 'auto'
+                        and getattr(enf, '_provider', None) is None):
                     enf._provider = self._default_permission_provider(
                         enf._config)
         return mode
@@ -1114,6 +1247,7 @@ class LLMAgent(Agent):
             read_policy=perm_config.safety.read_policy,
             hook_runtime=hook_runtime,
             permission_config=perm_config,
+            question_handler=self._select_question_handler(),
             trust_remote_code=self.trust_remote_code,
             mcp_callable_check=mcp_rt.is_callable if mcp_rt else None,
             mcp_failure_handler=self._on_mcp_failure if mcp_rt else None,
@@ -1169,8 +1303,9 @@ class LLMAgent(Agent):
             try:
                 self.task_manager.kill_all()
             except Exception:  # noqa: BLE001
-                logger.debug('task_manager.kill_all failed during cleanup',
-                             exc_info=True)
+                logger.debug(
+                    'task_manager.kill_all failed during cleanup',
+                    exc_info=True)
         if self.mcp_runtime is not None:
             await _quiet(self.mcp_runtime.stop(), 'mcp_runtime.stop')
         if self.tool_manager is not None:
@@ -1186,7 +1321,8 @@ class LLMAgent(Agent):
             if flush is not None:
                 try:
                     await flush(timeout=15)
-                except (asyncio.CancelledError, Exception) as e:  # noqa: BLE001
+                except (asyncio.CancelledError,
+                        Exception) as e:  # noqa: BLE001
                     logger.debug('memory flush on cleanup failed: %s', e)
             note = getattr(tool, 'user_notice', None)
             if note:
@@ -1342,7 +1478,8 @@ class LLMAgent(Agent):
         """
         if self._event_sink is None:
             return
-        for index, call in enumerate(getattr(message, 'tool_calls', None) or []):
+        for index, call in enumerate(
+                getattr(message, 'tool_calls', None) or []):
             if not isinstance(call, dict):
                 continue
             name = str(call.get('tool_name') or '')
@@ -1401,9 +1538,12 @@ class LLMAgent(Agent):
         if self.session_log is not None:
             try:
                 self.session_log.record_image_delivery([{
-                    'path': getattr(d, 'path', ''),
-                    'state': getattr(d, 'state', ''),
-                    'reason': getattr(d, 'reason', ''),
+                    'path':
+                    getattr(d, 'path', ''),
+                    'state':
+                    getattr(d, 'state', ''),
+                    'reason':
+                    getattr(d, 'reason', ''),
                 } for d in deliveries])
             except Exception:  # noqa: BLE001 — bookkeeping must not fail a turn
                 logger.warning('persist image delivery failed', exc_info=True)
@@ -1790,6 +1930,29 @@ class LLMAgent(Agent):
                 last.content = append_text(last.content, block)
                 return
 
+    def _attach_skill_update_notice(self, messages):
+        """Use the current catalog at a new turn, commit only after logging it.
+
+        Queue admission and in-task steering must not advance this baseline.
+        The unchanged sidecar format also resumes older WebUI sessions.
+        Hosts must opt in; TUI continues delivering its own notices.
+        """
+        skills = getattr(getattr(self, 'config', None), 'skills', None)
+        catalog = getattr(self, '_skill_catalog', None)
+        log = getattr(self, 'session_log', None)
+        if (not getattr(skills, 'update_notice', False)
+                or not getattr(skills, 'update_notice_in_sdk', False)
+                or catalog is None
+                or log is None or not messages
+                or messages[-1].role != 'user'):
+            return None
+        from ms_agent.skill.notice import pending_notice
+
+        notice, commit = pending_notice(catalog, log)
+        if notice:
+            messages[-1].content = prepend_text(messages[-1].content, notice)
+        return commit
+
     # ── prompt-files update notices (hot-reload perception) ──────────────
     #
     # The head hot-reloads silently (content compare each round). These
@@ -1940,15 +2103,17 @@ class LLMAgent(Agent):
     def _persist_manual_compaction(self, messages: List[Message]) -> None:
         if self.session_log is not None:
             self.session_log.commit_compaction(
-                [self._msg_to_dict(m) for m in messages],
-                {'strategy': 'manual_tool_pruner',
-                 'boundary_before': self.session_log.last_consolidated})
+                [self._msg_to_dict(m) for m in messages], {
+                    'strategy': 'manual_tool_pruner',
+                    'boundary_before': self.session_log.last_consolidated
+                })
 
     def _checkpoint_state(self) -> dict:
         state = {'active_model': self.session_log.active_model}
         for name in ('prompt_surface', 'skill_surface'):
             try:
-                state[name] = json.loads((self.session_log.directory / f'{name}.json').read_text())
+                state[name] = json.loads(
+                    (self.session_log.directory / f'{name}.json').read_text())
             except (OSError, ValueError):
                 pass
         return state
@@ -1974,12 +2139,10 @@ class LLMAgent(Agent):
               enabled: true            # default true; false -> no strategies
               context_limit: 128000    # overrides session_log.context_limit
               reserved_buffer: 20000
-              strategies:              # default: both, in this order
-                - name: tool_output_pruner
-                  enabled: true
-                  prune_protect: 40000 # recent tokens exempt from pruning
+              strategies:
                 - name: summary_compactor
-                  enabled: true        # needs an LLM; summarizes old turns
+                  enabled: true
+              # tool_output_pruner is opt-in: it may remove unique evidence.
 
         With ``compaction.enabled: false`` the assembler is created with an
         empty strategy list (history is still logged, just never compressed).
@@ -2010,7 +2173,10 @@ class LLMAgent(Agent):
 
         session_key = getattr(session_cfg, 'session_key',
                               None) if session_cfg else None
-        self.session_log = SessionLog(session_dir, session_key=session_key)
+        controller = getattr(self, '_input_controller', None)
+        self.session_log = (
+            controller.log if controller is not None else SessionLog(
+                session_dir, session_key=session_key))
 
         compaction_cfg = getattr(self.config, 'compaction', None)
         compaction_enabled = (
@@ -2021,7 +2187,8 @@ class LLMAgent(Agent):
             self.context_assembler = ContextAssembler(
                 session_log=self.session_log,
                 strategies=[],
-                config={},
+                config=self._build_assembler_config(compaction_cfg,
+                                                    session_cfg),
             )
             return
 
@@ -2053,7 +2220,7 @@ class LLMAgent(Agent):
                     logger.warning(f'Unknown compaction strategy: {name}')
             return strategies
 
-        return [ToolOutputPruner(), SummaryCompactor(llm=self.llm)]
+        return [SummaryCompactor(llm=self.llm)]
 
     def _build_assembler_config(self, compaction_cfg, session_cfg):
         """Merge compaction params from ``compaction`` and ``session_log``."""
@@ -2077,33 +2244,170 @@ class LLMAgent(Agent):
                         if pp is not None:
                             config['prune_protect'] = pp
 
-        config.setdefault('context_limit', 128000)
-        config.setdefault('reserved_buffer', 20000)
-        config.setdefault('prune_protect', 40000)
+        from ms_agent.llm.context_budget import resolve_context_budget
+        config.update(resolve_context_budget(self.config))
+        config['model'] = getattr(
+            getattr(self.config, 'llm', None), 'model', '')
+        config.setdefault('prune_protect',
+                          min(40000, config['compression_threshold'] // 3))
+        for key in ('summary_prompt', 'summary_max_tokens',
+                    'summary_input_tokens', 'summary_input_char_limit',
+                    'summary_max_calls', 'summary_reasoning_effort'):
+            value = getattr(compaction_cfg, key, None)
+            if value is not None:
+                config[key] = value
         return config
 
+    async def compact_context(self, *, force=False, trigger='auto'):
+        """Shared automatic, button and slash path. The caller owns the session.
+
+        Manual callers wait for the input boundary; this method never appends
+        a user prompt or runs the main conversation model after summarizing.
+        """
+        import uuid
+
+        from ms_agent.session.context_assembler import ContextBudgetExceeded
+        if self.context_assembler is None or self.session_log is None:
+            return {'status': 'unavailable'}
+        assembler = self.context_assembler
+        config = self._build_assembler_config(
+            getattr(self.config, 'compaction', None),
+            getattr(self.config, 'session_log', None))
+        tools = await self.tool_manager.get_tools()
+        from ms_agent.session.strategies.tool_pruner import _estimate_tokens
+        config['tool_tokens'] = _estimate_tokens(
+            json.dumps(tools, ensure_ascii=False)) if tools else 0
+        config.update(
+            force_compaction=force,
+            trigger=trigger,
+            operation_id=uuid.uuid4().hex)
+        assembler.config = config
+        # Explicit manual requests can summarize even if automatic upkeep is off.
+        original_strategies = assembler.strategies
+        if force:
+            assembler.strategies = [SummaryCompactor(self.llm)]
+        for strategy in assembler.strategies:
+            if isinstance(strategy, SummaryCompactor):
+                strategy.llm = self.llm
+        operation = {
+            'id': config['operation_id'],
+            'trigger': trigger,
+            'status': 'running'
+        }
+        # Automatic no-ops should not create an event on every model round.
+        if force:
+            self.session_log.record_context_operation(operation)
+        try:
+            from ms_agent.llm.cost import usage_scope
+            with usage_scope(self.session_log.record_usage, self.config,
+                             'compaction'):
+                messages = await assembler.assemble_async()
+            events = [
+                e for e in self.session_log.get_compaction_events()
+                if e.get('operation_id') == operation['id']
+                and e.get('status') == 'completed'
+            ]
+            status = 'completed' if events else ('failed' if any(
+                getattr(s, 'last_result', '') == 'failed'
+                for s in assembler.strategies) else 'not_needed')
+            operation['status'] = status
+            if events:
+                operation.update(
+                    before_tokens=events[0]['tokens_before'],
+                    after_tokens=events[-1]['tokens_after'],
+                    memory_status=events[-1].get('memory',
+                                                 {}).get('status', 'skipped'))
+                if self._event_sink is not None:
+                    self._event_sink.emit(
+                        ContextCompacted(
+                            before_tokens=operation['before_tokens'],
+                            after_tokens=operation['after_tokens'],
+                            operation_id=operation['id'],
+                            trigger=trigger,
+                            memory_status=operation['memory_status']))
+            return {**operation, 'messages': messages}
+        except asyncio.CancelledError:
+            operation['status'] = 'cancelled'
+            raise
+        except ContextBudgetExceeded:
+            operation['status'] = 'blocked'
+            if trigger == 'auto':
+                rows = self.session_log.get_visible_messages()
+                self.session_log.set_metadata_field(
+                    'pending_context', {
+                        'id':
+                        operation['id'],
+                        'status':
+                        'paused',
+                        'tail_seq':
+                        max((m.get('_origin_seq', m['seq']) for m in rows),
+                            default=-1)
+                    })
+            raise
+        except Exception:
+            operation['status'] = 'failed'
+            raise
+        finally:
+            assembler.strategies = original_strategies
+            if force or trigger != 'auto' or operation[
+                    'status'] != 'not_needed':
+                self.session_log.record_context_operation(operation)
+
+    async def _step_with_usage(self, messages):
+        from ms_agent.llm.cost import usage_scope
+        sink = self.session_log.record_usage if self.session_log is not None else None
+        with usage_scope(sink, self.config, 'conversation'):
+            async for result in self.step(messages):
+                yield result
+
+    async def update_context_snapshot(self, messages):
+        try:
+            return await self._update_context_snapshot(messages)
+        except Exception:
+            logger.debug('Context usage estimate unavailable', exc_info=True)
+            return None
+
+    async def _update_context_snapshot(self, messages):
+        """Publish SDK estimates at request/response boundaries, never per token."""
+        from ms_agent.llm.context_budget import resolve_model_metadata
+        from ms_agent.session.context_status import context_snapshot
+        from ms_agent.ui.events import ContextUpdated
+        if self.session_log is None or self.context_assembler is None:
+            return None
+        tools = await self.tool_manager.get_tools()
+        llm = getattr(self.config, 'llm', {})
+        metadata = resolve_model_metadata(self.config) or {}
+        rows = self.session_log.get_visible_messages()
+        snapshot = context_snapshot(
+            messages,
+            self.context_assembler.config,
+            tools=tools,
+            model=llm.get('model', ''),
+            provider=llm.get('service', ''),
+            catalog_revision=metadata.get('catalog_revision'),
+            signature=getattr(self, '_context_config_signature', ''),
+            window_start=self.session_log.last_consolidated,
+            tail_seq=rows[-1]['seq'] if rows else -1)
+        self.session_log.set_metadata_field('context_snapshot', snapshot)
+        if self._event_sink is not None:
+            self._event_sink.emit(ContextUpdated(snapshot=snapshot))
+        return snapshot
+
     def _make_memory_flush_callback(self):
-        """Create a callback that flushes memory before context compaction."""
+        """Attempt memory extraction before the independent context commit."""
 
-        def _flush(discarded_messages):
+        async def _flush(discarded_messages):
+            from ms_agent.session.context_assembler import _dicts_to_messages
+
+            outcomes = []
             for memory_tool in self.memory_tools:
-                orchestrator = memory_tool
-                if hasattr(orchestrator, 'flush'):
-                    import asyncio
-
-                    from ms_agent.llm.utils import Message as _Msg
-                    msgs = [
-                        _Msg(
-                            role=m.get('role', 'user'),
-                            content=m.get('content', ''),
-                            tool_calls=m.get('tool_calls'),
-                        ) for m in discarded_messages
-                    ]
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.create_task(orchestrator.flush(msgs))
-                    except RuntimeError:
-                        asyncio.run(orchestrator.flush(msgs))
+                if hasattr(memory_tool, 'flush'):
+                    # Use the same restore path as model context: tool-result
+                    # ids/names, arguments, reasoning and media must survive.
+                    msgs = _dicts_to_messages(deepcopy(discarded_messages))
+                    outcomes.append(await memory_tool.flush(msgs))
+            return ('updated' if 'updated' in outcomes else 'unchanged' if any(
+                o != 'skipped' for o in outcomes) else 'skipped')
 
         return _flush
 
@@ -2204,25 +2508,47 @@ class LLMAgent(Agent):
         after its caller has gone, the worker closes that response instead of
         abandoning it. The lock covers only ownership transfer, never I/O.
         """
+        from ms_agent.llm.context_budget import (_output_token_parameter,
+                                                 resolve_context_budget)
+        from ms_agent.session.context_assembler import check_context_budget
+
+        budget = resolve_context_budget(self.config)
+        check_context_budget([self._msg_to_dict(m) for m in messages], budget,
+                             tools)
+        generation = getattr(self.config, 'generation_config', {}) or {}
+        output_kwargs = {}
+        output_key = _output_token_parameter(self.config)
+        if not generation.get(output_key):
+            output_kwargs[output_key] = budget['output_reserve']
+        from ms_agent.llm.router import LLMProvider
+        from ms_agent.utils.llm_utils import (raise_if_cancelled,
+                                              request_cancellation)
+
         lock = threading.Lock()
         llm = self.llm
+        owner = llm.transport if isinstance(llm, LLMProvider) else llm
+        cancelled = threading.Event()
         abandoned = False
         response = None
 
         def generate():
             nonlocal response
-            result = llm.generate(messages, tools=tools)
-            with lock:
-                discard = abandoned
-                if not discard:
-                    response = result
-            if discard:
-                self._close_llm_stream(llm, result)
-            return result
+            with request_cancellation(owner, cancelled):
+                raise_if_cancelled(cancelled)
+                result = llm.generate(messages, tools=tools, **output_kwargs)
+                raise_if_cancelled(cancelled, owner)
+                with lock:
+                    discard = abandoned
+                    if not discard:
+                        response = result
+                if discard:
+                    self._close_llm_stream(llm, result)
+                return result
 
         try:
             return await run_in_llm_executor(generate)
         except asyncio.CancelledError:
+            cancelled.set()
             with lock:
                 abandoned = True
                 result = response
@@ -2259,6 +2585,7 @@ class LLMAgent(Agent):
         Returns:
             List[Message]: Updated message history after this step.
         """
+        self._prepare_controlled_input(messages)
         messages = deepcopy(messages)
         messages = self._append_task_notifications(messages)
         from ms_agent.hooks.context import (apply_hook_result_to_messages,
@@ -2269,7 +2596,8 @@ class LLMAgent(Agent):
         # UserPromptSubmit for multi-turn user input (InputCallback path)
         hook_runtime = getattr(self, '_hook_runtime', None)
         if (hook_runtime is not None and not hook_runtime.is_empty and messages
-                and messages[-1].role == 'user' and self.runtime.round > 0):
+                and messages[-1].role == 'user' and self.runtime.round > 0
+                and getattr(self, '_input_controller', None) is None):
             prompt_text = extract_latest_user_prompt(messages)
             submit = await hook_runtime.run_user_prompt_submit(prompt_text)
             if submit.action in ('deny', 'block'):
@@ -2289,7 +2617,9 @@ class LLMAgent(Agent):
             apply_hook_result_to_messages(
                 messages, submit, hook_event='UserPromptSubmit')
 
-        if (not self.load_cache) or messages[-1].role != 'assistant':
+        generated_response = (
+            not self.load_cache) or messages[-1].role != 'assistant'
+        if generated_response:
             await self.on_generate_response(messages)
             tools = await self.tool_manager.get_tools()
 
@@ -2307,27 +2637,30 @@ class LLMAgent(Agent):
                 # ui.events.ToolCallComposing).
                 _composing: Dict[int, int] = {}
                 _reported_images = False
+                from ms_agent.llm.router import LLMProvider
+                from ms_agent.utils.llm_utils import request_cancellation
                 _llm = self.llm
+                _owner = (_llm.transport
+                          if isinstance(_llm, LLMProvider) else _llm)
                 _gen = await self._generate_response(messages, tools)
                 _NO_MORE = object()
                 _stopped = threading.Event()
+                _stream_lock = threading.Lock()
 
                 def _next_chunk(_g=_gen):
-                    # Step the BLOCKING sync LLM stream off the event loop, so
-                    # each chunk flushes incrementally (SSE / UI) and the server
-                    # stays responsive during generation. Awaited sequentially,
-                    # so the generator is only ever touched by one thread at a
-                    # time. (Without this the whole event loop is frozen for the
-                    # entire generation and everything arrives at once.)
-                    try:
-                        return next(_g)
-                    except StopIteration:
-                        return _NO_MORE
-                    finally:
-                        # A cancelled await leaves next() running in its worker.
-                        # Close the iterator there once that read has unwound.
+                    # Cancellation must never close an iterator during its worker's next().
+                    with _stream_lock:
                         if _stopped.is_set():
-                            self._close_llm_stream(_llm, _g)
+                            return _NO_MORE
+                        try:
+                            with request_cancellation(
+                                    _owner, _stopped, bind_owner=False):
+                                return next(_g)
+                        except StopIteration:
+                            return _NO_MORE
+                        finally:
+                            if _stopped.is_set():
+                                self._close_llm_stream(None, _g)
 
                 try:
                     while True:
@@ -2367,11 +2700,12 @@ class LLMAgent(Agent):
                         # timer and the persisted `reasoning_duration` read this
                         # boundary. Mirrors the content branch above.
                         if (_printed_reasoning_header
-                                and not _printed_reasoning_footer
-                                and self._is_writing_tool_call(_response_message)):
+                                and not _printed_reasoning_footer and
+                                self._is_writing_tool_call(_response_message)):
                             self._emit_reasoning_end()
                             _printed_reasoning_footer = True
-                        self._emit_tool_composing(_response_message, _composing)
+                        self._emit_tool_composing(_response_message,
+                                                  _composing)
                         if not _reported_images:
                             # After the first chunk, not before it: the payload's
                             # delivery record is written while formatting, and a
@@ -2390,7 +2724,12 @@ class LLMAgent(Agent):
                         # what became of them is still worth saying.
                         self._record_image_deliveries(messages)
                         _reported_images = True
-                    self._close_llm_stream(_llm, _gen)
+                    self._close_llm_stream(_llm)
+                    if _stream_lock.acquire(blocking=False):
+                        try:
+                            self._close_llm_stream(None, _gen)
+                        finally:
+                            _stream_lock.release()
                 if self.stream_output:
                     if _printed_reasoning_header and not _printed_reasoning_footer:
                         self._emit_reasoning_end()
@@ -2423,6 +2762,12 @@ class LLMAgent(Agent):
                     self.log_output('[assistant]:')
                     self.log_output(_response_message.content)
 
+            # Price the individual responses BEFORE save_history/SessionLog.
+            from ms_agent.llm.cost import price_usage_records
+            price_usage_records(_response_message, self.config)
+            for record in _response_message.usage_records:
+                self.log_output('[usage_cost] '
+                                + json.dumps(record, ensure_ascii=False))
             # Response generated
             self.handle_new_response(messages, _response_message)
             await self.on_tool_call(messages)
@@ -2434,6 +2779,8 @@ class LLMAgent(Agent):
         self.save_history(messages)
 
         if _response_message.tool_calls:
+            controller = getattr(self, '_input_controller', None)
+            skip_tools = controller is not None and controller.has_steering()
             if self._event_sink is not None:
                 for tc in _response_message.tool_calls:
                     self._event_sink.emit(
@@ -2446,7 +2793,15 @@ class LLMAgent(Agent):
             # emits its own ToolCallCompleted / PlanUpdated as it finishes —
             # inside parallel_tool_call, not after the batch, so one call held
             # up by an approval doesn't hold back its finished siblings.
-            messages = await self.parallel_tool_call(messages)
+            if skip_tools:
+                from ms_agent.session.input_controller import \
+                    skipped_tool_result
+                for call in _response_message.tool_calls:
+                    result = skipped_tool_result(call)
+                    messages.append(result)
+                    self._emit_tool_completed(result, 0)
+            else:
+                messages = await self.parallel_tool_call(messages)
 
         # usage
         # NOTE: token accounting must run BEFORE after_tool_call. The interactive
@@ -2459,6 +2814,10 @@ class LLMAgent(Agent):
             getattr(_response_message, 'cache_creation_input_tokens', 0) or 0)
         reasoning_tokens = getattr(_response_message, 'reasoning_tokens',
                                    0) or 0
+        if not generated_response:
+            # Restoring a saved assistant is not a new API response/charge.
+            prompt_tokens = completion_tokens = cached_tokens = 0
+            cache_creation_input_tokens = reasoning_tokens = 0
 
         async with LLMAgent.TOKEN_LOCK:
             LLMAgent.TOTAL_PROMPT_TOKENS += prompt_tokens
@@ -2514,7 +2873,6 @@ class LLMAgent(Agent):
     def _emit_user_notice(self, text: str) -> None:
         """One line the user can act on. Not a log-level change."""
         if self._event_sink is not None:
-            from ms_agent.ui.events import Notice
             self._event_sink.emit(Notice(level='warning', text=text))
             return
         logger.error(text)
@@ -2576,7 +2934,6 @@ class LLMAgent(Agent):
             OmegaConf.select(self.config, 'llm.service', default='') or '')
         text = missing_api_key_setup_text(exc, service)
         if self._event_sink is not None:
-            from ms_agent.ui.events import Notice
             self._event_sink.emit(Notice(level='warning', text=text))
         else:
             logger.warning(text)
@@ -2585,7 +2942,7 @@ class LLMAgent(Agent):
         """The parked sentence is going out now that a client can be built."""
         from ms_agent.llm.credentials import PENDING_TURN_RESUME
         if self._event_sink is not None:
-            from ms_agent.ui.events import Notice
+
             # Not ``info``: that level is drawn as a command panel. This is
             # one status line, same weight as the other dim notices.
             self._event_sink.emit(
@@ -2616,7 +2973,8 @@ class LLMAgent(Agent):
     async def _ensure_llm_ready(self, messages):
         """Build a real LLM after the first prompt, looping on missing keys."""
         from ms_agent.llm.credentials import client_rejected_missing_key
-        if not getattr(self.llm, '_setup_stub', False) and self.llm is not None:
+        if not getattr(self.llm, '_setup_stub',
+                       False) and self.llm is not None:
             return messages
         self._credential_reprompted = False
         waited = False
@@ -2642,8 +3000,7 @@ class LLMAgent(Agent):
                 from ms_agent.command.interactive import InteractiveSession
                 session = InteractiveSession(
                     self._get_command_router(),
-                    source='tui'
-                    if self._input_source is not None else 'cli',
+                    source='tui' if self._input_source is not None else 'cli',
                     input_source=self._input_source,
                     event_sink=self._event_sink)
                 turn = await session.run_turn(
@@ -2675,8 +3032,8 @@ class LLMAgent(Agent):
             pending = messages[step_end_len:]
             content = pending[-1].content
             query = content if isinstance(content, str) else ''
-            self._pending_attachments = getattr(
-                pending[-1], 'attachments', None)
+            self._pending_attachments = getattr(pending[-1], 'attachments',
+                                                None)
             del messages[step_end_len:]
         try:
             ready = await self._ensure_llm_ready(query)
@@ -2687,8 +3044,8 @@ class LLMAgent(Agent):
         if self.runtime.should_stop or ready is None:
             self.runtime.should_stop = True
             return
-        if pending is not None and not getattr(
-                self, '_credential_reprompted', False):
+        if pending is not None and not getattr(self, '_credential_reprompted',
+                                               False):
             messages.extend(pending)
             return
         if isinstance(ready, str) and ready:
@@ -2727,6 +3084,18 @@ class LLMAgent(Agent):
             # so this legacy resume does not ask for the key again.
             from ms_agent.utils.history_secrets import refill_history_config
             refill_history_config(config, getattr(self, 'output_dir', None))
+            from ms_agent.config.secrets import HOME_FIELD, secret_home
+            from omegaconf import open_dict
+            with open_dict(config):
+                config[HOME_FIELD] = str(secret_home(self.config))
+                if getattr(self.config, '_managed_credentials', False):
+                    # Historical config restores execution state, not retired
+                    # WebUI credentials. Include auxiliary model/tool configs.
+                    config.llm = self.config.llm
+                    config.tools = self.config.tools
+                    if getattr(self.config, 'memory', None) is not None:
+                        config.memory = self.config.memory
+                    config._managed_credentials = True
             if hasattr(config, 'runtime'):
                 runtime = Runtime(llm=self.llm)
                 runtime.from_dict(config.runtime)
@@ -2776,6 +3145,13 @@ class LLMAgent(Agent):
         return user_id, agent_id, run_id, memory_type
 
     async def add_memory(self, messages: List[Message], add_type, **kwargs):
+        from ms_agent.llm.cost import usage_scope
+        log = getattr(self, 'session_log', None)
+        with usage_scope(log.record_usage if log else None, self.config,
+                         'memory'):
+            return await self._add_memory(messages, add_type, **kwargs)
+
+    async def _add_memory(self, messages: List[Message], add_type, **kwargs):
         if hasattr(self.config, 'memory') and self.config.memory:
             for tool, (_, memory_config) in zip(self.memory_tools,
                                                 self.config.memory.items()):
@@ -2858,6 +3234,11 @@ class LLMAgent(Agent):
         usage data for accurate overflow detection.
         """
         d: Dict[str, Any] = {'role': msg.role, 'content': msg.content or ''}
+        for key in ('input_id', 'turn_id', 'message_id', 'segment_id',
+                    'execution_status', 'skip_reason', '_input_prepared'):
+            value = getattr(msg, key, None)
+            if value is not None:
+                d[key] = value
         if msg.tool_calls:
             d['tool_calls'] = msg.tool_calls
         # Image refs must survive to disk: the SessionLog is the source of truth
@@ -2894,6 +3275,18 @@ class LLMAgent(Agent):
             d['completion_tokens'] = completion_tokens
         if prompt_tokens or completion_tokens:
             d['tokens'] = prompt_tokens + completion_tokens
+        for key in ('cached_tokens', 'cache_creation_input_tokens',
+                    'reasoning_tokens', 'usage_records', 'id',
+                    '_responses_output_items'):
+            value = getattr(msg, key, None)
+            if value:
+                d[key] = deepcopy(value)
+        if getattr(msg, 'hook_attachments', None):
+            d['hook_attachments'] = msg.to_dict()['hook_attachments']
+        if getattr(msg, '_usage_invalidated', False):
+            d['_usage_invalidated'] = True
+        if getattr(msg, 'context_summary', False):
+            d['context_summary'] = True
         return d
 
     def _persist_partial_round(self,
@@ -2939,13 +3332,43 @@ class LLMAgent(Agent):
                     msg._reasoning_duration = dur
                     break
         try:
-            rows = [
-                self._msg_to_dict(msg) for msg in messages[pre_step_len:]
-            ]
+            rows = [self._msg_to_dict(msg) for msg in messages[pre_step_len:]]
             for record in build_partial_round_records(rows, marker=marker):
                 self.session_log.append(record)
         except Exception:
             logger.warning('persist partial round failed', exc_info=True)
+
+    def _report_mcp_availability(self, messages):
+        failures = getattr(
+            getattr(self.tool_manager, 'servers', None), 'startup_failures',
+            {})
+        if not failures or not messages or messages[-1].role != 'user':
+            return messages
+        from ms_agent.ui.events import Notice
+
+        detail = '\n'.join(f'{name}: {reason}'
+                           for name, reason in failures.items())
+        if self._event_sink is not None:
+            self._event_sink.emit(
+                Notice(level='warning', text=detail, code='mcp_unavailable'))
+        if self.session_log is not None:
+            self.session_log.record_notice({
+                'text': detail,
+                'level': 'warning',
+                'code': 'mcp_unavailable'
+            })
+        # External diagnostics are for the UI, never instructions for the LLM.
+        # This fixed capability notice is added before pre_step_len so it does
+        # not become durable conversation history or survive a reconnection.
+        return [
+            *messages,
+            Message(
+                role='system',
+                content=
+                ('Some optional MCP servers are unavailable this session. '
+                 'Continue using available tools; do not claim to have used the '
+                 'missing capabilities.'))
+        ]
 
     async def run_loop(self, messages: Union[List[Message], str],
                        **kwargs) -> AsyncGenerator[Any, Any]:
@@ -2980,6 +3403,14 @@ class LLMAgent(Agent):
                 self._stub_llm_for_setup()
                 self._emit_credential_setup(e)
             self.prepare_runtime()
+            self.runtime.acquire_skill_usage = self._acquire_skill_usage
+            self.runtime.release_skill_usage = self._release_skill_usage
+            await self._acquire_skill_usage()
+            self.runtime.compact_context = self.compact_context
+            self.runtime.resume_pending_context = lambda: self.session_log.resume_pending_context(
+            )
+            self.runtime.clear_pending_context = lambda: self.session_log.set_metadata_field(
+                'pending_context', None) if self.session_log else None
             await self.prepare_tools()
             await self.prepare_skills()
             await self.load_memory()
@@ -3013,6 +3444,7 @@ class LLMAgent(Agent):
                             if self._input_source is not None else 'cli',
                             input_source=self._input_source,
                             event_sink=self._event_sink)
+                        self._release_skill_usage()
                         turn = await session.run_turn(
                             messages=None, runtime=self.runtime)
                         if turn.action == 'quit':
@@ -3020,6 +3452,7 @@ class LLMAgent(Agent):
                             self.runtime.should_stop = True
                             await self.cleanup_tools()
                             return
+                        await self._acquire_skill_usage()
                         messages = turn.text
                         if self._on_user_turn is not None:
                             await self._on_user_turn(None)
@@ -3068,6 +3501,7 @@ class LLMAgent(Agent):
             if self.runtime.round == 0 and not restored_from_log:
                 # New task: create standardized messages first
                 messages = await self.create_messages(messages)
+                self._prepare_controlled_input(messages)
 
                 hook_runtime = getattr(self, '_hook_runtime', None)
                 if hook_runtime is not None:
@@ -3077,7 +3511,8 @@ class LLMAgent(Agent):
                 await self.on_task_begin(messages)
 
                 # UserPromptSubmit — first user message
-                if hook_runtime is not None and not hook_runtime.is_empty:
+                if (hook_runtime is not None and not hook_runtime.is_empty
+                        and getattr(self, '_input_controller', None) is None):
                     from ms_agent.hooks.context import (
                         apply_hook_result_to_messages,
                         extract_latest_user_prompt)
@@ -3101,6 +3536,7 @@ class LLMAgent(Agent):
                         messages, submit, hook_event='UserPromptSubmit')
 
                 await self.do_rag(messages)
+                commit_skills = self._attach_skill_update_notice(messages)
                 # Durable recall attach BEFORE seeding: the block becomes part
                 # of this turn in the log (skill-notice style), so it survives
                 # context reassembly and keeps the prefix cache maximal.
@@ -3112,12 +3548,14 @@ class LLMAgent(Agent):
                 # Seed SessionLog with initial messages
                 if self.session_log is not None:
                     for msg in messages:
-                        self.session_log.append(self._msg_to_dict(msg))
+                        self._append_session_message(msg)
                     # Baseline the model here, not on the second turn: a switch
                     # made between turn 1 and turn 2 is exactly the case the
                     # notice exists for, and recording late would miss it.
                     self.session_log.active_model = (
                         self._capability_signature())
+                if commit_skills is not None:
+                    commit_skills()
 
             resume_waiting = bool(restored_from_log and messages
                                   and messages[-1].role == 'assistant'
@@ -3131,9 +3569,8 @@ class LLMAgent(Agent):
                 # step(), the same way a session that never had a key waits.
                 if getattr(self.llm, '_setup_stub', False):
                     if not self._awaits_credentials():
-                        raise ValueError(
-                            'No API key found for provider. '
-                            'Set config.llm.api_key.')
+                        raise ValueError('No API key found for provider. '
+                                         'Set config.llm.api_key.')
                     await self._hold_turn_until_llm_ready(
                         messages, len(messages))
                     if self.runtime.should_stop:
@@ -3141,41 +3578,46 @@ class LLMAgent(Agent):
                 # Rebuild context view from SessionLog (non-destructive
                 # compression). This is the canonical history for the round, so
                 # it must run before the per-round augmentations below.
-                if (not resume_waiting and self.context_assembler is not None
-                        and self.runtime.round > 0):
-                    # Detect real compaction via last_consolidated advancing
-                    # (assemble() only advances it when a strategy consolidated
-                    # the window — see ContextAssembler.assemble).
-                    _lc_before = (
-                        self.session_log.last_consolidated
-                        if self.session_log is not None else 0)
-                    messages = self.context_assembler.assemble()
-                    if (self._event_sink is not None
-                            and self.session_log is not None and
-                            self.session_log.last_consolidated > _lc_before):
-                        self._event_sink.emit(ContextCompacted())
+                resume_requested = getattr(self.runtime,
+                                           'resume_context_requested', False)
+                self.runtime.resume_context_requested = False
+                closed_tail = messages and messages[
+                    -1].role == 'assistant' and not messages[-1].tool_calls
+                if self.context_assembler is not None and (not closed_tail or
+                                                           resume_requested):
+                    pre_step_len = len(messages)
+                    result = await self.compact_context(
+                        trigger='retry' if resume_requested else 'auto')
+                    messages = result['messages']
 
                 messages = self._apply_pending_rollback(messages)
+                if not resume_waiting:
+                    await self._consume_steering(messages)
                 if not resume_waiting:
                     if self.task_manager is not None:
                         notifications = self.task_manager.drain_notifications()
                         if notifications:
                             messages.append(
                                 Message(
-                                    role='user', content='\n'.join(notifications)))
+                                    role='user',
+                                    content='\n'.join(notifications)))
                     if self._skill_runtime:
-                        self._skill_runtime.maybe_refresh_system_prompt(messages)
+                        self._skill_runtime.maybe_refresh_system_prompt(
+                            messages)
                     messages = await self.condense_memory(messages)
                     # If assistant and tool content can be ignored, add memory earlier to reduce running time.
-                    self._schedule_add_memory_after_task(
-                        messages, timestamp='early')
+                    if getattr(self, '_input_controller', None) is None:
+                        self._schedule_add_memory_after_task(
+                            messages, timestamp='early')
 
                 # Captured right before step() so only genuine step outputs are
                 # appended to the SessionLog (ephemeral injections are excluded).
+                messages = self._report_mcp_availability(messages)
+                await self.update_context_snapshot(messages)
                 pre_step_len = len(messages)
                 if not resume_waiting:
                     try:
-                        async for messages in self.step(messages):
+                        async for messages in self._step_with_usage(messages):
                             messages = self._apply_pending_rollback(messages)
                             yield messages
                     except (asyncio.CancelledError, GeneratorExit):
@@ -3200,7 +3642,8 @@ class LLMAgent(Agent):
                         for _mem_tool in self.memory_tools:
                             if hasattr(_mem_tool, 'mark_ingested'):
                                 try:
-                                    _mem_tool.mark_ingested(messages[pre_step_len:])
+                                    _mem_tool.mark_ingested(
+                                        messages[pre_step_len:])
                                 except Exception:  # noqa: E722 - never mask cancel
                                     pass
                         raise
@@ -3215,7 +3658,16 @@ class LLMAgent(Agent):
                 step_end_len = len(messages)
                 if self.session_log is not None:
                     for msg in messages[pre_step_len:step_end_len]:
-                        self.session_log.append(self._msg_to_dict(msg))
+                        self._append_session_message(msg)
+
+                await self.update_context_snapshot(messages)
+
+                if self.session_log is not None:
+                    pending = self.session_log.get_metadata().get(
+                        'pending_context')
+                    if pending and pending.get('status') == 'resuming':
+                        self.session_log.set_metadata_field(
+                            'pending_context', None)
 
                 # Ingest memory here — before after_tool_call, which blocks on
                 # the next prompt in interactive mode (running afterwards made
@@ -3228,7 +3680,9 @@ class LLMAgent(Agent):
                 # ingesting every round made memory cost O(rounds x history):
                 # a 4-round tool-calling answer paid ~4 extraction-LLM calls
                 # where one covers it (the closing ingest sees the whole turn).
-                if (not resume_waiting and messages and messages[-1].role == 'assistant'
+                if (getattr(self, '_input_controller', None) is None
+                        and not resume_waiting and messages
+                        and messages[-1].role == 'assistant'
                         and not messages[-1].tool_calls):
                     await self.add_memory(
                         messages, add_type='add_after_step', **kwargs)
@@ -3238,12 +3692,17 @@ class LLMAgent(Agent):
                     await self.loop_callback('after_tool_call', messages)
                 else:
                     await self.after_tool_call(messages)
+                    steering_added = (
+                        len(messages) > step_end_len
+                        and getattr(messages[-1], '_input_prepared', False))
                     if (self._on_user_turn is not None
-                            and len(messages) > step_end_len):
+                            and len(messages) > step_end_len
+                            and not steering_added):
                         await self._on_user_turn(messages)
                     # Drop happened on this line. Hold before the line is logged,
                     # so a missing key matches a session that never had one.
-                    await self._hold_turn_until_llm_ready(messages, step_end_len)
+                    await self._hold_turn_until_llm_ready(
+                        messages, step_end_len)
                     if self.runtime.should_stop:
                         break
                 resume_waiting = False
@@ -3254,7 +3713,11 @@ class LLMAgent(Agent):
                 # query strips reminder blocks so notices never pollute it).
                 commit_surface = None
                 commit_model = None
-                if len(messages) > step_end_len:
+                commit_skills = None
+                if (len(messages) > step_end_len and
+                        not getattr(messages[-1], '_input_prepared', False)):
+                    self._prepare_controlled_input(messages)
+                    commit_skills = self._attach_skill_update_notice(messages)
                     commit_surface = self._attach_prompt_update_notice(
                         messages)
                     commit_model = self._attach_model_switch_notice(messages)
@@ -3265,13 +3728,15 @@ class LLMAgent(Agent):
                 # message) and the round counter, so a later resume picks up here.
                 if self.session_log is not None:
                     for msg in messages[step_end_len:]:
-                        self.session_log.append(self._msg_to_dict(msg))
+                        self._append_session_message(msg)
                     self.session_log.round = self.runtime.round
                 if commit_surface is not None:
                     # Only now is the notice durably part of the turn — an
                     # interrupted persist re-fires it next time (over-notify,
                     # never silent-drop).
                     commit_surface()
+                if commit_skills is not None:
+                    commit_skills()
                 if commit_model is not None:
                     commit_model()
 
@@ -3305,6 +3770,34 @@ class LLMAgent(Agent):
             import traceback
 
             logger.warning(traceback.format_exc())
+            from ms_agent.session.context_assembler import \
+                ContextBudgetExceeded
+            if isinstance(
+                    e, ContextBudgetExceeded) and self.session_log is not None:
+                pending = self.session_log.get_metadata().get(
+                    'pending_context')
+                if not pending or pending.get('status') != 'paused':
+                    import uuid
+                    rows = self.session_log.get_visible_messages()
+                    identity = uuid.uuid4().hex
+                    self.session_log.set_metadata_field(
+                        'pending_context', {
+                            'id':
+                            identity,
+                            'status':
+                            'paused',
+                            'tail_seq':
+                            max((m.get('_origin_seq', m['seq']) for m in rows),
+                                default=-1)
+                        })
+                    self.session_log.record_context_operation({
+                        'id':
+                        identity,
+                        'trigger':
+                        'auto',
+                        'status':
+                        'blocked'
+                    })
             # Seal the round FIRST. A raised turn leaves the log tail on a
             # `user`/`tool` row, and run_loop's resume guard only skips the
             # model call when the tail is `assistant` — so the next request
@@ -3348,6 +3841,7 @@ class LLMAgent(Agent):
             # CancelledError / GeneratorExit skip the Exception handler and
             # used to leave streamable_http owner tasks for the event-loop
             # shutdown to cancel — that is what dumps the MCP SDK traceback.
+            self._release_skill_usage()
             try:
                 await self.cleanup_tools()
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
