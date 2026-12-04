@@ -116,9 +116,10 @@ def _resource_json(resource) -> str:
             return json.dumps(dump(), ensure_ascii=False)
     if isinstance(resource, dict):
         return json.dumps(resource, ensure_ascii=False)
-    return json.dumps(getattr(resource, '__dict__', str(resource)),
-                      default=str,
-                      ensure_ascii=False)
+    return json.dumps(
+        getattr(resource, '__dict__', str(resource)),
+        default=str,
+        ensure_ascii=False)
 
 
 def _tool_input_schema(tool) -> dict:
@@ -153,11 +154,12 @@ def _retrieve_future(fut) -> None:
 def _is_teardown_noise(exc: BaseException) -> bool:
     """MCP SDK / anyio errors that fire when closing streamable_http."""
     text = f'{type(exc).__name__}: {exc}'
-    return any(s in text for s in (
-        'cancel scope',
-        'athrow()',
-        'asynchronous generator',
-    ))
+    return any(
+        s in text for s in (
+            'cancel scope',
+            'athrow()',
+            'asynchronous generator',
+        ))
 
 
 EncodingErrorHandler = Literal['strict', 'ignore', 'replace']
@@ -493,35 +495,45 @@ class MCPClient(ToolBase):
                 'different approach or tell the user the server is down.')
         response = await session.call_tool(tool_name, tool_args)
 
+        structured = _structured_content(response)
         texts = []
         resources = []
         attachments = []
         image_errors = []
+        has_readable_text = False
         if _tool_call_is_error(response):
             sep = '\n\n'
             if all(isinstance(item, str) for item in response.content or []):
                 detail = sep.join(response.content or [])
             else:
                 detail = sep.join(
-                    item if isinstance(item, str) else
-                    getattr(item, 'text', '') or
-                    f'[{getattr(item, "type", "non-text")} content omitted]'
+                    item if isinstance(item, str
+                                       ) else getattr(item, 'text', '')
+                    or f'[{getattr(item, "type", "non-text")} content omitted]'
                     for item in response.content or [])
+            if structured is not None and not detail.strip():
+                detail = json.dumps(
+                    structured, ensure_ascii=False, default=str)
             # Marked as an error rather than returned as ordinary text. A
             # failure reported only in prose reaches the model with no error
             # flag and reaches the UI with no failed step, so a call that was
             # refused looks like a call that answered.
-            return {
+            result = {
                 'result':
                 (f'execute tool call error: [{server_name}]{tool_name}, '
                  f'{_summarize_tool_error(detail)}'),
                 'is_error':
                 True,
             }
+            if structured is not None:
+                result['structuredContent'] = structured
+            return result
         for content in response.content or []:
             kind = getattr(content, 'type', None)
             if kind == 'text':
                 texts.append(content.text)
+                has_readable_text = has_readable_text or bool(
+                    content.text.strip())
             elif kind == 'resource':
                 import json5
                 json_str = _resource_json(content.resource)
@@ -530,35 +542,42 @@ class MCPClient(ToolBase):
             elif kind == 'image':
                 try:
                     attachment = await asyncio.to_thread(
-                        ArtifactManager(self.output_dir or os.getcwd()).store_image,
-                        getattr(content, 'data', '') or '', _content_mime(content))
+                        ArtifactManager(self.output_dir
+                                        or os.getcwd()).store_image,
+                        getattr(content, 'data', '') or '',
+                        _content_mime(content))
                     attachments.append(attachment)
-                    texts.append(f'Image {len(attachments)}: {attachment["path"]}')
+                    texts.append(
+                        f'Image {len(attachments)}: {attachment["path"]}')
                 except (ValueError, OSError) as exc:
                     image_errors.append(f'Could not read tool image: {exc}')
             elif kind == 'audio':
                 path = self._write_media(
-                    getattr(content, 'data', '') or '',
-                    _content_mime(content), 'audio')
+                    getattr(content, 'data', '') or '', _content_mime(content),
+                    'audio')
                 texts.append(
-                    f'Audio returned ({_content_mime(content)}), saved at {path}.')
+                    f'Audio returned ({_content_mime(content)}), saved at {path}.'
+                )
 
-        structured = _structured_content(response)
-        if structured is not None and not texts:
-            texts.append(
-                json.dumps(structured, ensure_ascii=False, default=str))
+        if structured is not None and not has_readable_text:
+            texts = [text for text in texts if text.strip()]
+            texts.insert(
+                0, json.dumps(structured, ensure_ascii=False, default=str))
 
         body = '\n\n'.join(texts + image_errors)
-        if resources or attachments or image_errors:
+        if structured is not None:
+            result = {'result': body, 'structuredContent': structured}
+        elif resources or attachments or image_errors:
             result = {'text': body}
-            if image_errors:
-                result['is_error'] = True
-            if resources:
-                result['resources'] = resources
-            if attachments:
-                result['attachments'] = attachments
-            return result
-        return body
+        else:
+            return body
+        if image_errors:
+            result['is_error'] = True
+        if resources:
+            result['resources'] = resources
+        if attachments:
+            result['attachments'] = attachments
+        return result
 
     def _write_media(self, data: str, mime: str, kind: str) -> str:
         """Persist a base64 tool result next to the workspace.
@@ -708,7 +727,8 @@ class MCPClient(ToolBase):
             reason = self.startup_failures.setdefault(
                 server_name, safe_mcp_error(exc, server_config))
             error_type = TimeoutError if isinstance(
-                exc, (asyncio.TimeoutError, TimeoutError)) else _MCPStartupError
+                exc,
+                (asyncio.TimeoutError, TimeoutError)) else _MCPStartupError
             raise error_type(reason) from None
 
     async def _open_session(self, stack: AsyncExitStack, server_name: str,
@@ -896,7 +916,8 @@ class MCPClient(ToolBase):
                     exc if isinstance(exc, asyncio.CancelledError) else
                     _MCPStartupError(safe_mcp_error(exc, kwargs)))
             elif not isinstance(exc, asyncio.CancelledError):
-                log = logger.debug if _is_teardown_noise(exc) else logger.warning
+                log = logger.debug if _is_teardown_noise(
+                    exc) else logger.warning
                 log('MCP server %s closed: %s', server_name,
                     safe_mcp_error(exc, kwargs))
         finally:
@@ -912,9 +933,9 @@ class MCPClient(ToolBase):
         if self.is_connected(server_name):
             return server_name
         if startup_timeout is None:
-            startup_timeout = (DEFAULT_SERVER_STARTUP_TIMEOUT
-                               if kwargs.get('command') and not kwargs.get('url')
-                               else MCP_PROBE_TIMEOUT)
+            startup_timeout = (
+                DEFAULT_SERVER_STARTUP_TIMEOUT if kwargs.get('command')
+                and not kwargs.get('url') else MCP_PROBE_TIMEOUT)
         try:
             budget = float(startup_timeout)
         except (TypeError, ValueError):
@@ -959,10 +980,12 @@ class MCPClient(ToolBase):
                 self.startup_failures[server_name] = reason
             await self._stop_server(server_name, graceful=False)
             if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
-                raise TimeoutError(self.startup_failures[server_name]) from None
+                raise TimeoutError(
+                    self.startup_failures[server_name]) from None
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise _MCPStartupError(self.startup_failures[server_name]) from None
+            raise _MCPStartupError(
+                self.startup_failures[server_name]) from None
         self._server_ready.pop(server_name, None)
         return server_name
 
@@ -990,7 +1013,8 @@ class MCPClient(ToolBase):
                     await asyncio.wait({task}, timeout=SERVER_STOP_TIMEOUT)
             if not task.done():
                 task.cancel()
-                done, _ = await asyncio.wait({task}, timeout=SERVER_STOP_TIMEOUT)
+                done, _ = await asyncio.wait({task},
+                                             timeout=SERVER_STOP_TIMEOUT)
                 if not done:
                     # Retain ownership so shutdown/reconnect can retry cleanup.
                     raise RuntimeError(f'MCP {server_name} cleanup timed out')
@@ -1111,11 +1135,13 @@ class MCPClient(ToolBase):
                 task.cancel()
         pending = {task for task in self._live_tasks if not task.done()}
         if pending:
-            _, pending = await asyncio.wait(pending, timeout=SERVER_STOP_TIMEOUT)
+            _, pending = await asyncio.wait(
+                pending, timeout=SERVER_STOP_TIMEOUT)
             for task in pending:
                 task.cancel()
             if pending:
-                _, pending = await asyncio.wait(pending, timeout=SERVER_STOP_TIMEOUT)
+                _, pending = await asyncio.wait(
+                    pending, timeout=SERVER_STOP_TIMEOUT)
         for name, task in list(self._server_tasks.items()):
             if task.done():
                 self._server_tasks.pop(name, None)
@@ -1125,7 +1151,8 @@ class MCPClient(ToolBase):
                 self.sessions.pop(name, None)
                 self._initial_tools.pop(name, None)
         if pending:
-            raise RuntimeError('MCP cleanup timed out; owner tasks remain tracked')
+            raise RuntimeError(
+                'MCP cleanup timed out; owner tasks remain tracked')
 
     async def cleanup(self):
         """Clean up resources"""
