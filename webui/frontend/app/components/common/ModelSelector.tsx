@@ -1,12 +1,15 @@
-import { CheckOutlined } from '@ant-design/icons'
-import { Popover } from 'antd'
+import { CheckOutlined, InfoCircleOutlined } from '@ant-design/icons'
+import { Modal, Popover, Tooltip } from 'antd'
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ProviderTags } from '~/components/models/ProviderTags'
 import { ProviderLogo } from '~/components/models/ProviderLogo'
 import { useT } from '~/lib/i18n'
-import type { AgentSettings, Model, Provider } from '~/lib/types'
+import type { AgentSettings, GenerationDefaults, Model, Provider, ReasoningEffort } from '~/lib/types'
+import { api } from '~/lib/api'
+import { effortLabel, thinkingHint, thinkingLabel } from '~/components/models/ModelCapabilities'
 import { PillButton } from './PillButton'
+import { MsaButton } from './MsaButton'
 import { EmptyState, EmptyStateAction } from './EmptyState'
 import { DeferredSkeleton } from './DeferredSkeleton'
 import { ScrollArea } from './ScrollArea'
@@ -21,7 +24,65 @@ interface ModelSelectorProps {
   providers: Provider[] | null
   settings: AgentSettings | null
   disabled?: boolean
+  effort?: ReasoningEffort
   onSelectModel: (providerId: string, modelId: string) => void
+  onThinkingChange: (modelId: string, effort: ReasoningEffort) => void
+}
+
+function ModelThinkingControl({ model, effort, disabled, onChange }: {
+  model: Model
+  effort?: ReasoningEffort
+  disabled: boolean
+  onChange: (modelId: string, effort: ReasoningEffort) => void
+}) {
+  const { t } = useT()
+  const [resolved, setResolved] = useState<{ effort: ReasoningEffort; defaults: GenerationDefaults } | null>(null)
+  useEffect(() => {
+    let current = true
+    setResolved(null)
+    if (effort !== undefined && effort !== model.generation_defaults?.effort) {
+      api.getGenerationDefaults(model.provider_id, model.name, undefined, effort)
+        .then((defaults) => { if (current) setResolved({ effort, defaults }) })
+        .catch(() => {})
+    }
+    return () => { current = false }
+  }, [effort, model.id, model.name, model.provider_id, model.generation_defaults])
+  const awaiting = effort !== undefined && effort !== model.generation_defaults?.effort && resolved?.effort !== effort
+  const defaults = resolved && resolved.effort === effort ? resolved.defaults : model.generation_defaults
+  const displayDefaults = defaults && effort !== undefined ? { ...defaults, effort } : defaults
+  const options = defaults?.reasoning === false || defaults?.reasoning_control === 'none'
+    ? [] : defaults?.effort_options ?? []
+  const locked = disabled || awaiting || !options.length || !!defaults?.raw_override || !!defaults?.configuration_error
+  const selectedEffort = effort ?? defaults?.effort
+  const label = thinkingLabel(displayDefaults, t)
+
+  return (
+    <div role="group" aria-label={t.modelsAdmin.thinkingStrengthLabel}
+      className="flex flex-col gap-1 text-xs">
+      <div className="flex items-center gap-1.5 text-msa-text-3">
+        <span>{t.modelsAdmin.thinkingStrengthLabel}</span>
+        <Tooltip title={defaults?.raw_override ? t.modelsAdmin.thinkingRawOverride : thinkingHint(defaults, t)}
+          trigger={['hover', 'focus']}>
+          <span tabIndex={0} aria-label={t.modelsAdmin.thinkingStrengthLabel}
+            className="inline-flex cursor-help text-msa-text-3/75">
+            <InfoCircleOutlined aria-hidden="true" />
+          </span>
+        </Tooltip>
+      </div>
+      {options.length && !defaults?.raw_override && !defaults?.configuration_error ? (
+        <div className="flex flex-wrap gap-1.5">
+          {options.map((value) => (
+            <MsaButton key={value} variant="tonal" disabled={locked}
+              aria-pressed={value === selectedEffort}
+              className={`h-5! rounded! px-1.5! py-0! text-xs! ${value === selectedEffort ? 'bg-msa-fill-4! text-msa-text-brand1!' : 'text-msa-text-3!'}`}
+              onClick={() => { if (value !== selectedEffort) onChange(model.id, value) }}>
+              {effortLabel(value, t)}
+            </MsaButton>
+          ))}
+        </div>
+      ) : <span className="text-msa-text-2">{label}</span>}
+    </div>
+  )
 }
 
 export function ModelSelector({
@@ -29,19 +90,16 @@ export function ModelSelector({
   providers,
   settings,
   disabled = false,
-  onSelectModel
+  effort,
+  onSelectModel,
+  onThinkingChange
 }: ModelSelectorProps) {
   const { t } = useT()
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
-  useEffect(() => { if (disabled) setOpen(false) }, [disabled])
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [selectedModelId, setSelectedModelId] = useState<string | null>(null)
   const [activeProviderId, setActiveProviderId] = useState<string | null>(null)
-  // Below `sm` the two panes cannot both fit: the panel is capped at the viewport
-  // (`100vw-32px`), so on a phone the 280px provider column left the models one
-  // ~80px — every name clipped to "Qwen/…". There the panel shows ONE pane at a
-  // time and the row arrow becomes a real drill-in. Ignored from `sm` up, where
-  // CSS shows both panes regardless. Starts at the models pane because that is
-  // what the pill was clicked for; its header walks back up to the provider list.
   const [drilled, setDrilled] = useState(true)
 
   const defaultModel = useMemo(
@@ -72,10 +130,20 @@ export function ModelSelector({
     [models, effectiveProviderId]
   )
 
-  const handleSelectModel = (model: Model) => {
+  const currentProvider = providers?.find((p) => p.id === defaultModel?.provider_id) ?? null
+  const selectedModel = providerModels.find((m) => m.id === selectedModelId)
+  const openPicker = () => {
     if (disabled) return
-    onSelectModel(model.provider_id, model.id)
     setOpen(false)
+    setActiveProviderId(defaultModel?.provider_id ?? settings?.default_provider_id ?? providers?.[0]?.id ?? null)
+    setSelectedModelId(defaultModel?.id ?? null)
+    setDrilled(true)
+    setPickerOpen(true)
+  }
+  const confirmModel = () => {
+    if (disabled || !selectedModel) return
+    if (selectedModel.id !== defaultModel?.id) onSelectModel(selectedModel.provider_id, selectedModel.id)
+    setPickerOpen(false)
   }
 
   /** A provider with no models is a dead end here — models are added in global
@@ -83,7 +151,7 @@ export function ModelSelector({
    * the URL so the page opens on it instead of on its own first one, which is
    * rarely the one the user just found empty. */
   const goAddModels = () => {
-    setOpen(false)
+    setPickerOpen(false)
     navigate(
       activeProvider
         ? `/settings/models?provider=${encodeURIComponent(activeProvider.id)}`
@@ -92,18 +160,45 @@ export function ModelSelector({
   }
 
   return (
-    <Popover
-      open={open}
-      onOpenChange={(v) => {
-        setOpen(v && !disabled)
-        if (!v) setDrilled(true)
-      }}
-      trigger="click"
-      classNames={{
-        container: 'p-0'
-      }}
-      content={
-        <div className="flex h-[300px] w-[min(661px,calc(100vw-32px))]">
+    <>
+      <Popover
+        open={open}
+        onOpenChange={(value) => setOpen(value && !disabled && !pickerOpen)}
+        trigger="click"
+        placement="topLeft"
+        classNames={{ container: 'rounded-lg! p-3!' }}
+        content={
+          <div className="flex w-[276px] max-w-[calc(100vw-48px)] flex-col gap-2 text-msa-text-1">
+            <div className="flex min-w-0 items-center gap-2">
+              {currentProvider ? <>
+                <ProviderLogo provider={currentProvider} size={20} />
+                <span title={currentProvider.name} className="min-w-0 truncate text-sm font-medium text-msa-text-brand1">{currentProvider.name}</span>
+                {currentProvider.kind === 'builtin' && <span className="shrink-0 rounded bg-msa-purple-6/8 px-2 py-0.5 text-xs text-msa-purple-6">{t.modelsAdmin.builtinBadge}</span>}
+              </> : <span className="text-sm font-medium">{t.modelsAdmin.modelPickerTitle}</span>}
+              <MsaButton variant="ghost" disabled={disabled} onClick={openPicker}
+                className="ml-auto! h-5! shrink-0 px-1! py-0! text-xs! text-msa-text-3!">
+                {t.modelsAdmin.changeModel}
+              </MsaButton>
+            </div>
+            <div title={defaultModel?.name} className="truncate text-sm">{defaultModel?.name ?? t.home.modelUnset}</div>
+            {defaultModel && <div className="border-x-0 border-b-0 border-t border-solid border-msa-line-1 pt-2">
+              <ModelThinkingControl key={defaultModel.id} model={defaultModel} effort={effort}
+                disabled={disabled} onChange={onThinkingChange} />
+            </div>}
+          </div>
+        }
+      >
+        <PillButton disabled={disabled} open={open || pickerOpen}
+          icon={<span className="h-2 w-2 inline-block rounded-full bg-msa-purple-5" />}>
+          {defaultModel?.display_name || defaultModel?.name || t.home.modelUnset}
+        </PillButton>
+      </Popover>
+      <Modal open={pickerOpen} title={t.modelsAdmin.modelPickerTitle} width={688}
+        onCancel={() => setPickerOpen(false)} onOk={confirmModel}
+        okText={t.modelsAdmin.confirm} cancelText={t.modelsAdmin.cancel}
+        okButtonProps={{ disabled: disabled || !selectedModel, className: 'bg-msa-purple-10! border-none! shadow-none! disabled:opacity-40' }}
+        classNames={{ body: 'overflow-hidden!' }}>
+        <div className="flex h-[300px] max-h-[50vh] w-full">
           {/* Left: providers. Fixed width from `sm` up so the column can't
               expand to fit the widest provider name and squeeze the models
               column; below `sm` it spans the full panel and yields it once
@@ -122,6 +217,8 @@ export function ModelSelector({
                   key={p.id}
                   type="button"
                   title={p.name}
+                  disabled={disabled}
+                  aria-pressed={selected}
                   onClick={() => {
                     setActiveProviderId(p.id)
                     setDrilled(true)
@@ -187,10 +284,6 @@ export function ModelSelector({
                       className="!py-0"
                       description={t.modelsAdmin.modelsEmpty}
                       action={
-                        // Smaller than the full-page empty states this button
-                        // was sized for: here it sits in a popover among 12px
-                        // rows, where the default pill reads as the loudest
-                        // thing on screen.
                         <EmptyStateAction
                           className="!px-4 !py-1 !text-xs"
                           onClick={goAddModels}
@@ -203,7 +296,7 @@ export function ModelSelector({
                 ) : (
                   <div className="msel-list flex flex-col">
                     {providerModels.map((m, idx) => {
-                      const selected = m.id === settings?.default_model_id
+                      const selected = m.id === selectedModelId
                       return (
                         <Fragment key={m.id}>
                           {idx > 0 && (
@@ -212,7 +305,9 @@ export function ModelSelector({
                           <button
                             type="button"
                             title={m.display_name || m.name}
-                            onClick={() => handleSelectModel(m)}
+                            disabled={disabled}
+                            aria-pressed={selected}
+                            onClick={() => setSelectedModelId(m.id)}
                             className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-[10px] py-[13px] text-left text-sm font-medium transition-colors ${
                               selected
                                 ? 'msel-selected bg-msa-fill-4 text-msa-text-brand1'
@@ -246,17 +341,7 @@ export function ModelSelector({
             </ScrollArea>
           </div>
         </div>
-      }
-    >
-      <PillButton
-        disabled={disabled}
-        open={open}
-        icon={
-          <span className="h-2 w-2 inline-block rounded-full bg-msa-purple-5" />
-        }
-      >
-        {defaultModel?.display_name ?? t.home.modelUnset}
-      </PillButton>
-    </Popover>
+      </Modal>
+    </>
   )
 }

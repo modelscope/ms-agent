@@ -1,14 +1,13 @@
 import { readComposerDraft, saveComposerDraft, registerComposer } from '~/lib/composerDraft'
 import { App, Button, Dropdown, Tooltip, Typography } from 'antd'
 import type { MenuProps } from 'antd'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useRevalidator, useRouteLoaderData } from 'react-router'
 import type { loader as appLoader } from '~/layouts/app'
 import { taskStatusIcon } from '~/components/messages/TaskPlan'
 import IconFolder from '~/assets/icons/folder.svg?react'
 import IconTask from '~/assets/icons/task.svg?react'
 import { NewProjectModal } from '~/components/project/NewProjectModal'
-import { effortLabel, thinkingLabel } from '~/components/models/ModelCapabilities'
 import { PillButton } from './PillButton'
 import { api } from '~/lib/api'
 import { useSessionModel, type SessionModelSelection } from '~/lib/sessionModel'
@@ -26,7 +25,6 @@ import { useT } from '~/lib/i18n'
 import { clientId } from '~/lib/clientId'
 import type {
   AgentSettings,
-  GenerationDefaults,
   Mcp,
   Model,
   PermissionMode,
@@ -147,65 +145,6 @@ function SuggestionDesc({ text }: { text: string }) {
   )
 }
 
-function ModelThinkingSelector({ model, effort, disabled, onChange }: {
-  model: Model
-  effort?: ReasoningEffort
-  disabled: boolean
-  onChange: (modelId: string, effort: ReasoningEffort) => void
-}) {
-  const { t } = useT()
-  const [open, setOpen] = useState(false)
-  const [resolved, setResolved] = useState<{ effort: ReasoningEffort; defaults: GenerationDefaults } | null>(null)
-  useEffect(() => {
-    let current = true
-    setResolved(null)
-    if (effort !== undefined && effort !== model.generation_defaults?.effort) {
-      api.getGenerationDefaults(model.provider_id, model.name, undefined, effort)
-        .then((defaults) => { if (current) setResolved({ effort, defaults }) })
-        .catch(() => {})
-    }
-    return () => { current = false }
-  }, [effort, model.id, model.name, model.provider_id, model.generation_defaults])
-  const awaiting = effort !== undefined && effort !== model.generation_defaults?.effort && resolved?.effort !== effort
-  const defaults = resolved && resolved.effort === effort ? resolved.defaults : model.generation_defaults
-  const displayDefaults = defaults && effort !== undefined ? { ...defaults, effort } : defaults
-  const options = defaults?.reasoning === false || defaults?.reasoning_control === 'none'
-    ? [] : defaults?.effort_options ?? []
-  const locked = disabled || awaiting || !options.length || !!defaults?.raw_override || !!defaults?.configuration_error
-  const label = thinkingLabel(displayDefaults, t)
-
-  return (
-    <Dropdown
-      trigger={['click']}
-      disabled={locked}
-      open={open && !locked}
-      onOpenChange={setOpen}
-      classNames={{ itemContent: 'text-xs' }}
-      menu={{
-        selectedKeys: defaults ? [effort ?? defaults.effort] : [],
-        items: options.map((value) => ({
-          key: value,
-          label: effortLabel(value, t),
-          onClick: () => {
-            setOpen(false)
-            onChange(model.id, value)
-          }
-        }))
-      }}
-    >
-      <PillButton
-        className="min-w-0! shrink-0"
-        open={open && !locked}
-        disabled={locked}
-        caret={options.length > 0}
-        aria-label={`${t.modelsAdmin.thinkingLabel}: ${label}`}
-      >
-        {label}
-      </PillButton>
-    </Dropdown>
-  )
-}
-
 export function Composer({
   draftKey,
   focusOnMount,
@@ -227,8 +166,16 @@ export function Composer({
   onOpenFile
 }: ComposerProps) {
   const [contextBusy, setContextBusy] = useState(false)
-  const loading = chatLoading || contextBusy
-  const onCancel = contextBusy && sessionId ? () => { void api.interruptChat(sessionId) } : cancelChat
+  const [contextStopping, setContextStopping] = useState(false)
+  const loading = chatLoading || contextBusy || contextStopping
+  const stopContext = async () => {
+    if (!sessionId || contextStopping) return
+    setContextStopping(true)
+    try {
+      await api.interruptChat(sessionId, undefined, { silent: false })
+    } catch {} finally { setContextStopping(false) }
+  }
+  const onCancel = contextBusy || contextStopping ? stopContext : cancelChat
   const autoSize = autoSizeProp ?? { minRows: 1, maxRows: 6 }
   const { t } = useT()
   const { message } = App.useApp()
@@ -264,10 +211,11 @@ export function Composer({
   const [permModeLocal, setPermModeLocal] = useState<PermissionMode | null>(
     null
   )
-  // Narrow composer: pills collapse behind a toggle. Visibility is CSS-driven
-  // (container queries on the footer) so the first paint is correct at any width
-  // with no SSR/hydration flash; `pillsExpanded` only flips after a user click.
   const [pillsExpanded, setPillsExpanded] = useState(false)
+  const [pillsInline, setPillsInline] = useState(false)
+  const toolbarRef = useRef<HTMLDivElement>(null)
+  const pillsRef = useRef<HTMLDivElement>(null)
+  const toolbarActionsRef = useRef<HTMLDivElement>(null)
   const pillsMouseDownRef = useRef<MouseEvent | null>(null)
   useEffect(() => {
     if (!pillsExpanded) return
@@ -829,7 +777,7 @@ export function Composer({
   // Keep one action in a fixed position. Uploading attachments also count as
   // draft content, so an unavailable Send never unexpectedly becomes Stop.
   const hasDraftContent = !!draft.trim() || files.length > 0 || pickedSkills.length > 0
-  const showStop = contextBusy || (chatLoading && !hasDraftContent)
+  const showStop = contextBusy || contextStopping || (chatLoading && !hasDraftContent)
   // No usable model — the settings pointer names a model that is no longer in
   // the catalog (deleting the active model leaves the pointer behind) or names
   // nothing at all. The backend would silently fall back to whatever its config
@@ -840,6 +788,27 @@ export function Composer({
     models !== null && settings !== null
       ? models.find((m) => m.id === settings.default_model_id)
       : undefined
+  useLayoutEffect(() => {
+    const toolbar = toolbarRef.current
+    const pills = pillsRef.current
+    const actions = toolbarActionsRef.current
+    if (!toolbar || !pills || !actions) return
+    const measure = () => {
+      const children = Array.from(pills.children)
+      const pillWidth = children.reduce((width, child) => {
+        const style = getComputedStyle(child)
+        return width + (style.flexShrink === '0'
+          ? child.getBoundingClientRect().width
+          : parseFloat(style.minWidth))
+      }, 0) + Math.max(0, children.length - 1) * parseFloat(getComputedStyle(pills).columnGap)
+      setPillsInline(pillWidth + actions.getBoundingClientRect().width +
+        parseFloat(getComputedStyle(toolbar).columnGap) <= toolbar.clientWidth)
+    }
+    const observer = new ResizeObserver(measure)
+    for (const element of [toolbar, pills, actions, ...pills.children]) observer.observe(element)
+    measure()
+    return () => observer.disconnect()
+  }, [searchNeedsKey, sessionId, attachable])
   const visionOff = activeModel !== undefined && !activeModel.effective_supports_vision
   const catalogNoImage = !!activeModel?.catalog?.input_modalities.length &&
     !activeModel.catalog.input_modalities.includes('image')
@@ -1183,7 +1152,7 @@ export function Composer({
                 {/* Expanded task list sits in its own bordered container
                     (design spec: fill-1 bg, line-1 border, 24px radius). */}
                 <div className="mt-2 rounded-3xl border border-msa-line-1 bg-msa-fill-1 px-[16px] py-[11px] overflow-y-auto max-h-[20vh]">
-                  <div className="flex max-h-[30vh] flex-col overflow-y-auto">
+                  <div className="flex flex-col">
                     {thinking.tasks.map((task, i) => (
                       <div key={task.id} className="flex gap-2 text-sm">
                         {/* Status circle + dashed connector to the next item
@@ -1475,66 +1444,23 @@ export function Composer({
                     ) : undefined
                   }
                   footer={
-                    // @container: makes this footer an inline-size query
-                    // container, so both the pills' width cap (cqw) and the
-                    // collapse threshold below resolve against the composer column
-                    // rather than the viewport — the composer can be narrow while
-                    // the viewport stays wide (e.g. a detail rail is open), where a
-                    // viewport-relative rule overflows or wraps.
-                    <div className="@container relative flex items-center justify-between gap-[32px] pt-3">
-                      {/* Left: pills. Collapsed behind a toggle while the footer
-                          is narrower than the row needs, inline above that.
-
-                          The threshold is a query on the footer's own inline size,
-                          NOT a viewport breakpoint: the composer takes the full
-                          width of a column the rail can squeeze to ~340px while the
-                          viewport stays wide, and a `md:` breakpoint read as "wide
-                          viewport, so keep the pills inline" and let them wrap into
-                          three rows there.
-
-                          550px is the threshold: the four standing pills plus the
-                          ~90px attach/send cluster fit inline in a fairly narrow
-                          column, so opening the workspace panel (which splits the
-                          chat column) no longer collapses them into the toggle right
-                          away. Above it the pills shrink to one line; below it
-                          collapses to the scroll row. A session can carry two more
-                          pills, so this is the common case, not a guarantee.
-
-                          Visibility is CSS-driven so the first paint is correct with
-                          no SSR/hydration flash. When expanded on a narrow footer
-                          the group floats above the row.
-
-                          That float is pinned to the row's own width (`inset-x-0`)
-                          and scrolls sideways as ONE line. It used to be a wrapping
-                          block of shrink-to-fit width, and since it is anchored at
-                          `bottom-0` every extra row grew upwards — at 390px a
-                          session's five pills took three rows and poked 25px out
-                          through the composer's top border (45px / four rows at
-                          320px), which read as a stray grey slab floating over the
-                          transcript. One line can never do that, whatever the pill
-                          count or label length.
-
-                          Pills never wrap: `flex-nowrap` plus `min-w-0` on every
-                          wrapper let an over-long row shrink each pill to its
-                          `min-w-24` floor and truncate the label instead of spilling
-                          onto a second line. */}
+                    <div ref={toolbarRef} className="relative flex items-center justify-between gap-3 pt-3">
                       <div
                         onMouseDownCapture={(e) => {
                           // React capture includes portaled menus outside the DOM subtree.
                           pillsMouseDownRef.current = e.nativeEvent
                         }}
-                        className={`flex items-center gap-2.5 ${
-                          pillsExpanded
-                            ? 'absolute inset-x-0 bottom-0 z-10 min-w-0 flex-nowrap overflow-x-auto bg-msa-bg-1 pt-3 @min-[550px]:static @min-[550px]:overflow-x-visible @min-[550px]:bg-transparent @min-[550px]:pt-0'
-                            : 'min-w-0 flex-nowrap'
+                        className={`flex min-w-0 flex-nowrap items-center gap-2.5 ${
+                          pillsExpanded && !pillsInline
+                            ? 'absolute inset-x-0 bottom-0 z-10 overflow-x-auto bg-msa-bg-1 pt-3'
+                            : pillsInline ? '' : 'relative overflow-hidden'
                         }`}
                       >
                         {/* Toggle button: shown only while collapsed */}
-                        {!pillsExpanded && (
+                        {!pillsExpanded && !pillsInline && (
                           <Tooltip title={t.nav.expand}>
                             <IconButton
                               aria-label={t.nav.expand}
-                              className="@min-[550px]:hidden"
                               icon={<SlidersIcon className="h-5 w-5" />}
                               onClick={() => setPillsExpanded(true)}
                             />
@@ -1542,10 +1468,14 @@ export function Composer({
                         )}
 
                         <div
-                          className={`flex items-center gap-2.5 ${
-                            pillsExpanded
-                              ? 'w-max shrink-0 min-w-0 flex-nowrap @min-[550px]:w-auto @min-[550px]:shrink'
-                              : 'hidden min-w-0 flex-nowrap @min-[550px]:flex'
+                          ref={pillsRef}
+                          inert={!pillsExpanded && !pillsInline}
+                          className={`flex min-w-0 flex-nowrap items-center gap-2.5 ${
+                            pillsInline
+                              ? ''
+                              : pillsExpanded
+                                ? 'w-max shrink-0'
+                                : 'invisible pointer-events-none absolute w-min'
                           }`}
                         >
                           {/* Model pill */}
@@ -1554,19 +1484,12 @@ export function Composer({
                             models={models}
                             providers={providers}
                             settings={settings}
+                            effort={activeModel ? modelSelection.reasoningEfforts[activeModel.id] : undefined}
                             onSelectModel={selectModel}
+                            onThinkingChange={(id, effort) => {
+                              void updateModelDefaults(id, { reasoning_effort: effort })
+                            }}
                           />
-                          {activeModel ? (
-                            <ModelThinkingSelector
-                              key={activeModel.id}
-                              model={activeModel}
-                              effort={modelSelection.reasoningEfforts[activeModel.id]}
-                              disabled={modelControlsBusy}
-                              onChange={(id, effort) => {
-                                void updateModelDefaults(id, { reasoning_effort: effort })
-                              }}
-                            />
-                          ) : null}
 
                           {/* MCP pill */}
                           <McpSelector
@@ -1645,10 +1568,14 @@ export function Composer({
                       </div>
 
                       {/* Right: attach + send */}
-                      <div className="flex shrink-0 items-center gap-4">
-                        {sessionId && <ContextMeter key={sessionId} sessionId={sessionId} loading={chatLoading}
-                          selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
-                          onBusy={setContextBusy} onComplete={onContextComplete} />}
+                      <div ref={toolbarActionsRef} className="flex shrink-0 items-center gap-2">
+                        {sessionId && <>
+                          <ContextMeter key={sessionId} sessionId={sessionId} loading={chatLoading}
+                            stopping={contextStopping} onStop={stopContext}
+                            selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
+                            onBusy={setContextBusy} onComplete={onContextComplete} />
+                          <span aria-hidden="true" className="h-4 w-px shrink-0 bg-msa-line-1" />
+                        </>}
                         {attachable && (
                           <>
                             <input
@@ -1674,7 +1601,7 @@ export function Composer({
                             </Tooltip>
                           </>
                         )}
-                        <Tooltip
+                        <Tooltip key={showStop ? 'stop' : 'send'}
                           // `open` is only forced for the no-model hint (Enter has
                           // no hover to rely on); otherwise undefined leaves the
                           // tooltip in its normal hover mode.
@@ -1700,13 +1627,13 @@ export function Composer({
                             >
                               <IconButton
                                 aria-label={showStop ? t.home.stop : t.home.send}
-                                className="min-h-11 min-w-11"
+                                className="disabled:pointer-events-none"
                                 variant="primary"
                                 icon={showStop
                                   ? <span className="block h-2.5 w-2.5 rounded-[2px] bg-current" />
                                   : <SendIcon className="h-5 w-5" />}
                                 onClick={() => showStop ? onCancel?.() : handleSubmit(draft)}
-                                disabled={!showStop && !canSend}
+                                disabled={showStop ? contextStopping : !canSend}
                               />
                             </span>
                           )}
