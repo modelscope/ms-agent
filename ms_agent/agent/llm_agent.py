@@ -1119,7 +1119,24 @@ class LLMAgent(Agent):
         if llm is None or getattr(llm, '_setup_stub', False):
             return None
         from ms_agent.permission.provider import LlmDecisionProvider
-        return LlmDecisionProvider(llm)
+        from ms_agent.utils.workspace_context import resolve_workspace_root
+
+        workspace_root = str(resolve_workspace_root(self.config))
+        safety = perm_config.safety
+        return LlmDecisionProvider(
+            llm,
+            effective_policy={
+                'workspace_root': workspace_root,
+                'allowed_directories':
+                safety.effective_allowed_directories(workspace_root),
+                'read_only_directories': safety.read_only_directories,
+                'read_policy': safety.read_policy,
+                'allow_temp_dir': safety.allow_temp_dir,
+                'tool_allow_rules': perm_config.whitelist,
+                'tool_confirmation_rules': perm_config.ask_rules,
+                'tool_deny_rules': perm_config.blacklist,
+            },
+        )
 
     def set_permission_handler(self, handler) -> None:
         """Inject a custom PermissionHandler (TUI/WebUI/Server) before run."""
