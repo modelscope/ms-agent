@@ -128,12 +128,15 @@ class PermissionEnforcer:
         missing provider escalates to the user when someone can answer, and
         otherwise refuses. A failure is never treated as permission.
         """
-        from .provider import ProviderDecision, request_provider_decision
+        from .provider import (ProviderDecision, request_provider_decision,
+                               sanitize_sensitive_text)
 
         suggestions = generate_suggestions(tool_name, tool_args)
         if self._provider is None:
             provider_decision = ProviderDecision(
-                'uncertain', 'No permission decision provider is configured')
+                'uncertain',
+                'No permission decision provider is configured',
+                source='not_configured')
         else:
             provider_decision = await request_provider_decision(
                 self._provider,
@@ -143,6 +146,15 @@ class PermissionEnforcer:
                 suggestions=suggestions,
                 timeout=self._config.provider_timeout,
             )
+
+        logger.info(
+            'permission decision call_id=%r action=%s source=%s reason=%r',
+            call_id,
+            provider_decision.action,
+            provider_decision.source,
+            sanitize_sensitive_text(
+                provider_decision.reason or provider_decision.feedback)[:500],
+        )
 
         if provider_decision.action == 'allow_once':
             return PermissionDecision(
@@ -231,17 +243,15 @@ class PermissionEnforcer:
             )
             return self._process_response(response, tool_name, tool_args)
 
-        # 1b. Ask rules → confirm, in EVERY mode. Until now this config existed
-        # but only the hook path consulted it, so an ask rule was silently
-        # inert on the ordinary route. It outranks the mode and the whitelist —
-        # that is the whole point of "ask even under full access" — but not the
-        # user's own remembered answer below, so consenting once still sticks.
+        # Ask rules require a decision even in full-access mode and take
+        # precedence over the whitelist. In auto mode the provider decides.
         ask_rule = next(
             (p for p in self._config.ask_rules
              if self._matcher.match_with_content(p, tool_name, tool_args)),
             None,
         )
-        if ask_rule and not self._can_ask_human():
+        if (ask_rule and self._config.mode != 'auto'
+                and not self._can_ask_human()):
             # Headless (AutoPermissionHandler allows everything): there is
             # nobody to confirm, and silently running the thing an ask rule was
             # written to gate would be worse than refusing.
@@ -274,6 +284,14 @@ class PermissionEnforcer:
             return PermissionDecision(
                 action='allow',
                 reason='Allowed by remembered permission',
+            )
+
+        if ask_rule and self._config.mode == 'auto':
+            return await self._decide_for_user(
+                tool_name,
+                tool_args,
+                context=f'Ask rule matched: {ask_rule}',
+                call_id=call_id,
             )
 
         # 5. Ask user via handler (serialized unless it opts into concurrency)
