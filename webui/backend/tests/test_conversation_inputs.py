@@ -190,6 +190,74 @@ async def test_stop_cancels_startup_before_closing_runtime(isolated_conversation
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['before_start', 'running', 'draining'])
+async def test_stop_manual_compaction_releases_owner_after_cleanup(
+        isolated_conversation, monkeypatch, phase):
+    from app.backends.ms_agent import context, runtime
+    registry = runtime.RuntimeRegistry()
+    monkeypatch.setattr(runtime, 'registry', registry)
+    monkeypatch.setattr(context, 'registry', registry)
+    ready, entered, interrupted, release = (asyncio.Event() for _ in range(4))
+    ready.set()
+
+    async def compact(**kwargs):
+        assert kwargs == {'force': True, 'trigger': 'manual'}
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            interrupted.set()
+            if phase == 'draining':
+                await release.wait()
+            raise
+
+    driver = asyncio.create_task(asyncio.Event().wait())
+    rt = SimpleNamespace(turn_lock=asyncio.Lock(), run_task=driver,
+                         input_source=SimpleNamespace(waiting=ready),
+                         agent=SimpleNamespace(compact_context=compact,
+                                               condense_memory=AsyncMock(),
+                                               update_context_snapshot=AsyncMock()),
+                         needs_rebuild=False)
+    registry._runtimes['session'] = rt
+    monkeypatch.setattr(context, 'find_session', lambda sid: (None, None, None))
+    monkeypatch.setattr(registry, 'is_running', lambda sid: False)
+    monkeypatch.setattr(registry, 'get', AsyncMock(return_value=rt))
+    stopping = None
+    try:
+        await context.start('session')
+        if phase != 'before_start':
+            await asyncio.wait_for(entered.wait(), 1)
+        if phase == 'draining':
+            stopping = asyncio.create_task(module.interrupt('session'))
+            await asyncio.wait_for(interrupted.wait(), 1)
+            assert not stopping.done() and not rt.context_task.done()
+            assert rt.turn_lock.locked()
+            assert isolated_conversation.controller.stopping
+            release.set()
+            assert await asyncio.wait_for(stopping, 1)
+        else:
+            assert await module.interrupt('session')
+        assert rt.context_task.cancelled()
+        assert rt.context_state['status'] == 'cancelled'
+        assert rt.needs_rebuild and not rt.turn_lock.locked()
+        assert registry.peek_exact('session') is rt and not driver.done()
+        assert not isolated_conversation.controller.stopping
+        rt.agent.condense_memory.assert_not_called()
+        rt.agent.update_context_snapshot.assert_not_called()
+        await context.start('session')
+        assert await module.interrupt('session')
+        assert not rt.turn_lock.locked()
+    finally:
+        release.set()
+        tasks = [driver, rt.context_task]
+        if stopping is not None:
+            tasks.append(stopping)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_managed_startup_is_cancelled_with_its_worker(monkeypatch):
     from app.backends.ms_agent import chat
     from app.schemas.chat import ChatRequest

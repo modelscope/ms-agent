@@ -70,6 +70,15 @@ async def start(session_id: str) -> dict:
     await rt.turn_lock.acquire()
     rt.context_state = {'status': 'running', 'trigger': 'manual'}
     rt.context_task = asyncio.create_task(_run(rt))
+
+    def finish(task):
+        # Cancellation before the first step never enters _run's finally.
+        if task.cancelled() and rt.context_state['status'] == 'running':
+            rt.context_state = {'status': 'cancelled', 'trigger': 'manual'}
+        rt.needs_rebuild = True
+        rt.turn_lock.release()
+
+    rt.context_task.add_done_callback(finish)
     return {'status': 'running'}
 
 
@@ -96,8 +105,6 @@ async def _run(rt) -> None:
     finally:
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)
-        rt.needs_rebuild = True
-        rt.turn_lock.release()
 
 
 async def retry(session_id: str) -> dict:
