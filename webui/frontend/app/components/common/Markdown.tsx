@@ -321,6 +321,7 @@ export function Markdown({
         content={frontmatter ? withFrontmatterAsYaml(content) : content}
         components={COMPONENTS}
         config={CONFIG}
+        openLinksInNewTab
         streaming={streaming ? { hasNextChunk: true } : undefined}
       />
     </RefResolver.Provider>
