@@ -177,7 +177,10 @@ async def promote_input(session_id: str, input_id: str, body: InputPromote) -> d
     from app.backends.ms_agent.conversations import get
     from app.backends.errors import BadRequest, Conflict
     from ms_agent.session.input_controller import InputConflict
+    from app.backends.ms_agent.context import is_busy
     conversation = get(session_id)
+    if is_busy(session_id):
+        raise Conflict('Wait for context compaction to finish before inserting a message.')
     try:
         conversation.controller.promote(input_id, body.revision, body.expected_turn_id)
     except InputConflict as exc:

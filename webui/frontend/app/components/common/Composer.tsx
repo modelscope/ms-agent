@@ -48,7 +48,7 @@ import { ModelSelector } from './ModelSelector'
 import { McpSelector } from './McpSelector'
 import { SkillSelector } from './SkillSelector'
 import './Composer.css'
-import { ContextMeter } from './ContextMeter'
+import { ContextMeter, type ContextActivity } from './ContextMeter'
 import CaretDownIcon from '~/assets/icons/chevron-down.svg?react'
 import AddIcon from '~/assets/icons/add.svg?react'
 import FolderIcon from '~/assets/icons/folder.svg?react'
@@ -97,6 +97,7 @@ interface ComposerProps {
 
   sessionId?: string | null
   onContextComplete?: () => void
+  onContextActivityChange?: (activity: ContextActivity) => void
   modelSelection?: SessionModelSelection
   modelSelectionDisabled?: boolean
   onSubmit: (
@@ -158,6 +159,7 @@ export function Composer({
 
   sessionId,
   onContextComplete,
+  onContextActivityChange,
   modelSelection: providedSelection,
   modelSelectionDisabled = false,
   onSubmit,
@@ -829,7 +831,7 @@ export function Composer({
   // Keep one action in a fixed position. Uploading attachments also count as
   // draft content, so an unavailable Send never unexpectedly becomes Stop.
   const hasDraftContent = !!draft.trim() || files.length > 0 || pickedSkills.length > 0
-  const showStop = contextBusy || contextStopping || (chatLoading && !hasDraftContent)
+  const showStop = loading && !hasDraftContent
   // No usable model — the settings pointer names a model that is no longer in
   // the catalog (deleting the active model leaves the pointer behind) or names
   // nothing at all. The backend would silently fall back to whatever its config
@@ -875,7 +877,6 @@ export function Composer({
   // ready file, or a picked skill pill (a bare skill invocation is valid —
   // the backend answers with the skill intro).
   const canSend =
-    !contextBusy &&
     !preparing &&
     !modelSaving &&
     !hasUploading &&
@@ -954,7 +955,7 @@ export function Composer({
   }
 
   const handleSubmit = async (value: string) => {
-    if (submitting.current || modelWritePending.current || contextBusy) return
+    if (submitting.current || modelWritePending.current) return
     const text = value.trim()
     if (hasUploading) return
     // Enter reaches here without passing the button's disabled state, so the
@@ -999,7 +1000,8 @@ export function Composer({
     setPreparing(true)
     try {
       const selection = await modelSelection.readySelection()
-      await onSubmit(text, refs, hasSkill ? segments : undefined, selection.modelId, selection.reasoningEffort, draftDelivery)
+      await onSubmit(text, refs, hasSkill ? segments : undefined, selection.modelId, selection.reasoningEffort,
+        contextBusy || contextStopping ? 'queue' : draftDelivery)
     } catch (error) {
       message.error(error instanceof Error && error.message ? error.message : t.errors.requestFailed)
       return
@@ -1204,7 +1206,7 @@ export function Composer({
         )}
 
         {sessionId && <PendingInputs sessionId={sessionId} inputs={pendingInputs} turnId={turnId}
-          compact={!!thinking} disabled={preparing || hasUploading || contextBusy || contextStopping}
+          compact={!!thinking} disabled={preparing || hasUploading} promoteDisabled={contextBusy || contextStopping}
           onEdit={editPendingInput} onPromoted={onInputPromoted} />}
 
         <div className="relative">
@@ -1373,9 +1375,7 @@ export function Composer({
                       !e.altKey
                     ) {
                       e.preventDefault()
-                      // Admission is independent of the current generation.
-                      // Context mutations and duplicate submits still wait.
-                      if (contextBusy || preparing) return false
+                      if (preparing) return false
                       handleSubmit(draft)
                       return false
                     }
@@ -1567,7 +1567,8 @@ export function Composer({
                           <ContextMeter key={sessionId} sessionId={sessionId} loading={chatLoading}
                             stopping={contextStopping} onStop={stopContext}
                             selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
-                            onBusy={setContextBusy} onComplete={onContextComplete} />
+                            onBusy={setContextBusy} onComplete={onContextComplete}
+                            onActivityChange={onContextActivityChange} />
                           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-msa-line-1" />
                         </>}
                         {attachable && (

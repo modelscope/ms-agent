@@ -6,8 +6,10 @@ import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import type { ContextStatus } from '~/lib/types'
 
+export type ContextActivity = 'running' | 'stopping' | 'resuming' | null
+
 /** Server estimates describe the last assembled request; the browser never tokenizes. */
-export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onStop, onComplete }: {
+export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onStop, onComplete, onActivityChange }: {
   sessionId: string
   loading: boolean
   stopping: boolean
@@ -15,6 +17,7 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   onBusy: (value: boolean) => void
   onStop: () => Promise<void>
   onComplete?: () => void
+  onActivityChange?: (activity: ContextActivity) => void
 }) {
   const { t } = useT()
   const { message } = App.useApp()
@@ -70,6 +73,8 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     previousStopping.current = stopping
   }, [stopping, refresh])
   const busy = sending || stopping || !!state?.busy
+  const activity: ContextActivity = stopping ? 'stopping' : busy ? state?.resuming ? 'resuming' : 'running' : null
+  useEffect(() => { onActivityChange?.(activity) }, [activity, onActivityChange])
   useEffect(() => {
     if (!open && !busy && !loading) return
     const timer = window.setInterval(() => { void refresh().catch(() => {}) }, 2000)
@@ -79,8 +84,6 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   const ratio = snapshot?.ratio
   const percent = ratio == null ? null : Math.round(ratio * 100)
   const fill = Math.min(100, percent ?? 0)
-  const angle = fill / 100 * Math.PI * 2
-  const sector = `M10 10 V0 A10 10 0 ${fill > 50 ? 1 : 0} 1 ${10 + Math.sin(angle) * 10} ${10 - Math.cos(angle) * 10} Z`
   const compact = async (retry = false) => {
     setSending(true)
     onBusy(true)
@@ -95,8 +98,8 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   return (
     <Popover trigger="click" placement="top" open={open}
       onOpenChange={(value) => { setOpen(value); setTooltipOpen(false) }}
-      classNames={{ container: 'rounded-lg! p-2!' }}
-      content={<div className="flex w-[220px] max-w-[calc(100vw-48px)] flex-col gap-2 text-msa-text-1">
+      classNames={{ container: 'rounded-lg! p-4!' }}
+      content={<div className="flex w-[204px] max-w-[calc(100vw-64px)] flex-col gap-2 text-msa-text-1">
         <div className="flex items-center justify-between text-xs font-semibold">
           <span>{labels.title}</span><span className="tabular-nums">{percent == null ? '—' : `${percent}%`}</span>
         </div>
@@ -120,11 +123,11 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
         {!busy && state?.pending?.status === 'paused' && <MsaButton block variant="outlined"
           className="h-auto! min-h-6! rounded-md! bg-msa-fill-4 px-2! py-0.5! text-xs! leading-4! whitespace-normal! hover:bg-msa-fill-3 disabled:hover:bg-msa-fill-4"
           disabled={loading} onClick={() => { void compact(true) }}>{labels.retry}</MsaButton>}
-        {busy ? <MsaButton block variant="outlined"
-          className="h-auto! min-h-6! rounded-md! bg-msa-fill-4 px-2! py-0.5! text-xs! leading-4! whitespace-normal! hover:bg-msa-fill-3 disabled:hover:bg-msa-fill-4"
+        {busy ? <MsaButton block variant="primary"
+          className="h-7! rounded-lg! px-3! text-xs!"
           disabled={stopping} onClick={() => { void onStop() }}>{stopping ? labels.stopping : labels.stop}</MsaButton>
-          : <MsaButton block variant="outlined"
-            className="h-auto! min-h-6! rounded-md! bg-msa-fill-4 px-2! py-0.5! text-xs! leading-4! whitespace-normal! hover:bg-msa-fill-3 disabled:hover:bg-msa-fill-4"
+          : <MsaButton block variant="primary"
+            className="h-7! rounded-lg! px-3! text-xs!"
             disabled={loading || !state?.can_compact} onClick={() => { void compact() }}>{labels.compact}</MsaButton>}
       </div>}>
       <Tooltip title={labels.title} open={!open && tooltipOpen}
@@ -134,11 +137,11 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
           aria-expanded={open}
           variant="tonal"
           className="shrink-0"
-          icon={<svg viewBox="0 0 20 20" className="h-5 w-5" aria-hidden="true">
-            <circle cx="10" cy="10" r="10" fill="currentColor" className="text-msa-text-3/25" />
-            {fill >= 100 ? <circle cx="10" cy="10" r="10" fill="currentColor" className="text-msa-purple-5" />
-              : fill > 0 && <path d={sector} fill="currentColor" className="text-msa-purple-5" />}
-          </svg>}
+          icon={<span className="h-4 w-4 rounded-full" aria-hidden="true" style={{
+            background: `conic-gradient(currentColor ${fill}%, color-mix(in srgb, currentColor 25%, transparent) 0)`,
+            maskImage: 'radial-gradient(farthest-side, transparent calc(100% - 2px), var(--msa-text-1) 0)',
+            transform: 'scaleX(-1)'
+          }} />}
         />
       </Tooltip>
     </Popover>

@@ -2,6 +2,8 @@ import { App, Button } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRevalidator } from 'react-router'
 import { Composer } from '~/components/common/Composer'
+import type { ContextActivity } from '~/components/common/ContextMeter'
+import TaskIcon from '~/assets/icons/task.svg?react'
 import { api } from '~/lib/api'
 import { dispatchUrlChange, dispatchSessionDone, dispatchSessionStarted, dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
@@ -20,6 +22,7 @@ export type { ArtifactRef }
 
 export interface ChatComposerCtx {
   refreshMessages: () => void
+  onContextActivityChange: (activity: ContextActivity) => void
   submit: (
     text: string,
     files?: ChatFileRef[],
@@ -158,6 +161,7 @@ export function ChatPanel({
     if (items.length || state.pending.length) setHasConversation(true)
   }, [items.length, state.pending.length])
   const [stopping, setStopping] = useState(false)
+  const [contextActivity, setContextActivity] = useState<ContextActivity>(null)
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
@@ -254,7 +258,8 @@ export function ChatPanel({
   }, [autoSubmitMessage, autoSubmitSegments, autoSubmitFiles])
 
   const ctx: ChatComposerCtx = {
-    refreshMessages: chat.refresh, submit: handleSubmit, loading,
+    refreshMessages: chat.refresh, onContextActivityChange: setContextActivity,
+    submit: handleSubmit, loading,
     abort: () => { void stop() }, setProjectOverride, thinking,
     pendingInputs: state.pending, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
     scrollToBottom: () => listRef.current?.scrollToBottom()
@@ -273,6 +278,12 @@ export function ChatPanel({
             <MessageList ref={listRef} items={items} sessionId={sid}
               onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
           </ArtifactDeletedProvider> : <MessageListSkeleton items={items} />}
+          {contextActivity && <div role="status" className="flex shrink-0 items-center gap-1.5 py-3 text-sm font-medium text-msa-text-3">
+            <span aria-hidden="true" className={`flex h-5 w-5 shrink-0 items-center justify-center ${contextActivity === 'stopping' ? '' : 'msa-agent-working'}`}>
+              <TaskIcon className="h-5 w-5" />
+            </span>
+            <span>{t.context[contextActivity]}</span>
+          </div>}
         </div>
       </div>
       <div className="px-4 sm:px-9">
@@ -287,6 +298,7 @@ export function ChatPanel({
             <Button onClick={() => void submitPrefill()}>{t.home.send}</Button>
           </div>}
           {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid}
+            onContextActivityChange={setContextActivity} onContextComplete={chat.refresh}
             onSubmit={handleSubmit} loading={loading} onCancel={() => void stop()}
             thinking={thinking} pendingInputs={state.pending} onInputPromoted={chat.onInputPromoted} turnId={state.turn_id} />}
         </div>

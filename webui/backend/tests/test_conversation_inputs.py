@@ -77,6 +77,51 @@ def test_mode_changes_only_affect_new_inputs_and_stale_target_conflicts(client):
     assert client.patch('/api/agent-settings', json={'follow_up_behavior': 'unknown'}).status_code == 422
 
 
+@pytest.mark.parametrize('phase', ['manual', 'auto', 'cleanup', 'resuming'])
+def test_compaction_accepts_queue_but_blocks_steering(client, monkeypatch, phase):
+    from app.backends.ms_agent.runtime import registry
+
+    sid = send(client).json()['data']['session_id']
+    c = module.get(sid).controller
+    if phase == 'auto':
+        c.start_next()
+        c.append_message({'role': 'user', 'content': 'hello'})
+    send(client, 'waiting', sid)
+    client.patch('/api/agent-settings', json={'follow_up_behavior': 'steer'})
+    rt = SimpleNamespace(
+        context_task=Mock(done=lambda: False) if phase in ('manual', 'cleanup') else None,
+        context_resuming=phase == 'resuming',
+        agent=SimpleNamespace(context_operation={
+            'status': 'running' if phase == 'auto' else 'cancelled' if phase == 'cleanup' else 'completed',
+            'trigger': 'auto' if phase == 'auto' else 'manual'}))
+    monkeypatch.setattr(registry, 'peek_exact', lambda _: rt)
+
+    accepted = send(client, 'queued', sid)
+    assert accepted.status_code == 200
+    item = accepted.json()['data']['input']
+    assert item['delivery'] == 'queue' and item['target_turn_id'] is None
+    assert c.pending()[-1]['input_id'] == 'queued'
+    assert client.post('/api/chat/inputs', json={
+        'session_id': sid, 'input_id': 'explicit-queue', 'delivery': 'queue',
+        'message': {'role': 'user', 'content': 'queue'}}).status_code == 200
+    before = c.pending()
+    assert client.post(f'/api/chat/sessions/{sid}/inputs/waiting/promote', json={
+        'revision': 1, 'expected_turn_id': c.active_turn}).status_code == 409
+    assert client.post('/api/chat/inputs', json={
+        'session_id': sid, 'input_id': 'steer', 'delivery': 'steer',
+        'expected_turn_id': c.active_turn,
+        'message': {'role': 'user', 'content': 'insert'}}).status_code == 409
+    assert c.pending() == before
+    assert client.get('/api/agent-settings').json()['data']['follow_up_behavior'] == 'steer'
+    assert client.delete(f'/api/chat/sessions/{sid}/inputs/queued', params={'revision': 1}).status_code == 200
+
+    rt.context_task = None
+    rt.context_resuming = False
+    rt.agent.context_operation['status'] = 'completed'
+    assert client.post(f'/api/chat/sessions/{sid}/inputs/waiting/promote', json={
+        'revision': 1, 'expected_turn_id': c.active_turn}).status_code == 200
+
+
 @pytest.mark.asyncio
 async def test_cursor_replay_snapshot_fallback_and_viewer_cleanup(tmp_path, monkeypatch):
     from ms_agent.session.session_log import SessionLog
@@ -129,10 +174,10 @@ async def test_context_operation_releases_runtime_before_next_input_is_claimed(t
     c = module.Conversation(SimpleNamespace(id='project', path=tmp_path), SimpleNamespace(id='context-boundary'))
     async def prepare(request):
         return {'prompt': 'next'}
-    await c.controller.accept('next', {'message': {'role': 'user', 'content': 'next'}}, prepare)
     lock = asyncio.Lock()
     await lock.acquire()
     monkeypatch.setattr(context.registry, 'peek_exact', lambda sid: SimpleNamespace(turn_lock=lock))
+    await c.controller.accept('next', {'message': {'role': 'user', 'content': 'next'}}, prepare)
     entered = asyncio.Event()
     start_next = c.controller.start_next
     def claim():

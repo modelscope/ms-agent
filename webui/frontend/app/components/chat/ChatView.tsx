@@ -315,6 +315,7 @@ export function ChatView({
 
           sessionId={activeSessionId}
           onContextComplete={ctx.refreshMessages}
+          onContextActivityChange={ctx.onContextActivityChange}
           modelSelection={modelSelection}
           modelSelectionDisabled={isNewChat && ctx.loading}
           project={activeProject}
@@ -344,6 +345,7 @@ export function ChatView({
 
           sessionId={activeSessionId}
           onContextComplete={ctx.refreshMessages}
+          onContextActivityChange={ctx.onContextActivityChange}
         modelSelection={modelSelection}
         modelSelectionDisabled={isNewChat && ctx.loading}
         project={activeProject}

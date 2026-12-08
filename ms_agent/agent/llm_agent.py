@@ -285,6 +285,7 @@ class LLMAgent(Agent):
         self.runtime: Optional[Runtime] = None
         self.session_log: Optional[SessionLog] = None
         self.context_assembler: Optional[ContextAssembler] = None
+        self.context_operation: Optional[Dict[str, Any]] = None
         self.max_chat_round: int = 0
         self.load_cache = kwargs.get('load_cache', False)
         self.config.load_cache = self.load_cache
@@ -2317,6 +2318,7 @@ class LLMAgent(Agent):
         if force:
             self.session_log.record_context_operation(operation)
         try:
+            self.context_operation = operation
             from ms_agent.llm.cost import usage_scope
             with usage_scope(self.session_log.record_usage, self.config,
                              'compaction'):

@@ -5,17 +5,18 @@ import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import type { PendingInput } from '~/lib/sessionChat'
 import { IconButton } from '~/components/common/IconButton'
-import SendIcon from '~/assets/icons/send.svg?react'
-import { EditOutlined as EditIcon, HolderOutlined as DragIcon } from '@ant-design/icons'
+import EditIcon from '~/assets/icons/edit.svg?react'
+import { ArrowUpOutlined as InsertIcon, HolderOutlined as DragIcon } from '@ant-design/icons'
 import CloseIcon from '~/assets/icons/close.svg?react'
 import './PendingInputs.css'
 
-export function PendingInputs({ sessionId, inputs: pendingInputs, turnId, compact = false, disabled = false, onEdit, onPromoted }: {
+export function PendingInputs({ sessionId, inputs: pendingInputs, turnId, compact = false, disabled = false, promoteDisabled = false, onEdit, onPromoted }: {
   sessionId: string
   inputs: PendingInput[]
   turnId: string | null
   compact?: boolean
   disabled?: boolean
+  promoteDisabled?: boolean
   onEdit: (item: PendingInput) => Promise<void>
   onPromoted?: (item: PendingInput) => void
 }) {
@@ -235,19 +236,17 @@ export function PendingInputs({ sessionId, inputs: pendingInputs, turnId, compac
               </div>
               <div className="pi-actions flex items-center gap-2 text-msa-text-3">
                 <Tooltip title={t.followUp.insert}>
-                  <IconButton size="sm" disabled={locked} className="text-msa-text-3" aria-label={t.followUp.insert} icon={<SendIcon className="h-4 w-4" />}
+                  <IconButton size="sm" disabled={locked || promoteDisabled} className="text-msa-text-3" aria-label={t.followUp.insert} icon={<InsertIcon className="text-base" />}
                     onClick={() => void act(async () => {
                       const state = await api.promoteInput(sessionId, item.input_id, item.revision, turnId)
                       const promoted = state.pending.find(input => input.input_id === item.input_id)
                       if (promoted) onPromoted?.(promoted)
                     })} />
                 </Tooltip>
-                <span className="h-3 border-l border-msa-line-2" aria-hidden />
                 <Tooltip title={t.followUp.edit}>
-                  <IconButton size="sm" disabled={locked} className="text-msa-text-3" aria-label={t.followUp.edit} icon={<EditIcon className="text-base" />}
+                  <IconButton size="sm" disabled={locked} className="text-msa-text-3" aria-label={t.followUp.edit} icon={<EditIcon className="h-5 w-5" />}
                     onClick={() => void act(() => onEdit(item))} />
                 </Tooltip>
-                <span className="h-3 border-l border-msa-line-2" aria-hidden />
                 <Tooltip title={t.followUp.withdraw}>
                   <IconButton size="sm" disabled={locked} className="text-msa-text-3" aria-label={t.followUp.withdraw} icon={<CloseIcon className="h-4 w-4" />}
                     onClick={() => void act(() => api.withdrawInput(sessionId, item.input_id, item.revision))} />

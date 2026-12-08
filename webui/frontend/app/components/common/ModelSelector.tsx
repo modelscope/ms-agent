@@ -1,6 +1,6 @@
 import { CheckOutlined, InfoCircleOutlined } from '@ant-design/icons'
 import { Modal, Popover, Tooltip } from 'antd'
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ProviderTags } from '~/components/models/ProviderTags'
 import { ProviderLogo } from '~/components/models/ProviderLogo'
@@ -54,12 +54,30 @@ function ModelThinkingControl({ model, effort, disabled, onChange }: {
   const locked = disabled || !options.length || !!defaults?.raw_override || !!defaults?.configuration_error
   const selectedEffort = effort ?? defaults?.effort
   const label = thinkingLabel(displayDefaults, t)
+  const levels = options.filter(value => value !== 'auto' && value !== 'off' && value !== 'on')
+  const switches: ReasoningEffort[] = [...options.filter(value => value === 'auto' || value === 'off'), 'on']
+  const [lastLevel, setLastLevel] = useState<ReasoningEffort | undefined>(undefined)
+  const [dragging, setDragging] = useState(false)
+  const pointerStart = useRef<number | null>(null)
+  const manual = levels.some(value => value === selectedEffort)
+  const thinkingOn = manual || selectedEffort === 'on'
+  const switchIndex = switches.findIndex(value => value === (thinkingOn ? 'on' : selectedEffort))
+  const level = manual ? selectedEffort : lastLevel ?? (levels.includes('medium') ? 'medium' : levels[0])
+  const levelIndex = Math.max(0, levels.findIndex(value => value === level))
+  const progress = levels.length > 1 ? levelIndex / (levels.length - 1) : 0
+  const fillWidth = `calc(${progress * 100}% + ${24 - progress * 30}px)`
+  const changeEffort = (value: ReasoningEffort) => {
+    if (locked || value === selectedEffort) return
+    if (manual) setLastLevel(levels[levelIndex])
+    if (levels.some(level => level === value)) setLastLevel(value)
+    onChange(model.id, value)
+  }
 
   return (
     <div role="group" aria-label={t.modelsAdmin.thinkingStrengthLabel}
-      className="flex flex-col gap-1 text-xs">
-      <div className="flex items-center gap-1.5 text-msa-text-3">
-        <span>{t.modelsAdmin.thinkingStrengthLabel}</span>
+      className="flex flex-col gap-3 text-xs">
+      <div className="flex items-center gap-1.5">
+        <span className="font-semibold text-msa-text-2">{t.modelsAdmin.thinkingStrengthLabel}</span>
         <Tooltip title={defaults?.raw_override ? t.modelsAdmin.thinkingRawOverride : thinkingHint(defaults, t)}
           trigger={['hover', 'focus']}>
           <span tabIndex={0} aria-label={t.modelsAdmin.thinkingStrengthLabel}
@@ -67,17 +85,57 @@ function ModelThinkingControl({ model, effort, disabled, onChange }: {
             <InfoCircleOutlined aria-hidden="true" />
           </span>
         </Tooltip>
+        {levels.length > 1 && !defaults?.raw_override && !defaults?.configuration_error &&
+          <span className="ml-auto text-msa-text-2" aria-live="polite">{effortLabel(levels[levelIndex], t)}</span>}
       </div>
       {options.length && !defaults?.raw_override && !defaults?.configuration_error ? (
-        <div className="flex flex-wrap gap-1.5">
-          {options.map((value) => (
-            <MsaButton key={value} variant="tonal" disabled={locked}
-              aria-pressed={value === selectedEffort}
-              className={`h-5! rounded! px-1.5! py-0! text-xs! ${value === selectedEffort ? 'bg-msa-fill-4! text-msa-text-brand1!' : 'text-msa-text-3!'}`}
-              onClick={() => { if (value !== selectedEffort) onChange(model.id, value) }}>
-              {effortLabel(value, t)}
-            </MsaButton>
-          ))}
+        <div className="flex min-w-0 items-center gap-3">
+          {!!switches.length && <div className="msel-thinking-switches">
+            <div className="msel-thinking-switch-indicator" aria-hidden="true"
+              style={{ width: `calc((100% - 6px) / ${switches.length})`,
+                transform: `translateX(${Math.max(0, switchIndex) * 100}%)`, opacity: switchIndex >= 0 ? 1 : 0 }} />
+            {switches.map((value, index) => (
+              <MsaButton key={value} variant="ghost"
+                disabled={locked || (value === 'on' && !levels.length && !options.includes('on'))}
+                aria-pressed={index === switchIndex}
+                className={`relative! h-6! rounded-md! bg-transparent! px-1.5! py-0! text-xs! hover:bg-transparent! disabled:text-msa-text-disabled! ${index === switchIndex ? 'font-semibold text-msa-text-1!' : 'text-msa-text-3!'}`}
+                onClick={() => changeEffort(value === 'on' && levels.length ? levels[levelIndex] : value)}>
+                {effortLabel(value, t)}
+              </MsaButton>
+            ))}
+          </div>}
+          {levels.length > 1 && <div className={`msel-thinking-levels${dragging ? ' msel-thinking-dragging' : ''}`}>
+            <div className="msel-thinking-fill msel-thinking-muted-fill" aria-hidden="true"
+              style={{ width: fillWidth }} />
+            <div className="msel-thinking-fill"
+              style={{ width: fillWidth, opacity: thinkingOn && !locked ? 1 : 0 }} />
+            <div className="msel-thinking-marks" aria-hidden="true">
+              {levels.map((value, index) => <span key={value}
+                className={`h-1.5 w-1.5 rounded-full ${thinkingOn && !locked && index <= levelIndex ? 'bg-msa-neutral-1' : 'bg-msa-text-3/25'}`} />)}
+            </div>
+            <div className="msel-thinking-thumb" aria-hidden="true"
+              style={{ left: `calc(${progress * 100}% + ${6 - progress * 30}px)` }} />
+            <input type="range" className="msel-thinking-range" min={0} max={levels.length - 1} step={1}
+              value={levelIndex} disabled={locked}
+              aria-label={t.modelsAdmin.thinkingStrengthLabel} aria-valuetext={effortLabel(levels[levelIndex], t)}
+              onChange={event => changeEffort(levels[Number(event.currentTarget.value)])}
+              onPointerDown={event => { pointerStart.current = event.clientX }}
+              onPointerMove={event => {
+                if (pointerStart.current !== null && Math.abs(event.clientX - pointerStart.current) > 4) setDragging(true)
+              }}
+              onPointerUp={event => {
+                pointerStart.current = null
+                setDragging(false)
+                if (!manual) changeEffort(levels[Number(event.currentTarget.value)])
+              }}
+              onLostPointerCapture={() => { pointerStart.current = null; setDragging(false) }}
+              onKeyDown={event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  changeEffort(levels[levelIndex])
+                }
+              }} />
+          </div>}
         </div>
       ) : <span className="text-msa-text-2">{label}</span>}
     </div>
@@ -165,22 +223,22 @@ export function ModelSelector({
         onOpenChange={(value) => setOpen(value && !disabled && !pickerOpen)}
         trigger="click"
         placement="topLeft"
-        classNames={{ container: 'rounded-lg! p-3!' }}
+        classNames={{ container: 'rounded-xl! p-4!' }}
         content={
-          <div className="flex w-[276px] max-w-[calc(100vw-48px)] flex-col gap-2 text-msa-text-1">
+          <div className="flex w-[336px] max-w-[calc(100vw-64px)] flex-col gap-3 text-msa-text-1">
             <div className="flex min-w-0 items-center gap-2">
               {currentProvider ? <>
                 <ProviderLogo provider={currentProvider} size={20} />
-                <span title={currentProvider.name} className="min-w-0 truncate text-sm font-medium text-msa-text-brand1">{currentProvider.name}</span>
-                {currentProvider.kind === 'builtin' && <span className="shrink-0 rounded bg-msa-purple-6/8 px-2 py-0.5 text-xs text-msa-purple-6">{t.modelsAdmin.builtinBadge}</span>}
+                <span title={currentProvider.name} className="min-w-0 truncate text-base font-medium">{currentProvider.name}</span>
+                {currentProvider.kind === 'builtin' && <span className="shrink-0 rounded-md bg-msa-fill-2 px-2 py-0.5 text-xs text-msa-text-2">{t.modelsAdmin.builtinBadge}</span>}
               </> : <span className="text-sm font-medium">{t.modelsAdmin.modelPickerTitle}</span>}
               <MsaButton variant="ghost" disabled={disabled} onClick={openPicker}
-                className="ml-auto! h-5! shrink-0 px-1! py-0! text-xs! text-msa-text-3!">
-                {t.modelsAdmin.changeModel}
+                className="ml-auto! h-6! shrink-0 px-1! py-0! text-xs! text-msa-text-3!">
+                {t.modelsAdmin.changeModel}<JumpIcon className="h-3.5 w-3.5" aria-hidden="true" />
               </MsaButton>
             </div>
-            <div title={defaultModel?.name} className="truncate text-sm">{defaultModel?.name ?? t.home.modelUnset}</div>
-            {defaultModel && <div className="border-x-0 border-b-0 border-t border-solid border-msa-line-1 pt-2">
+            <div title={defaultModel?.name} className="truncate text-sm text-msa-text-3">{defaultModel?.name ?? t.home.modelUnset}</div>
+            {defaultModel && <div className="border-x-0 border-b-0 border-t border-solid border-msa-line-1 pt-4">
               <ModelThinkingControl key={defaultModel.id} model={defaultModel} effort={effort}
                 disabled={disabled} onChange={onThinkingChange} />
             </div>}

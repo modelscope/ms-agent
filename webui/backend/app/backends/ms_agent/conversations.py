@@ -303,6 +303,7 @@ def get(session_id):
 
 async def submit(req: ChatRequest):
     from app.backends.ms_agent.chat import _resolve_or_create
+    from app.backends.ms_agent.context import is_busy
     if not req.input_id:
         req = req.model_copy(update={'input_id': uuid4().hex})
     project, session = _resolve_or_create(req)
@@ -310,6 +311,10 @@ async def submit(req: ChatRequest):
     request = req.model_dump(exclude={
         'input_id', 'expected_turn_id', 'session_id', 'project_id', 'delivery'})
     mode = req.delivery or InteractionSettings(home()).get()
+    if is_busy(session.id):
+        if req.delivery == 'steer':
+            raise Conflict('Wait for context compaction to finish before inserting a message.')
+        mode = 'queue'
     if mode == 'steer' and conversation.controller.active_turn:
         if req.model_id or req.reasoning_effort:
             raise Conflict('An in-task input cannot change the model')

@@ -15,6 +15,14 @@ def _check_input_owner(session_id: str) -> None:
         raise Conflict('Wait for the current task to finish before changing its context.')
 
 
+def is_busy(session_id: str) -> bool:
+    rt = registry.peek_exact(session_id)
+    task = getattr(rt, 'context_task', None)
+    operation = getattr(getattr(rt, 'agent', None), 'context_operation', None)
+    return bool(operation and operation['status'] == 'running') or bool(
+        task and not task.done()) or bool(getattr(rt, 'context_resuming', False))
+
+
 def status(session_id: str) -> dict:
     from app.backends.ms_agent import session_models
     from app.backends.ms_agent.models import generation_defaults
@@ -26,6 +34,11 @@ def status(session_id: str) -> dict:
     rt = registry.peek_exact(session_id)
     task = getattr(rt, 'context_task', None)
     operation = getattr(rt, 'context_state', None)
+    sdk_operation = getattr(getattr(rt, 'agent', None), 'context_operation', None)
+    compacting = bool(sdk_operation and sdk_operation['status'] == 'running')
+    if sdk_operation and (compacting or (sdk_operation['trigger'] == 'auto'
+                                        and not (task and not task.done()))):
+        operation = sdk_operation
     path = manager.sessions_dir / session.id / f'{session.session_key}.jsonl'
     if not path.is_file():
         return {'snapshot': None, 'operation': operation, 'can_compact': False}
@@ -52,7 +65,7 @@ def status(session_id: str) -> dict:
             'can_compact': bool(rows) and not registry.is_running(session_id) and not (task and not task.done()),
             'pending': log.get_metadata().get('pending_context'),
             'resuming': bool(getattr(rt, 'context_resuming', False)),
-            'busy': bool(task and not task.done()) or bool(getattr(rt, 'context_resuming', False))}
+            'busy': is_busy(session_id)}
 
 
 async def start(session_id: str) -> dict:
@@ -69,6 +82,7 @@ async def start(session_id: str) -> dict:
         raise Conflict('A conversation or compaction is already running.')
     await rt.turn_lock.acquire()
     rt.context_state = {'status': 'running', 'trigger': 'manual'}
+    rt.agent.context_operation = None
     rt.context_task = asyncio.create_task(_run(rt))
 
     def finish(task):
