@@ -3,11 +3,10 @@
     "title": "Conversation behavior", "queue": "Queue", "steer": "Steer",
     "queueDesc": "Process new messages in order after the current task finishes.",
     "steerDesc": "Add new messages to the current task after the current model response and started tools finish.",
-    "pending": "{count} pending", "expand": "Expand", "collapse": "Collapse",
+    "pending": "{count} pending", "pendingTitle": "Queued messages", "reorderHint": "Drag to reorder", "insert": "Insert into conversation", "replaceDraftConfirm": "Replace your current draft with this queued message?", "moveUp": "Move up", "moveDown": "Move down",
     "thisTurn": "This task", "nextTurn": "Next task", "paused": "Pending messages paused",
-    "resume": "Continue sending", "more": "More actions", "edit": "Edit", "withdraw": "Withdraw",
-    "withdrawConfirm": "Withdraw this pending message?", "save": "Save", "cancel": "Cancel",
-    "editConflict": "This message changed or was delivered. Your edit is preserved and can be sent as a follow-up.",
+    "resume": "Continue sending", "edit": "Edit", "withdraw": "Delete",
+    "withdrawConfirm": "Delete queued message “{content}”?", "cancel": "Cancel",
     "confirming": "Confirming receipt…", "reconnecting": "Connection lost. Reconnecting…",
     "skipped": "Skipped", "attachments": "{count} attachments"
   },
@@ -320,6 +319,7 @@
     "probing": "Checking…",
     "statusOk": "Connection test passed",
     "statusError": "Connection failed",
+    "statusFailed": "Failed",
     "addMcp": "Add MCP",
     "globalMcps": "Global MCPs",
     "projectMcps": "Project MCPs",
@@ -335,8 +335,7 @@
     "download": "Download",
     "testConnection": "Test connection",
     "statusUnverified": "Connection not verified",
-    "reconnectScheduled": "Reconnection scheduled for the next turn. Current replies continue.",
-    "mcpUnavailable": "Some MCP tools are unavailable. Chat and other tools can continue."
+    "reconnectScheduled": "Reconnection scheduled for the next turn. Current replies continue."
   },
   "mcpImport": {
     "hubProjectBadge": "project",

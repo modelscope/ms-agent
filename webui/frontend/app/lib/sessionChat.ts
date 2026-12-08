@@ -11,6 +11,7 @@ export interface PendingInput {
   revision: number
   state: 'pending' | 'delivered' | 'cancelled'
   held: string | null
+  submitted_at?: number
   error?: string
 }
 
@@ -48,6 +49,30 @@ export function initialChatState(messages: AgentMessage[] = []): ChatState {
     history: messages.map((message, i) => ({ id: message.messageId ?? `history-${i}`, message, status: 'success' })),
     active: [], pending: [], running: false, stopping: false, turn_id: null
   }
+}
+
+export function conversationMessages(state: ChatState): ChatMessageItem[] {
+  const items = [...state.history, ...state.active]
+  const ids = new Set(items.map(item => item.id))
+  const submitted = state.pending.filter(item => item.submitted_at !== undefined && !item.held && !ids.has(item.input_id))
+    .sort((a, b) => a.submitted_at! - b.submitted_at!)
+  for (const item of submitted) {
+    const { content, files } = item.request.message
+    items.push({ id: item.input_id, status: 'success', message: {
+      messageId: item.input_id, role: 'user',
+      content: typeof content === 'string' ? content : content.filter(segment => segment.type === 'text').map(segment => segment.text).join('\n'),
+      segments: Array.isArray(content) ? content : undefined, files
+    } })
+  }
+  return items
+}
+
+export function acknowledgePromotion(state: ChatState, input: PendingInput): ChatState {
+  const previous = state.pending.find(item => item.input_id === input.input_id)
+  if (!previous || previous.revision >= input.revision) return state
+  const pending = state.pending.map(item => item.input_id === input.input_id ? input : item)
+  return { ...state, pending: input.delivery === 'queue'
+    ? [input, ...pending.filter(item => item.input_id !== input.input_id)] : pending }
 }
 
 function chunkState(state: ChatState, chunk: AgentChunk): ChatState {
@@ -225,6 +250,10 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
     }
   }, [])
 
-  return { state, submit, submitting, confirming, connectionError,
+  const onInputPromoted = useCallback((input: PendingInput) => {
+    if (alive.current) setState(previous => acknowledgePromotion(previous, input))
+  }, [])
+
+  return { state, submit, submitting, confirming, connectionError, onInputPromoted,
     refresh: useCallback(() => setGeneration(value => value + 1), []) }
 }

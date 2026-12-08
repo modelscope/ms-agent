@@ -261,3 +261,459 @@ async def test_task_end_record_distinguishes_final_text_from_finished_execution(
     restored.append_message({'role': 'assistant', 'content': 'complete'})
     restored.finish()
     assert controller(tmp_path).log.get_all_messages()[-1]['content'] == 'complete'
+
+
+def order_refs(c, identities=None):
+    identities = identities if identities is not None else [
+        item['input_id'] for item in c.pending()]
+    return [{'input_id': identity, 'revision': c.inputs[identity]['revision']}
+            for identity in identities]
+
+
+@pytest.mark.asyncio
+async def test_reorder_is_one_durable_event_and_survives_resume(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'delivered')
+    deliver(c, c.start_next())
+    c.finish()
+    await accept(c, 'a')
+    await accept(c, 'cancelled')
+    c.withdraw('cancelled', 1)
+    await accept(c, 'b')
+    before = len(c.log.records())
+    notifications = []
+    c.on_change = lambda: notifications.append(c.pending())
+    result = c.reorder(order_refs(c, ['b', 'a']))
+    assert [item['input_id'] for item in result] == ['b', 'a']
+    assert [item['revision'] for item in result] == [2, 2]
+    assert len(c.log.records()) == before + 1
+    assert c.log.records()[-1]['input_order'] == order_refs(c)
+    assert len(notifications) == 1
+    assert list(c.inputs) == ['delivered', 'b', 'cancelled', 'a']
+    # A later admission must not be lost by replaying an older ordering event.
+    await accept(c, 'new')
+    restored = controller(tmp_path)
+    assert list(restored.inputs) == list(c.inputs)
+    assert order_refs(restored) == order_refs(c)
+    assert all(item['held'] == 'restart' for item in restored.pending())
+    assert restored.inputs['delivered']['state'] == 'delivered'
+    assert restored.inputs['cancelled']['state'] == 'cancelled'
+    assert restored.start_next() is None
+    restored.resume()
+    item = restored.start_next()
+    assert item['input_id'] == 'b'
+    deliver(restored, item)
+    batch = restored.take_steering()
+    assert [item['input_id'] for item in batch] == ['a', 'new']
+    for item in batch:
+        deliver(restored, item)
+    assert restored.finish()
+    assert restored.start_next() is None
+    assert [row['input_id'] for row in restored.log.get_all_messages()
+            if row['role'] == 'user'] == ['delivered', 'b', 'a', 'new']
+    assert controller(tmp_path).pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['stale', 'duplicate', 'incomplete', 'unknown', 'claimed'])
+async def test_reorder_rejects_changed_snapshots_without_mutation(tmp_path, case):
+    c = controller(tmp_path)
+    await accept(c, 'a')
+    await accept(c, 'b')
+    refs = order_refs(c, ['b', 'a'])
+    if case == 'stale':
+        refs[0]['revision'] = 0
+    elif case == 'duplicate':
+        refs[1] = refs[0].copy()
+    elif case == 'incomplete':
+        refs.pop()
+    elif case == 'unknown':
+        refs[0]['input_id'] = 'missing'
+    else:
+        c.start_next()
+    before = c.pending()
+    records = len(c.log.records())
+    c.on_change = lambda: pytest.fail('Rejected reorder notified')
+    with pytest.raises(InputConflict):
+        c.reorder(refs)
+    assert c.pending() == before
+    assert len(c.log.records()) == records
+
+
+@pytest.mark.asyncio
+async def test_reorder_conflicts_with_competing_edit_promote_and_admission(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'a')
+    await accept(c, 'b')
+    old_refs = order_refs(c)
+    gate, entered = asyncio.Event(), asyncio.Event()
+    async def slow(request):
+        entered.set()
+        await gate.wait()
+        return await prepare(request)
+    editing = asyncio.create_task(c.edit('a', 1, {'message': {'content': 'edited'}}, slow))
+    await entered.wait()
+    c.reorder(order_refs(c, ['b', 'a']))
+    gate.set()
+    with pytest.raises(InputConflict):
+        await editing
+    with pytest.raises(InputConflict):
+        c.reorder(old_refs)
+    with pytest.raises(InputConflict):
+        c.promote('a', 1, None)
+    assert c.inputs['a']['prepared']['prompt'] == 'a'
+    current_refs = order_refs(c)
+    c.promote('a', 2, None)
+    with pytest.raises(InputConflict):
+        c.reorder(current_refs)
+    current_refs = order_refs(c)
+    gate.clear()
+    entered.clear()
+    admission = asyncio.create_task(c.accept('new', {'message': {'content': 'new'}}, slow))
+    await entered.wait()
+    c.reorder(order_refs(c, ['b', 'a']))
+    gate.set()
+    await admission
+    assert [item['input_id'] for item in c.pending()] == ['b', 'a', 'new']
+    with pytest.raises(InputConflict):
+        c.reorder(current_refs)
+    assert order_refs(controller(tmp_path)) == order_refs(c)
+
+
+@pytest.mark.asyncio
+async def test_reorder_controls_steering_order_and_keeps_queue_separate(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'task')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'queue')
+    await accept(c, 's1', 'steer', turn)
+    await accept(c, 's2', 'steer', turn)
+    c.reorder(order_refs(c, ['s2', 'queue', 's1']))
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['s2', 's1']
+    with pytest.raises(InputConflict):
+        c.reorder(order_refs(c))
+    for item in batch:
+        deliver(c, item)
+    assert c.finish()
+    assert c.start_next()['input_id'] == 'queue'
+
+
+@pytest.mark.asyncio
+async def test_edit_after_reorder_preserves_order_and_model_on_replay(tmp_path):
+    c = controller(tmp_path)
+    async def original(request):
+        return {'prompt': 'original', 'model_id': 'selected',
+                'reasoning_effort': 'high'}
+    async def changed(request):
+        return {'prompt': 'edited', 'model_id': 'different',
+                'reasoning_effort': 'low'}
+    await c.accept('a', {'message': {'content': 'original'}}, original)
+    await accept(c, 'b')
+    c.reorder(order_refs(c, ['b', 'a']))
+    await c.edit('a', 2, {'message': {'content': 'edited'}}, changed)
+    restored = controller(tmp_path)
+    assert order_refs(restored) == [
+        {'input_id': 'b', 'revision': 2}, {'input_id': 'a', 'revision': 3}]
+    assert restored.inputs['a']['prepared'] == {
+        'prompt': 'edited', 'model_id': 'selected', 'reasoning_effort': 'high'}
+    promoted = restored.promote('a', 3, None)
+    assert promoted['prepared'] == c.inputs['a']['prepared']
+    assert promoted['request'] == c.inputs['a']['request']
+    assert order_refs(controller(tmp_path)) == order_refs(restored)
+
+
+@pytest.mark.asyncio
+async def test_promote_active_input_is_steering_once_with_frozen_preparation(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'task')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'q1')
+    request = {'message': {'content': 'original'}, 'model_id': 'selected'}
+    prepared = {'prompt': 'expanded', 'model_id': 'selected',
+                'reasoning_effort': 'high', 'attachments': [{'path': 'a'}],
+                'marker': {'original_text': 'original'},
+                'hook_attachments': [{'content': 'hook'}], 'command': False}
+    async def frozen(request):
+        return prepared
+    original = await c.accept('promoted', request, frozen)
+    await accept(c, 'q2')
+    before = len(c.log.records())
+    notifications = []
+    c.on_change = lambda: notifications.append(c.pending())
+    promoted = c.promote('promoted', 1, turn)
+    assert promoted['input_id'] == original['input_id']
+    assert promoted['request'] == original['request']
+    assert promoted['prepared'] == original['prepared']
+    assert promoted['delivery'] == 'steer' and promoted['target_turn_id'] == turn
+    assert promoted['revision'] == 2 and promoted['held'] is None
+    assert promoted['submitted_at'] > 0
+    assert notifications[0][1]['submitted_at'] == promoted['submitted_at']
+    assert len(c.log.records()) == before + 1 and len(notifications) == 1
+    event = c.log.records()[-1]
+    assert event['input'] == promoted and event['input_order'] == order_refs(c)
+    assert c.active_turn == turn and c.inputs['q1']['delivery'] == 'queue'
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['promoted']
+    assert c.take_steering() == []
+    with pytest.raises(InputConflict):
+        c.promote('promoted', 2, turn)
+    deliver(c, batch[0])
+    deliver(c, batch[0])
+    assert c.take_steering() == []
+    assert [item['input_id'] for item in c.pending()] == ['q1', 'q2']
+    user_rows = [row for row in c.log.get_all_messages() if row['role'] == 'user']
+    assert [row['input_id'] for row in user_rows] == ['task', 'promoted']
+    assert user_rows[-1]['delivery'] == 'steer' and user_rows[-1]['turn_id'] == turn
+    restored = controller(tmp_path)
+    assert restored.inputs['promoted']['state'] == 'delivered'
+    assert restored.inputs['promoted']['revision'] == 2
+    assert restored.inputs['promoted']['prepared'] == original['prepared']
+    assert c.finish() and c.start_next()['input_id'] == 'q1'
+
+
+@pytest.mark.asyncio
+async def test_promote_idle_front_and_hold_release_survive_restart(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'a')
+    await accept(c, 'b')
+    async def command(request):
+        return {'prompt': '/status', 'command': True}
+    await c.accept('c', {'message': {'content': '/status'}}, command)
+    c = controller(tmp_path)
+    promoted = c.promote('c', 1, None)
+    assert promoted['prepared']['command'] is True
+    assert promoted['delivery'] == 'queue' and promoted['target_turn_id'] is None
+    assert promoted['held'] is None
+    assert [item['input_id'] for item in c.pending()] == ['c', 'a', 'b']
+    assert c.inputs['a']['held'] == 'restart'
+    restored = controller(tmp_path)
+    assert order_refs(restored) == order_refs(c)
+    assert restored.pending()[0]['submitted_at'] == promoted['submitted_at']
+    restored.resume()
+    assert restored.start_next()['input_id'] == 'c'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['stale_target', 'null_target', 'ended_target',
+                                 'stopping', 'command', 'stale_revision', 'claimed'])
+async def test_promote_rejects_stale_or_unsafe_input_without_mutation(tmp_path, case):
+    c = controller(tmp_path)
+    await accept(c, 'task')
+    deliver(c, c.start_next())
+    await accept(c, 'queued')
+    target = c.active_turn
+    revision = 1
+    if case == 'stale_target':
+        target = 'old'
+    elif case == 'null_target':
+        target = None
+    elif case == 'ended_target':
+        c.finish()
+    elif case == 'stopping':
+        c.hold()
+    elif case == 'command':
+        c.inputs['queued']['prepared']['command'] = True
+    elif case == 'stale_revision':
+        revision = 0
+    else:
+        c.finish()
+        c.start_next()
+        target = c.active_turn
+    before = c.pending()
+    records = len(c.log.records())
+    c.on_change = lambda: pytest.fail('Rejected promotion notified')
+    with pytest.raises(InputConflict):
+        c.promote('queued', revision, target)
+    assert c.pending() == before
+    assert len(c.log.records()) == records
+
+
+@pytest.mark.asyncio
+async def test_promote_validates_files_without_holding_other_inputs(tmp_path):
+    from ms_agent.project import Workspace
+    c = controller(tmp_path)
+    c.workspace = Workspace(tmp_path / 'workspace')
+    c.workspace.write_file('note.txt', 'fixture')
+    await accept(c, 'other')
+    await c.accept('file', {'message': {'content': 'read', 'files': [{'path': 'note.txt'}]}}, prepare)
+    c.workspace.delete('note.txt')
+    before = c.pending()
+    records = len(c.log.records())
+    with pytest.raises(ValueError, match='no longer available'):
+        c.promote('file', 1, None)
+    assert c.pending() == before and not c.stopping
+    assert len(c.log.records()) == records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['reorder', 'promote'])
+async def test_order_mutations_publish_only_after_journal_commit(tmp_path, monkeypatch, operation):
+    c = controller(tmp_path)
+    await accept(c, 'a')
+    await accept(c, 'b')
+    before = c.pending()
+    def fail(event):
+        raise OSError('journal unavailable')
+    monkeypatch.setattr(c.log, 'record_input_event', fail)
+    c.on_change = lambda: pytest.fail('Uncommitted mutation notified')
+    with pytest.raises(OSError):
+        if operation == 'reorder':
+            c.reorder(order_refs(c, ['b', 'a']))
+        else:
+            c.promote('b', 1, None)
+    assert c.pending() == before
+
+
+@pytest.mark.asyncio
+async def test_withdraw_edit_and_reaccept_uses_new_identity_at_tail(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'original')
+    await accept(c, 'waiting')
+    draft = c.inputs['original']['request'].copy()
+    c.withdraw('original', 1)
+    draft['message'] = {'role': 'user', 'content': 'edited draft'}
+    accepted = await c.accept('new', draft, prepare, 'queue')
+    assert accepted['input_id'] != 'original' and accepted['revision'] == 1
+    assert [item['input_id'] for item in c.pending()] == ['waiting', 'new']
+    assert c.inputs['original']['state'] == 'cancelled'
+    assert order_refs(controller(tmp_path)) == order_refs(c)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('entry', ['queue', 'idle-promote'])
+async def test_ready_queue_batch_shares_turn_and_preserves_order(tmp_path, entry):
+    c = controller(tmp_path)
+    identities = [f'input-{i}' for i in range(c.MAX_PENDING)]
+    for identity in identities:
+        await accept(c, identity)
+    if entry == 'idle-promote':
+        c.promote(identities[-1], 1, None)
+        identities = [identities[-1], *identities[:-1]]
+    first = c.start_next()
+    turn = c.active_turn
+    assert first['input_id'] == identities[0]
+    deliver(c, first)
+    assert not c.finish()
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == identities[1:]
+    assert c.take_steering() == []
+    assert not c.finish()
+    for item in batch:
+        deliver(c, item)
+    c.append_message({'role': 'assistant', 'content': 'combined answer'})
+    assert c.finish() and c.start_next() is None
+    rows = [row for row in c.log.get_all_messages() if row['role'] == 'user']
+    assert [row['input_id'] for row in rows] == identities
+    assert all(row['turn_id'] == turn and row['delivery'] == 'queue' for row in rows)
+    restored = controller(tmp_path)
+    assert restored.pending() == []
+    assert [row['input_id'] for row in restored.log.get_all_messages()
+            if row['role'] == 'user'] == identities
+
+
+@pytest.mark.asyncio
+async def test_queue_arrivals_after_batch_start_wait_for_the_next_task(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'first')
+    await accept(c, 'second')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'later')
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['second']
+    for item in batch:
+        deliver(c, item)
+    assert c.finish()
+    assert c.start_next()['input_id'] == 'later' and c.active_turn != turn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['command', 'first-command', 'model_id', 'reasoning_effort'])
+async def test_queue_batch_respects_commands_and_frozen_model_settings(tmp_path, boundary):
+    c = controller(tmp_path)
+    for identity in ['first', 'boundary', 'last']:
+        prepared = {'prompt': identity, 'model_id': 'model', 'reasoning_effort': 'high'}
+        if boundary == 'first-command' and identity == 'first':
+            prepared['command'] = True
+        elif identity == 'boundary':
+            if boundary == 'command':
+                prepared['command'] = True
+            elif boundary in ('model_id', 'reasoning_effort'):
+                prepared[boundary] = 'different'
+        await c.accept(identity, {'message': {'content': identity}},
+                       lambda request, prepared=prepared: asyncio.sleep(0, result=prepared))
+    for identity in ['first', 'boundary', 'last']:
+        item = c.start_next()
+        assert item['input_id'] == identity
+        if item['prepared'].get('command'):
+            c.deliver_command(identity)
+        else:
+            deliver(c, item)
+        if boundary == 'first-command' and identity == 'boundary':
+            batch = c.take_steering()
+            assert [item['input_id'] for item in batch] == ['last']
+            for item in batch:
+                deliver(c, item)
+            assert c.finish()
+            break
+        assert c.take_steering() == []
+        assert c.finish()
+    assert c.start_next() is None
+    assert c.pending() == []
+
+
+@pytest.mark.asyncio
+async def test_queue_batch_stop_and_restart_never_replay_delivered_inputs(tmp_path):
+    c = controller(tmp_path)
+    for identity in ['first', 'second', 'third']:
+        await accept(c, identity)
+    deliver(c, c.start_next())
+    assert [item['input_id'] for item in c.take_steering()] == ['second', 'third']
+    c.hold()
+    c.stopped()
+    assert c.take_steering() == [] and c.start_next() is None
+    restored = controller(tmp_path)
+    assert [item['input_id'] for item in restored.pending()] == ['second', 'third']
+    restored.resume()
+    deliver(restored, restored.start_next())
+    for item in restored.take_steering():
+        deliver(restored, item)
+    assert restored.finish()
+    assert [row['input_id'] for row in controller(tmp_path).log.get_all_messages()
+            if row['role'] == 'user'] == ['first', 'second', 'third']
+
+
+@pytest.mark.asyncio
+async def test_missing_batch_attachment_holds_before_any_input_is_dispatched(tmp_path):
+    from ms_agent.project import Workspace
+    c = controller(tmp_path)
+    c.workspace = Workspace(tmp_path / 'workspace')
+    c.workspace.write_file('note.txt', 'fixture')
+    await accept(c, 'first')
+    await c.accept('second', {'message': {'content': 'read', 'files': [{'path': 'note.txt'}]}}, prepare)
+    c.workspace.delete('note.txt')
+    with pytest.raises(ValueError, match='no longer available'):
+        c.start_next()
+    assert c.active_turn is None and c.log.get_all_messages() == []
+    assert all(item['held'] == 'unavailable' for item in c.pending())
+    assert all(item['held'] == 'unavailable' for item in controller(tmp_path).pending())
+
+
+@pytest.mark.asyncio
+async def test_edit_and_withdraw_unconsumed_batch_items_preserve_delivery_identity(tmp_path):
+    c = controller(tmp_path)
+    for identity in ['first', 'edited', 'withdrawn']:
+        await accept(c, identity)
+    deliver(c, c.start_next())
+    await c.edit('edited', 1, {'message': {'content': 'updated'}}, prepare)
+    c.withdraw('withdrawn', 1)
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['edited']
+    assert batch[0]['prepared']['prompt'] == 'updated'
+    deliver(c, batch[0])
+    assert c.finish()
+    assert [(row['input_id'], row['content']) for row in c.log.get_all_messages()] == [
+        ('first', 'first'), ('edited', 'updated')]

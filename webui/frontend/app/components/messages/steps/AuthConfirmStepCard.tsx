@@ -31,7 +31,7 @@ export function AuthConfirmStepCard({
   const { t } = useT()
   const metaState = (step.meta.state as AuthState) ?? 'pending'
   const [localState, setLocalState] = useState<AuthState | null>(null)
-  const state = localState ?? metaState
+  const state = metaState !== 'pending' ? metaState : localState ?? metaState
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(
     (isLast ?? false) || metaState === 'pending'
@@ -80,7 +80,7 @@ export function AuthConfirmStepCard({
         request_id: requestId,
         action
       })
-      setState(resolved ? next : 'rejected')
+      if (resolved) setState(next)
     } catch {
       // Global error toast handles it.
     } finally {

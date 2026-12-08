@@ -3,6 +3,7 @@ from typing import Literal
 from fastapi import APIRouter, Header
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
+from ms_agent.session.input_controller import SessionInputController
 
 from app.backends import get_backend
 from app.core.envelope import EnvelopeRoute
@@ -127,6 +128,66 @@ async def pending_inputs(session_id: str):
     return get(session_id).state()
 
 
+class InputReference(BaseModel):
+    input_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+
+
+class InputReorder(BaseModel):
+    inputs: list[InputReference] = Field(max_length=SessionInputController.MAX_PENDING)
+
+
+class InputPromote(BaseModel):
+    revision: int = Field(ge=1)
+    expected_turn_id: str | None
+
+
+# Static actions precede all input-ID routes.
+@router.post('/sessions/{session_id}/inputs/reorder')
+async def reorder_inputs(session_id: str, body: InputReorder) -> dict:
+    from app.backends.ms_agent.conversations import get
+    from app.backends.errors import BadRequest, Conflict
+    from ms_agent.session.input_controller import InputConflict
+    conversation = get(session_id)
+    try:
+        conversation.controller.reorder([ref.model_dump() for ref in body.inputs])
+    except InputConflict as exc:
+        raise Conflict(str(exc)) from None
+    except ValueError as exc:
+        raise BadRequest(str(exc)) from None
+    return conversation.state()
+
+
+@router.post('/sessions/{session_id}/inputs/resume')
+async def resume_inputs(session_id: str):
+    from app.backends.ms_agent.conversations import get
+    from app.backends.errors import Conflict
+    from ms_agent.session.input_controller import InputConflict
+    conversation = get(session_id)
+    try:
+        conversation.controller.resume()
+    except InputConflict as exc:
+        raise Conflict(str(exc)) from None
+    conversation.kick()
+    return conversation.state()
+
+
+@router.post('/sessions/{session_id}/inputs/{input_id}/promote')
+async def promote_input(session_id: str, input_id: str, body: InputPromote) -> dict:
+    from app.backends.ms_agent.conversations import get
+    from app.backends.errors import BadRequest, Conflict
+    from ms_agent.session.input_controller import InputConflict
+    conversation = get(session_id)
+    try:
+        conversation.controller.promote(input_id, body.revision, body.expected_turn_id)
+    except InputConflict as exc:
+        raise Conflict(str(exc)) from None
+    except ValueError as exc:
+        raise BadRequest(str(exc)) from None
+    conversation.kick()
+    return conversation.state()
+
+
 class InputEdit(BaseModel):
     revision: int
     request: ChatRequest
@@ -139,7 +200,7 @@ async def edit_input(session_id: str, input_id: str, body: InputEdit):
     from ms_agent.session.input_controller import InputConflict
     conversation = get(session_id)
     request = body.request.model_dump(exclude={
-        'input_id', 'expected_turn_id', 'session_id', 'project_id'})
+        'input_id', 'expected_turn_id', 'session_id', 'project_id', 'delivery'})
     try:
         await conversation.controller.edit(input_id, body.revision, request, conversation.prepare)
     except InputConflict as exc:
@@ -160,20 +221,6 @@ async def withdraw_input(session_id: str, input_id: str, revision: int):
         conversation.controller.withdraw(input_id, revision)
     except InputConflict as exc:
         raise Conflict(str(exc)) from None
-    return conversation.state()
-
-
-@router.post('/sessions/{session_id}/inputs/resume')
-async def resume_inputs(session_id: str):
-    from app.backends.ms_agent.conversations import get
-    from app.backends.errors import Conflict
-    from ms_agent.session.input_controller import InputConflict
-    conversation = get(session_id)
-    try:
-        conversation.controller.resume()
-    except InputConflict as exc:
-        raise Conflict(str(exc)) from None
-    conversation.kick()
     return conversation.state()
 
 

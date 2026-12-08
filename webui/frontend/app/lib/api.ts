@@ -909,6 +909,14 @@ export const api = {
   withdrawInput: (sid: string, id: string, revision: number) =>
     json<ConversationState>(`/api/chat/sessions/${sid}/inputs/${id}?revision=${revision}`, { method: 'DELETE' }, { silent: true }),
   resumeInputs: (sid: string) => json<ConversationState>(`/api/chat/sessions/${sid}/inputs/resume`, { method: 'POST' }, { silent: true }),
+  reorderInputs: (sid: string, inputs: { input_id: string; revision: number }[]) =>
+    json<ConversationState>(`/api/chat/sessions/${sid}/inputs/reorder`, {
+      method: 'POST', body: JSON.stringify({ inputs })
+    }, { silent: true }),
+  promoteInput: (sid: string, id: string, revision: number, expectedTurnId: string | null) =>
+    json<ConversationState>(`/api/chat/sessions/${sid}/inputs/${id}/promote`, {
+      method: 'POST', body: JSON.stringify({ revision, expected_turn_id: expectedTurnId })
+    }, { silent: true }),
 
   // Browser presence heartbeat (~10s cadence, sent by the app shell). Keeps
   // background turns alive across refresh/navigation and returns the sessions

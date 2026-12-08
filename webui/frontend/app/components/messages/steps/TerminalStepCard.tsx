@@ -78,7 +78,7 @@ export function TerminalStepCard({
   const headline = code.replace(/\s+/g, ' ').trim()
   const metaState = (step.meta.state as TerminalState | undefined) ?? null
   const [localState, setLocalState] = useState<TerminalState | null>(null)
-  const state = localState ?? metaState
+  const state = metaState && metaState !== 'pending' ? metaState : localState ?? metaState
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(
     (isLast ?? false) || metaState === 'pending'
@@ -144,7 +144,7 @@ export function TerminalStepCard({
         request_id: requestId,
         action
       })
-      setState(resolved ? next : 'rejected')
+      if (resolved) setState(next)
     } catch {
       // Global api error toast already fired; keep actionable.
     } finally {

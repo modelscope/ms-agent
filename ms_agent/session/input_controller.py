@@ -9,6 +9,7 @@ The host owns execution tasks; this module owns ordering and recovery.
 from __future__ import annotations
 
 import asyncio
+import time
 from copy import deepcopy
 from typing import Callable
 from uuid import uuid4
@@ -61,6 +62,7 @@ class SessionInputController:
         self.active_turn: str | None = None
         self.active_input: str | None = None
         self.segment_id: str | None = None
+        self._batch_inputs: set[str] = set()
         self.stopping = False
         self._hold_generation = 0
         self._preparing: dict[str, tuple[dict, asyncio.Task]] = {}
@@ -68,7 +70,9 @@ class SessionInputController:
         for row in log.records():
             if row.get('_type') == 'input_event':
                 if row.get('input'):
-                    self.inputs[row['input']['input_id']] = row['input']
+                    self.inputs[row['input']['input_id']] = deepcopy(row['input'])
+                if 'input_order' in row:
+                    self._apply_input_order(row['input_order'])
                 if row.get('task'):
                     open_task = row['task'] if row['task'][
                         'state'] == 'started' else None
@@ -244,6 +248,82 @@ class SessionInputController:
                 'The message changed or has already been delivered')
         return item
 
+    def _apply_input_order(self, refs: list[dict]) -> None:
+        """Replace pending slots only, retaining unreferenced admissions."""
+        ordered = {}
+        for ref in refs:
+            item = self.inputs.get(ref['input_id'])
+            if item and item['state'] == 'pending':
+                item['revision'] = ref['revision']
+                ordered[item['input_id']] = item
+        for item in self.inputs.values():
+            if item['state'] == 'pending':
+                ordered.setdefault(item['input_id'], item)
+        pending = iter(ordered.values())
+        reordered = {}
+        for item in self.inputs.values():
+            if item['state'] == 'pending':
+                item = next(pending)
+            reordered[item['input_id']] = item
+        self.inputs = reordered
+
+    def reorder(self, inputs: list[dict]) -> list[dict]:
+        """Commit an exact, revision-checked pending snapshot in one event."""
+        identities = [ref['input_id'] for ref in inputs]
+        if len(set(identities)) != len(identities):
+            raise InputConflict('The input order contains duplicate messages')
+        current = {
+            item['input_id'] for item in self.inputs.values()
+            if item['state'] == 'pending'
+        }
+        if set(identities) != current:
+            raise InputConflict(
+                'The pending messages changed; refresh the queue')
+        for ref in inputs:
+            self._editable(ref['input_id'], ref['revision'])
+        refs = [{
+            'input_id': ref['input_id'], 'revision': ref['revision'] + 1
+        } for ref in inputs]
+        self.log.record_input_event({'input_order': refs})
+        self._apply_input_order(refs)
+        self._notify()
+        return self.pending()
+
+    def promote(self, input_id: str, revision: int,
+                expected_turn_id: str | None) -> dict:
+        """Promote to steering or lead the idle queue without re-preparing."""
+        if expected_turn_id != self.active_turn:
+            raise InputConflict('The target task has changed; refresh the queue')
+        if self.stopping:
+            raise InputConflict('The task is still stopping')
+        item = self._editable(input_id, revision)
+        self.validate_files(item['request'])
+        if self.active_turn and item['prepared'].get('command'):
+            raise InputConflict(
+                'Administrative commands are available after the current '
+                'task finishes')
+        updated = {
+            **item, 'revision': revision + 1,
+            'delivery': 'steer' if self.active_turn else 'queue',
+            'target_turn_id': self.active_turn, 'held': None,
+            'submitted_at': time.time()
+        }
+        updated.pop('error', None)
+        pending = [updated if item['input_id'] == input_id else item
+                   for item in self.inputs.values() if item['state'] == 'pending']
+        if self.active_turn is None:
+            pending = [updated] + [item for item in pending
+                                   if item['input_id'] != input_id]
+        refs = [{'input_id': item['input_id'], 'revision': item['revision']}
+                for item in pending]
+        self.log.record_input_event({
+            'input': deepcopy(updated), 'input_order': refs
+        })
+        self.inputs[input_id] = updated
+        self._apply_input_order(refs)
+        self._notify()
+        return deepcopy(updated)
+
     async def edit(self, input_id, revision, request, prepare):
         self._editable(input_id, revision)
         self.validate_files(request)
@@ -273,31 +353,46 @@ class SessionInputController:
     def start_next(self):
         if self.active_turn or self.stopping:
             return None
-        for item in self.inputs.values():
-            if item['state'] != 'pending' or item.get('held'):
-                continue
-            self._validate_delivery([item])
-            self.active_turn = uuid4().hex
-            self.active_input = item['input_id']
-            self.segment_id = uuid4().hex
-            self._task_event('started', self.active_turn)
-            item['claimed'] = True
-            self._notify()
-            return deepcopy(item)
-        return None
+        pending = [item for item in self.inputs.values()
+                   if item['state'] == 'pending' and not item.get('held')]
+        if not pending:
+            return None
+        item = pending[0]
+        batch = [item]
+        if not item['prepared'].get('command'):
+            for following in pending[1:]:
+                if following['prepared'].get('command') or any(
+                        following['prepared'].get(key) != item['prepared'].get(key)
+                        for key in ('model_id', 'reasoning_effort')):
+                    break
+                batch.append(following)
+        self._validate_delivery(batch)
+        self.active_turn = uuid4().hex
+        self.active_input = item['input_id']
+        self.segment_id = uuid4().hex
+        self._task_event('started', self.active_turn)
+        self._batch_inputs = {following['input_id'] for following in batch[1:]}
+        item['claimed'] = True
+        self._notify()
+        return deepcopy(item)
 
     def has_steering(self):
         return bool(self.active_turn) and any(
-            item['state'] == 'pending' and not item.get('held')
-            and item['delivery'] == 'steer'
-            and item['target_turn_id'] == self.active_turn
+            item['state'] == 'pending' and not item.get('held') and (
+                item['input_id'] in self._batch_inputs or (
+                    item['delivery'] == 'steer'
+                    and item['target_turn_id'] == self.active_turn))
             for item in self.inputs.values())
 
     def take_steering(self):
+        if not self.active_turn or self.stopping:
+            return []
         items = [
             item for item in self.inputs.values() if item['state'] == 'pending'
-            and not item.get('held') and item['delivery'] == 'steer'
-            and item['target_turn_id'] == self.active_turn
+            and not item.get('claimed') and not item.get('held') and (
+                item['input_id'] in self._batch_inputs or (
+                    item['delivery'] == 'steer'
+                    and item['target_turn_id'] == self.active_turn))
         ]
         self._validate_delivery(items)
         for item in items:
@@ -343,6 +438,7 @@ class SessionInputController:
         if self.active_turn:
             self._task_event('completed', self.active_turn)
         self.active_turn = self.active_input = self.segment_id = None
+        self._batch_inputs.clear()
         self._notify()
         return True
 
@@ -381,6 +477,7 @@ class SessionInputController:
         if self.active_turn:
             self._task_event('interrupted', self.active_turn)
         self.active_turn = self.active_input = self.segment_id = None
+        self._batch_inputs.clear()
         self.stopping = False
         self._notify()
 

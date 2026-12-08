@@ -49,7 +49,8 @@ async def test_real_child_credentials_absent_from_notices_history_model_and_trac
         messages = LLMAgent._report_mcp_availability(
             agent, [Message(role='user', content='hello')])
         notices = [e.text for e in sink.events if isinstance(e, Notice)]
-        assert notices and log.get_notices()
+        assert not notices
+        assert not log.get_notices()
         for output in (json.dumps(client.startup_failures), '\n'.join(notices),
                        (tmp_path / 'audit.jsonl').read_text(),
                        '\n'.join(m.content for m in messages),

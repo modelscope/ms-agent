@@ -324,6 +324,9 @@ export function ChatView({
           onType={ctx.scrollToBottom}
           onProjectChange={isNewChat ? ctx.setProjectOverride : undefined}
           thinking={ctx.thinking}
+          pendingInputs={ctx.pendingInputs}
+          onInputPromoted={ctx.onInputPromoted}
+          turnId={ctx.turnId}
           onOpenFile={openWorkspaceFile}
           autoSize={{
             minRows: 2,
@@ -350,6 +353,9 @@ export function ChatView({
         onType={ctx.scrollToBottom}
         onProjectChange={isNewChat ? ctx.setProjectOverride : undefined}
         thinking={ctx.thinking}
+        pendingInputs={ctx.pendingInputs}
+        onInputPromoted={ctx.onInputPromoted}
+        turnId={ctx.turnId}
         onOpenFile={openWorkspaceFile}
       />
     </div>

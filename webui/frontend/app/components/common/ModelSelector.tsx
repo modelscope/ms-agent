@@ -47,12 +47,11 @@ function ModelThinkingControl({ model, effort, disabled, onChange }: {
     }
     return () => { current = false }
   }, [effort, model.id, model.name, model.provider_id, model.generation_defaults])
-  const awaiting = effort !== undefined && effort !== model.generation_defaults?.effort && resolved?.effort !== effort
   const defaults = resolved && resolved.effort === effort ? resolved.defaults : model.generation_defaults
   const displayDefaults = defaults && effort !== undefined ? { ...defaults, effort } : defaults
   const options = defaults?.reasoning === false || defaults?.reasoning_control === 'none'
     ? [] : defaults?.effort_options ?? []
-  const locked = disabled || awaiting || !options.length || !!defaults?.raw_override || !!defaults?.configuration_error
+  const locked = disabled || !options.length || !!defaults?.raw_override || !!defaults?.configuration_error
   const selectedEffort = effort ?? defaults?.effort
   const label = thinkingLabel(displayDefaults, t)
 

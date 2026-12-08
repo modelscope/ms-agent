@@ -178,7 +178,8 @@ async def test_real_agent_preparation_reaches_first_model_token(tmp_path, monkey
     async for _ in result:
         pass
     assert any(isinstance(e, ContentDelta) and e.text == 'model reached' for e in sink.events)
-    assert any(isinstance(e, Notice) for e in sink.events)
+    assert not any(isinstance(e, Notice) and e.code == 'mcp_unavailable'
+                   for e in sink.events)
     assert any('optional MCP servers are unavailable' in (m.content or '') for m in seen)
 
 

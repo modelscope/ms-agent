@@ -307,8 +307,9 @@ async def submit(req: ChatRequest):
         req = req.model_copy(update={'input_id': uuid4().hex})
     project, session = _resolve_or_create(req)
     conversation = get(session.id)
-    request = req.model_dump(exclude={'input_id', 'expected_turn_id', 'session_id', 'project_id'})
-    mode = InteractionSettings(home()).get()
+    request = req.model_dump(exclude={
+        'input_id', 'expected_turn_id', 'session_id', 'project_id', 'delivery'})
+    mode = req.delivery or InteractionSettings(home()).get()
     if mode == 'steer' and conversation.controller.active_turn:
         if req.model_id or req.reasoning_effort:
             raise Conflict('An in-task input cannot change the model')
