@@ -269,33 +269,8 @@ def _ask_timeout_for(permission_mode: str | None) -> float | None:
     return None
 
 
-# The SDK's WebPermissionHandler stamps this feedback on the ONE path that denies
-# with nobody having decided: its ask() hitting the timeout (permission/handler.py).
-# Nothing else here ever sets feedback — resolve_permission() builds its
-# PermissionResponse from the action alone — so the string is what tells an
-# expired ask apart from a human's "Reject". Compared exactly on purpose: if the
-# SDK ever rewords it, a timeout degrades to a plain rejection (how it has always
-# looked), whereas a looser test risks labelling a deliberate refusal a timeout.
-_TIMEOUT_FEEDBACK = "Permission request timed out"
-
-
 def _persisting_permission_handler(sink, session_log_getter, timeout=None):
-    """WebPermissionHandler that also persists each resolved authorization to the
-    session log (``record_permission``), so history can replay the card in its
-    approved/rejected state. The record is display-only (filtered out of the LLM
-    context by SessionLog). ``session_log_getter`` is called lazily at ask() time
-    because the log is created when the agent's run loop starts (after this
-    handler is built).
-
-    It also ANNOUNCES a refusal (``permission_resolved``): the SDK's ask() returns
-    DENY silently on timeout, so without this the only hint reaching live viewers
-    is the gated call's errored result — the card sat there offering buttons for a
-    decision that had already been made for it.
-
-    A refusal nobody made carries ``reason: "timeout"`` — both on the wire and in
-    the persisted record, so a reload keeps it — because "rejected" alone reads as
-    a deliberate decision, and which one it was is exactly what tells the user
-    whether to just approve the retry."""
+    """Persist display-only authorization outcomes for history replay."""
     from ms_agent.permission.handler import (
         PermissionAction,
         WebPermissionHandler,
@@ -303,12 +278,13 @@ def _persisting_permission_handler(sink, session_log_getter, timeout=None):
 
     class _PersistingWebPermissionHandler(WebPermissionHandler):
         async def ask(self, tool_name, tool_args, context, suggestions=None,
-                      call_id=""):
+                      call_id="", forced=False, recheck=None):
             response = await super().ask(
-                tool_name, tool_args, context, suggestions, call_id=call_id)
+                tool_name, tool_args, context, suggestions, call_id=call_id,
+                forced=forced, recheck=recheck)
             denied = response.action == PermissionAction.DENY
-            timed_out = denied and str(
-                response.feedback or "") == _TIMEOUT_FEEDBACK
+            timed_out = (denied and self._timeout is not None
+                         and response == self._timeout_response())
             try:
                 log = session_log_getter()
                 if log is not None and hasattr(log, "record_permission"):
@@ -328,22 +304,6 @@ def _persisting_permission_handler(sink, session_log_getter, timeout=None):
                     log.record_permission(record)
             except Exception:  # never let persistence break the turn
                 logger.debug("permission record skipped", exc_info=True)
-            if denied:
-                # Announce the refusal NOW. Covers both ways one happens: the
-                # full-access timeout (no client action at all) and a deny in
-                # ANOTHER tab. Carries no request_id — the decision is final, so
-                # the card must render its rejected state, not live buttons. The
-                # frontend merges it onto the ask by call_id.
-                event = {
-                    "type": "permission_resolved",
-                    "call_id": str(call_id or ""),
-                    "tool_name": tool_name,
-                    "tool_args": tool_args,
-                    "state": "rejected",
-                }
-                if timed_out:
-                    event["reason"] = "timeout"
-                sink.push(event)
             return response
 
     return _PersistingWebPermissionHandler(
@@ -983,16 +943,17 @@ class RuntimeRegistry:
         return handler.resolve(request_id, answers_from_dicts(answers or []))
 
     def set_project_permission_mode(self, project_id: str, mode: str) -> int:
-        """Hot-apply a project's permission mode to its LIVE runtimes.
+        """Schedule a project mode change on the live runtimes' event loop."""
+        loop = self._loop
+        if loop is None or not self._runtimes:
+            return 0
+        n = sum(getattr(rt.project, "id", None) == project_id
+                for rt in list(self._runtimes.values()))
+        loop.call_soon_threadsafe(self._apply_project_permission_mode, project_id, mode)
+        return n
 
-        The SDK's ``set_permission_mode`` swaps the enforcer's frozen config in
-        place, so the next tool call obeys the new mode without rebuilding the
-        agent (an in-flight turn is unaffected until its next call). Runtimes
-        built later pick the mode up from the project sidecar at build time.
-        Returns how many runtimes were updated.
-        """
-        n = 0
-        for rt in self._runtimes.values():
+    def _apply_project_permission_mode(self, project_id: str, mode: str) -> None:
+        for rt in list(self._runtimes.values()):
             if getattr(rt.project, "id", None) != project_id:
                 continue
             agent = getattr(rt, "agent", None)
@@ -1000,10 +961,8 @@ class RuntimeRegistry:
                 continue
             try:
                 agent.set_permission_mode(mode)
-                n += 1
             except Exception:  # never let a mode toggle break a live session
                 logger.debug("permission mode hot-apply skipped", exc_info=True)
-        return n
 
     async def interrupt(self, session_id: str) -> bool:
         """Explicit stop (POST /api/chat/interrupt): discard the live runtime so

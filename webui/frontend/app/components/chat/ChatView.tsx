@@ -315,6 +315,7 @@ export function ChatView({
 
           sessionId={activeSessionId}
           onContextComplete={ctx.refreshMessages}
+          onContextActivityChange={ctx.onContextActivityChange}
           modelSelection={modelSelection}
           modelSelectionDisabled={isNewChat && ctx.loading}
           project={activeProject}
@@ -324,6 +325,9 @@ export function ChatView({
           onType={ctx.scrollToBottom}
           onProjectChange={isNewChat ? ctx.setProjectOverride : undefined}
           thinking={ctx.thinking}
+          pendingInputs={ctx.pendingInputs}
+          onInputPromoted={ctx.onInputPromoted}
+          turnId={ctx.turnId}
           onOpenFile={openWorkspaceFile}
           autoSize={{
             minRows: 2,
@@ -341,6 +345,7 @@ export function ChatView({
 
           sessionId={activeSessionId}
           onContextComplete={ctx.refreshMessages}
+          onContextActivityChange={ctx.onContextActivityChange}
         modelSelection={modelSelection}
         modelSelectionDisabled={isNewChat && ctx.loading}
         project={activeProject}
@@ -350,6 +355,9 @@ export function ChatView({
         onType={ctx.scrollToBottom}
         onProjectChange={isNewChat ? ctx.setProjectOverride : undefined}
         thinking={ctx.thinking}
+        pendingInputs={ctx.pendingInputs}
+        onInputPromoted={ctx.onInputPromoted}
+        turnId={ctx.turnId}
         onOpenFile={openWorkspaceFile}
       />
     </div>

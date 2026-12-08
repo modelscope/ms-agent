@@ -816,19 +816,7 @@ class _TurnMapper:
         return [ChatChunk(type="step", meta=_inline_auth_meta(meta, tool, args))]
 
     def _permission_resolved_step(self, payload: dict) -> list[ChatChunk]:
-        """A refusal decided WITHOUT this client acting: the ask timed out, or
-        another viewer denied it. Emitted by the runtime's permission handler (the
-        SDK announces nothing when it times out), so the card flips to "rejected"
-        at the moment the decision is made instead of waiting for the gated call's
-        errored result.
-
-        Deliberately carries no ``request_id``: the decision is final, so the card
-        must render its rejected state rather than live buttons. Shares the ask's
-        ``call_id`` and ``group`` so the frontend replaces that card in place.
-
-        ``reason`` (``"timeout"``) distinguishes the two: an expired ask says so,
-        since "rejected" on its own reads as a decision somebody took.
-        """
+        """Update the original approval card before the tool result arrives."""
         tool = str(payload.get("tool_name") or "")
         call_id = str(payload.get("call_id") or "")
         args = _as_dict(payload.get("tool_args"))
@@ -848,6 +836,8 @@ class _TurnMapper:
             "group": group,
             "source": _tool_source(tool),
         }
+        if meta["state"] == "approved":
+            meta["request_id"] = str(payload.get("request_id") or "")
         reason = str(payload.get("reason") or "")
         if reason:
             meta["reason"] = reason

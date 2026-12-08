@@ -1,7 +1,7 @@
 """Non-destructive compaction, response evidence, and restore regressions."""
 from copy import deepcopy
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from omegaconf import OmegaConf
@@ -284,6 +284,50 @@ def test_hook_attachments_roundtrip_and_hard_error_not_retried():
     restored = _dicts_to_messages(json.loads(json.dumps([row])))
     assert 'critical context' in condense_hook_attachments_for_llm(restored)[-1].content
     assert not is_retryable_error(ContextBudgetExceeded('too large'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['completed', 'not_needed', 'failed', 'cancelled', 'blocked'])
+async def test_agent_exposes_compaction_activity_until_terminal_status(tmp_path, outcome):
+    import asyncio
+
+    log = SessionLog(tmp_path)
+    log.append({'role': 'user', 'content': 'old context'})
+    agent = LLMAgent.__new__(LLMAgent)
+    agent.config = OmegaConf.create({})
+    agent.session_log = log
+    agent._event_sink = None
+    agent.tool_manager = NS(get_tools=AsyncMock(return_value=[]))
+    agent._build_assembler_config = lambda *_: budget()
+    assembler = NS(strategies=[], config={})
+    agent.context_assembler = assembler
+
+    async def assemble():
+        assert agent.context_operation['status'] == 'running'
+        assert agent.context_operation['trigger'] == 'auto'
+        if outcome == 'completed':
+            log.commit_compaction([{'role': 'user', 'content': 'summary'}], {
+                'operation_id': agent.context_operation['id'],
+                'tokens_before': 100, 'tokens_after': 10, 'status': 'completed'})
+        elif outcome == 'failed':
+            raise RuntimeError('summary failed')
+        elif outcome == 'cancelled':
+            raise asyncio.CancelledError()
+        elif outcome == 'blocked':
+            raise ContextBudgetExceeded('too large')
+        return []
+
+    assembler.assemble_async = assemble
+    if outcome in ('failed', 'cancelled', 'blocked'):
+        exception = {'failed': RuntimeError, 'cancelled': asyncio.CancelledError,
+                     'blocked': ContextBudgetExceeded}[outcome]
+        with pytest.raises(exception):
+            await agent.compact_context()
+    else:
+        assert (await agent.compact_context())['status'] == outcome
+    assert agent.context_operation['status'] == outcome
+    if outcome == 'not_needed':
+        assert not log.get_context_operations()
 
 
 def test_agent_shared_budget_resolves_model_switch_and_disabled_config(tmp_path):

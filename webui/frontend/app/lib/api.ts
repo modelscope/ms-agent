@@ -347,7 +347,7 @@ export const api = {
   // Sessions
   listSessions: (projectId?: string) =>
     json<Session[]>(`/api/sessions${q({ project_id: projectId })}`),
-  getContext: (id: string) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, { silent: true }),
+  getContext: (id: string, opts: ApiCallOpts = { silent: true }) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, opts),
   retryContext: (id: string) => json<{ status: string }>(`/api/sessions/${id}/context/retry`, { method: 'POST' }),
   compactContext: (id: string) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }),
   getSession: (id: string, opts?: ApiCallOpts) =>
@@ -893,11 +893,11 @@ export const api = {
   // Explicitly stop a session's in-flight turn (the composer Stop button).
   // Distinct from merely closing the SSE (navigating away), which keeps the turn
   // running in the background; only this cancels it and seals it as interrupted.
-  interruptChat: (sessionId: string, expectedTurnId?: string | null) =>
+  interruptChat: (sessionId: string, expectedTurnId?: string | null, opts: ApiCallOpts = { silent: true }) =>
     json<{ stopped: boolean }>('/api/chat/interrupt', {
       method: 'POST',
       body: JSON.stringify({ session_id: sessionId, expected_turn_id: expectedTurnId })
-    }, { silent: true }),
+    }, opts),
 
   submitInput: (body: AgentInput) => json<InputReceipt>('/api/chat/inputs', {
     method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(15000)
@@ -909,6 +909,14 @@ export const api = {
   withdrawInput: (sid: string, id: string, revision: number) =>
     json<ConversationState>(`/api/chat/sessions/${sid}/inputs/${id}?revision=${revision}`, { method: 'DELETE' }, { silent: true }),
   resumeInputs: (sid: string) => json<ConversationState>(`/api/chat/sessions/${sid}/inputs/resume`, { method: 'POST' }, { silent: true }),
+  reorderInputs: (sid: string, inputs: { input_id: string; revision: number }[]) =>
+    json<ConversationState>(`/api/chat/sessions/${sid}/inputs/reorder`, {
+      method: 'POST', body: JSON.stringify({ inputs })
+    }, { silent: true }),
+  promoteInput: (sid: string, id: string, revision: number, expectedTurnId: string | null) =>
+    json<ConversationState>(`/api/chat/sessions/${sid}/inputs/${id}/promote`, {
+      method: 'POST', body: JSON.stringify({ revision, expected_turn_id: expectedTurnId })
+    }, { silent: true }),
 
   // Browser presence heartbeat (~10s cadence, sent by the app shell). Keeps
   // background turns alive across refresh/navigation and returns the sessions

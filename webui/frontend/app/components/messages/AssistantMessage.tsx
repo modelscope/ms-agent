@@ -1,4 +1,3 @@
-import { useT } from '~/lib/i18n'
 import { Markdown } from '~/components/common/Markdown'
 import type { AgentMessage, AgentPart } from '~/lib/agentProvider'
 import type { OnOpenStep, OnOpenFile } from './types'
@@ -130,8 +129,9 @@ export function AssistantMessage({
   onOpenStep?: OnOpenStep
   onOpenFile?: OnOpenFile
 }) {
-  const { t } = useT()
-  const parts = message.parts
+  const parts = message.parts?.filter(
+    (part) => part.kind !== 'notice' || part.code !== 'mcp_unavailable'
+  )
 
   if (!parts || parts.length === 0) {
     return (
@@ -286,7 +286,6 @@ export function AssistantMessage({
       )}
       {noticeParts.map((p, i) => (
         <div key={`notice-${i}`} role="status" className="rounded-xl bg-msa-fill-2 p-3 text-sm text-msa-text-2">
-          {p.code === 'mcp_unavailable' && <div>{t.resources.mcpUnavailable}</div>}
           <div className="whitespace-pre-line text-xs">{p.text}</div>
         </div>
       ))}

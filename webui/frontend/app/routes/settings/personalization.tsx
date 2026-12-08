@@ -160,15 +160,21 @@ export default function PersonalizationSettings() {
           onChange={e => updateSettings({ follow_up_behavior: e.target.value })}
         >
           {(['queue', 'steer'] as const).map(mode => (
-            <label key={mode} className={`rounded-xl border px-4 py-3 transition-colors ${
-              (settings?.follow_up_behavior ?? 'queue') === mode
-                ? 'border-msa-brand bg-msa-fill-1' : 'border-msa-line-1'
-            }`}>
-              <Radio value={mode}>{t.followUp[mode]}</Radio>
-              <p className="mt-1 pl-6 text-xs leading-relaxed text-msa-text-3">
+            <Radio
+              key={mode}
+              value={mode}
+              className={`m-0! w-full items-start! rounded-xl border px-4 py-3 transition-colors ${
+                (settings?.follow_up_behavior ?? 'queue') === mode
+                  ? 'border-msa-purple-5 bg-msa-fill-2'
+                  : `border-msa-line-1 bg-transparent ${settings ? 'hover:border-msa-line-3 hover:bg-msa-fill-2' : ''}`
+              }`}
+              classNames={{ icon: 'mt-0.5 self-start!', label: 'min-w-0 flex-1' }}
+            >
+              <span className="block leading-5">{t.followUp[mode]}</span>
+              <span className="mt-1 block text-xs leading-relaxed text-msa-text-3">
                 {mode === 'queue' ? t.followUp.queueDesc : t.followUp.steerDesc}
-              </p>
-            </label>
+              </span>
+            </Radio>
           ))}
         </Radio.Group>
       </section>
