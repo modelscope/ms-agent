@@ -40,14 +40,27 @@ async def test_queue_and_steering_have_distinct_consumption_boundaries(tmp_path)
     assert c.finish() is False
     batch = c.take_steering()
     assert [i['input_id'] for i in batch] == ['s1', 's2']
+    assert all(item['delivery'] == 'steer' and item['target_turn_id'] == turn
+               for item in batch)
+    assert all(not c.inputs[identity].get('claimed') for identity in ['q1', 'q2'])
     for item in batch:
         deliver(c, item)
     assert c.active_turn == turn
     assert c.finish()
-    next_input = c.start_next()
-    assert next_input['input_id'] == 'q1'
-    assert c.active_turn != turn
-    assert [m['input_id'] for m in c.log.get_all_messages()] == ['a', 's1', 's2']
+    turns = [turn]
+    for identity in ['q1', 'q2']:
+        next_input = c.start_next()
+        assert next_input['input_id'] == identity
+        assert next_input['delivery'] == 'queue' and next_input['target_turn_id'] is None
+        assert c.active_turn not in turns
+        turns.append(c.active_turn)
+        deliver(c, next_input)
+        assert c.take_steering() == []
+        assert c.finish()
+    assert c.start_next() is None
+    rows = c.log.get_all_messages()
+    assert [row['input_id'] for row in rows] == ['a', 's1', 's2', 'q1', 'q2']
+    assert [row['turn_id'] for row in rows] == [turn, turn, turn, *turns[1:]]
 
 
 @pytest.mark.asyncio
@@ -300,14 +313,15 @@ async def test_reorder_is_one_durable_event_and_survives_resume(tmp_path):
     assert restored.inputs['cancelled']['state'] == 'cancelled'
     assert restored.start_next() is None
     restored.resume()
-    item = restored.start_next()
-    assert item['input_id'] == 'b'
-    deliver(restored, item)
-    batch = restored.take_steering()
-    assert [item['input_id'] for item in batch] == ['a', 'new']
-    for item in batch:
+    turns = []
+    for identity in ['b', 'a', 'new']:
+        item = restored.start_next()
+        assert item['input_id'] == identity
+        assert restored.active_turn not in turns
+        turns.append(restored.active_turn)
         deliver(restored, item)
-    assert restored.finish()
+        assert restored.take_steering() == []
+        assert restored.finish()
     assert restored.start_next() is None
     assert [row['input_id'] for row in restored.log.get_all_messages()
             if row['role'] == 'user'] == ['delivered', 'b', 'a', 'new']
@@ -488,12 +502,26 @@ async def test_promote_idle_front_and_hold_release_survive_restart(tmp_path):
     assert promoted['delivery'] == 'queue' and promoted['target_turn_id'] is None
     assert promoted['held'] is None
     assert [item['input_id'] for item in c.pending()] == ['c', 'a', 'b']
-    assert c.inputs['a']['held'] == 'restart'
+    assert all(c.inputs[identity]['held'] == 'restart' for identity in ['a', 'b'])
+    assert all(c.inputs[identity]['delivery'] == 'queue' and
+               c.inputs[identity]['target_turn_id'] is None for identity in ['a', 'b'])
     restored = controller(tmp_path)
     assert order_refs(restored) == order_refs(c)
     assert restored.pending()[0]['submitted_at'] == promoted['submitted_at']
     restored.resume()
-    assert restored.start_next()['input_id'] == 'c'
+    turns = []
+    for identity in ['c', 'a', 'b']:
+        item = restored.start_next()
+        assert item['input_id'] == identity
+        assert restored.active_turn not in turns
+        turns.append(restored.active_turn)
+        if item['prepared'].get('command'):
+            restored.deliver_command(identity)
+        else:
+            deliver(restored, item)
+        assert restored.take_steering() == []
+        assert restored.finish()
+    assert restored.start_next() is None
 
 
 @pytest.mark.asyncio
@@ -584,7 +612,7 @@ async def test_withdraw_edit_and_reaccept_uses_new_identity_at_tail(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('entry', ['queue', 'idle-promote'])
-async def test_ready_queue_batch_shares_turn_and_preserves_order(tmp_path, entry):
+async def test_ready_queue_uses_independent_turns_and_preserves_order_after_restart(tmp_path, entry):
     c = controller(tmp_path)
     identities = [f'input-{i}' for i in range(c.MAX_PENDING)]
     for identity in identities:
@@ -592,48 +620,66 @@ async def test_ready_queue_batch_shares_turn_and_preserves_order(tmp_path, entry
     if entry == 'idle-promote':
         c.promote(identities[-1], 1, None)
         identities = [identities[-1], *identities[:-1]]
-    first = c.start_next()
-    turn = c.active_turn
-    assert first['input_id'] == identities[0]
-    deliver(c, first)
-    assert not c.finish()
-    batch = c.take_steering()
-    assert [item['input_id'] for item in batch] == identities[1:]
-    assert c.take_steering() == []
-    assert not c.finish()
-    for item in batch:
+    turns = []
+    for index, identity in enumerate(identities):
+        item = c.start_next()
+        assert item['input_id'] == identity
+        assert item['delivery'] == 'queue' and item['target_turn_id'] is None
+        assert c.active_turn not in turns
+        turns.append(c.active_turn)
         deliver(c, item)
-    c.append_message({'role': 'assistant', 'content': 'combined answer'})
-    assert c.finish() and c.start_next() is None
+        assert [pending['input_id'] for pending in c.pending()] == identities[index + 1:]
+        assert all(not pending.get('claimed') for pending in c.pending())
+        assert c.take_steering() == []
+        c.append_message({'role': 'assistant', 'content': f'answer to {identity}'})
+        assert c.finish()
+        if index == 0:
+            c = controller(tmp_path)
+            assert c.inputs[identity]['state'] == 'delivered'
+            assert [pending['input_id'] for pending in c.pending()] == identities[1:]
+            assert c.start_next() is None
+            c.resume()
+    assert c.start_next() is None
     rows = [row for row in c.log.get_all_messages() if row['role'] == 'user']
     assert [row['input_id'] for row in rows] == identities
-    assert all(row['turn_id'] == turn and row['delivery'] == 'queue' for row in rows)
+    assert [row['turn_id'] for row in rows] == turns
+    assert all(row['delivery'] == 'queue' for row in rows)
     restored = controller(tmp_path)
-    assert restored.pending() == []
+    assert restored.pending() == [] and restored.start_next() is None
     assert [row['input_id'] for row in restored.log.get_all_messages()
             if row['role'] == 'user'] == identities
 
 
 @pytest.mark.asyncio
-async def test_queue_arrivals_after_batch_start_wait_for_the_next_task(tmp_path):
+async def test_queue_arrivals_after_start_keep_each_input_in_its_own_turn(tmp_path):
     c = controller(tmp_path)
     await accept(c, 'first')
     await accept(c, 'second')
     deliver(c, c.start_next())
-    turn = c.active_turn
+    turns = [c.active_turn]
     await accept(c, 'later')
-    batch = c.take_steering()
-    assert [item['input_id'] for item in batch] == ['second']
-    for item in batch:
-        deliver(c, item)
+    assert c.take_steering() == []
+    assert [item['input_id'] for item in c.pending()] == ['second', 'later']
     assert c.finish()
-    assert c.start_next()['input_id'] == 'later' and c.active_turn != turn
+    for identity in ['second', 'later']:
+        item = c.start_next()
+        assert item['input_id'] == identity
+        assert c.active_turn not in turns
+        turns.append(c.active_turn)
+        deliver(c, item)
+        assert c.take_steering() == []
+        assert c.finish()
+    assert c.start_next() is None
+    rows = c.log.get_all_messages()
+    assert [row['input_id'] for row in rows] == ['first', 'second', 'later']
+    assert [row['turn_id'] for row in rows] == turns
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('boundary', ['command', 'first-command', 'model_id', 'reasoning_effort'])
-async def test_queue_batch_respects_commands_and_frozen_model_settings(tmp_path, boundary):
+async def test_queue_inputs_keep_independent_turns_and_frozen_model_settings(tmp_path, boundary):
     c = controller(tmp_path)
+    expected = {}
     for identity in ['first', 'boundary', 'last']:
         prepared = {'prompt': identity, 'model_id': 'model', 'reasoning_effort': 'high'}
         if boundary == 'first-command' and identity == 'first':
@@ -643,22 +689,22 @@ async def test_queue_batch_respects_commands_and_frozen_model_settings(tmp_path,
                 prepared['command'] = True
             elif boundary in ('model_id', 'reasoning_effort'):
                 prepared[boundary] = 'different'
+        expected[identity] = prepared.copy()
         await c.accept(identity, {'message': {'content': identity}},
                        lambda request, prepared=prepared: asyncio.sleep(0, result=prepared))
+    turns = []
     for identity in ['first', 'boundary', 'last']:
         item = c.start_next()
         assert item['input_id'] == identity
+        assert item['prepared'] == expected[identity]
+        assert c.active_turn not in turns
+        turns.append(c.active_turn)
         if item['prepared'].get('command'):
             c.deliver_command(identity)
         else:
             deliver(c, item)
-        if boundary == 'first-command' and identity == 'boundary':
-            batch = c.take_steering()
-            assert [item['input_id'] for item in batch] == ['last']
-            for item in batch:
-                deliver(c, item)
-            assert c.finish()
-            break
+        assert c.inputs[identity]['state'] == 'delivered'
+        assert c.inputs[identity]['turn_id'] == c.active_turn
         assert c.take_steering() == []
         assert c.finish()
     assert c.start_next() is None
@@ -666,28 +712,40 @@ async def test_queue_batch_respects_commands_and_frozen_model_settings(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_queue_batch_stop_and_restart_never_replay_delivered_inputs(tmp_path):
+async def test_queue_stop_and_restart_resume_each_input_without_replaying_delivery(tmp_path):
     c = controller(tmp_path)
     for identity in ['first', 'second', 'third']:
         await accept(c, identity)
     deliver(c, c.start_next())
-    assert [item['input_id'] for item in c.take_steering()] == ['second', 'third']
+    turns = [c.active_turn]
+    assert c.take_steering() == []
     c.hold()
     c.stopped()
     assert c.take_steering() == [] and c.start_next() is None
     restored = controller(tmp_path)
+    assert restored.inputs['first']['state'] == 'delivered'
     assert [item['input_id'] for item in restored.pending()] == ['second', 'third']
+    assert all(item['held'] == 'stopped' for item in restored.pending())
+    assert restored.start_next() is None
     restored.resume()
-    deliver(restored, restored.start_next())
-    for item in restored.take_steering():
+    for identity in ['second', 'third']:
+        item = restored.start_next()
+        assert item['input_id'] == identity
+        assert restored.active_turn not in turns
+        turns.append(restored.active_turn)
         deliver(restored, item)
-    assert restored.finish()
-    assert [row['input_id'] for row in controller(tmp_path).log.get_all_messages()
-            if row['role'] == 'user'] == ['first', 'second', 'third']
+        assert restored.take_steering() == []
+        assert restored.finish()
+    assert restored.start_next() is None
+    recovered = controller(tmp_path)
+    assert recovered.pending() == [] and recovered.start_next() is None
+    rows = [row for row in recovered.log.get_all_messages() if row['role'] == 'user']
+    assert [row['input_id'] for row in rows] == ['first', 'second', 'third']
+    assert [row['turn_id'] for row in rows] == turns
 
 
 @pytest.mark.asyncio
-async def test_missing_batch_attachment_holds_before_any_input_is_dispatched(tmp_path):
+async def test_missing_queue_attachment_is_held_only_when_its_turn_starts(tmp_path):
     from ms_agent.project import Workspace
     c = controller(tmp_path)
     c.workspace = Workspace(tmp_path / 'workspace')
@@ -695,25 +753,52 @@ async def test_missing_batch_attachment_holds_before_any_input_is_dispatched(tmp
     await accept(c, 'first')
     await c.accept('second', {'message': {'content': 'read', 'files': [{'path': 'note.txt'}]}}, prepare)
     c.workspace.delete('note.txt')
+    first = c.start_next()
+    assert first['input_id'] == 'first'
+    deliver(c, first)
+    assert c.take_steering() == []
+    assert c.inputs['second']['held'] is None and not c.stopping
+    assert c.finish()
     with pytest.raises(ValueError, match='no longer available'):
         c.start_next()
-    assert c.active_turn is None and c.log.get_all_messages() == []
-    assert all(item['held'] == 'unavailable' for item in c.pending())
-    assert all(item['held'] == 'unavailable' for item in controller(tmp_path).pending())
+    assert c.active_turn is None and c.stopping
+    assert c.inputs['first']['state'] == 'delivered'
+    assert c.inputs['first']['held'] is None and 'error' not in c.inputs['first']
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['first']
+    assert [item['input_id'] for item in c.pending()] == ['second']
+    assert c.inputs['second']['held'] == 'unavailable'
+    assert 'note.txt' in c.inputs['second']['error']
+    restored = controller(tmp_path)
+    assert restored.inputs['first']['state'] == 'delivered'
+    assert [item['input_id'] for item in restored.pending()] == ['second']
+    assert restored.pending()[0]['held'] == 'unavailable'
+    assert 'note.txt' in restored.pending()[0]['error']
+    assert restored.start_next() is None
 
 
 @pytest.mark.asyncio
-async def test_edit_and_withdraw_unconsumed_batch_items_preserve_delivery_identity(tmp_path):
+async def test_edit_and_withdraw_queued_items_preserve_identity_in_the_next_turn(tmp_path):
     c = controller(tmp_path)
     for identity in ['first', 'edited', 'withdrawn']:
         await accept(c, identity)
     deliver(c, c.start_next())
+    first_turn = c.active_turn
     await c.edit('edited', 1, {'message': {'content': 'updated'}}, prepare)
     c.withdraw('withdrawn', 1)
-    batch = c.take_steering()
-    assert [item['input_id'] for item in batch] == ['edited']
-    assert batch[0]['prepared']['prompt'] == 'updated'
-    deliver(c, batch[0])
+    assert c.take_steering() == []
+    assert [item['input_id'] for item in c.pending()] == ['edited']
     assert c.finish()
-    assert [(row['input_id'], row['content']) for row in c.log.get_all_messages()] == [
+    item = c.start_next()
+    assert item['input_id'] == 'edited' and item['revision'] == 2
+    assert item['delivery'] == 'queue' and item['target_turn_id'] is None
+    assert item['prepared']['prompt'] == 'updated'
+    assert c.active_turn != first_turn
+    edited_turn = c.active_turn
+    deliver(c, item)
+    assert c.take_steering() == []
+    assert c.finish() and c.start_next() is None
+    assert c.inputs['withdrawn']['state'] == 'cancelled'
+    rows = c.log.get_all_messages()
+    assert [(row['input_id'], row['content']) for row in rows] == [
         ('first', 'first'), ('edited', 'updated')]
+    assert [row['turn_id'] for row in rows] == [first_turn, edited_turn]

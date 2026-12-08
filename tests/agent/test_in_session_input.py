@@ -126,11 +126,9 @@ async def test_started_tool_batch_finishes_before_multiple_steers(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['steer', 'promote', 'queue'])
+@pytest.mark.parametrize('mode', ['steer', 'promote'])
 async def test_ready_inputs_share_one_model_request_with_original_attachments(tmp_path, mode):
     agent, c, send = await agent_for(tmp_path)
-    if mode == 'queue':
-        assert c.finish()
     originals = []
     for identity in ['first', 'second', 'third']:
         request = {'message': {'role': 'user', 'content': identity,
@@ -147,13 +145,6 @@ async def test_ready_inputs_share_one_model_request_with_original_attachments(tm
             c.promote(identity, item['revision'], c.active_turn)
         originals.append((request, prepared))
     rows = [Message(role='assistant', content='previous answer')]
-    if mode == 'queue':
-        first = c.start_next()
-        message = Message(role='user', content=first['prepared']['prompt'],
-                          attachments=first['prepared']['attachments'])
-        agent._prepare_controlled_input([message])
-        agent._append_session_message(message)
-        rows.append(message)
     snapshots = []
     async def generate(messages, tools):
         snapshots.append(list(messages))
@@ -176,6 +167,43 @@ async def test_ready_inputs_share_one_model_request_with_original_attachments(tm
     assert [call.args[0].input_id for call in agent._event_sink.emit.call_args_list
             if hasattr(call.args[0], 'input_id')] == ['first', 'second', 'third']
     assert await agent._consume_steering(outputs[-1]) is False
+
+
+@pytest.mark.asyncio
+async def test_ready_queued_inputs_use_separate_model_requests(tmp_path):
+    agent, c, send = await agent_for(tmp_path)
+    assert c.finish()
+    identities = ['first', 'second', 'third']
+    for identity in identities:
+        await send(identity, 'queue')
+    snapshots = []
+    async def generate(messages, tools):
+        snapshots.append([row.content for row in messages if row.role == 'user'])
+        return Message(role='assistant', content='individual answer')
+    agent._generate_response = generate
+    rows = [Message(role='user', content='initial')]
+    turns = []
+    for identity in identities:
+        item = c.start_next()
+        assert item['input_id'] == identity
+        turns.append(c.active_turn)
+        message = Message(role='user', content=item['prepared']['prompt'])
+        agent._prepare_controlled_input([message])
+        agent._append_session_message(message)
+        rows.append(message)
+        outputs = [part async for part in LLMAgent.step.__wrapped__(agent, rows)]
+        rows = outputs[-1]
+        agent._append_session_message(rows[-1])
+        assert c.take_steering() == [] and c.finish()
+    assert snapshots == [
+        ['initial', 'first'],
+        ['initial', 'first', 'second'],
+        ['initial', 'first', 'second', 'third'],
+    ]
+    assert len(set(turns)) == 3
+    assert c.start_next() is None and c.pending() == []
+    assert [row['input_id'] for row in c.log.get_all_messages()
+            if row['role'] == 'user'] == ['initial', *identities]
 
 
 @pytest.mark.asyncio

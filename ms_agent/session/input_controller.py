@@ -62,7 +62,6 @@ class SessionInputController:
         self.active_turn: str | None = None
         self.active_input: str | None = None
         self.segment_id: str | None = None
-        self._batch_inputs: set[str] = set()
         self.stopping = False
         self._hold_generation = 0
         self._preparing: dict[str, tuple[dict, asyncio.Task]] = {}
@@ -358,30 +357,20 @@ class SessionInputController:
         if not pending:
             return None
         item = pending[0]
-        batch = [item]
-        if not item['prepared'].get('command'):
-            for following in pending[1:]:
-                if following['prepared'].get('command') or any(
-                        following['prepared'].get(key) != item['prepared'].get(key)
-                        for key in ('model_id', 'reasoning_effort')):
-                    break
-                batch.append(following)
-        self._validate_delivery(batch)
+        self._validate_delivery([item])
         self.active_turn = uuid4().hex
         self.active_input = item['input_id']
         self.segment_id = uuid4().hex
         self._task_event('started', self.active_turn)
-        self._batch_inputs = {following['input_id'] for following in batch[1:]}
         item['claimed'] = True
         self._notify()
         return deepcopy(item)
 
     def has_steering(self):
         return bool(self.active_turn) and any(
-            item['state'] == 'pending' and not item.get('held') and (
-                item['input_id'] in self._batch_inputs or (
-                    item['delivery'] == 'steer'
-                    and item['target_turn_id'] == self.active_turn))
+            item['state'] == 'pending' and not item.get('held')
+            and item['delivery'] == 'steer'
+            and item['target_turn_id'] == self.active_turn
             for item in self.inputs.values())
 
     def take_steering(self):
@@ -389,10 +378,9 @@ class SessionInputController:
             return []
         items = [
             item for item in self.inputs.values() if item['state'] == 'pending'
-            and not item.get('claimed') and not item.get('held') and (
-                item['input_id'] in self._batch_inputs or (
-                    item['delivery'] == 'steer'
-                    and item['target_turn_id'] == self.active_turn))
+            and not item.get('claimed') and not item.get('held')
+            and item['delivery'] == 'steer'
+            and item['target_turn_id'] == self.active_turn
         ]
         self._validate_delivery(items)
         for item in items:
@@ -438,7 +426,6 @@ class SessionInputController:
         if self.active_turn:
             self._task_event('completed', self.active_turn)
         self.active_turn = self.active_input = self.segment_id = None
-        self._batch_inputs.clear()
         self._notify()
         return True
 
@@ -477,7 +464,6 @@ class SessionInputController:
         if self.active_turn:
             self._task_event('interrupted', self.active_turn)
         self.active_turn = self.active_input = self.segment_id = None
-        self._batch_inputs.clear()
         self.stopping = False
         self._notify()
 
