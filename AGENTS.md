@@ -14,8 +14,11 @@ and WebUI interfaces.
 - Before every push, verify the current branch, destination repository and
   destination branch. Push to the intended feature or PR branch. A request to
   "push the current branch" never authorizes a direct push to upstream `main`.
-- If the checkout is on `main`, switch to the intended PR branch or create a
-  feature branch before making and pushing changes.
+- Never make task changes on `main`; use the intended PR or feature branch
+  in an appropriate worktree.
+- Keep the current worktree on its task branch. Do not switch it to `main` or
+  another branch without an explicit request; use another idle local worktree
+  when a different checkout is needed.
 
 ## Architecture
 
