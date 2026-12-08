@@ -29,8 +29,8 @@ DashScope          ``enable_thinking`` AND, on         low/medium/xhigh      per
                    CANNOT travel with                  minimal→low)
                    ``thinking_budget``
 DashScope other    ``enable_thinking`` only            — (no effort field)   per model
-ModelScope         ``enable_thinking`` (gateway) /     — (no effort field)   per model
-                   ``chat_template_kwargs``
+ModelScope         ``reasoning_effort`` or            per model             per model
+                   ``enable_thinking`` (toggle only)
 OpenRouter         ``reasoning: {effort|max_tokens}``  per model, published  inferred
                                                        in ``/api/v1/models``
 Anthropic          ``output_config.effort`` +          low…max               high
@@ -230,9 +230,8 @@ _FAMILY_TIERS = {
     # set for qwen3.8-max, the only Qwen with a real effort field, is
     # low / medium / xhigh.
     'dashscope': ('off', 'minimal', 'low', 'medium', 'high', 'xhigh'),
-    # No effort field at all: the switch is a boolean, so every "how hard"
-    # collapses onto "on". Corroborated for MiniMax M3 and the ModelScope-hosted
-    # Qwen3.5 family by opencode's model catalog, which lists them as `toggle`.
+    # Historical fallback for uncatalogued models only. ModelScope catalog
+    # descriptors below can advertise per-model effort levels.
     'modelscope': ('off', 'high'),
     'minimax': ('off', 'high'),
     'anthropic': ('off', 'high'),
@@ -514,9 +513,9 @@ def _model_controls(meta: dict, family: str) -> tuple:
         # Only the effort dialect is implemented, including none when the
         # descriptor explicitly confirms a switch alongside effort levels.
         toggle, budget, bounds = toggle and bool(values), False, {}
-    elif family in ('modelscope', 'minimax'):
+    elif family == 'minimax':
         values, budget, bounds = [], False, {}
-    elif family in ('deepseek', 'zhipu', 'moonshot'):
+    elif family in ('modelscope', 'deepseek', 'zhipu', 'moonshot'):
         budget, bounds = False, {}
     if values:
         options = ['auto']
@@ -589,6 +588,8 @@ def _model_wire(tier: str, family: str, model: str, control: str,
         if effort and not off:
             wire[EFFORT_KEY] = tier
         return wire
+    if family == 'modelscope' and effort:
+        return {EFFORT_KEY: 'none' if off else tier}
     if family in ('minimax', 'modelscope'):
         return lower_effort('off' if off else 'high', family)
     return {EFFORT_KEY: 'none' if off else tier}
@@ -703,7 +704,10 @@ def plan(effort: Any,
         if control in ('budget', 'toggle'):
             effective = 'off' if requested == 'off' else 'on'
         else:
-            effective = clamp_effort(requested, tuple(options[1:]))
+            alias = (meta or {}).get('reasoning_effort_aliases', {}).get(
+                requested) if family == 'modelscope' else None
+            effective = alias if alias in options[1:] else clamp_effort(
+                requested, tuple(options[1:]))
         wire = _model_wire(effective, family, model, control, toggle)
         if (control == 'budget' and effective == 'on' and not toggle
                 and family == 'dashscope'

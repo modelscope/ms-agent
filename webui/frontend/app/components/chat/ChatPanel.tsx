@@ -288,9 +288,6 @@ export function ChatPanel({
       </div>
       <div className="px-4 sm:px-9">
         <div className={columnCls}>
-          {(chat.confirming || chat.connectionError) && <p role="status" className="mb-2 text-xs text-msa-text-3">
-            {chat.confirming ? t.followUp.confirming : t.followUp.reconnecting}
-          </p>}
           {state.failure && <p role="alert" className="mb-2 text-sm text-msa-text-2">{state.failure}</p>}
           {autoFailed && <div role="alert" className="mb-3 rounded-lg border border-msa-line-1 p-3 text-sm">
             <p className="whitespace-pre-wrap">{autoSubmitMessage}</p>

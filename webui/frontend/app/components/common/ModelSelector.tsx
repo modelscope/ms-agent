@@ -52,7 +52,11 @@ function ModelThinkingControl({ model, effort, disabled, onChange }: {
   const options = defaults?.reasoning === false || defaults?.reasoning_control === 'none'
     ? [] : defaults?.effort_options ?? []
   const locked = disabled || !options.length || !!defaults?.raw_override || !!defaults?.configuration_error
-  const selectedEffort = effort ?? defaults?.effort
+  const requestedEffort = effort ?? defaults?.effort
+  // Legacy "on" and compatibility aliases can resolve to a model-specific
+  // level. Display the SDK's effective value instead of an arbitrary slider default.
+  const selectedEffort = options.some(value => value === requestedEffort)
+    ? requestedEffort : defaults?.effective
   const label = thinkingLabel(displayDefaults, t)
   const levels = options.filter(value => value !== 'auto' && value !== 'off' && value !== 'on')
   const switches: ReasoningEffort[] = [...options.filter(value => value === 'auto' || value === 'off'), 'on']
