@@ -23,10 +23,12 @@
 | moonshotai | MOONSHOT_API_KEY | https://api.moonshot.ai/v1 |
 | longcat | LONGCAT_API_KEY | https://api.longcat.chat/openai |
 | xiaomi | XIAOMI_API_KEY | https://api.xiaomimimo.com/v1 |
+| stepfun | STEPFUN_API_KEY | https://api.stepfun.com/v1 |
+| stepfun-ai | STEPFUN_API_KEY | https://api.stepfun.ai/v1 |
 | siliconflow-cn | SILICONFLOW_CN_API_KEY | https://api.siliconflow.cn/v1 |
 | siliconflow | SILICONFLOW_API_KEY | https://api.siliconflow.com/v1 |
 
-StepFun 的元数据仍保留在目录中。该快照中的部分音频模型指定了专用适配器，按现有准入规则，`stepfun` 和 `stepfun-ai` 不会自动注册。
+提供方注册会单独检查聊天模型的兼容性，TTS、ASR 的专用适配器不会导致整个提供方被排除。StepFun 仍为内置提供方：原有仅配置 API Key 的设置继续使用默认地址，显式配置的地址也会保留。目录中的音频元数据不代表 SDK 已支持对应的音频接口。
 
 `glm/bigmodel` 是 zhipu 别名，`moonshot` 是 kimi 别名。Base URL、Key的解析还受显式配置和对应环境变量影响。
 

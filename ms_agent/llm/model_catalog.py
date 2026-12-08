@@ -492,6 +492,14 @@ def catalog_info() -> dict:
     return dict(copy.deepcopy(bundle[1]), available=True)
 
 
+def _is_chat_candidate(model: dict) -> bool:
+    modalities = model.get('modalities') or {}
+    # Only explicit non-chat modalities exclude a model. Missing metadata must
+    # still undergo the adapter check below, rather than bypassing it.
+    return all(not modalities.get(kind) or 'text' in modalities[kind]
+               for kind in ('input', 'output'))
+
+
 def compatible_providers() -> list[dict]:
     """Reviewed additions for spec.py; no SDK imports or model-name keywords."""
     bundle = _load()
@@ -500,17 +508,22 @@ def compatible_providers() -> list[dict]:
     result = []
     for key, (api, env) in _COMPATIBLE.items():
         provider = bundle[0].get(key)
-        if (provider and provider.get('npm') == '@ai-sdk/openai-compatible'
+        if not (provider and provider.get('npm') == '@ai-sdk/openai-compatible'
                 and provider.get('api') == api
                 and provider.get('env') == [env] and set(provider) <=
             {'id', 'name', 'api', 'env', 'npm', 'doc', 'models'}
-                and provider['models']
-                and all(not model.get('provider')
-                        for model in provider['models'].values())):
-            result.append({
-                field: copy.deepcopy(provider[field])
-                for field in ('id', 'name', 'api', 'env')
-            })
+                and provider['models']):
+            continue
+        # TTS/ASR adapters do not change the provider's chat transport. Keep
+        # their raw catalog records, but assess registration using chat models.
+        chat_models = [model for model in provider['models'].values()
+                       if _is_chat_candidate(model)]
+        if not chat_models or any(model.get('provider') for model in chat_models):
+            continue
+        result.append({
+            field: copy.deepcopy(provider[field])
+            for field in ('id', 'name', 'api', 'env')
+        })
     return result
 
 

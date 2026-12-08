@@ -314,12 +314,10 @@ def test_strict_provider_admission(catalog):
     catalog._cache = (providers, manifest)
     assert {p['id'] for p in catalog.compatible_providers()} == {
         'alibaba', 'zai', 'moonshotai', 'longcat', 'xiaomi',
-        'siliconflow-cn', 'siliconflow'}
-    # StepFun's audio models now declare per-model provider overrides.
+        'stepfun', 'stepfun-ai', 'siliconflow-cn', 'siliconflow'}
     for key in ('azure', 'amazon-bedrock', 'google-vertex', 'github-copilot',
                 'infomaniak', 'cloudflare-workers-ai', 'lmstudio', 'openai',
-                'groq', 'cerebras', 'llmgateway', 'agentrouter', '302ai',
-                'stepfun', 'stepfun-ai'):
+                'groq', 'cerebras', 'llmgateway', 'agentrouter', '302ai'):
         assert key not in {p['id'] for p in catalog.compatible_providers()}
     providers['alibaba']['npm'] = '@ai-sdk/openai'
     providers['zai']['api'] += '.evil'
@@ -345,7 +343,7 @@ def test_registry_keeps_original_ten_and_safe_defaults():
         'https://api.deepseek.com/v1',
         'https://dashscope.aliyuncs.com/compatible-mode/v1',
         'https://api.minimaxi.com/v1', 'https://openrouter.ai/api/v1']
-    assert len(providers) == 17
+    assert len(providers) == 19
     for provider in providers[10:]:
         assert provider.transport == 'openai_compat'
         assert provider.keywords == []

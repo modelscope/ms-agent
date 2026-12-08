@@ -23,10 +23,12 @@ These entries come from `ProviderRegistry` with the bundled catalog. Use model I
 | moonshotai | MOONSHOT_API_KEY | https://api.moonshot.ai/v1 |
 | longcat | LONGCAT_API_KEY | https://api.longcat.chat/openai |
 | xiaomi | XIAOMI_API_KEY | https://api.xiaomimimo.com/v1 |
+| stepfun | STEPFUN_API_KEY | https://api.stepfun.com/v1 |
+| stepfun-ai | STEPFUN_API_KEY | https://api.stepfun.ai/v1 |
 | siliconflow-cn | SILICONFLOW_CN_API_KEY | https://api.siliconflow.cn/v1 |
 | siliconflow | SILICONFLOW_API_KEY | https://api.siliconflow.com/v1 |
 
-StepFun metadata remains in the catalog. Some audio models in this snapshot declare provider-specific adapters, so the existing admission rules exclude `stepfun` and `stepfun-ai` from automatic registration.
+Provider registration checks chat model compatibility separately from TTS and ASR adapters. StepFun remains built in: existing API-key-only settings keep their default endpoints, and explicit endpoint overrides remain in effect. Audio metadata in the catalog does not imply support for those audio APIs.
 
 `glm/bigmodel` alias zhipu; `moonshot` aliases kimi. Explicit configuration and corresponding environment variables also affect URL/key resolution.
 
