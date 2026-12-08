@@ -1,0 +1,64 @@
+.pi-drag-handle {
+  touch-action: none;
+}
+
+.pi-drag-handle:not(:disabled) {
+  cursor: grab;
+}
+
+.pi-drag-handle:not(:disabled):active {
+  cursor: grabbing;
+}
+
+.pi-row {
+  transition: opacity 160ms ease, scale 180ms ease;
+}
+
+.pi-row[data-dragging='true'] {
+  opacity: 0.5;
+  scale: 0.98;
+}
+
+.pi-actions {
+  position: absolute;
+  right: 12px;
+  top: 6px;
+  background: var(--msa-fill-2);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pi-actions::before {
+  content: '';
+  position: absolute;
+  inset: 0 100% 0 -64px;
+  background: linear-gradient(to right, transparent, var(--msa-fill-2));
+  pointer-events: none;
+}
+
+.pi-row:not([data-dragging='true']):hover .pi-actions,
+.pi-row:not([data-dragging='true']):focus-within .pi-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .pi-actions {
+    grid-column: -2 / -1;
+    position: static;
+    justify-content: flex-end;
+    margin-top: 4px;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .pi-actions::before {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pi-row {
+    transition: none;
+  }
+}

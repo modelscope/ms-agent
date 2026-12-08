@@ -285,6 +285,7 @@ class LLMAgent(Agent):
         self.runtime: Optional[Runtime] = None
         self.session_log: Optional[SessionLog] = None
         self.context_assembler: Optional[ContextAssembler] = None
+        self.context_operation: Optional[Dict[str, Any]] = None
         self.max_chat_round: int = 0
         self.load_cache = kwargs.get('load_cache', False)
         self.config.load_cache = self.load_cache
@@ -905,6 +906,8 @@ class LLMAgent(Agent):
         ]
 
     def _append_session_message(self, message):
+        if getattr(message, '_step_context', False):
+            return None
         controller = getattr(self, '_input_controller', None)
         row = self._msg_to_dict(message)
         if controller is not None:
@@ -924,30 +927,37 @@ class LLMAgent(Agent):
 
     async def _consume_steering(self, messages):
         controller = getattr(self, '_input_controller', None)
-        if controller is None or not controller.has_steering():
+        if (controller is None or not controller.has_steering()
+                or (messages and messages[-1].tool_calls)):
             return False
         from uuid import uuid4
 
         from ms_agent.hooks.context import HookAttachment
-        items = controller.take_steering()
-        for item in items:
-            prepared = item['prepared']
-            message = Message(
-                role='user',
-                content=prepared['prompt'],
-                attachments=prepared.get('attachments') or [])
-            message.input_id = item['input_id']
-            message._input_prepared = True
-            message.hook_attachments = [
-                HookAttachment(**a)
-                for a in prepared.get('hook_attachments', [])
-            ]
-            messages.append(message)
-            await self._attach_memory_recall(messages)
-            controller.segment_id = uuid4().hex
-            self._append_session_message(message)
-        self.runtime.should_stop = False
-        return True
+        consumed = False
+        while True:
+            items = controller.take_steering()
+            if not items:
+                break
+            for item in items:
+                prepared = item['prepared']
+                message = Message(
+                    role='user',
+                    content=prepared['prompt'],
+                    attachments=prepared.get('attachments') or [])
+                message.input_id = item['input_id']
+                message._input_prepared = True
+                message.hook_attachments = [
+                    HookAttachment(**a)
+                    for a in prepared.get('hook_attachments', [])
+                ]
+                messages.append(message)
+                await self._attach_memory_recall(messages)
+                controller.segment_id = uuid4().hex
+                self._append_session_message(message)
+                consumed = True
+        if consumed:
+            self.runtime.should_stop = False
+        return consumed
 
     async def loop_callback(self, point, messages: List[Message]):
         """
@@ -1156,13 +1166,7 @@ class LLMAgent(Agent):
         self._question_handler = handler
 
     def set_permission_mode(self, mode: str) -> str:
-        """Change the permission mode at runtime; returns the normalized mode.
-
-        Mutates the live ToolManager + enforcer so the next tool call uses the
-        new mode without rebuilding the agent (``PermissionConfig`` is frozen,
-        so a replaced copy is swapped in). ``restricted`` and ``interactive``
-        normalize to ``ask``; ``strict`` normalizes to ``full-access``.
-        """
+        """Apply a normalized mode to future calls and pending approvals."""
         from dataclasses import replace
 
         from ms_agent.permission.config import normalize_permission_mode
@@ -1175,12 +1179,11 @@ class LLMAgent(Agent):
                 tm._permission_config = replace(
                     tm._permission_config, mode=mode)
             enf = getattr(tm, '_permission_enforcer', None)
-            if enf is not None and getattr(enf, '_config', None) is not None:
-                enf._config = replace(enf._config, mode=mode)
-                if (mode == 'auto'
-                        and getattr(enf, '_provider', None) is None):
+            if enf is not None:
+                if mode == 'auto' and enf._provider is None:
                     enf._provider = self._default_permission_provider(
-                        enf._config)
+                        tm._permission_config)
+                enf.set_mode(mode)
         return mode
 
     async def prepare_tools(self):
@@ -2315,6 +2318,7 @@ class LLMAgent(Agent):
         if force:
             self.session_log.record_context_operation(operation)
         try:
+            self.context_operation = operation
             from ms_agent.llm.cost import usage_scope
             with usage_scope(self.session_log.record_usage, self.config,
                              'compaction'):
@@ -2603,6 +2607,8 @@ class LLMAgent(Agent):
             List[Message]: Updated message history after this step.
         """
         self._prepare_controlled_input(messages)
+        await self._consume_steering(messages)
+        shared_messages = messages
         messages = deepcopy(messages)
         messages = self._append_task_notifications(messages)
         from ms_agent.hooks.context import (apply_hook_result_to_messages,
@@ -2634,11 +2640,20 @@ class LLMAgent(Agent):
             apply_hook_result_to_messages(
                 messages, submit, hook_event='UserPromptSubmit')
 
+        # Expanded hook context can shift the slice used for round persistence.
+        for message in messages:
+            message._step_context = True
         generated_response = (
             not self.load_cache) or messages[-1].role != 'assistant'
         if generated_response:
             await self.on_generate_response(messages)
             tools = await self.tool_manager.get_tools()
+            shared_len = len(shared_messages)
+            if await self._consume_steering(shared_messages):
+                messages.extend(deepcopy(shared_messages[shared_len:]))
+                messages = condense_hook_attachments_for_llm(messages)
+                for message in messages:
+                    message._step_context = True
 
             if self.stream:
                 if self.stream_output:
@@ -3349,7 +3364,11 @@ class LLMAgent(Agent):
                     msg._reasoning_duration = dur
                     break
         try:
-            rows = [self._msg_to_dict(msg) for msg in messages[pre_step_len:]]
+            controller = getattr(self, '_input_controller', None)
+            rows = [self._msg_to_dict(msg) for msg in messages[pre_step_len:]
+                    if not getattr(msg, '_step_context', False) and not (
+                        controller is not None and msg.role == 'user'
+                        and getattr(msg, 'input_id', None) in controller.inputs)]
             for record in build_partial_round_records(rows, marker=marker):
                 self.session_log.append(record)
         except Exception:

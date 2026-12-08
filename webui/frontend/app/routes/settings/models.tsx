@@ -183,7 +183,6 @@ export default function ModelsSettings() {
 
   return (
     <div className="flex h-full flex-col">
-      <CatalogSettings />
       {/* Default model picker */}
       <section className="mb-6 shrink-0">
         <div className="mb-3 text-base font-semibold text-msa-text-1">
@@ -277,8 +276,11 @@ export default function ModelsSettings() {
 
       {/* Providers admin — two-pane layout */}
       <section className="flex min-h-0 flex-1 flex-col">
-        <div className="mb-3 shrink-0 text-base font-semibold text-msa-text-1">
-          {t.settings.providers}
+        <div className="mb-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="shrink-0 text-base font-semibold text-msa-text-1">
+            {t.settings.providers}
+          </div>
+          <CatalogSettings />
         </div>
 
         {/* The two-pane shell ALWAYS renders (it is the page's default look);

@@ -57,7 +57,7 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
       const result = sessionId
         ? await api.updateSessionModel(sessionId, nextId)
         : { settings: await api.putAgentSettings({ default_provider_id: providerId, default_model_id: nextId }) }
-      if ('session' in result) remember(result.session.reasoning_efforts ?? {})
+      if ('session' in result && revision.current === version) remember(result.session.reasoning_efforts ?? {})
       saved.current = nextId
       if (revision.current === version) {
         error.current = null
@@ -87,15 +87,16 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
 
   const setThinking = (nextId: string, effort: ReasoningEffort): Promise<void> => {
     const version = ++revision.current
+    const previousEfforts = efforts.current
+    remember({ ...previousEfforts, [nextId]: effort })
     saving.current += 1
     const request = pending.current.catch(() => {}).then(async () => {
       if (sessionId) {
         const session = await api.updateSessionThinking(sessionId, nextId, effort)
-        remember(session.reasoning_efforts ?? {})
+        if (revision.current === version) remember(session.reasoning_efforts ?? {})
         channel.current?.postMessage(sessionId)
       } else {
         await api.updateModel(nextId, { reasoning_effort: effort })
-        remember({ ...efforts.current, [nextId]: effort })
       }
       if (revision.current === version) {
         error.current = null
@@ -105,9 +106,11 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
       if (revision.current === version) {
         error.current = failure
         setSaveFailed(true)
+        let restoredEfforts = previousEfforts
         if (sessionId) {
-          try { remember((await api.getSession(sessionId, { silent: true })).reasoning_efforts ?? {}) } catch { /* retain the last known state */ }
+          try { restoredEfforts = (await api.getSession(sessionId, { silent: true })).reasoning_efforts ?? {} } catch {}
         }
+        if (revision.current === version) remember(restoredEfforts)
       }
       throw failure
     }).finally(() => { saving.current -= 1 })

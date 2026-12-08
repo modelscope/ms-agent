@@ -1,17 +1,18 @@
 import { App, Button } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRevalidator } from 'react-router'
-import { StableSender as Sender } from '~/components/common/StableSender'
+import { Composer } from '~/components/common/Composer'
+import type { ContextActivity } from '~/components/common/ContextMeter'
+import TaskIcon from '~/assets/icons/task.svg?react'
 import { api } from '~/lib/api'
 import { dispatchUrlChange, dispatchSessionDone, dispatchSessionStarted, dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import { useHydrated } from '~/lib/useHydrated'
-import { useSessionChat } from '~/lib/sessionChat'
+import { conversationMessages, useSessionChat, type PendingInput } from '~/lib/sessionChat'
 import { ArtifactDeletedProvider } from '~/lib/workspaceFiles'
 import { MessageList, type MessageListHandle } from '~/components/messages/MessageList'
 import { MessageListSkeleton } from '~/components/messages/MessageListSkeleton'
 import { MessageNavRail } from '~/components/messages/MessageNavRail'
-import { PendingInputs } from './PendingInputs'
 import type { AgentMessage, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import type { Artifact, SessionPlan, SessionPlanTask, ReasoningEffort } from '~/lib/types'
 import type { ArtifactRef, OnOpenStep, OnOpenFile } from '~/components/messages/types'
@@ -21,10 +22,14 @@ export type { ArtifactRef }
 
 export interface ChatComposerCtx {
   refreshMessages: () => void
+  onContextActivityChange: (activity: ContextActivity) => void
   submit: (
     text: string,
     files?: ChatFileRef[],
-    segments?: MessageSegment[]
+    segments?: MessageSegment[],
+    modelId?: string,
+    reasoningEffort?: ReasoningEffort,
+    delivery?: 'queue'
   ) => Promise<void>
   loading: boolean
   abort: () => void
@@ -32,6 +37,9 @@ export interface ChatComposerCtx {
   setProjectOverride: (projectId: string | null) => void
   /** Live thinking state derived from the latest assistant message. */
   thinking: ThinkingState | null
+  pendingInputs: PendingInput[]
+  onInputPromoted: (item: PendingInput) => void
+  turnId: string | null
   /** Jump the message list to the latest message (e.g. when the user types). */
   scrollToBottom: () => void
 }
@@ -147,8 +155,13 @@ export function ChatPanel({
   const effectiveProject = projectOverride ?? projectId
   const chat = useSessionChat(sid, initialMessages)
   const { state } = chat
-  const items = useMemo(() => [...state.history, ...state.active], [state.history, state.active])
+  const items = useMemo(() => conversationMessages(state), [state.history, state.active, state.pending])
+  const [hasConversation, setHasConversation] = useState(false)
+  useEffect(() => {
+    if (items.length || state.pending.length) setHasConversation(true)
+  }, [items.length, state.pending.length])
   const [stopping, setStopping] = useState(false)
+  const [contextActivity, setContextActivity] = useState<ContextActivity>(null)
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
@@ -197,15 +210,16 @@ export function ChatPanel({
     wasRunning.current = state.running
   }, [sid, state.running, refreshPlan, refreshArtifacts])
 
-  const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[]) => {
+  const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[],
+    modelId?: string, reasoningEffort?: ReasoningEffort, delivery?: 'queue') => {
     if (chat.submitting) return
     const text = value.trim()
     if (!text && !files?.length && !segments?.length) return
     // Session model controls already persist selection. Steer never overrides
     // the active task's model; queued inputs keep their admission-time choice.
-    const selection = sid ? undefined : await prepareModel?.()
+    const selection = sid ? undefined : modelId ? { modelId, reasoningEffort } : await prepareModel?.()
     const receipt = await chat.submit({
-      session_id: sid, project_id: effectiveProject,
+      session_id: sid, project_id: effectiveProject, delivery,
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
@@ -244,11 +258,14 @@ export function ChatPanel({
   }, [autoSubmitMessage, autoSubmitSegments, autoSubmitFiles])
 
   const ctx: ChatComposerCtx = {
-    refreshMessages: chat.refresh, submit: handleSubmit, loading,
+    refreshMessages: chat.refresh, onContextActivityChange: setContextActivity,
+    submit: handleSubmit, loading,
     abort: () => { void stop() }, setProjectOverride, thinking,
+    pendingInputs: state.pending, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
     scrollToBottom: () => listRef.current?.scrollToBottom()
   }
-  if (!items.length && !state.pending.length && !loading && renderEmpty) {
+  // Withdrawing the last queued input must not remount its draft editor.
+  if (!hasConversation && !items.length && !state.pending.length && !loading && renderEmpty) {
     return <div className="flex min-h-0 flex-1 flex-col rounded-[16px] bg-msa-fill-0">{renderEmpty(ctx)}</div>
   }
   const columnCls = `mx-auto flex w-full flex-col transition-[width] duration-300 ${!workspaceOpen ? 'xl:w-[80%]' : ''}`
@@ -261,11 +278,16 @@ export function ChatPanel({
             <MessageList ref={listRef} items={items} sessionId={sid}
               onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
           </ArtifactDeletedProvider> : <MessageListSkeleton items={items} />}
+          {contextActivity && <div role="status" className="flex shrink-0 items-center gap-1.5 py-3 text-sm font-medium text-msa-text-3">
+            <span aria-hidden="true" className={`flex h-5 w-5 shrink-0 items-center justify-center ${contextActivity === 'stopping' ? '' : 'msa-agent-working'}`}>
+              <TaskIcon className="h-5 w-5" />
+            </span>
+            <span>{t.context[contextActivity]}</span>
+          </div>}
         </div>
       </div>
       <div className="px-4 sm:px-9">
         <div className={columnCls}>
-          {sid && <PendingInputs sessionId={sid} inputs={state.pending} onSend={handleSubmit} />}
           {(chat.confirming || chat.connectionError) && <p role="status" className="mb-2 text-xs text-msa-text-3">
             {chat.confirming ? t.followUp.confirming : t.followUp.reconnecting}
           </p>}
@@ -275,10 +297,10 @@ export function ChatPanel({
             <p>{autoSubmitFiles?.map(file => file.name).join(', ')}</p>
             <Button onClick={() => void submitPrefill()}>{t.home.send}</Button>
           </div>}
-          {renderSender ? renderSender(ctx) : <div className="px-3 py-2 sm:px-4 sm:py-3">
-            <Sender onSubmit={text => { void handleSubmit(text).catch(() => toast.error(t.errors.requestFailed)) }} placeholder={t.chat.placeholder} autoSize={{ minRows: 1, maxRows: 6 }} />
-            {loading && <Button type="text" onClick={() => void stop()}>{t.home.stop}</Button>}
-          </div>}
+          {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid}
+            onContextActivityChange={setContextActivity} onContextComplete={chat.refresh}
+            onSubmit={handleSubmit} loading={loading} onCancel={() => void stop()}
+            thinking={thinking} pendingInputs={state.pending} onInputPromoted={chat.onInputPromoted} turnId={state.turn_id} />}
         </div>
       </div>
     </div>

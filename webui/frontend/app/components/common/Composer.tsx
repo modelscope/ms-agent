@@ -1,14 +1,15 @@
-import { readComposerDraft, saveComposerDraft, registerComposer } from '~/lib/composerDraft'
+import { draftFromMessage, readComposerDraft, saveComposerDraft, registerComposer, type ComposerDraft } from '~/lib/composerDraft'
+import { PendingInputs } from '~/components/chat/PendingInputs'
+import type { PendingInput } from '~/lib/sessionChat'
 import { App, Button, Dropdown, Tooltip, Typography } from 'antd'
 import type { MenuProps } from 'antd'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useRevalidator, useRouteLoaderData } from 'react-router'
 import type { loader as appLoader } from '~/layouts/app'
 import { taskStatusIcon } from '~/components/messages/TaskPlan'
 import IconFolder from '~/assets/icons/folder.svg?react'
 import IconTask from '~/assets/icons/task.svg?react'
 import { NewProjectModal } from '~/components/project/NewProjectModal'
-import { effortLabel, thinkingLabel } from '~/components/models/ModelCapabilities'
 import { PillButton } from './PillButton'
 import { api } from '~/lib/api'
 import { useSessionModel, type SessionModelSelection } from '~/lib/sessionModel'
@@ -26,7 +27,6 @@ import { useT } from '~/lib/i18n'
 import { clientId } from '~/lib/clientId'
 import type {
   AgentSettings,
-  GenerationDefaults,
   Mcp,
   Model,
   PermissionMode,
@@ -48,20 +48,21 @@ import { ModelSelector } from './ModelSelector'
 import { McpSelector } from './McpSelector'
 import { SkillSelector } from './SkillSelector'
 import './Composer.css'
-import { ContextMeter } from './ContextMeter'
-import ExpandIcon from '~/assets/icons/expand.svg?react'
+import { ContextMeter, type ContextActivity } from './ContextMeter'
 import CaretDownIcon from '~/assets/icons/chevron-down.svg?react'
 import AddIcon from '~/assets/icons/add.svg?react'
 import FolderIcon from '~/assets/icons/folder.svg?react'
 import SendIcon from '~/assets/icons/send.svg?react'
 import SlidersIcon from '~/assets/icons/sliders.svg?react'
 import EditIcon from '~/assets/icons/edit.svg?react'
+import CloseIcon from '~/assets/icons/close.svg?react'
 
 // Sender runs PERMANENTLY in slot mode (structured input): picked skills are
 // inline tag pills among free text. Stable module-level empty config (the
 // Sender rebuilds slot state on reference change) — slots are inserted
 // imperatively via ref.insert().
 const ALWAYS_SLOT_MODE: SlotConfigType[] = []
+const EMPTY_PENDING: PendingInput[] = []
 
 export interface ThinkingTask {
   id: string
@@ -96,6 +97,7 @@ interface ComposerProps {
 
   sessionId?: string | null
   onContextComplete?: () => void
+  onContextActivityChange?: (activity: ContextActivity) => void
   modelSelection?: SessionModelSelection
   modelSelectionDisabled?: boolean
   onSubmit: (
@@ -105,7 +107,8 @@ interface ComposerProps {
      * laid out in the input — present only when at least one pill was used. */
     segments?: MessageSegment[],
     modelId?: string,
-    reasoningEffort?: ReasoningEffort
+    reasoningEffort?: ReasoningEffort,
+    delivery?: 'queue'
   ) => void | Promise<void>
   loading?: boolean
   onCancel?: () => void
@@ -122,6 +125,9 @@ interface ComposerProps {
   thinking?: ThinkingState | null
   /** Opens a session-produced file in the workspace rail (file list rows). */
   onOpenFile?: (path: string) => void
+  pendingInputs?: PendingInput[]
+  onInputPromoted?: (item: PendingInput) => void
+  turnId?: string | null
 }
 
 /** Skill-suggestion description: single-line, ellipsized when it overflows the
@@ -147,71 +153,13 @@ function SuggestionDesc({ text }: { text: string }) {
   )
 }
 
-function ModelThinkingSelector({ model, effort, disabled, onChange }: {
-  model: Model
-  effort?: ReasoningEffort
-  disabled: boolean
-  onChange: (modelId: string, effort: ReasoningEffort) => void
-}) {
-  const { t } = useT()
-  const [open, setOpen] = useState(false)
-  const [resolved, setResolved] = useState<{ effort: ReasoningEffort; defaults: GenerationDefaults } | null>(null)
-  useEffect(() => {
-    let current = true
-    setResolved(null)
-    if (effort !== undefined && effort !== model.generation_defaults?.effort) {
-      api.getGenerationDefaults(model.provider_id, model.name, undefined, effort)
-        .then((defaults) => { if (current) setResolved({ effort, defaults }) })
-        .catch(() => {})
-    }
-    return () => { current = false }
-  }, [effort, model.id, model.name, model.provider_id, model.generation_defaults])
-  const awaiting = effort !== undefined && effort !== model.generation_defaults?.effort && resolved?.effort !== effort
-  const defaults = resolved && resolved.effort === effort ? resolved.defaults : model.generation_defaults
-  const displayDefaults = defaults && effort !== undefined ? { ...defaults, effort } : defaults
-  const options = defaults?.reasoning === false || defaults?.reasoning_control === 'none'
-    ? [] : defaults?.effort_options ?? []
-  const locked = disabled || awaiting || !options.length || !!defaults?.raw_override || !!defaults?.configuration_error
-  const label = thinkingLabel(displayDefaults, t)
-
-  return (
-    <Dropdown
-      trigger={['click']}
-      disabled={locked}
-      open={open && !locked}
-      onOpenChange={setOpen}
-      classNames={{ itemContent: 'text-xs' }}
-      menu={{
-        selectedKeys: defaults ? [effort ?? defaults.effort] : [],
-        items: options.map((value) => ({
-          key: value,
-          label: effortLabel(value, t),
-          onClick: () => {
-            setOpen(false)
-            onChange(model.id, value)
-          }
-        }))
-      }}
-    >
-      <PillButton
-        className="min-w-0! shrink-0"
-        open={open && !locked}
-        disabled={locked}
-        caret={options.length > 0}
-        aria-label={`${t.modelsAdmin.thinkingLabel}: ${label}`}
-      >
-        {label}
-      </PillButton>
-    </Dropdown>
-  )
-}
-
 export function Composer({
   draftKey,
   focusOnMount,
 
   sessionId,
   onContextComplete,
+  onContextActivityChange,
   modelSelection: providedSelection,
   modelSelectionDisabled = false,
   onSubmit,
@@ -224,11 +172,22 @@ export function Composer({
   onProjectChange,
   attachable = true,
   thinking = null,
-  onOpenFile
+  onOpenFile,
+  pendingInputs = EMPTY_PENDING,
+  onInputPromoted,
+  turnId = null
 }: ComposerProps) {
   const [contextBusy, setContextBusy] = useState(false)
-  const loading = chatLoading || contextBusy
-  const onCancel = contextBusy && sessionId ? () => { void api.interruptChat(sessionId) } : cancelChat
+  const [contextStopping, setContextStopping] = useState(false)
+  const loading = chatLoading || contextBusy || contextStopping
+  const stopContext = async () => {
+    if (!sessionId || contextStopping) return
+    setContextStopping(true)
+    try {
+      await api.interruptChat(sessionId, undefined, { silent: false })
+    } catch {} finally { setContextStopping(false) }
+  }
+  const onCancel = contextBusy || contextStopping ? stopContext : cancelChat
   const autoSize = autoSizeProp ?? { minRows: 1, maxRows: 6 }
   const { t } = useT()
   const { message } = App.useApp()
@@ -252,10 +211,44 @@ export function Composer({
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<AttachedFile[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
-  // Todo plan starts collapsed; the user expands it via the header chevron.
   const [thinkingExpanded, setThinkingExpanded] = useState(false)
-  // The file list starts collapsed too — both sections open on demand only.
-  const [filesExpanded, setFilesExpanded] = useState(false)
+  const [thinkingPresent, setThinkingPresent] = useState(false)
+  const thinkingVisible = thinkingExpanded || thinkingPresent
+  useLayoutEffect(() => {
+    if (thinkingExpanded) setThinkingPresent(true)
+  }, [thinkingExpanded])
+  const thinkingTriggerRef = useRef<HTMLButtonElement>(null)
+  const thinkingCloseRef = useRef<HTMLButtonElement>(null)
+  const thinkingPanelRef = useRef<HTMLDivElement>(null)
+  const composerCardRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (!thinkingVisible) return
+    const card = composerCardRef.current
+    const panel = thinkingPanelRef.current
+    if (!card || !panel) return
+    const measure = () => { panel.style.maxHeight = `${Math.max(0, card.getBoundingClientRect().top - 16)}px` }
+    const observer = new ResizeObserver(measure)
+    observer.observe(card)
+    window.addEventListener('resize', measure)
+    window.addEventListener('scroll', measure, true)
+    measure()
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('resize', measure)
+      window.removeEventListener('scroll', measure, true)
+    }
+  }, [thinkingVisible])
+  const previousThinkingVisible = useRef(false)
+  useEffect(() => {
+    if (thinkingExpanded) thinkingCloseRef.current?.focus({ preventScroll: true })
+    else if (!thinkingVisible && previousThinkingVisible.current) thinkingTriggerRef.current?.focus({ preventScroll: true })
+    previousThinkingVisible.current = thinkingVisible
+  }, [thinkingExpanded, thinkingVisible])
+  const [draftDelivery, setDraftDelivery] = useState<'queue' | undefined>()
+  const hasPendingInputs = pendingInputs.some(item => item.submitted_at === undefined || item.held)
+  useEffect(() => {
+    if (hasPendingInputs) setThinkingExpanded(false)
+  }, [hasPendingInputs])
   // Drives the project-picker caret flip (antd Dropdown owns the panel).
   const [projectMenuOpen, setProjectMenuOpen] = useState(false)
   // Project-level authorization mode selector (ask / auto / full-access).
@@ -264,10 +257,11 @@ export function Composer({
   const [permModeLocal, setPermModeLocal] = useState<PermissionMode | null>(
     null
   )
-  // Narrow composer: pills collapse behind a toggle. Visibility is CSS-driven
-  // (container queries on the footer) so the first paint is correct at any width
-  // with no SSR/hydration flash; `pillsExpanded` only flips after a user click.
   const [pillsExpanded, setPillsExpanded] = useState(false)
+  const [pillsInline, setPillsInline] = useState(false)
+  const toolbarRef = useRef<HTMLDivElement>(null)
+  const pillsRef = useRef<HTMLDivElement>(null)
+  const toolbarActionsRef = useRef<HTMLDivElement>(null)
   const pillsMouseDownRef = useRef<MouseEvent | null>(null)
   useEffect(() => {
     if (!pillsExpanded) return
@@ -565,8 +559,15 @@ export function Composer({
     { key: string; id: string; name: string }[]
   >([])
   const senderRef = useRef<SenderHandle>(null)
+  const focusAfterEdit = useRef(false)
+  useEffect(() => {
+    if (!preparing && focusAfterEdit.current) {
+      focusAfterEdit.current = false
+      senderRef.current?.focus()
+    }
+  }, [preparing])
 
-  const draftSnapshot = useRef({ text: draft, slots: [] as SlotConfigType[], skills: pickedSkills, files })
+  const draftSnapshot = useRef<ComposerDraft>({ text: draft, slots: [], skills: pickedSkills, files, delivery: draftDelivery })
   const draftReady = useRef(false)
   useEffect(() => {
     if (!draftKey || draftReady.current) return
@@ -576,6 +577,7 @@ export function Composer({
       setDraft(saved.text)
       setPickedSkills(saved.skills)
       setFiles(saved.files)
+      setDraftDelivery(saved.delivery)
       senderRef.current?.insert(saved.slots, 'start')
       draftSnapshot.current = saved
     }
@@ -583,10 +585,10 @@ export function Composer({
   }, [draftKey, focusOnMount])
   useEffect(() => {
     draftSnapshot.current = {
-      text: draft, skills: pickedSkills, files,
+      text: draft, skills: pickedSkills, files, delivery: draftDelivery,
       slots: senderRef.current?.getValue()?.slotConfig ?? []
     }
-  }, [draft, pickedSkills, files])
+  }, [draft, pickedSkills, files, draftDelivery])
   useEffect(() => {
     if (!draftKey) return
     const save = () => {
@@ -829,7 +831,7 @@ export function Composer({
   // Keep one action in a fixed position. Uploading attachments also count as
   // draft content, so an unavailable Send never unexpectedly becomes Stop.
   const hasDraftContent = !!draft.trim() || files.length > 0 || pickedSkills.length > 0
-  const showStop = contextBusy || (chatLoading && !hasDraftContent)
+  const showStop = loading && !hasDraftContent
   // No usable model — the settings pointer names a model that is no longer in
   // the catalog (deleting the active model leaves the pointer behind) or names
   // nothing at all. The backend would silently fall back to whatever its config
@@ -840,6 +842,27 @@ export function Composer({
     models !== null && settings !== null
       ? models.find((m) => m.id === settings.default_model_id)
       : undefined
+  useLayoutEffect(() => {
+    const toolbar = toolbarRef.current
+    const pills = pillsRef.current
+    const actions = toolbarActionsRef.current
+    if (!toolbar || !pills || !actions) return
+    const measure = () => {
+      const children = Array.from(pills.children)
+      const pillWidth = children.reduce((width, child) => {
+        const style = getComputedStyle(child)
+        return width + (style.flexShrink === '0'
+          ? child.getBoundingClientRect().width
+          : parseFloat(style.minWidth))
+      }, 0) + Math.max(0, children.length - 1) * parseFloat(getComputedStyle(pills).columnGap)
+      setPillsInline(pillWidth + actions.getBoundingClientRect().width +
+        parseFloat(getComputedStyle(toolbar).columnGap) <= toolbar.clientWidth)
+    }
+    const observer = new ResizeObserver(measure)
+    for (const element of [toolbar, pills, actions, ...pills.children]) observer.observe(element)
+    measure()
+    return () => observer.disconnect()
+  }, [searchNeedsKey, sessionId, attachable])
   const visionOff = activeModel !== undefined && !activeModel.effective_supports_vision
   const catalogNoImage = !!activeModel?.catalog?.input_modalities.length &&
     !activeModel.catalog.input_modalities.includes('image')
@@ -854,7 +877,6 @@ export function Composer({
   // ready file, or a picked skill pill (a bare skill invocation is valid —
   // the backend answers with the skill intro).
   const canSend =
-    !contextBusy &&
     !preparing &&
     !modelSaving &&
     !hasUploading &&
@@ -872,20 +894,24 @@ export function Composer({
   // Refresh the catalog without replacing this conversation's selection.
   useModelChanged(refreshModels)
 
-  const updateModelDefaults = async (
-    modelId: string,
-    patch: { reasoning_effort: ReasoningEffort } | { supports_vision: true }
-  ) => {
-    if (modelId !== activeModel?.id || modelControlsBusy || modelWritePending.current) return
+  const changeThinking = async (modelId: string, effort: ReasoningEffort) => {
+    if (modelId !== activeModel?.id || modelControlsBusy) return
+    try {
+      await modelSelection.setThinking(modelId, effort)
+    } catch {} finally {
+      if (modelsMounted.current) void revalidator.revalidate()
+      dispatchModelsChanged()
+    }
+  }
+
+  const enableVision = async () => {
+    if (!activeModel || modelControlsBusy || modelWritePending.current) return
+    const modelId = activeModel.id
     modelWritePending.current = true
     modelsRevision.current += 1
     setModelSaving(true)
     try {
-      if ('reasoning_effort' in patch) {
-        await modelSelection.setThinking(modelId, patch.reasoning_effort)
-        return
-      }
-      const updated = await api.updateModel(modelId, patch)
+      const updated = await api.updateModel(modelId, { supports_vision: true })
       if (modelsMounted.current) {
         // Match by response ID, never by the selection at response time. An
         // external session/model change cannot apply model A's defaults to B.
@@ -904,12 +930,32 @@ export function Composer({
     }
   }
 
-  const enableVision = () => {
-    if (activeModel) void updateModelDefaults(activeModel.id, { supports_vision: true })
+  const editPendingInput = async (item: PendingInput) => {
+    if (submitting.current || !senderRef.current) return
+    const restored = draftFromMessage(item.request.message)
+    submitting.current = true
+    setPreparing(true)
+    try {
+      await api.withdrawInput(sessionId!, item.input_id, item.revision)
+      saveComposerDraft(draftKey ?? sessionId!, restored)
+      if (!senderRef.current) return
+      senderRef.current.clear()
+      senderRef.current.insert(restored.slots, 'start')
+      setDraft(restored.text)
+      setPickedSkills(restored.skills)
+      setFiles(restored.files)
+      setDraftDelivery(restored.delivery)
+      draftSnapshot.current = restored
+      closeSuggestions()
+      focusAfterEdit.current = true
+    } finally {
+      submitting.current = false
+      setPreparing(false)
+    }
   }
 
   const handleSubmit = async (value: string) => {
-    if (submitting.current || modelWritePending.current || contextBusy) return
+    if (submitting.current || modelWritePending.current) return
     const text = value.trim()
     if (hasUploading) return
     // Enter reaches here without passing the button's disabled state, so the
@@ -954,7 +1000,8 @@ export function Composer({
     setPreparing(true)
     try {
       const selection = await modelSelection.readySelection()
-      await onSubmit(text, refs, hasSkill ? segments : undefined, selection.modelId, selection.reasoningEffort)
+      await onSubmit(text, refs, hasSkill ? segments : undefined, selection.modelId, selection.reasoningEffort,
+        contextBusy || contextStopping ? 'queue' : draftDelivery)
     } catch (error) {
       message.error(error instanceof Error && error.message ? error.message : t.errors.requestFailed)
       return
@@ -965,6 +1012,7 @@ export function Composer({
     setDraft('')
     setFiles([])
     setPickedSkills([])
+    setDraftDelivery(undefined)
     // Slot mode is uncontrolled; clear the editable area imperatively.
     senderRef.current?.clear()
   }
@@ -1093,6 +1141,18 @@ export function Composer({
   const runningTask = planLive
     ? thinking?.tasks.find((t) => t.status === 'running')
     : undefined
+  const taskHeading = <span className="flex shrink-0 items-center gap-1">
+    <span className={`flex h-5.5 w-5.5 items-center justify-center ${planLive ? 'msa-agent-working' : ''}`}>
+      <IconTask className="h-5.5 w-5.5" />
+    </span>
+    <span className="text-sm font-medium text-msa-text-1">{t.home.thinkingTasks}</span>
+    <span className="rounded-md bg-msa-bg-1/80 px-1.5 py-0.5 text-xs text-msa-text-3">{doneCount}/{totalCount}</span>
+  </span>
+  const fileHeading = <span className="flex shrink-0 items-center gap-1">
+    <IconFolder className="h-5.5 w-5.5" />
+    <span className="ml-1 text-sm font-medium text-msa-text-1">{t.home.thinkingFiles}</span>
+    <span className="rounded-md bg-msa-bg-1/80 px-1.5 py-0.5 text-xs text-msa-text-3">{thinking?.files?.length}</span>
+  </span>
 
   return (
     <>
@@ -1123,174 +1183,79 @@ export function Composer({
             <span />
           </div>
         )}
-        {/* Thinking header + task list. The plan now renders inline in the
-            conversation (TaskPlan) in stream order, so it is no longer pinned
-            here — this only shows if a plan is explicitly present. Each
-            section wraps header+body in ONE flex child so a collapsed body
-            doesn't eat an extra gap slot (the design's tight spacing). */}
-        {thinking && thinking.tasks.length > 0 && (
-          <div className="flex flex-col">
-            {/* The WHOLE row toggles the accordion (not just the text block), so
-                the hover state spans the full width. The running-task caption
-                lives inside the button for the same reason — as a sibling it
-                claimed the remaining width and left that part of the row dead.
-                `-mx-2 px-2` lets the hover fill bleed slightly past the text
-                without shifting its optical alignment. */}
-            <button
-              type="button"
-              onClick={() => setThinkingExpanded((v) => !v)}
-              className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center justify-between gap-2 rounded-lg border-none bg-transparent px-2 py-1 text-left outline-none"
-            >
-              <span className="flex shrink-0 items-center gap-1">
-                <span
-                  className={`flex h-5.5 w-5.5 items-center justify-center ${planLive ? 'msa-agent-working' : ''}`}
-                >
-                  <IconTask className="h-5.5 w-5.5" />
-                </span>
-                <span className="text-sm font-medium text-msa-text-1">
-                  {t.home.thinkingTasks}
-                </span>
-                <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-xs text-msa-text-3">
-                  {doneCount}/{totalCount}
-                </span>
-                <ExpandIcon
-                  className={`ml-1 h-3.5 w-3.5 text-msa-text-3 transition-transform ${
-                    thinkingExpanded ? '' : 'rotate-180'
-                  }`}
-                />
-              </span>
-              <span className="flex w-0 flex-1 justify-end">
-                {runningTask && (
-                  <Typography.Text
-                    ellipsis={{
-                      tooltip: `${t.home.runningTask}${runningTask.label}`
-                    }}
-                    className="min-w-0 text-msa-text-3"
-                  >
-                    <span className="text-xs">
-                      {t.home.runningTask}
-                      {runningTask.label}
-                    </span>
-                  </Typography.Text>
-                )}
-              </span>
-            </button>
+        {thinking && (totalCount > 0 || !!thinking.files?.length) && (
+          <button
+            ref={thinkingTriggerRef}
+            type="button"
+            aria-expanded={thinkingExpanded}
+            aria-hidden={thinkingVisible}
+            inert={thinkingVisible}
+            onClick={() => setThinkingExpanded(true)}
+            className={`-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center gap-4 rounded-lg border-none bg-transparent px-2 py-1 text-left ${thinkingVisible ? 'invisible' : ''}`}
+          >
+            {thinkingVisible ? <span className="h-5.5" aria-hidden /> : <>
+            {totalCount > 0 && taskHeading}
+            {!!thinking.files?.length && fileHeading}
+            {runningTask && <span className="flex min-w-0 flex-1 justify-end">
+              <Typography.Text ellipsis={{ tooltip: `${t.home.runningTask}${runningTask.label}` }} className="min-w-0 text-msa-text-3">
+                <span className="text-xs">{t.home.runningTask}{runningTask.label}</span>
+              </Typography.Text>
+            </span>}
+            </>}
+          </button>
+        )}
 
-            <div
-              className={`grid transition-[grid-template-rows] duration-200 ease-out ${thinkingExpanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}
-            >
-              <div className="overflow-hidden">
-                {/* Expanded task list sits in its own bordered container
-                    (design spec: fill-1 bg, line-1 border, 24px radius). */}
-                <div className="mt-2 rounded-3xl border border-msa-line-1 bg-msa-fill-1 px-[16px] py-[11px] overflow-y-auto max-h-[20vh]">
-                  <div className="flex max-h-[30vh] flex-col overflow-y-auto">
-                    {thinking.tasks.map((task, i) => (
-                      <div key={task.id} className="flex gap-2 text-sm">
-                        {/* Status circle + dashed connector to the next item
-                          (same timeline styling as the in-chat TaskPlan). */}
-                        <div className="flex flex-col items-center self-stretch">
-                          {/* overflow-hidden: the spinning icon's rotated
-                              bounding box would otherwise extend the scroll
-                              area and summon a scrollbar. */}
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">
-                            {taskStatusIcon(task.status, planLive)}
-                          </span>
-                          {i < thinking.tasks.length - 1 && (
-                            <span className="w-[0px] flex-1 border-0 border-l border-dashed border-[#D8D8D8]" />
-                          )}
-                        </div>
-                        <span
-                          className={`min-w-0 flex-1 ${
-                            i < thinking.tasks.length - 1 ? 'pb-3' : ''
-                          } ${
-                            task.status === 'done'
-                              ? 'text-msa-text-1'
-                              : task.status === 'running'
-                                ? 'text-msa-text-1'
-                                : 'text-msa-text-3'
-                          }`}
-                        >
-                          {task.label}
-                        </span>
+        {sessionId && <PendingInputs sessionId={sessionId} inputs={pendingInputs} turnId={turnId}
+          compact={!!thinking} disabled={preparing || hasUploading} promoteDisabled={contextBusy || contextStopping}
+          onEdit={editPendingInput} onPromoted={onInputPromoted} />}
+
+        <div className="relative">
+          {thinkingVisible && thinking && (totalCount > 0 || !!thinking.files?.length) && (
+            <div ref={thinkingPanelRef} role="region" aria-label={`${t.home.thinkingTasks} / ${t.home.thinkingFiles}`}
+              data-expanded={thinkingExpanded}
+              inert={!thinkingExpanded}
+              onTransitionEnd={event => {
+                if (event.target === event.currentTarget && event.propertyName === 'clip-path' && !thinkingExpanded) setThinkingPresent(false)
+              }}
+              onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setThinkingExpanded(false) } }}
+              className="composer-thinking-details composer-thinking-wrapper absolute -left-5 -right-5 bottom-full z-20 flex flex-col rounded-t-3xl px-5 pb-3 pt-5 shadow-msa-m">
+              <IconButton ref={thinkingCloseRef} size="sm" aria-label={t.nav.collapse}
+                className="absolute right-5 top-4 text-msa-text-3" icon={<CloseIcon className="h-4 w-4" />}
+                onClick={() => setThinkingExpanded(false)} />
+              <div className="min-h-0 overflow-y-auto overscroll-contain pr-1">
+                {totalCount > 0 && <section className="flex flex-col gap-3">
+                  <div className="min-h-6 pr-8">{taskHeading}</div>
+                  <div className="rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
+                    {thinking.tasks.map((task, index) => <div key={task.id} className="flex gap-2 text-sm">
+                      <div className="flex flex-col items-center self-stretch">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">{taskStatusIcon(task.status, planLive)}</span>
+                        {index < totalCount - 1 && <span className="w-0 flex-1 border-0 border-l border-dashed border-msa-line-2" />}
                       </div>
-                    ))}
+                      <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${index < totalCount - 1 ? 'pb-4' : ''} ${task.status === 'done' || task.status === 'running' ? 'text-msa-text-1' : 'text-msa-text-3'}`}>{task.label}</span>
+                    </div>)}
                   </div>
-                </div>
+                </section>}
+                {!!thinking.files?.length && <section className={`flex flex-col gap-3 ${totalCount > 0 ? 'mt-4' : ''}`}>
+                  <div className="min-h-6 pr-8">{fileHeading}</div>
+                  <div className="flex flex-col gap-3 rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
+                    {thinking.files.map(file => {
+                      const clickable = !file.deleted && !!file.path && !!onOpenFile
+                      const content = <>
+                        <FileTypeIcon name={file.name} className={`h-4 w-4 shrink-0 ${file.deleted ? 'opacity-50' : ''}`} />
+                        <span className={`min-w-0 break-words [overflow-wrap:anywhere] ${file.deleted ? 'line-through' : ''}`}>{file.name}</span>
+                        {file.deleted && <span className="shrink-0 text-xs text-msa-text-3">{t.home.fileDeleted}</span>}
+                      </>
+                      return clickable
+                        ? <button key={file.id} type="button" className="flex cursor-pointer items-center gap-2 border-none bg-transparent p-0 text-left text-sm text-msa-text-1 hover:text-msa-text-brand1" onClick={() => onOpenFile?.(file.path!)}>{content}</button>
+                        : <div key={file.id} className={`flex items-center gap-2 text-sm ${file.deleted ? 'text-msa-text-3' : 'text-msa-text-1'}`}>{content}</div>
+                    })}
+                  </div>
+                </section>}
               </div>
             </div>
-          </div>
-        )}
-
-        {/* File list (optional, inside thinking wrapper) */}
-        {thinking?.files && thinking.files.length > 0 && (
-          <div className="flex flex-col">
-            {/* Full-width hit area + hover fill, matching the tasks header. */}
-            <button
-              type="button"
-              onClick={() => setFilesExpanded((v) => !v)}
-              className="-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center gap-1 rounded-lg border-none bg-transparent px-2 py-1 text-left outline-none"
-            >
-              <IconFolder className="h-5.5 w-5.5" />
-              <span className="ml-1 text-sm font-medium text-msa-text-1">
-                {t.home.thinkingFiles}
-              </span>
-              <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-xs text-msa-text-3">
-                {thinking.files.length}
-              </span>
-              <ExpandIcon
-                className={`ml-1 h-3.5 w-3.5 text-msa-text-3 transition-transform ${
-                  filesExpanded ? '' : 'rotate-180'
-                }`}
-              />
-            </button>
-            <div
-              className={`grid transition-[grid-template-rows] duration-200 ease-out ${filesExpanded ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}
-            >
-              <div className="overflow-hidden">
-                <div className="flex max-h-[15vh] flex-col gap-2.5 overflow-y-auto pl-1 pt-2">
-                  {thinking.files.map((f) => {
-                    const clickable = !f.deleted && !!f.path && !!onOpenFile
-                    return (
-                      <div
-                        key={f.id}
-                        className={`flex items-center gap-2 text-sm ${
-                          f.deleted
-                            ? 'text-msa-text-3'
-                            : clickable
-                              ? 'cursor-pointer text-msa-text-1 hover:text-msa-text-brand1'
-                              : 'text-msa-text-1'
-                        }`}
-                        onClick={
-                          clickable ? () => onOpenFile?.(f.path!) : undefined
-                        }
-                      >
-                        <FileTypeIcon
-                          name={f.name}
-                          className={`h-4 w-4 ${f.deleted ? 'opacity-50' : ''}`}
-                        />
-                        <span
-                          className={`min-w-0 truncate ${
-                            f.deleted ? 'line-through' : ''
-                          }`}
-                        >
-                          {f.name}
-                        </span>
-                        {f.deleted && (
-                          <span className="shrink-0 text-xs text-msa-text-3">
-                            {t.home.fileDeleted}
-                          </span>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
+          )}
         {/* Card-style composer container */}
-        <div className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
+        <div ref={composerCardRef} className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
           {/* Project picker (top-right, outside card flow) */}
           {hasProjectPicker && projectMenuItems && (
             <div className="absolute -top-8 right-0">
@@ -1410,9 +1375,7 @@ export function Composer({
                       !e.altKey
                     ) {
                       e.preventDefault()
-                      // Admission is independent of the current generation.
-                      // Context mutations and duplicate submits still wait.
-                      if (contextBusy || preparing) return false
+                      if (preparing) return false
                       handleSubmit(draft)
                       return false
                     }
@@ -1475,66 +1438,23 @@ export function Composer({
                     ) : undefined
                   }
                   footer={
-                    // @container: makes this footer an inline-size query
-                    // container, so both the pills' width cap (cqw) and the
-                    // collapse threshold below resolve against the composer column
-                    // rather than the viewport — the composer can be narrow while
-                    // the viewport stays wide (e.g. a detail rail is open), where a
-                    // viewport-relative rule overflows or wraps.
-                    <div className="@container relative flex items-center justify-between gap-[32px] pt-3">
-                      {/* Left: pills. Collapsed behind a toggle while the footer
-                          is narrower than the row needs, inline above that.
-
-                          The threshold is a query on the footer's own inline size,
-                          NOT a viewport breakpoint: the composer takes the full
-                          width of a column the rail can squeeze to ~340px while the
-                          viewport stays wide, and a `md:` breakpoint read as "wide
-                          viewport, so keep the pills inline" and let them wrap into
-                          three rows there.
-
-                          550px is the threshold: the four standing pills plus the
-                          ~90px attach/send cluster fit inline in a fairly narrow
-                          column, so opening the workspace panel (which splits the
-                          chat column) no longer collapses them into the toggle right
-                          away. Above it the pills shrink to one line; below it
-                          collapses to the scroll row. A session can carry two more
-                          pills, so this is the common case, not a guarantee.
-
-                          Visibility is CSS-driven so the first paint is correct with
-                          no SSR/hydration flash. When expanded on a narrow footer
-                          the group floats above the row.
-
-                          That float is pinned to the row's own width (`inset-x-0`)
-                          and scrolls sideways as ONE line. It used to be a wrapping
-                          block of shrink-to-fit width, and since it is anchored at
-                          `bottom-0` every extra row grew upwards — at 390px a
-                          session's five pills took three rows and poked 25px out
-                          through the composer's top border (45px / four rows at
-                          320px), which read as a stray grey slab floating over the
-                          transcript. One line can never do that, whatever the pill
-                          count or label length.
-
-                          Pills never wrap: `flex-nowrap` plus `min-w-0` on every
-                          wrapper let an over-long row shrink each pill to its
-                          `min-w-24` floor and truncate the label instead of spilling
-                          onto a second line. */}
+                    <div ref={toolbarRef} className="relative flex items-center justify-between gap-3 pt-3">
                       <div
                         onMouseDownCapture={(e) => {
                           // React capture includes portaled menus outside the DOM subtree.
                           pillsMouseDownRef.current = e.nativeEvent
                         }}
-                        className={`flex items-center gap-2.5 ${
-                          pillsExpanded
-                            ? 'absolute inset-x-0 bottom-0 z-10 min-w-0 flex-nowrap overflow-x-auto bg-msa-bg-1 pt-3 @min-[550px]:static @min-[550px]:overflow-x-visible @min-[550px]:bg-transparent @min-[550px]:pt-0'
-                            : 'min-w-0 flex-nowrap'
+                        className={`flex min-w-0 flex-nowrap items-center gap-2.5 ${
+                          pillsExpanded && !pillsInline
+                            ? 'absolute inset-x-0 bottom-0 z-10 overflow-x-auto bg-msa-bg-1 pt-3'
+                            : pillsInline ? '' : 'relative overflow-hidden'
                         }`}
                       >
                         {/* Toggle button: shown only while collapsed */}
-                        {!pillsExpanded && (
+                        {!pillsExpanded && !pillsInline && (
                           <Tooltip title={t.nav.expand}>
                             <IconButton
                               aria-label={t.nav.expand}
-                              className="@min-[550px]:hidden"
                               icon={<SlidersIcon className="h-5 w-5" />}
                               onClick={() => setPillsExpanded(true)}
                             />
@@ -1542,10 +1462,14 @@ export function Composer({
                         )}
 
                         <div
-                          className={`flex items-center gap-2.5 ${
-                            pillsExpanded
-                              ? 'w-max shrink-0 min-w-0 flex-nowrap @min-[550px]:w-auto @min-[550px]:shrink'
-                              : 'hidden min-w-0 flex-nowrap @min-[550px]:flex'
+                          ref={pillsRef}
+                          inert={!pillsExpanded && !pillsInline}
+                          className={`flex min-w-0 flex-nowrap items-center gap-2.5 ${
+                            pillsInline
+                              ? ''
+                              : pillsExpanded
+                                ? 'w-max shrink-0'
+                                : 'invisible pointer-events-none absolute w-min'
                           }`}
                         >
                           {/* Model pill */}
@@ -1554,19 +1478,12 @@ export function Composer({
                             models={models}
                             providers={providers}
                             settings={settings}
+                            effort={activeModel ? modelSelection.reasoningEfforts[activeModel.id] : undefined}
                             onSelectModel={selectModel}
+                            onThinkingChange={(id, effort) => {
+                              void changeThinking(id, effort)
+                            }}
                           />
-                          {activeModel ? (
-                            <ModelThinkingSelector
-                              key={activeModel.id}
-                              model={activeModel}
-                              effort={modelSelection.reasoningEfforts[activeModel.id]}
-                              disabled={modelControlsBusy}
-                              onChange={(id, effort) => {
-                                void updateModelDefaults(id, { reasoning_effort: effort })
-                              }}
-                            />
-                          ) : null}
 
                           {/* MCP pill */}
                           <McpSelector
@@ -1645,10 +1562,15 @@ export function Composer({
                       </div>
 
                       {/* Right: attach + send */}
-                      <div className="flex shrink-0 items-center gap-4">
-                        {sessionId && <ContextMeter key={sessionId} sessionId={sessionId} loading={chatLoading}
-                          selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
-                          onBusy={setContextBusy} onComplete={onContextComplete} />}
+                      <div ref={toolbarActionsRef} className="flex shrink-0 items-center gap-2">
+                        {sessionId && <>
+                          <ContextMeter key={sessionId} sessionId={sessionId} loading={chatLoading}
+                            stopping={contextStopping} onStop={stopContext}
+                            selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
+                            onBusy={setContextBusy} onComplete={onContextComplete}
+                            onActivityChange={onContextActivityChange} />
+                          <span aria-hidden="true" className="h-4 w-px shrink-0 bg-msa-line-1" />
+                        </>}
                         {attachable && (
                           <>
                             <input
@@ -1674,7 +1596,7 @@ export function Composer({
                             </Tooltip>
                           </>
                         )}
-                        <Tooltip
+                        <Tooltip key={showStop ? 'stop' : 'send'}
                           // `open` is only forced for the no-model hint (Enter has
                           // no hover to rely on); otherwise undefined leaves the
                           // tooltip in its normal hover mode.
@@ -1700,13 +1622,13 @@ export function Composer({
                             >
                               <IconButton
                                 aria-label={showStop ? t.home.stop : t.home.send}
-                                className="min-h-11 min-w-11"
+                                className="disabled:pointer-events-none"
                                 variant="primary"
                                 icon={showStop
                                   ? <span className="block h-2.5 w-2.5 rounded-[2px] bg-current" />
                                   : <SendIcon className="h-5 w-5" />}
                                 onClick={() => showStop ? onCancel?.() : handleSubmit(draft)}
-                                disabled={!showStop && !canSend}
+                                disabled={showStop ? contextStopping : !canSend}
                               />
                             </span>
                           )}
@@ -1718,6 +1640,7 @@ export function Composer({
               </div>
             </Dropdown>
           </div>
+        </div>
         </div>
       </div>
 

@@ -55,7 +55,7 @@ export function ToolCallStepCard({
 
   const metaState = (meta.state as ToolState | undefined) ?? null
   const [localState, setLocalState] = useState<ToolState | null>(null)
-  const state = localState ?? metaState
+  const state = metaState && metaState !== 'pending' ? metaState : localState ?? metaState
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(
     (isLast ?? false) || metaState === 'pending'
@@ -95,7 +95,7 @@ export function ToolCallStepCard({
         request_id: requestId,
         action
       })
-      setState(resolved ? next : 'rejected')
+      if (resolved) setState(next)
     } catch {
       // Global error toast handles it.
     } finally {

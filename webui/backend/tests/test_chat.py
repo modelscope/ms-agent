@@ -3621,11 +3621,8 @@ def test_touch_session_never_raises_when_update_fails(monkeypatch):
     chat._touch_session(_FakeProject(), "sid-1")  # must not raise
 
 
-def test_permission_handler_announces_a_denial_to_live_viewers(monkeypatch):
-    """A refusal must reach the stream, not just the session log. The SDK's ask()
-    resolves to DENY silently on timeout, so the runtime's wrapper pushes a
-    `permission_resolved` event — without it a viewer's card kept offering buttons
-    for a request that was already dead."""
+def test_permission_handler_announces_a_denial_to_live_viewers():
+    """A final refusal must stop every viewer offering obsolete buttons."""
     import asyncio
 
     from ms_agent.permission.handler import (
@@ -3642,32 +3639,19 @@ def test_permission_handler_announces_a_denial_to_live_viewers(monkeypatch):
         def push(self, payload: dict) -> None:
             pushed.append(payload)
 
-    async def _timed_out(self, tool_name, tool_args, context, suggestions=None,
-                         call_id=""):
-        return PermissionResponse(action=PermissionAction.DENY,
-                                  feedback="Permission request timed out")
-
-    monkeypatch.setattr(WebPermissionHandler, "ask", _timed_out)
-    handler = runtime_mod._persisting_permission_handler(_Sink(), lambda: None)
+    handler = runtime_mod._persisting_permission_handler(_Sink(), lambda: None, timeout=0.01)
     asyncio.run(
         handler.ask("code_executor---shell_executor", {"command": "echo aaa"},
                     "", call_id="c1"))
 
-    assert [e["type"] for e in pushed] == ["permission_resolved"]
-    assert pushed[0]["state"] == "rejected"
-    assert pushed[0]["call_id"] == "c1"
-    assert pushed[0]["tool_name"] == "code_executor---shell_executor"
+    assert [e["type"] for e in pushed] == ["permission_request", "permission_resolved"]
+    assert pushed[1]["state"] == "rejected"
+    assert pushed[1]["call_id"] == "c1"
+    assert pushed[1]["tool_name"] == "code_executor---shell_executor"
 
 
-def test_permission_handler_marks_a_timeout_apart_from_a_clicked_deny(monkeypatch):
-    """Both ways of refusing resolve to DENY, so "rejected" alone told the user a
-    decision had been made when in fact nobody answered in time. The wrapper marks
-    the expired one (``reason: "timeout"``) — announced live AND persisted, so a
-    reload keeps saying it — and leaves a deliberate deny unmarked.
-
-    The mark is derived from the feedback the SDK stamps on its timeout path
-    alone; nothing here sets feedback otherwise (resolve_permission builds its
-    response from the action), which is what makes the two distinguishable."""
+def test_permission_handler_marks_a_timeout_apart_from_a_clicked_deny():
+    """Live events and history distinguish a timeout from a deliberate refusal."""
     import asyncio
 
     from ms_agent.permission.handler import (
@@ -3692,39 +3676,37 @@ def test_permission_handler_marks_a_timeout_apart_from_a_clicked_deny(monkeypatc
         def record_permission(self, event: dict) -> None:
             self.records.append(event)
 
-    def _run(response: PermissionResponse) -> tuple[_Sink, _Log]:
-        async def _ask(self, tool_name, tool_args, context, suggestions=None,
-                       call_id=""):
-            return response
-
-        monkeypatch.setattr(WebPermissionHandler, "ask", _ask)
+    def _run(timeout: bool) -> tuple[_Sink, _Log]:
         sink, log = _Sink(), _Log()
-        handler = runtime_mod._persisting_permission_handler(sink, lambda: log)
-        asyncio.run(
-            handler.ask("code_executor---shell_executor",
-                        {"command": "echo aaa"}, "", call_id="c1"))
+        handler = runtime_mod._persisting_permission_handler(sink, lambda: log, timeout=0.01)
+
+        async def run():
+            task = asyncio.create_task(handler.ask("code_executor---shell_executor",
+                {"command": "echo aaa"}, "", call_id="c1"))
+            await asyncio.sleep(0)
+            if not timeout:
+                handler.resolve(sink.pushed[0]["request_id"],
+                    PermissionResponse(action=PermissionAction.DENY))
+            await task
+
+        asyncio.run(run())
         return sink, log
 
-    sink, log = _run(
-        PermissionResponse(action=PermissionAction.DENY,
-                           feedback="Permission request timed out"))
-    assert sink.pushed[0]["reason"] == "timeout"
+    sink, log = _run(True)
+    assert sink.pushed[1]["reason"] == "timeout"
     assert log.records[0]["state"] == "rejected"
     assert log.records[0]["reason"] == "timeout"
 
     # A deny somebody chose: same state, no reason — the card must not claim it
     # expired.
-    sink, log = _run(PermissionResponse(action=PermissionAction.DENY))
-    assert sink.pushed[0]["state"] == "rejected"
-    assert "reason" not in sink.pushed[0]
+    sink, log = _run(False)
+    assert sink.pushed[1]["state"] == "rejected"
+    assert "reason" not in sink.pushed[1]
     assert "reason" not in log.records[0]
 
 
-def test_permission_handler_stays_silent_on_approval(monkeypatch):
-    """An APPROVAL needs no announcement: the deciding client already flipped its
-    card, other viewers get the resolved ask on attach, and the tool's result
-    lands next. Emitting one would replace the live card with a request_id-less
-    copy and drop its "executing" state."""
+def test_permission_handler_announces_approval_before_the_tool_result():
+    """Every viewer sees approval without losing the live card's identity."""
     import asyncio
 
     from ms_agent.permission.handler import (
@@ -3741,16 +3723,102 @@ def test_permission_handler_stays_silent_on_approval(monkeypatch):
         def push(self, payload: dict) -> None:
             pushed.append(payload)
 
-    async def _allow(self, tool_name, tool_args, context, suggestions=None,
-                     call_id=""):
-        return PermissionResponse(action=PermissionAction.ALLOW_ONCE)
-
-    monkeypatch.setattr(WebPermissionHandler, "ask", _allow)
     handler = runtime_mod._persisting_permission_handler(_Sink(), lambda: None)
-    asyncio.run(
-        handler.ask("code_executor---shell_executor", {"command": "echo aaa"},
-                    "", call_id="c1"))
-    assert pushed == []
+
+    async def run():
+        task = asyncio.create_task(handler.ask("code_executor---shell_executor",
+            {"command": "echo aaa"}, "", call_id="c1"))
+        await asyncio.sleep(0)
+        handler.resolve(pushed[0]["request_id"],
+                        PermissionResponse(action=PermissionAction.ALLOW_ONCE))
+        await task
+
+    asyncio.run(run())
+    assert [e['type'] for e in pushed] == ['permission_request', 'permission_resolved']
+    meta = chat._TurnMapper('sid').map(pushed[1])[0].meta
+    assert meta['state'] == 'approved'
+    assert meta['request_id'] == pushed[0]['request_id']
+    assert meta['call_id'] == 'c1'
+    assert 'result' not in meta
+
+
+@pytest.mark.asyncio
+async def test_project_mode_switch_releases_only_matching_live_sessions(tmp_path):
+    from types import SimpleNamespace
+    from ms_agent.agent.llm_agent import LLMAgent
+    from ms_agent.permission.config import PermissionConfig
+    from ms_agent.permission.enforcer import PermissionEnforcer
+    from ms_agent.permission.memory import PermissionMemory
+
+    registry = rt_mod.RuntimeRegistry()
+    registry._loop = asyncio.get_running_loop()
+    records, tasks, sinks = [], [], []
+    for i, project_id in enumerate(('mine', 'mine', 'other')):
+        sink = rt_mod.QueueEventSink()
+        log = SimpleNamespace(record_permission=records.append)
+        handler = rt_mod._persisting_permission_handler(sink, lambda log=log: log)
+        cfg = PermissionConfig(mode='ask')
+        enforcer = PermissionEnforcer(cfg, handler,
+            PermissionMemory(project_path=str(tmp_path / str(i))))
+        agent = LLMAgent.__new__(LLMAgent)
+        agent.tool_manager = SimpleNamespace(_permission_mode='ask',
+            _permission_config=cfg, _permission_enforcer=enforcer)
+        registry._runtimes[str(i)] = SimpleNamespace(
+            project=SimpleNamespace(id=project_id), agent=agent, permission_handler=handler)
+        tasks.append(asyncio.create_task(enforcer.check('mcp---echo', {}, call_id=f'c{i}')))
+        sinks.append(sink)
+    await asyncio.sleep(0)
+    assert await asyncio.to_thread(registry.set_project_permission_mode, 'mine', 'full-access') == 2
+    assert [d.action for d in await asyncio.wait_for(asyncio.gather(*tasks[:2]), 1)] == ['allow', 'allow']
+    assert not tasks[2].done()
+    assert {r['call_id'] for r in records} == {'c0', 'c1'}
+    for i in range(2):
+        request, decision = sinks[i]._events
+        assert request['request_id'] == decision['request_id']
+        assert decision['state'] == 'approved'
+        live = chat._TurnMapper('s').map(decision)[0].meta
+        replay = chat._TurnMapper('s', resolved_permissions=records).map(request)[0].meta
+        assert live == replay
+    registry._runtimes['2'].permission_handler.cancel_pending()
+    await tasks[2]
+
+
+@pytest.mark.asyncio
+async def test_mode_decisions_preserve_parallel_card_identity_and_replay(tmp_path):
+    from ms_agent.permission.config import PermissionConfig
+    from ms_agent.permission.enforcer import PermissionEnforcer, PermissionDecision
+    from ms_agent.permission.memory import PermissionMemory
+    from ms_agent.permission.provider import ProviderDecision
+
+    class Provider:
+        async def decide(self, tool, args, context, suggestions):
+            return ProviderDecision('deny' if args['i'] else 'allow_once')
+
+    sink, records = rt_mod.QueueEventSink(), []
+    class Log:
+        record_permission = staticmethod(records.append)
+    handler = rt_mod._persisting_permission_handler(sink, Log)
+    enforcer = PermissionEnforcer(PermissionConfig(mode='ask'), handler,
+        PermissionMemory(project_path=str(tmp_path)), Provider())
+    tasks = [asyncio.create_task(enforcer.check('mcp---echo', {'i': i}, call_id=f'c{i}',
+        force_decision=PermissionDecision('ask', 'review'))) for i in range(2)]
+    await asyncio.sleep(0)
+    enforcer.set_mode('auto')
+    assert [r.action for r in await asyncio.wait_for(asyncio.gather(*tasks), 1)] == ['allow', 'deny']
+    requests = sink._events[:2]
+    resolutions = {e['call_id']: e for e in sink._events[2:]}
+    assert len(records) == 2
+    mapper = chat._TurnMapper('sid')
+    for request in requests:
+        mapper.map(request)
+    for request in reversed(requests):
+        live = mapper.map(resolutions[request['call_id']])[0].meta
+        replay = chat._TurnMapper('sid', resolved_permissions=records).map(request)[0].meta
+        assert live['state'] == replay['state']
+        assert live['call_id'] == replay['call_id'] == request['call_id']
+        if live['state'] == 'approved':
+            assert live['request_id'] == request['request_id']
+    assert [e['type'] for e in sink._events] == ['permission_request'] * 2 + ['permission_resolved'] * 2
 
 
 def test_web_input_source_hands_attachments_to_the_sdk():

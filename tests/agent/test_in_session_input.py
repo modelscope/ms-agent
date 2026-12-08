@@ -73,12 +73,15 @@ async def test_steer_during_stop_hook_keeps_same_task_open(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_steer_skips_declared_but_unstarted_calls_with_balanced_results(tmp_path):
+@pytest.mark.parametrize('promote', [False, True])
+async def test_steer_skips_declared_but_unstarted_calls_with_balanced_results(tmp_path, promote):
     agent, c, send = await agent_for(tmp_path)
     response = Message(role='assistant', tool_calls=[
         {'id': f'write-{i}', 'tool_name': 'write_file', 'arguments': '{}'} for i in range(2)])
     async def generate(*args):
-        await send('do not write')
+        await send('do not write', 'queue' if promote else 'steer')
+        if promote:
+            c.promote('do not write', 1, c.active_turn)
         return response
     agent._generate_response = generate
     agent.parallel_tool_call = AsyncMock()
@@ -120,3 +123,262 @@ async def test_started_tool_batch_finishes_before_multiple_steers(tmp_path):
     assert [row.content for row in rows[-3:]] == ['real output', 'first update', 'second update']
     assert [row['content'] for row in c.log.get_all_messages() if row['role'] == 'user'] == [
         'initial', 'first update', 'second update']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['steer', 'promote'])
+async def test_ready_inputs_share_one_model_request_with_original_attachments(tmp_path, mode):
+    agent, c, send = await agent_for(tmp_path)
+    originals = []
+    for identity in ['first', 'second', 'third']:
+        request = {'message': {'role': 'user', 'content': identity,
+                              'files': [{'name': identity, 'path': f'{identity}.png'}]}}
+        prepared = {'prompt': f'expanded {identity}',
+                    'attachments': [{'path': f'{identity}.png'}],
+                    'hook_attachments': [{'type': 'hook_additional_context',
+                                          'hook_event': 'UserPromptSubmit',
+                                          'tool_call_id': None, 'content': f'hook {identity}'}],
+                    'marker': {'original_text': identity, 'skill_ids': [identity]}}
+        item = await c.accept(identity, request, AsyncMock(return_value=prepared),
+                              'steer' if mode == 'steer' else 'queue', c.active_turn)
+        if mode == 'promote':
+            c.promote(identity, item['revision'], c.active_turn)
+        originals.append((request, prepared))
+    rows = [Message(role='assistant', content='previous answer')]
+    snapshots = []
+    async def generate(messages, tools):
+        snapshots.append(list(messages))
+        return Message(role='assistant', content='combined answer')
+    agent._generate_response = generate
+    outputs = [part async for part in LLMAgent.step.__wrapped__(agent, rows)]
+    assert len(snapshots) == 1
+    delivered = [row for row in snapshots[0] if getattr(row, 'input_id', None)]
+    assert [row.input_id for row in delivered] == ['first', 'second', 'third']
+    assert [row.content for row in delivered] == [f'expanded {i}' for i in ['first', 'second', 'third']]
+    assert [row.attachments for row in delivered] == [prepared['attachments'] for _, prepared in originals]
+    assert all(any(f'hook {i}' in str(row.content) for row in snapshots[0])
+               for i in ['first', 'second', 'third'])
+    assert [row['input_id'] for row in c.log.get_all_messages()
+            if row.get('input_id') in ['first', 'second', 'third']] == ['first', 'second', 'third']
+    for identity, (request, prepared) in zip(['first', 'second', 'third'], originals):
+        assert c.inputs[identity]['request'] == request
+        assert c.inputs[identity]['prepared'] == prepared
+    assert c.pending() == []
+    assert [call.args[0].input_id for call in agent._event_sink.emit.call_args_list
+            if hasattr(call.args[0], 'input_id')] == ['first', 'second', 'third']
+    assert await agent._consume_steering(outputs[-1]) is False
+
+
+@pytest.mark.asyncio
+async def test_ready_queued_inputs_use_separate_model_requests(tmp_path):
+    agent, c, send = await agent_for(tmp_path)
+    assert c.finish()
+    identities = ['first', 'second', 'third']
+    for identity in identities:
+        await send(identity, 'queue')
+    snapshots = []
+    async def generate(messages, tools):
+        snapshots.append([row.content for row in messages if row.role == 'user'])
+        return Message(role='assistant', content='individual answer')
+    agent._generate_response = generate
+    rows = [Message(role='user', content='initial')]
+    turns = []
+    for identity in identities:
+        item = c.start_next()
+        assert item['input_id'] == identity
+        turns.append(c.active_turn)
+        message = Message(role='user', content=item['prepared']['prompt'])
+        agent._prepare_controlled_input([message])
+        agent._append_session_message(message)
+        rows.append(message)
+        outputs = [part async for part in LLMAgent.step.__wrapped__(agent, rows)]
+        rows = outputs[-1]
+        agent._append_session_message(rows[-1])
+        assert c.take_steering() == [] and c.finish()
+    assert snapshots == [
+        ['initial', 'first'],
+        ['initial', 'first', 'second'],
+        ['initial', 'first', 'second', 'third'],
+    ]
+    assert len(set(turns)) == 3
+    assert c.start_next() is None and c.pending() == []
+    assert [row['input_id'] for row in c.log.get_all_messages()
+            if row['role'] == 'user'] == ['initial', *identities]
+
+
+@pytest.mark.asyncio
+async def test_inputs_arriving_during_recall_join_the_same_model_request(tmp_path):
+    agent, c, send = await agent_for(tmp_path)
+    await send('first')
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def recall(messages):
+        if messages[-1].content == 'first':
+            entered.set()
+            await release.wait()
+    agent._attach_memory_recall = recall
+    agent._generate_response = AsyncMock(return_value=Message(role='assistant', content='combined'))
+    async def step():
+        return [part async for part in LLMAgent.step.__wrapped__(
+            agent, [Message(role='user', content='initial')])][-1]
+    task = asyncio.create_task(step())
+    await asyncio.wait_for(entered.wait(), 1)
+    await send('second')
+    await send('third')
+    agent._generate_response.assert_not_called()
+    release.set()
+    rows = await asyncio.wait_for(task, 1)
+    agent._generate_response.assert_awaited_once()
+    assert [row.content for row in rows if row.role == 'user'] == ['initial', 'first', 'second', 'third']
+    assert c.pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', ['callback', 'tools'])
+async def test_inputs_arriving_during_step_preparation_join_the_next_request(tmp_path, boundary):
+    agent, c, send = await agent_for(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def wait(*args):
+        entered.set()
+        await release.wait()
+        return []
+    if boundary == 'callback':
+        agent.on_generate_response = wait
+    else:
+        agent.tool_manager.get_tools = wait
+    agent._generate_response = AsyncMock(return_value=Message(role='assistant', content='combined'))
+    async def step():
+        return [part async for part in LLMAgent.step.__wrapped__(
+            agent, [Message(role='user', content='initial')])][-1]
+    task = asyncio.create_task(step())
+    await asyncio.wait_for(entered.wait(), 1)
+    await send('first')
+    await send('second')
+    release.set()
+    rows = await asyncio.wait_for(task, 1)
+    agent._generate_response.assert_awaited_once()
+    assert [row.content for row in rows if row.role == 'user'] == ['initial', 'first', 'second']
+    assert c.pending() == []
+
+
+@pytest.mark.asyncio
+async def test_steering_does_not_break_unresolved_tool_pairs(tmp_path):
+    agent, c, send = await agent_for(tmp_path)
+    await send('correction')
+    rows = [Message(role='assistant', tool_calls=[
+        {'id': 'unstarted', 'tool_name': 'write_file', 'arguments': '{}'}])]
+    assert await agent._consume_steering(rows) is False
+    assert len(rows) == 1 and c.inputs['correction']['state'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_retry_keeps_inputs_consumed_during_request_preparation(tmp_path):
+    agent, c, send = await agent_for(tmp_path)
+    async def prepare(messages):
+        await send('first')
+        await send('second')
+    agent.on_generate_response = prepare
+    snapshots = []
+    async def generate(messages, tools):
+        snapshots.append([row.content for row in messages if row.role == 'user'])
+        if len(snapshots) == 1:
+            raise RuntimeError('temporary model failure')
+        return Message(role='assistant', content='combined answer')
+    agent._generate_response = generate
+    rows = [Message(role='user', content='initial')]
+    with pytest.raises(RuntimeError, match='temporary model failure'):
+        async for _ in LLMAgent.step.__wrapped__(agent, rows):
+            pass
+    assert [row.content for row in rows] == ['initial', 'first', 'second']
+    outputs = [part async for part in LLMAgent.step.__wrapped__(agent, rows)]
+    assert snapshots == [['initial', 'first', 'second']] * 2
+    assert outputs[-1][-1].content == 'combined answer'
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['initial', 'first', 'second']
+    assert c.pending() == []
+
+
+def configure_run_loop(agent):
+    agent._resolve_interactive = Mock(return_value=False)
+    for name in ['register_callback_from_config', 'prepare_llm', 'prepare_runtime',
+                 '_release_skill_usage', '_init_session_log', '_schedule_add_memory_after_task']:
+        setattr(agent, name, Mock())
+    for name in ['_acquire_skill_usage', 'prepare_tools', 'prepare_skills', 'load_memory',
+                 'prepare_rag', 'prepare_knowledge_search', 'update_context_snapshot',
+                 '_hold_turn_until_llm_ready', 'on_task_end', 'cleanup_tools']:
+        setattr(agent, name, AsyncMock())
+    async def unchanged(messages):
+        return messages
+    agent._ensure_llm_ready = unchanged
+    agent.condense_memory = unchanged
+    agent.read_history = lambda messages: (agent.config, agent.runtime, messages)
+    agent._apply_pending_rollback = lambda messages: messages
+    agent.llm = SimpleNamespace(_setup_stub=False)
+    agent.tool_manager.extra_tools = []
+    agent._skill_runtime = None
+    agent.context_assembler = None
+    agent._on_user_turn = None
+    agent.memory_tools = []
+    agent.tag = 'batch-test'
+    agent.step = lambda messages: LLMAgent.step.__wrapped__(agent, messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['success', 'error', 'cancel'])
+async def test_complete_loop_persists_batch_once_and_seals_failures(tmp_path, outcome):
+    from ms_agent.hooks.context import condense_hook_attachments_for_llm
+    from ms_agent.session.context_assembler import _dicts_to_messages
+    agent, c, send = await agent_for(tmp_path)
+    configure_run_loop(agent)
+    originals = []
+    async def submit(messages):
+        for identity in ['first', 'second', 'third']:
+            prepared = {'prompt': identity, 'attachments': [{'path': f'{identity}.png'}],
+                        'hook_attachments': [{'type': 'hook_additional_context',
+                                              'hook_event': 'UserPromptSubmit',
+                                              'tool_call_id': None, 'content': f'hook {identity}'}]}
+            request = {'message': {'role': 'user', 'content': identity}}
+            await c.accept(identity, request, AsyncMock(return_value=prepared), 'steer', c.active_turn)
+            originals.append(prepared)
+    agent.on_generate_response = submit
+    entered = asyncio.Event()
+    snapshots = []
+    async def generate(messages, tools):
+        snapshots.append(list(messages))
+        entered.set()
+        if outcome == 'error':
+            raise RuntimeError('model failed')
+        if outcome == 'cancel':
+            await asyncio.Event().wait()
+        return Message(role='assistant', content='combined answer')
+    agent._generate_response = generate
+    async def run():
+        return [part async for part in agent.run_loop([Message(role='user', content='initial')])]
+    task = asyncio.create_task(run())
+    if outcome == 'cancel':
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    elif outcome == 'error':
+        with pytest.raises(RuntimeError, match='model failed'):
+            await task
+    else:
+        await task
+    assert len(snapshots) == 1
+    rows = c.log.get_all_messages()
+    users = [row for row in rows if row['role'] == 'user']
+    assert [row['input_id'] for row in users] == ['initial', 'first', 'second', 'third']
+    assert [row['content'] for row in users] == ['initial', 'first', 'second', 'third']
+    assert [row['attachments'] for row in users[1:]] == [prepared['attachments'] for prepared in originals]
+    assert [row['hook_attachments'] for row in users[1:]] == [prepared['hook_attachments'] for prepared in originals]
+    replay = condense_hook_attachments_for_llm(_dicts_to_messages(rows))
+    for identity in ['first', 'second', 'third']:
+        assert sum(f'hook {identity}' in str(row.content) for row in replay) == 1
+    assert rows[-1]['role'] == 'assistant'
+    if outcome == 'success':
+        assert rows[-1]['content'] == 'combined answer' and c.active_turn is None
+    else:
+        assert rows[-1]['interrupted' if outcome == 'cancel' else 'errored']
+    assert c.pending() == []
+    restored = SessionInputController(c.log)
+    assert restored.pending() == []
+    assert sum(row['role'] == 'user' for row in restored.log.get_all_messages()) == 4

@@ -233,7 +233,7 @@ async def test_cancel_drains_late_summary_without_commit_or_next_step(tmp_path, 
 
 @pytest.mark.parametrize('protocol', ['openai', 'anthropic'])
 @pytest.mark.parametrize('legacy', [False, True])
-@pytest.mark.parametrize('phase', ['body', 'backoff'])
+@pytest.mark.parametrize('phase', ['body', 'backoff', 'headers', 'header_timeout'])
 @run_async
 async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
         tmp_path, monkeypatch, protocol, legacy, phase):
@@ -285,6 +285,15 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
     def handle(request):
         requests.append(request)
         if len(requests) == 1:
+            if phase in ('headers', 'header_timeout'):
+                loop.call_soon_threadsafe(entered.set)
+                try:
+                    assert release.wait(5)
+                    if phase == 'header_timeout':
+                        raise httpx.ReadTimeout('waiting for summary headers')
+                    return httpx.Response(200, json=payload)
+                finally:
+                    finished.set()
             if phase == 'backoff':
                 return httpx.Response(503, json={'error': {
                     'type': 'server_error', 'message': 'temporary failure'}})
@@ -308,6 +317,14 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
         **credentials, max_retries=0, timeout=2,
         http_client=httpx.Client(transport=httpx.MockTransport(handle)))
     provider = (engine if legacy else LLMProvider(config, spec=None, transport=engine))
+    interrupted = asyncio.Event()
+    interrupt = provider.interrupt
+
+    def mark_interrupt():
+        interrupt()
+        loop.call_soon_threadsafe(interrupted.set)
+
+    monkeypatch.setattr(provider, 'interrupt', mark_interrupt)
     log = SessionLog(tmp_path)
     history(log)
     before = snapshot(log)
@@ -321,6 +338,11 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
             await asyncio.wait_for(entered.wait(), 2)
             task.cancel()
             task.cancel()
+            if phase in ('headers', 'header_timeout'):
+                await asyncio.wait_for(interrupted.wait(), .5)
+                assert not task.done() and not finished.is_set()
+                assert snapshot(log)[1:] == before[1:]
+                release.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, .5)
             assert len(requests) == 1
