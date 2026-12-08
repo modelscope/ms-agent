@@ -3,6 +3,20 @@
 MS-Agent is a Python framework for agents, tools and workflows, with CLI, TUI
 and WebUI interfaces.
 
+## Git workflow
+
+- Never push directly to `upstream/main` (`modelscope/ms-agent`'s `main` branch).
+  This includes normal pushes, force pushes, ref-update APIs and emergency
+  reverts, regardless of remote aliases or available bypass permissions.
+- All changes to upstream `main`, including reverts, must go through a pull
+  request and satisfy the repository's required reviews and checks. Never bypass
+  these rules to complete a task.
+- Before every push, verify the current branch, destination repository and
+  destination branch. Push to the intended feature or PR branch. A request to
+  "push the current branch" never authorizes a direct push to upstream `main`.
+- If the checkout is on `main`, switch to the intended PR branch or create a
+  feature branch before making and pushing changes.
+
 ## Architecture
 
 - `ms_agent/agent/`, `llm/`, `workflow/`: execution loops, model adapters and
