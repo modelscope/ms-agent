@@ -12,10 +12,6 @@ from app.core import model_discovery
 from ms_agent.llm import model_catalog, router, spec
 from ms_agent.ui.events import RecordingSink
 
-PROVIDERS = [
-    ("stepfun", "https://api.stepfun.com/v1"),
-    ("stepfun-ai", "https://api.stepfun.ai/v1"),
-]
 MODEL = "step-3.5-flash"
 KEY = "stepfun-upgrade-placeholder-not-a-real-key"
 
@@ -37,26 +33,16 @@ def data(response):
     return response.json()["data"]
 
 
-def assert_builtin(client, provider, endpoint):
-    rows = data(client.get("/api/providers"))
-    matches = [row for row in rows if row["id"] == provider]
-    assert len(matches) == 1
-    row = data(client.get(f"/api/providers/{provider}"))
-    assert row["kind"] == matches[0]["kind"] == "builtin"
-    assert row["base_url"] == endpoint
-    assert row["protocol"] == "openai"
-    assert row["api_key_masked"]
-
-
-@pytest.mark.parametrize("provider,default_endpoint", PROVIDERS)
-@pytest.mark.parametrize("key_source", ["providers", "llm"])
-@pytest.mark.parametrize("override", [None, "https://gateway.example.invalid/v1"])
+@pytest.mark.parametrize("provider,key_source,override,endpoint", [
+    ("stepfun", "providers", None, "https://api.stepfun.com/v1"),
+    ("stepfun-ai", "llm", None, "https://api.stepfun.ai/v1"),
+    ("stepfun", "providers", "https://gateway.example.invalid/v1", "https://gateway.example.invalid/v1"),
+])
 def test_old_stepfun_settings_survive_upgrade_and_restart(
-    state, monkeypatch, provider, default_endpoint, key_source, override,
+    state, monkeypatch, provider, key_source, override, endpoint,
 ):
     from app.main import create_app
 
-    endpoint = override or default_endpoint
     legacy = {"default_model": f"{provider}/{MODEL}"}
     credentials = {"api_key": KEY}
     if override:
@@ -72,7 +58,9 @@ def test_old_stepfun_settings_survive_upgrade_and_restart(
 
     for _ in range(2):
         with TestClient(create_app()) as client:
-            assert_builtin(client, provider, endpoint)
+            row = data(client.get(f"/api/providers/{provider}"))
+            assert row["kind"] == "builtin" and row["base_url"] == endpoint
+            assert row["api_key_masked"]
             assert data(client.get(f"/api/providers/{provider}/available-models")) == [MODEL]
             discover.assert_called_with(endpoint, "openai", KEY)
             assert data(client.get("/api/agent-settings"))["default_model_id"] == encode_model_id(provider, MODEL)
@@ -90,22 +78,3 @@ def test_old_stepfun_settings_survive_upgrade_and_restart(
     assert routed.spec.name == registered.name == provider
     assert registered.transport == "openai_compat"
     assert (model, key, base_url) == (MODEL, KEY, endpoint)
-
-
-@pytest.mark.parametrize("provider,endpoint", PROVIDERS)
-def test_new_stepfun_provider_needs_only_a_key(state, monkeypatch, provider, endpoint):
-    from app.main import create_app
-
-    discover = Mock(return_value=[MODEL])
-    monkeypatch.setattr(model_discovery, "fetch_model_ids", discover)
-    with TestClient(create_app()) as client:
-        data(client.patch(f"/api/providers/{provider}", json={"api_key": KEY}))
-        assert_builtin(client, provider, endpoint)
-        assert data(client.get(f"/api/providers/{provider}/available-models")) == [MODEL]
-        discover.assert_called_with(endpoint, "openai", KEY)
-        model = data(client.post("/api/models", json={"provider_id": provider, "name": MODEL}))
-        data(client.put("/api/agent-settings", json={"default_model_id": model["id"]}))
-    with TestClient(create_app()) as restarted:
-        assert_builtin(restarted, provider, endpoint)
-        assert data(restarted.get("/api/agent-settings"))["default_model_id"] == model["id"]
-

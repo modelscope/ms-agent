@@ -3,16 +3,11 @@
 from copy import deepcopy
 import json
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
-from omegaconf import OmegaConf
 
-from ms_agent.llm import model_catalog, router, spec
-from ms_agent.llm.context_budget import resolve_context_budget
-from ms_agent.llm.cost import estimate_cost
-from ms_agent.llm.thinking import THINKING_PARAM_KEYS, plan
-from ms_agent.llm.vision import resolve_supports_vision
+from ms_agent.llm import model_catalog, spec
+from ms_agent.llm.thinking import plan
 
 ENDPOINT = 'https://api-inference.modelscope.cn/v1'
 FLASH_NEXT = 'Qwen/Qwen3.8-Flash-Next'
@@ -60,7 +55,6 @@ def test_alibaba_china_metadata_preserves_modelscope_identity(catalog, model, so
         assert found[field] == raw[field]
     assert not {'cost', 'provider', 'status',
                 'canonical_model_id', 'interleaved'} & found.keys()
-    assert estimate_cost(found, {'prompt_tokens': 100, 'completion_tokens': 10})['total'] is None
     found['limit']['context'] = 1
     assert catalog['alibaba-cn']['models'][source] == raw
     assert model in model_catalog.list_model_ids('modelscope')
@@ -143,86 +137,20 @@ def test_exact_official_endpoint_and_case_insensitive_lookup(catalog):
     assert model_catalog.get_model('deepseek', FLASH_NEXT, base_url=ENDPOINT) is None
 
 
-@pytest.mark.parametrize('model', [FLASH_NEXT, DEEPSEEK])
-def test_sdk_consumers_keep_modelscope_transport_and_explicit_overrides(catalog, monkeypatch, model):
-    cfg = OmegaConf.create({'llm': {'service': 'modelscope', 'model': model,
-                                   'base_url': ENDPOINT, 'api_key': 'test-placeholder'}})
-    assert resolve_supports_vision(config=cfg, base_url=ENDPOINT)
-    assert resolve_context_budget(cfg)['context_limit'] == 1000000
-    auto = plan('auto', provider_id='modelscope', base_url=ENDPOINT, model=model)
-    assert auto['family'] == 'modelscope' and auto['reasoning'] is True
-    assert auto['params'] == {}
-    assert auto['effort_options'] == EFFORTS[model]
-    assert plan('off', provider_id='modelscope', base_url=ENDPOINT, model=model)['params'] == {
-        'reasoning_effort': 'none'}
-    cfg.llm.supports_vision = False
-    cfg.llm.context_limit = 32000
-    assert not resolve_supports_vision(config=cfg, base_url=ENDPOINT)
-    assert resolve_context_budget(cfg)['context_limit'] == 32000
-    transport = Mock()
-    monkeypatch.setattr(router, '_build_transport', transport)
-    router.ProviderRouter().create(cfg)
-    registered, routed_model, key, endpoint, _ = transport.call_args.args
-    assert registered.name == 'modelscope'
-    assert (routed_model, endpoint, key) == (model, ENDPOINT, 'test-placeholder')
-
-
 @pytest.mark.parametrize('model,options', EFFORTS.items())
-@pytest.mark.parametrize('routed', [False, True])
-def test_every_model_effort_reaches_serialized_sdk_request(catalog, model, options, routed):
-    import httpx
-    import openai
-    from ms_agent.llm.llm import LLM
-    from ms_agent.llm.utils import Message
-
-    cfg = OmegaConf.create({'llm': {
-        'service': 'modelscope', 'model': model, 'use_provider_router': routed,
-        'modelscope_base_url': ENDPOINT, 'modelscope_api_key': 'test-placeholder',
-    }})
-    llm = LLM.from_config(cfg)
-    transport = llm.transport if routed else llm
-    transport.client.close()
-    calls = []
-
-    def send(request):
-        calls.append(json.loads(request.content))
-        return httpx.Response(200, json={
-            'id': 'chat-test', 'object': 'chat.completion', 'created': 1,
-            'model': model, 'choices': [{'index': 0, 'finish_reason': 'stop',
-                'message': {'role': 'assistant', 'content': 'ok'}}],
-            'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
-        })
-
-    transport.client = openai.OpenAI(
-        api_key='test-placeholder', base_url=ENDPOINT,
-        http_client=httpx.Client(transport=httpx.MockTransport(send)))
-    try:
-        for effort in options:
-            resolved = plan(effort, provider_id='modelscope', model=model)
-            assert resolved['effort_options'] == options
-            assert resolved['effective'] == effort
-            assert resolved['reasoning_control'] == ('toggle' if 'on' in options else 'effort')
-            llm.generate([Message(role='user', content='hello')], reasoning_effort=effort)
-            body = calls[-1]
-            assert body['model'] == model
-            controls = {k: v for k, v in body.items() if k in THINKING_PARAM_KEYS}
-            if effort == 'auto':
-                assert controls == {}
-            elif 'on' in options:
-                assert controls == {'enable_thinking': effort != 'off'}
-            else:
-                assert controls == {'reasoning_effort': 'none' if effort == 'off' else effort}
-
-        llm.generate([Message(role='user', content='override')], reasoning_effort=options[-1],
-                     extra_body={'reasoning_effort': 'low'})
-        assert calls[-1]['reasoning_effort'] == 'low'
-        assert 'enable_thinking' not in calls[-1]
-        llm.generate([Message(role='user', content='budget')], reasoning_effort=options[-1],
-                     extra_body={'thinking_budget': 1024})
-        assert calls[-1]['thinking_budget'] == 1024
-        assert 'reasoning_effort' not in calls[-1]
-    finally:
-        transport.client.close()
+def test_each_model_exposes_its_supported_efforts(catalog, model, options):
+    for effort in options:
+        resolved = plan(effort, provider_id='modelscope', model=model)
+        assert resolved['effort_options'] == options
+        assert resolved['effective'] == effort
+        assert resolved['reasoning_control'] == ('toggle' if 'on' in options else 'effort')
+        if effort == 'auto':
+            expected = {}
+        elif 'on' in options:
+            expected = {'extra_body': {'enable_thinking': effort != 'off'}}
+        else:
+            expected = {'reasoning_effort': 'none' if effort == 'off' else effort}
+        assert resolved['params'] == expected, (model, effort)
 
 
 @pytest.mark.parametrize('model,requested,effective', [

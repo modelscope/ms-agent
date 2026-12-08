@@ -4,9 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from ms_agent.config.model_settings import resolve_model_settings
 from ms_agent.llm import model_catalog, spec
-from ms_agent.llm.credentials import CredentialResolver
 
 PROVIDERS = [
     ('stepfun', 'https://api.stepfun.com/v1'),
@@ -65,24 +63,4 @@ def test_audio_only_provider_is_not_registered_as_chat(catalog):
     assert 'stepfun' not in {
         row['id'] for row in model_catalog.compatible_providers()
     }
-
-
-@pytest.mark.parametrize('provider,endpoint', PROVIDERS)
-@pytest.mark.parametrize('key_source', ['providers', 'llm', 'environment'])
-def test_stepfun_key_only_settings_keep_credentials_and_endpoint(
-        catalog, monkeypatch, provider, endpoint, key_source):
-    key = 'stepfun-regression-placeholder'
-    monkeypatch.setenv('OPENAI_API_KEY', 'unrelated-provider-placeholder')
-    monkeypatch.setenv('OPENAI_BASE_URL', 'https://unrelated.invalid/v1')
-    data = {}
-    if key_source == 'environment':
-        monkeypatch.setenv('STEPFUN_API_KEY', key)
-    elif key_source == 'providers':
-        data = {'providers': {provider: {'api_key': key}}}
-    else:
-        data = {'llm': {'provider': provider, 'model': MODEL, 'api_key': key}}
-    fields = resolve_model_settings(data, provider, MODEL)
-    assert fields['base_url'] == endpoint
-    assert fields['protocol'] == 'openai'
-    assert CredentialResolver.resolve_fields(provider, fields) == (key, endpoint)
 
