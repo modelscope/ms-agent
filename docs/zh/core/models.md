@@ -4,7 +4,7 @@
 
 ## 注册的提供方
 
-以下来自当前 `ProviderRegistry`；使用服务端实际存在的模型ID。
+以下为使用内置模型快照时的 `ProviderRegistry` 条目；使用服务端实际存在的模型ID。
 
 | service | 主要Key环境变量 | 默认端点 |
 | --- | --- | --- |
@@ -23,10 +23,10 @@
 | moonshotai | MOONSHOT_API_KEY | https://api.moonshot.ai/v1 |
 | longcat | LONGCAT_API_KEY | https://api.longcat.chat/openai |
 | xiaomi | XIAOMI_API_KEY | https://api.xiaomimimo.com/v1 |
-| stepfun | STEPFUN_API_KEY | https://api.stepfun.com/v1 |
-| stepfun-ai | STEPFUN_API_KEY | https://api.stepfun.ai/v1 |
 | siliconflow-cn | SILICONFLOW_CN_API_KEY | https://api.siliconflow.cn/v1 |
 | siliconflow | SILICONFLOW_API_KEY | https://api.siliconflow.com/v1 |
+
+StepFun 的元数据仍保留在目录中。该快照中的部分音频模型指定了专用适配器，按现有准入规则，`stepfun` 和 `stepfun-ai` 不会自动注册。
 
 `glm/bigmodel` 是 zhipu 别名，`moonshot` 是 kimi 别名。Base URL、Key的解析还受显式配置和对应环境变量影响。
 

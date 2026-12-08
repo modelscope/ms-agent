@@ -110,7 +110,7 @@ from ms_agent.llm.spec import get_registry
 assert pathlib.Path(sys.argv[1]) in pathlib.Path(model_catalog.__file__).parents
 assert model_catalog.get_model('openai', 'gpt-4o')['catalog_provider'] == 'openai'
 assert model_catalog.get_provider('minimax')['id'] == 'minimax-cn'
-assert len(get_registry().list_providers()) == 19
+assert len(get_registry().list_providers()) == 17
 print(json.dumps(model_catalog.catalog_info()))
 """, target)
     info = json.loads(output.strip().splitlines()[-1])
