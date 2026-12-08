@@ -415,6 +415,83 @@ async def test_reorder_controls_steering_order_and_keeps_queue_separate(tmp_path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True])
+async def test_reorder_after_queue_start_controls_later_turns(tmp_path, restart):
+    c = controller(tmp_path)
+    await accept(c, 'first')
+    await accept(c, 'second')
+    deliver(c, c.start_next())
+    first_turn = c.active_turn
+    await accept(c, 'third')
+    result = c.reorder(order_refs(c, ['third', 'second']))
+    assert [item['input_id'] for item in result] == ['third', 'second']
+    assert [item['revision'] for item in result] == [2, 2]
+    assert c.active_turn == first_turn
+    assert c.take_steering() == []
+    assert not c.has_steering()
+    assert c.finish()
+    if restart:
+        c = controller(tmp_path)
+        assert [item['input_id'] for item in c.pending()] == ['third', 'second']
+        assert c.start_next() is None
+        c.resume()
+    turns = [first_turn]
+    for identity in ['third', 'second']:
+        item = c.start_next()
+        assert item['input_id'] == identity and item['revision'] == 2
+        assert c.active_turn not in turns
+        turns.append(c.active_turn)
+        deliver(c, item)
+        assert c.take_steering() == []
+        assert c.finish()
+    assert c.pending() == [] and c.start_next() is None
+    rows = [row for row in c.log.get_all_messages() if row['role'] == 'user']
+    assert [row['input_id'] for row in rows] == ['first', 'third', 'second']
+    assert [row['turn_id'] for row in rows] == turns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claimed', [False, True])
+async def test_reorder_after_steering_arrival_respects_claim_boundary(tmp_path, claimed):
+    c = controller(tmp_path)
+    await accept(c, 'first')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'second', 'steer', turn)
+    batch = c.take_steering() if claimed else []
+    await accept(c, 'third', 'steer', turn)
+    before = c.pending()
+    records = len(c.log.records())
+    notifications = []
+    c.on_change = lambda: notifications.append(c.pending())
+    if claimed:
+        with pytest.raises(InputConflict):
+            c.reorder(order_refs(c, ['third', 'second']))
+        assert c.pending() == before
+        assert len(c.log.records()) == records
+        assert notifications == []
+        assert [item['input_id'] for item in batch] == ['second']
+        deliver(c, batch[0])
+        batch = c.take_steering()
+        expected = ['first', 'second', 'third']
+    else:
+        result = c.reorder(order_refs(c, ['third', 'second']))
+        assert [item['input_id'] for item in result] == ['third', 'second']
+        assert [item['revision'] for item in result] == [2, 2]
+        assert len(c.log.records()) == records + 1
+        assert notifications == [result]
+        batch = c.take_steering()
+        expected = ['first', 'third', 'second']
+    assert [item['input_id'] for item in batch] == (['third'] if claimed else ['third', 'second'])
+    for item in batch:
+        deliver(c, item)
+    assert c.take_steering() == [] and c.finish()
+    rows = c.log.get_all_messages()
+    assert [row['input_id'] for row in rows] == expected
+    assert all(row['turn_id'] == turn for row in rows)
+
+
+@pytest.mark.asyncio
 async def test_edit_after_reorder_preserves_order_and_model_on_replay(tmp_path):
     c = controller(tmp_path)
     async def original(request):

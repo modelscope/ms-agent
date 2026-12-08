@@ -448,6 +448,41 @@ def test_reorder_api_shape_conflicts_and_restore_resume(client, monkeypatch):
         {'input_id': 'two', 'revision': 2}, {'input_id': 'one', 'revision': 2}]}).status_code == 409
 
 
+def test_reorder_api_after_queue_start_matches_consumption_order(client):
+    sid = send(client, 'first').json()['data']['session_id']
+    assert send(client, 'second', sid).status_code == 200
+    c = module.get(sid).controller
+    first = c.start_next()
+    assert first['input_id'] == 'first'
+    c.append_message({'role': 'user', 'content': first['prepared']['prompt'],
+                      'input_id': first['input_id']})
+    first_turn = c.active_turn
+    assert send(client, 'third', sid).status_code == 200
+    reply = client.post(f'/api/chat/sessions/{sid}/inputs/reorder', json={
+        'inputs': [{'input_id': 'third', 'revision': 1},
+                   {'input_id': 'second', 'revision': 1}]})
+    assert reply.status_code == 200 and reply.json()['code'] == 0
+    state = reply.json()['data']
+    assert [item['input_id'] for item in state['pending']] == ['third', 'second']
+    assert [item['revision'] for item in state['pending']] == [2, 2]
+    assert state['turn_id'] == first_turn
+    assert c.take_steering() == [] and c.finish()
+    turns = [first_turn]
+    for pending in state['pending']:
+        item = c.start_next()
+        assert item['input_id'] == pending['input_id']
+        assert item['revision'] == pending['revision']
+        assert c.active_turn not in turns
+        turns.append(c.active_turn)
+        c.append_message({'role': 'user', 'content': item['prepared']['prompt'],
+                          'input_id': item['input_id']})
+        assert c.take_steering() == [] and c.finish()
+    assert c.pending() == [] and c.start_next() is None
+    rows = c.log.get_all_messages()
+    assert [row['input_id'] for row in rows] == ['first', 'third', 'second']
+    assert [row['turn_id'] for row in rows] == turns
+
+
 def test_input_action_body_validation_and_bounds(client):
     from ms_agent.session.input_controller import SessionInputController
     sid = send(client).json()['data']['session_id']
