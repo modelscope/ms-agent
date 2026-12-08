@@ -110,6 +110,8 @@ from ms_agent.llm.spec import get_registry
 assert pathlib.Path(sys.argv[1]) in pathlib.Path(model_catalog.__file__).parents
 assert model_catalog.get_model('openai', 'gpt-4o')['catalog_provider'] == 'openai'
 assert model_catalog.get_provider('minimax')['id'] == 'minimax-cn'
+assert model_catalog.get_model('modelscope', 'Qwen/Qwen3.8-Flash-Next')['catalog_mapping']['approximate']
+assert model_catalog.get_model('modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017')['limit']['output'] == 393216
 assert len(get_registry().list_providers()) == 19
 print(json.dumps(model_catalog.catalog_info()))
 """, target)
@@ -158,6 +160,8 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 assert module._cache is module._UNSET
 assert module.get_model('openai', 'gpt-4o') is not None
+assert module.get_model('modelscope', 'Qwen/Qwen3.8-Flash-Next') is not None
+assert module.get_model('modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017') is not None
 assert 'ms_agent.llm.spec' not in sys.modules
 """
     result = subprocess.run(

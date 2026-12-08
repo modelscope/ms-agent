@@ -88,6 +88,69 @@ _ENDPOINTS = {
     ('https://api.minimax.io/v1', 'https://api.minimax.io/anthropic/v1'),
     'openrouter': ('https://openrouter.ai/api/v1', ),
 }
+# Reviewed ModelScope fallbacks, separate from the unmodified upstream snapshot.
+# These are metadata references, never request-model or provider substitutions.
+_MODELSCOPE_MAPPING_REVISION = '2026-12-08'
+_MODELSCOPE_ALIBABA_MODELS = {
+    'MiniMax/MiniMax-M3': 'MiniMax/MiniMax-M3',
+    'Qwen/Qwen3.5-122B-A10B': 'qwen3.5-122b-a10b',
+    'Qwen/Qwen3.5-27B': 'qwen3.5-27b',
+    'Qwen/Qwen3.5-35B-A3B': 'qwen3.5-35b-a3b',
+    'Qwen/Qwen3.5-397B-A17B': 'qwen3.5-397b-a17b',
+    # Explicit temporary approximation; Flash Next is not an identity alias.
+    'Qwen/Qwen3.8-Flash-Next': 'qwen3.8-flash',
+    'Qwen/Qwen4-35B-A3B': 'qwen4-35b-a3b',
+    'ZhipuAI/GLM-5.2': 'glm-5.2',
+    'deepseek-ai/DeepSeek-V4-Flash-0731': 'deepseek-v4-flash-0731',
+    'deepseek-ai/DeepSeek-V4-Pro': 'deepseek-v4-pro',
+    'deepseek-ai/DeepSeek-V4-Pro-0813': 'vanchin/deepseek-v4-pro-0813',
+    'deepseek-ai/DeepSeek-V4.1-Flash': 'deepseek-v4.1-flash',
+    'deepseek-ai/DeepSeek-V4.1-Flash-1017': 'deepseek-v4.1-flash-1017',
+    'moonshotai/Kimi-K3.1-Pro': 'kimi-k3.1-pro',
+    'stepfun-ai/Step-3.7-Flash': 'stepfun/step-3.7-flash',
+}
+_MODELSCOPE_DOCUMENTED_MODELS = {
+    'deepseek-ai/DeepSeek-V4.1-Flash-1017': {
+        'family': 'deepseek-flash',
+        'modalities': {'input': ['text', 'image'], 'output': ['text']},
+        'reasoning': True,
+        'reasoning_options': [
+            {'type': 'toggle'},
+            {'type': 'effort', 'values': ['low', 'high', 'max']},
+        ],
+        'tool_call': True,
+        # Official 1M context; the API reference specifies 393,216 output
+        # tokens (384 * 1024), rather than the older catalog's 384,000.
+        'limit': {'context': 1000000, 'output': 393216},
+    },
+}
+_MODELSCOPE_DOCUMENTATION = (
+    'https://help.aliyun.com/zh/model-studio/deepseek-api',
+    'https://www.aliyun.com/notice/118742',
+)
+# Descriptors select capabilities, not provider-specific request field names.
+# Prices, deployment status and transport adapters remain provider-owned.
+_MODELSCOPE_FALLBACK_FIELDS = ('family', 'modalities', 'reasoning', 'tool_call',
+                              'reasoning_options', 'limit')
+# ModelScope's Qwen3.5 endpoint validates this effort vocabulary and honors
+# `none`; the Alibaba reference only describes a toggle and token budget.
+# Keep the override scoped to these reviewed IDs, not every Qwen model.
+_MODELSCOPE_QWEN35_EFFORT = frozenset({
+    'Qwen/Qwen3.5-122B-A10B', 'Qwen/Qwen3.5-27B',
+    'Qwen/Qwen3.5-35B-A3B', 'Qwen/Qwen3.5-397B-A17B',
+})
+# Published compatibility spellings are not additional UI levels. Preserve
+# their semantics instead of applying the generic downward effort clamp.
+_MODELSCOPE_EFFORT_ALIASES = {
+    'qwen3.8-flash': {'minimal': 'low', 'high': 'xhigh', 'max': 'xhigh'},
+    'qwen4-35b-a3b': {'minimal': 'low', 'medium': 'high', 'max': 'xhigh'},
+    'glm-5.2': {'minimal': 'high', 'low': 'high', 'medium': 'high', 'xhigh': 'max'},
+    'deepseek-v4-pro': {'minimal': 'high', 'low': 'high', 'medium': 'high', 'xhigh': 'max'},
+    'deepseek-v4-flash-0731': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
+    'vanchin/deepseek-v4-pro-0813': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
+    'deepseek-v4.1-flash': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
+    'deepseek-v4.1-flash-1017': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
+}
 _UNSET = object()
 _cache = _UNSET
 _lock = threading.Lock()
@@ -450,11 +513,52 @@ def get_provider(provider_id: str, *, base_url: str = '') -> dict | None:
     return _annotate(provider, key, revision)
 
 
+def _modelscope_fallback(model_id, base_url, revision):
+    # An explicit private endpoint must not acquire official service defaults.
+    if base_url and _endpoint(base_url) != _endpoint(_ENDPOINTS['modelscope'][0]):
+        return None
+    name = next((name for name in _MODELSCOPE_ALIBABA_MODELS
+                 if name.casefold() == model_id.casefold()), None)
+    if name is None:
+        return None
+    mapping = {'revision': _MODELSCOPE_MAPPING_REVISION,
+               'provider_id': 'alibaba-cn'}
+    donor = _provider_record('alibaba-cn', '')
+    source_id = _MODELSCOPE_ALIBABA_MODELS[name]
+    raw = donor[1]['models'].get(source_id) if donor else None
+    if raw is not None:
+        model = {field: copy.deepcopy(raw[field])
+                 for field in _MODELSCOPE_FALLBACK_FIELDS if field in raw}
+        source = 'models.dev/alibaba-cn'
+        mapping.update(model_id=source_id, sources=[SOURCE],
+                       catalog_revision=donor[2],
+                       approximate=name == 'Qwen/Qwen3.8-Flash-Next')
+    elif name in _MODELSCOPE_DOCUMENTED_MODELS:
+        model = copy.deepcopy(_MODELSCOPE_DOCUMENTED_MODELS[name])
+        source = 'Alibaba Model Studio'
+        mapping.update(model_id=source_id, sources=list(_MODELSCOPE_DOCUMENTATION))
+    else:
+        return None
+    if name in _MODELSCOPE_QWEN35_EFFORT:
+        model['reasoning_options'] = [
+            {'type': 'effort', 'values': [
+                'none', 'minimal', 'low', 'medium', 'high', 'xhigh']},
+        ]
+        mapping['reasoning_source'] = 'ModelScope API Inference'
+    if source_id in _MODELSCOPE_EFFORT_ALIASES:
+        model['reasoning_effort_aliases'] = copy.deepcopy(
+            _MODELSCOPE_EFFORT_ALIASES[source_id])
+    model.update(id=name, name=name.split('/', 1)[1],
+                 catalog_source=source, catalog_mapping=mapping)
+    return _annotate(model, 'modelscope',
+                     f'{revision}+modelscope:{_MODELSCOPE_MAPPING_REVISION}')
+
+
 def get_model(provider_id: str,
               model_id: str,
               *,
               base_url: str = '') -> dict | None:
-    """Return raw model fields plus provenance; absent fields stay absent."""
+    """Prefer raw metadata; allow reviewed ModelScope fallbacks for missing IDs."""
     if not isinstance(model_id, str) or not model_id:
         return None
     record = _provider_record(provider_id, base_url)
@@ -469,6 +573,8 @@ def get_model(provider_id: str,
             value for name, value in models.items()
             if name.casefold() == model_id.casefold()
         ]
+        if not matches and key == 'modelscope':
+            return _modelscope_fallback(model_id, base_url, revision)
         if len(matches) != 1:
             return None
         model = matches[0]
@@ -477,7 +583,17 @@ def get_model(provider_id: str,
 
 def list_model_ids(provider_id: str, *, base_url: str = '') -> list[str]:
     record = _provider_record(provider_id, base_url)
-    return list(record[1]['models']) if record else []
+    if record is None:
+        return []
+    key, provider, revision = record
+    ids = list(provider['models'])
+    if key == 'modelscope':
+        known = {name.casefold() for name in ids}
+        for name in _MODELSCOPE_ALIBABA_MODELS:
+            if (name.casefold() not in known
+                    and _modelscope_fallback(name, base_url, revision) is not None):
+                ids.append(name)
+    return ids
 
 
 def catalog_info() -> dict:

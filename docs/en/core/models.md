@@ -59,6 +59,34 @@ In the Provider router, `llm.protocol` can select `openai` or `anthropic`; the w
 - Caching, reasoning budgets, continuation, and rate limiting differ. Anthropic protocol support does not imply that every caching control is implemented.
 - For 401/403, check keys/access; for 404, URL/model ID; for 400, parameters, tools, and content types; for timeouts, connectivity and budgets.
 
+When a ModelScope model is missing from the catalog, a reviewed list of 15 models supplies fallback metadata. Fourteen use the `alibaba-cn` records from the active models.dev snapshot. `Qwen/Qwen3.8-Flash-Next` temporarily uses `qwen3.8-flash` as an approximation, not a claim that the models are identical. `deepseek-ai/DeepSeek-V4.1-Flash-1017` uses [Alibaba's official API reference](https://help.aliyun.com/zh/model-studio/deepseek-api) and [upgrade notice](https://www.aliyun.com/notice/118742). `Qwen/Qwen3.8-27B` and `stepfun-ai/Step-5-Preview` have no manual fallback.
+
+These fallbacks supply modalities, reasoning/tool capabilities and token limits while preserving the ModelScope request ID and transport. They do not copy Alibaba prices, deployment status or provider-specific request fields. Limits are reference defaults, not verified ModelScope endpoint guarantees; explicit context settings can tighten them. Native ModelScope catalog records take precedence. The SDK records the reference and mapping revision in `catalog_mapping`, and WebUI metadata identifies the source. Fallbacks are available offline and only apply to the ModelScope identity or its exact official endpoint; an explicit custom endpoint is excluded. The raw models.dev snapshot remains unchanged.
+
+Reasoning descriptors supply per-model controls. Models with effort levels send `reasoning_effort`; `off` sends `none` only when supported. Toggle-only models use `enable_thinking`. `auto` sends neither control and preserves server defaults. Explicit native parameters in advanced JSON still take precedence. Known compatibility aliases retain their documented meaning; for example, `high` selects `xhigh` for the Flash Next approximation.
+
+The reviewed fallback options are listed below. All models also offer `auto`. The four Qwen3.5 overrides record the values validated by ModelScope API Inference on 2026-12-08, including `none`; these are accepted API controls, not a guarantee of distinct compute budgets. Other controls reference the Alibaba China catalog or official DeepSeek documentation. A catalog entry does not guarantee that ModelScope currently has a serving provider.
+
+| ModelScope model | Thinking options |
+| --- | --- |
+| `MiniMax/MiniMax-M3` | `off`, `on` |
+| `Qwen/Qwen3.5-122B-A10B` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `Qwen/Qwen3.5-27B` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `Qwen/Qwen3.5-35B-A3B` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `Qwen/Qwen3.5-397B-A17B` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` |
+| `Qwen/Qwen3.8-Flash-Next` | `off`, `low`, `medium`, `xhigh` |
+| `Qwen/Qwen4-35B-A3B` | `off`, `low`, `high`, `xhigh` |
+| `ZhipuAI/GLM-5.2` | `off`, `high`, `max` |
+| `deepseek-ai/DeepSeek-V4-Flash-0731` | `off`, `low`, `high`, `max` |
+| `deepseek-ai/DeepSeek-V4-Pro` | `off`, `high`, `max` |
+| `deepseek-ai/DeepSeek-V4-Pro-0813` | `off`, `low`, `high`, `max` |
+| `deepseek-ai/DeepSeek-V4.1-Flash` | `off`, `low`, `high`, `max` |
+| `deepseek-ai/DeepSeek-V4.1-Flash-1017` | `off`, `low`, `high`, `max` |
+| `moonshotai/Kimi-K3.1-Pro` | `off`, `low`, `medium`, `high`, `max` |
+| `stepfun-ai/Step-3.7-Flash` | `low`, `medium`, `high` |
+
+Image input capability determines whether the SDK sends images; other modality labels do not automatically enable native audio or video transport.
+
 ## Usage and cost
 
 `SessionLog` independently writes per-response usage to `.usage.jsonl`. Later compaction or memory failure does not discard usage already received. Cumulative streaming usage is deduplicated by record ID, while continuation responses are recorded separately.

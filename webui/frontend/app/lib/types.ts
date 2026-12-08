@@ -447,7 +447,7 @@ export type ReasoningEffort =
   | 'auto' | 'off' | 'on' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export interface CatalogMetadata {
-  source: 'models.dev'
+  source: string
   revision: string
   provider_id: string
   context_limit: number | null
