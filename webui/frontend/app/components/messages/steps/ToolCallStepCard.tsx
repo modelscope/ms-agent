@@ -1,5 +1,5 @@
 import { Typography } from 'antd'
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { ArtifactStepCard } from './ArtifactStepCard'
 import type { ReactNode } from 'react'
 import { MsaButton } from '~/components/common/MsaButton'
@@ -9,7 +9,7 @@ import { useT } from '~/lib/i18n'
 import { useCollapseTransition } from '../useCollapseTransition'
 import { deniedNote } from '../authOutcome'
 import type { AgentStep } from '~/lib/agentProvider'
-import type { OnOpenStep } from '../types'
+import { MessageErrorContext, type OnOpenStep } from '../types'
 import { InlineCode, stepTitleLine } from '../InlineCode'
 import { StepInProgressRow, stepHasInProgressRow } from './StepCardShell'
 import InvokeIcon from '~/assets/icons/invoke.svg?react'
@@ -40,6 +40,7 @@ export function ToolCallStepCard({
   title?: ReactNode
 }) {
   const { t } = useT()
+  const onError = useContext(MessageErrorContext)
   const projectId = useWorkspaceProjectId()
   const meta = step.meta
   const name = String(meta.tool ?? meta.name ?? '')
@@ -90,14 +91,17 @@ export function ToolCallStepCard({
     }
     setBusy(true)
     try {
-      const { resolved } = await api.resolvePermission({
-        session_id: sessionId,
-        request_id: requestId,
-        action
-      })
+      const { resolved } = await api.resolvePermission(
+        {
+          session_id: sessionId,
+          request_id: requestId,
+          action
+        },
+        { silent: !!onError }
+      )
       if (resolved) setState(next)
-    } catch {
-      // Global error toast handles it.
+    } catch (error) {
+      onError?.(error)
     } finally {
       setBusy(false)
     }

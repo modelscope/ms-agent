@@ -136,12 +136,7 @@ export function AssistantMessage({
   if (!parts || parts.length === 0) {
     return (
       <div className="space-y-3">
-        {/* A turn that has started but produced nothing yet still shows the
-            "processing Ns" header, so the counter is visible from 0 and grows
-            naturally. Without this the header first appeared with the first
-            part — after a slow model's think delay it popped in already
-            reading "8s". */}
-        {streaming && message.turnStartedAt != null && (
+        {streaming && (
           <TurnProcess
             done={false}
             live

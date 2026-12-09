@@ -9,7 +9,7 @@ import type { ContextStatus } from '~/lib/types'
 export type ContextActivity = 'running' | 'stopping' | 'resuming' | null
 
 /** Server estimates describe the last assembled request; the browser never tokenizes. */
-export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onStop, onComplete, onActivityChange }: {
+export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onStop, onComplete, onActivityChange, onError }: {
   sessionId: string
   loading: boolean
   stopping: boolean
@@ -18,6 +18,7 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   onStop: () => Promise<void>
   onComplete?: () => void
   onActivityChange?: (activity: ContextActivity) => void
+  onError: (error: unknown) => void
 }) {
   const { t } = useT()
   const { message } = App.useApp()
@@ -49,12 +50,13 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
         const memoryFailed = status === 'completed' && operation.memory_status === 'failed'
         const content = memoryFailed ? labels.memoryFailed : operation.trigger === 'retry' && status === 'not_needed' ? labels.resumed : labels.status[status]
         const type = memoryFailed || status === 'blocked' || status === 'interrupted' ? 'warning' : status === 'failed' ? 'error' : status === 'completed' ? 'success' : 'info'
-        void message[type](content)
+        if (status === 'failed') onError(new Error(operation.error || operation.error_type || content))
+        else void message[type](content)
       }
       complete.current?.()
     }
     observedBusy.current = busy
-  }, [sessionId, onBusy, labels, message])
+  }, [sessionId, onBusy, labels, message, onError])
   useEffect(() => {
     let active = true
     epoch.current += 1
@@ -88,11 +90,11 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     setSending(true)
     onBusy(true)
     try {
-      if (retry) await api.retryContext(sessionId)
-      else await api.compactContext(sessionId)
+      if (retry) await api.retryContext(sessionId, { silent: true })
+      else await api.compactContext(sessionId, { silent: true })
       observedBusy.current = true
       await refresh(true)
-    } catch { onBusy(false) } finally { setSending(false) }
+    } catch (error) { onBusy(false); onError(error) } finally { setSending(false) }
   }
   const format = (value: number) => value.toLocaleString('en', { notation: 'compact', maximumFractionDigits: 1 })
   return (

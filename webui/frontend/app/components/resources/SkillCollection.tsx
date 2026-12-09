@@ -40,7 +40,10 @@ export function SkillCollection({
   const { message } = App.useApp()
   const operation = useSkillOperation()
   const [items, setItems] = useState<Skill[] | null>(null)
-  const [selected, setSelected] = useState<string | null>(null)
+  const [selection, setSelection] = useState<{
+    id: string | null
+    open: boolean
+  }>({ id: null, open: false })
   const [filter, setFilter] = useState('all')
   const [page, setPage] = useState(1)
   const [checking, setChecking] = useState(false)
@@ -72,7 +75,7 @@ export function SkillCollection({
   useEffect(() => {
     setItems(null)
     setPage(1)
-    setSelected(null)
+    setSelection({ id: null, open: false })
     setFilter('all')
     setError('')
     setLoadFailed(false)
@@ -131,7 +134,11 @@ export function SkillCollection({
     page,
     Math.max(1, Math.ceil(shown.length / pageSize))
   )
-  const detail = items?.find((item) => item.id === selected) ?? null
+  const detail = items?.find((item) => item.id === selection.id) ?? null
+  // A removed skill must close, not reopen if a later refresh restores its ID.
+  if (selection.open && !detail) {
+    setSelection({ ...selection, open: false })
+  }
   const changed = dispatchMcpSkillChanged
   const imported = () => {
     onImportingChange(null)
@@ -242,7 +249,7 @@ export function SkillCollection({
                   <SkillCard
                     key={skill.id}
                     skill={skill}
-                    onView={() => setSelected(skill.id)}
+                    onView={() => setSelection({ id: skill.id, open: true })}
                     onToggle={async (enabled) => {
                       await api.updateSkill(skill.id, { enabled })
                       changed()
@@ -285,11 +292,20 @@ export function SkillCollection({
         onImported={imported}
       />
       <SkillDetailDrawer
-        open={!!detail}
+        open={selection.open && !!detail}
         skill={detail}
         allSkills={items ?? []}
-        onClose={() => setSelected(null)}
-        onSkillChange={(skill) => setSelected(skill.id)}
+        onClose={() => setSelection((current) => ({ ...current, open: false }))}
+        afterOpenChange={(open) => {
+          if (open) return
+          // Only this close may clear its selection; a reopen/switch supersedes it.
+          setSelection((current) =>
+            current === selection && !current.open
+              ? { id: null, open: false }
+              : current
+          )
+        }}
+        onSkillChange={(skill) => setSelection({ id: skill.id, open: true })}
       />
     </div>
   )

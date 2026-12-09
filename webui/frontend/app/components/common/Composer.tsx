@@ -1,4 +1,4 @@
-import { draftFromMessage, readComposerDraft, saveComposerDraft, registerComposer, type ComposerDraft } from '~/lib/composerDraft'
+import { draftFromMessage, readComposerDraft, saveComposerDraft, registerComposer, shouldRestoreSubmittedDraft, type ComposerDraft } from '~/lib/composerDraft'
 import { PendingInputs } from '~/components/chat/PendingInputs'
 import type { PendingInput } from '~/lib/sessionChat'
 import { App, Button, Dropdown, Tooltip, Typography } from 'antd'
@@ -22,7 +22,7 @@ import {
   dispatchModelsChanged,
   dispatchWorkspaceChanged
 } from '~/lib/events'
-import type { ChatFileRef } from '~/lib/agentProvider'
+import type { AgentInput, ChatFileRef } from '~/lib/agentProvider'
 import { useT } from '~/lib/i18n'
 import { clientId } from '~/lib/clientId'
 import type {
@@ -100,6 +100,7 @@ interface ComposerProps {
   onContextActivityChange?: (activity: ContextActivity) => void
   modelSelection?: SessionModelSelection
   modelSelectionDisabled?: boolean
+  onError: (error: unknown, message?: AgentInput['message']) => void
   onSubmit: (
     text: string,
     files?: ChatFileRef[],
@@ -108,7 +109,7 @@ interface ComposerProps {
     segments?: MessageSegment[],
     modelId?: string,
     reasoningEffort?: ReasoningEffort,
-    delivery?: 'queue'
+    delivery?: 'queue' | 'steer'
   ) => void | Promise<void>
   loading?: boolean
   onCancel?: () => void
@@ -162,6 +163,7 @@ export function Composer({
   onContextActivityChange,
   modelSelection: providedSelection,
   modelSelectionDisabled = false,
+  onError,
   onSubmit,
   loading: chatLoading = false,
   onCancel: cancelChat,
@@ -184,8 +186,8 @@ export function Composer({
     if (!sessionId || contextStopping) return
     setContextStopping(true)
     try {
-      await api.interruptChat(sessionId, undefined, { silent: false })
-    } catch {} finally { setContextStopping(false) }
+      await api.interruptChat(sessionId)
+    } catch (error) { onError(error) } finally { setContextStopping(false) }
   }
   const onCancel = contextBusy || contextStopping ? stopContext : cancelChat
   const autoSize = autoSizeProp ?? { minRows: 1, maxRows: 6 }
@@ -212,40 +214,45 @@ export function Composer({
   const [files, setFiles] = useState<AttachedFile[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [thinkingExpanded, setThinkingExpanded] = useState(false)
-  const [thinkingPresent, setThinkingPresent] = useState(false)
-  const thinkingVisible = thinkingExpanded || thinkingPresent
-  useLayoutEffect(() => {
-    if (thinkingExpanded) setThinkingPresent(true)
-  }, [thinkingExpanded])
   const thinkingTriggerRef = useRef<HTMLButtonElement>(null)
   const thinkingCloseRef = useRef<HTMLButtonElement>(null)
-  const thinkingPanelRef = useRef<HTMLDivElement>(null)
-  const composerCardRef = useRef<HTMLDivElement>(null)
+  const thinkingTasksRef = useRef<HTMLDivElement>(null)
+  const thinkingFilesRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
-    if (!thinkingVisible) return
-    const card = composerCardRef.current
-    const panel = thinkingPanelRef.current
-    if (!card || !panel) return
-    const measure = () => { panel.style.maxHeight = `${Math.max(0, card.getBoundingClientRect().top - 16)}px` }
-    const observer = new ResizeObserver(measure)
-    observer.observe(card)
-    window.addEventListener('resize', measure)
-    window.addEventListener('scroll', measure, true)
-    measure()
-    return () => {
-      observer.disconnect()
-      window.removeEventListener('resize', measure)
-      window.removeEventListener('scroll', measure, true)
+    if (!thinkingExpanded) return
+    const lists = [thinkingTasksRef.current, thinkingFilesRef.current].filter(list => list !== null)
+    const measure = () => {
+      for (const list of lists) {
+        const fourth = list.children[3]
+        if (!fourth) {
+          list.style.removeProperty('max-height')
+          continue
+        }
+        const row = fourth.getBoundingClientRect()
+        const padding = list === thinkingTasksRef.current
+          ? parseFloat(getComputedStyle(fourth.lastElementChild!).paddingBottom)
+          : 0
+        const height = row.top - list.getBoundingClientRect().top + list.scrollTop + (row.height - padding) / 2
+          + parseFloat(getComputedStyle(list).borderBottomWidth)
+        list.style.maxHeight = `${height}px`
+      }
     }
-  }, [thinkingVisible])
-  const previousThinkingVisible = useRef(false)
+    const observer = new ResizeObserver(measure)
+    for (const list of lists) {
+      observer.observe(list)
+      for (const row of Array.from(list.children).slice(0, 4)) observer.observe(row)
+    }
+    measure()
+    return () => observer.disconnect()
+  }, [thinkingExpanded, thinking?.tasks, thinking?.files])
+  const previousThinkingExpanded = useRef(false)
   useEffect(() => {
     if (thinkingExpanded) thinkingCloseRef.current?.focus({ preventScroll: true })
-    else if (!thinkingVisible && previousThinkingVisible.current) thinkingTriggerRef.current?.focus({ preventScroll: true })
-    previousThinkingVisible.current = thinkingVisible
-  }, [thinkingExpanded, thinkingVisible])
+    else if (previousThinkingExpanded.current) thinkingTriggerRef.current?.focus({ preventScroll: true })
+    previousThinkingExpanded.current = thinkingExpanded
+  }, [thinkingExpanded])
   const [draftDelivery, setDraftDelivery] = useState<'queue' | undefined>()
-  const hasPendingInputs = pendingInputs.some(item => item.submitted_at === undefined || item.held)
+  const hasPendingInputs = pendingInputs.some(item => (!item.dispatching && item.submitted_at === undefined) || item.held)
   useEffect(() => {
     if (hasPendingInputs) setThinkingExpanded(false)
   }, [hasPendingInputs])
@@ -346,6 +353,7 @@ export function Composer({
       }
     : null
   const submitting = useRef(false)
+  const draftRevision = useRef(0)
   const [preparing, setPreparing] = useState(false)
   // Global lists also come from the loader; only the project-scoped halves are
   // fetched here, since the project can be picked in this component (homepage).
@@ -522,8 +530,8 @@ export function Composer({
     try {
       setSettings(await modelSelection.select(providerId, modelId))
       void revalidator.revalidate()
-    } catch {
-      /* API errors are shown by the shared error toast. */
+    } catch (error) {
+      onError(error)
     }
   }
 
@@ -670,6 +678,7 @@ export function Composer({
 
   const selectSuggestion = useCallback(
     (item: { id: string; name: string; value: string }) => {
+      draftRevision.current++
       // Replace the trailing `/query` the user was typing with an inline tag
       // pill, in place (Sender is permanently in slot mode — no remount, the
       // rest of the draft is untouched). Each insertion gets a unique slot
@@ -764,13 +773,14 @@ export function Composer({
     if (!effectiveProjectId || mode === permMode) return
     setPermModeLocal(mode)
     try {
-      await api.updateProject(effectiveProjectId, { permission_mode: mode })
+      await api.updateProject(effectiveProjectId, { permission_mode: mode }, { silent: true })
       // See updateSettings: the loader snapshot backing `projects` must not stay
       // on the old mode, or the composer remounted by the first message reads it
       // back out of `effectiveProject`.
       revalidator.revalidate()
-    } catch {
-      setPermModeLocal(null) // global error toast handles the message
+    } catch (error) {
+      setPermModeLocal(null)
+      onError(error)
     }
   }
 
@@ -795,7 +805,7 @@ export function Composer({
           effectiveProjectId,
           att.file,
           `user_files/${att.file.name}`,
-          { dedup: true }
+          { dedup: true, silent: true }
         )
         const url = api.workspaceFileRawUrl(effectiveProjectId, res.path)
         setFiles((prev) =>
@@ -807,13 +817,14 @@ export function Composer({
         // the workspace panel / file tree so it shows up without a manual
         // refresh. Pass the real deduped path as an optimistic "exists" hint.
         dispatchWorkspaceChanged([res.path])
-      } catch {
+      } catch (error) {
         setFiles((prev) =>
           prev.map((f) => (f.id === att.id ? { ...f, status: 'error' } : f))
         )
+        onError(error)
       }
     },
-    [effectiveProjectId]
+    [effectiveProjectId, onError]
   )
 
   // Pressing Enter with no usable model has nothing to hover, so the tooltip is
@@ -898,7 +909,9 @@ export function Composer({
     if (modelId !== activeModel?.id || modelControlsBusy) return
     try {
       await modelSelection.setThinking(modelId, effort)
-    } catch {} finally {
+    } catch (error) {
+      onError(error)
+    } finally {
       if (modelsMounted.current) void revalidator.revalidate()
       dispatchModelsChanged()
     }
@@ -911,14 +924,14 @@ export function Composer({
     modelsRevision.current += 1
     setModelSaving(true)
     try {
-      const updated = await api.updateModel(modelId, { supports_vision: true })
+      const updated = await api.updateModel(modelId, { supports_vision: true }, { silent: true })
       if (modelsMounted.current) {
         // Match by response ID, never by the selection at response time. An
         // external session/model change cannot apply model A's defaults to B.
         setModels((prev) => prev?.map((m) => m.id === updated.id ? updated : m) ?? null)
       }
-    } catch {
-      // The shared API error toast reports failures; the saved value stays put.
+    } catch (error) {
+      onError(error)
     } finally {
       modelWritePending.current = false
       modelsRevision.current += 1
@@ -931,7 +944,8 @@ export function Composer({
   }
 
   const editPendingInput = async (item: PendingInput) => {
-    if (submitting.current || !senderRef.current) return
+    if (submitting.current || !senderRef.current || !item.revision) return
+    draftRevision.current++
     const restored = draftFromMessage(item.request.message)
     submitting.current = true
     setPreparing(true)
@@ -996,25 +1010,37 @@ export function Composer({
       }
     }
     const hasSkill = segments.some((s) => s.type === 'skill')
+    const sentDraft: ComposerDraft = { text: value, slots: slotCfg, skills: pickedSkills, files, delivery: draftDelivery }
     submitting.current = true
-    setPreparing(true)
-    try {
-      const selection = await modelSelection.readySelection()
-      await onSubmit(text, refs, hasSkill ? segments : undefined, selection.modelId, selection.reasoningEffort,
-        contextBusy || contextStopping ? 'queue' : draftDelivery)
-    } catch (error) {
-      message.error(error instanceof Error && error.message ? error.message : t.errors.requestFailed)
-      return
-    } finally {
-      submitting.current = false
-      setPreparing(false)
-    }
     setDraft('')
     setFiles([])
     setPickedSkills([])
     setDraftDelivery(undefined)
-    // Slot mode is uncontrolled; clear the editable area imperatively.
     senderRef.current?.clear()
+    const emptyDraft: ComposerDraft = { text: '', slots: [], skills: [], files: [] }
+    draftSnapshot.current = emptyDraft
+    if (draftKey) saveComposerDraft(draftKey, emptyDraft)
+    closeSuggestions()
+    const submittedRevision = ++draftRevision.current
+    submitting.current = false
+    try {
+      const selection = await modelSelection.readySelection()
+      await onSubmit(text, refs, hasSkill ? segments : undefined, selection.modelId, selection.reasoningEffort,
+        contextBusy || contextStopping ? 'queue' : draftDelivery ?? settings?.follow_up_behavior ?? 'queue')
+    } catch (error) {
+      if (modelsMounted.current && shouldRestoreSubmittedDraft(submittedRevision, draftRevision.current)) {
+        senderRef.current?.clear()
+        senderRef.current?.insert(sentDraft.slots, 'start')
+        setDraft(sentDraft.text)
+        setFiles(sentDraft.files)
+        setPickedSkills(sentDraft.skills)
+        setDraftDelivery(sentDraft.delivery)
+        draftSnapshot.current = sentDraft
+        if (draftKey) saveComposerDraft(draftKey, sentDraft)
+        senderRef.current?.focus()
+      }
+      onError(error, { role: 'user', content: hasSkill ? segments : text, files: refs })
+    }
   }
 
   /** Paste a multi-line block WITH its line breaks.
@@ -1059,6 +1085,7 @@ export function Composer({
         return
       }
       const added = list.slice(0, remaining).map(fileToAttached)
+      draftRevision.current++
       setFiles((prev) => [...prev, ...added])
       // Upload each immediately so the real link exists before send.
       added.forEach((att) => void uploadOne(att))
@@ -1074,6 +1101,7 @@ export function Composer({
   const isMaxFiles = files.length >= MAX_FILES
 
   const removeFile = (id: string) => {
+    draftRevision.current++
     setFiles((prev) => prev.filter((f) => f.id !== id))
   }
 
@@ -1084,6 +1112,7 @@ export function Composer({
   const backspaceRemovesFile =
     draft === '' && pickedSkills.length === 0 && files.length > 0
   const removeLastFile = () => {
+    draftRevision.current++
     setFiles((prev) => prev.slice(0, -1))
   }
 
@@ -1173,6 +1202,7 @@ export function Composer({
             className={`composer-motion-layer transition-opacity duration-700 ease-in-out ${
               planLive ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
+            data-live={planLive}
             aria-hidden
           >
             <span />
@@ -1184,78 +1214,78 @@ export function Composer({
           </div>
         )}
         {thinking && (totalCount > 0 || !!thinking.files?.length) && (
-          <button
-            ref={thinkingTriggerRef}
-            type="button"
-            aria-expanded={thinkingExpanded}
-            aria-hidden={thinkingVisible}
-            inert={thinkingVisible}
-            onClick={() => setThinkingExpanded(true)}
-            className={`-mx-2 flex w-[calc(100%+1rem)] cursor-pointer items-center gap-4 rounded-lg border-none bg-transparent px-2 py-1 text-left ${thinkingVisible ? 'invisible' : ''}`}
-          >
-            {thinkingVisible ? <span className="h-5.5" aria-hidden /> : <>
-            {totalCount > 0 && taskHeading}
-            {!!thinking.files?.length && fileHeading}
-            {runningTask && <span className="flex min-w-0 flex-1 justify-end">
-              <Typography.Text ellipsis={{ tooltip: `${t.home.runningTask}${runningTask.label}` }} className="min-w-0 text-msa-text-3">
-                <span className="text-xs">{t.home.runningTask}{runningTask.label}</span>
-              </Typography.Text>
-            </span>}
-            </>}
-          </button>
-        )}
-
-        {sessionId && <PendingInputs sessionId={sessionId} inputs={pendingInputs} turnId={turnId}
-          compact={!!thinking} disabled={preparing || hasUploading} promoteDisabled={contextBusy || contextStopping}
-          onEdit={editPendingInput} onPromoted={onInputPromoted} />}
-
-        <div className="relative">
-          {thinkingVisible && thinking && (totalCount > 0 || !!thinking.files?.length) && (
-            <div ref={thinkingPanelRef} role="region" aria-label={`${t.home.thinkingTasks} / ${t.home.thinkingFiles}`}
-              data-expanded={thinkingExpanded}
-              inert={!thinkingExpanded}
-              onTransitionEnd={event => {
-                if (event.target === event.currentTarget && event.propertyName === 'clip-path' && !thinkingExpanded) setThinkingPresent(false)
-              }}
-              onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setThinkingExpanded(false) } }}
-              className="composer-thinking-details composer-thinking-wrapper absolute -left-5 -right-5 bottom-full z-20 flex flex-col rounded-t-3xl px-5 pb-3 pt-5 shadow-msa-m">
-              <IconButton ref={thinkingCloseRef} size="sm" aria-label={t.nav.collapse}
-                className="absolute right-5 top-4 text-msa-text-3" icon={<CloseIcon className="h-4 w-4" />}
-                onClick={() => setThinkingExpanded(false)} />
-              <div className="min-h-0 overflow-y-auto overscroll-contain pr-1">
-                {totalCount > 0 && <section className="flex flex-col gap-3">
-                  <div className="min-h-6 pr-8">{taskHeading}</div>
-                  <div className="rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
-                    {thinking.tasks.map((task, index) => <div key={task.id} className="flex gap-2 text-sm">
-                      <div className="flex flex-col items-center self-stretch">
-                        <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">{taskStatusIcon(task.status, planLive)}</span>
-                        {index < totalCount - 1 && <span className="w-0 flex-1 border-0 border-l border-dashed border-msa-line-2" />}
-                      </div>
-                      <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${index < totalCount - 1 ? 'pb-4' : ''} ${task.status === 'done' || task.status === 'running' ? 'text-msa-text-1' : 'text-msa-text-3'}`}>{task.label}</span>
-                    </div>)}
-                  </div>
-                </section>}
-                {!!thinking.files?.length && <section className={`flex flex-col gap-3 ${totalCount > 0 ? 'mt-4' : ''}`}>
-                  <div className="min-h-6 pr-8">{fileHeading}</div>
-                  <div className="flex flex-col gap-3 rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
-                    {thinking.files.map(file => {
-                      const clickable = !file.deleted && !!file.path && !!onOpenFile
-                      const content = <>
-                        <FileTypeIcon name={file.name} className={`h-4 w-4 shrink-0 ${file.deleted ? 'opacity-50' : ''}`} />
-                        <span className={`min-w-0 break-words [overflow-wrap:anywhere] ${file.deleted ? 'line-through' : ''}`}>{file.name}</span>
-                        {file.deleted && <span className="shrink-0 text-xs text-msa-text-3">{t.home.fileDeleted}</span>}
-                      </>
-                      return clickable
-                        ? <button key={file.id} type="button" className="flex cursor-pointer items-center gap-2 border-none bg-transparent p-0 text-left text-sm text-msa-text-1 hover:text-msa-text-brand1" onClick={() => onOpenFile?.(file.path!)}>{content}</button>
-                        : <div key={file.id} className={`flex items-center gap-2 text-sm ${file.deleted ? 'text-msa-text-3' : 'text-msa-text-1'}`}>{content}</div>
-                    })}
-                  </div>
-                </section>}
+          <div>
+            <div className="composer-thinking-summary" data-expanded={thinkingExpanded} aria-hidden={thinkingExpanded} inert={thinkingExpanded}>
+              <div className="min-h-0 overflow-hidden">
+                <button
+                  ref={thinkingTriggerRef}
+                  type="button"
+                  aria-expanded={thinkingExpanded}
+                  onClick={() => setThinkingExpanded(true)}
+                  className="flex w-full cursor-pointer items-center gap-4 rounded-lg border-none bg-transparent px-0 py-1 text-left"
+                >
+                  {totalCount > 0 && taskHeading}
+                  {!!thinking.files?.length && fileHeading}
+                  {runningTask && <span className="flex min-w-0 flex-1 justify-end">
+                    <Typography.Text ellipsis={{ tooltip: `${t.home.runningTask}${runningTask.label}` }} className="min-w-0 text-msa-text-3">
+                      <span className="text-xs">{t.home.runningTask}{runningTask.label}</span>
+                    </Typography.Text>
+                  </span>}
+                </button>
               </div>
             </div>
-          )}
+            <div role="region" aria-label={`${t.home.thinkingTasks} / ${t.home.thinkingFiles}`}
+              data-expanded={thinkingExpanded}
+              aria-hidden={!thinkingExpanded}
+              inert={!thinkingExpanded}
+              onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setThinkingExpanded(false) } }}
+              className="composer-thinking-details">
+              <div className="min-h-0 overflow-hidden">
+                <div className="relative">
+                  <IconButton ref={thinkingCloseRef} size="sm" aria-label={t.nav.collapse}
+                    className="absolute right-0 top-0 text-msa-text-3" icon={<CloseIcon className="h-4 w-4" />}
+                    onClick={() => setThinkingExpanded(false)} />
+                  {totalCount > 0 && <section className="flex flex-col gap-3">
+                    <div className="min-h-6 pr-8">{taskHeading}</div>
+                    <div ref={thinkingTasksRef} className="composer-thinking-tasks overflow-y-auto overscroll-contain rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
+                      {thinking.tasks.map((task, index) => <div key={task.id} className="flex gap-2 text-sm">
+                        <div className="flex flex-col items-center self-stretch">
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">{taskStatusIcon(task.status, planLive)}</span>
+                          {index < totalCount - 1 && <span className="w-0 flex-1 border-0 border-l border-dashed border-msa-line-2" />}
+                        </div>
+                        <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${index < totalCount - 1 ? 'pb-4' : ''} ${task.status === 'done' || task.status === 'running' ? 'text-msa-text-1' : 'text-msa-text-3'}`}>{task.label}</span>
+                      </div>)}
+                    </div>
+                  </section>}
+                  {!!thinking.files?.length && <section className={`flex flex-col gap-3 ${totalCount > 0 ? 'mt-4' : ''}`}>
+                    <div className="min-h-6 pr-8">{fileHeading}</div>
+                    <div ref={thinkingFilesRef} className="composer-thinking-files flex flex-col gap-3 overflow-y-auto overscroll-contain rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
+                      {thinking.files.map(file => {
+                        const clickable = !file.deleted && !!file.path && !!onOpenFile
+                        const content = <>
+                          <FileTypeIcon name={file.name} className={`h-4 w-4 shrink-0 ${file.deleted ? 'opacity-50' : ''}`} />
+                          <span className={`min-w-0 break-words [overflow-wrap:anywhere] ${file.deleted ? 'line-through' : ''}`}>{file.name}</span>
+                          {file.deleted && <span className="shrink-0 text-xs text-msa-text-3">{t.home.fileDeleted}</span>}
+                        </>
+                        return clickable
+                          ? <button key={file.id} type="button" className="flex shrink-0 cursor-pointer items-center gap-2 border-none bg-transparent p-0 text-left text-sm text-msa-text-1 hover:text-msa-text-brand1" onClick={() => onOpenFile?.(file.path!)}>{content}</button>
+                          : <div key={file.id} className={`flex shrink-0 items-center gap-2 text-sm ${file.deleted ? 'text-msa-text-3' : 'text-msa-text-1'}`}>{content}</div>
+                      })}
+                    </div>
+                  </section>}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        <PendingInputs sessionId={sessionId ?? null} inputs={pendingInputs} turnId={turnId}
+          compact={!!thinking} disabled={preparing || hasUploading} promoteDisabled={contextBusy || contextStopping}
+          onEdit={editPendingInput} onPromoted={onInputPromoted} onError={onError} />
+
+        <div className="relative">
         {/* Card-style composer container */}
-        <div ref={composerCardRef} className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
+        <div className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
           {/* Project picker (top-right, outside card flow) */}
           {hasProjectPicker && projectMenuItems && (
             <div className="absolute -top-8 right-0">
@@ -1315,16 +1345,12 @@ export function Composer({
               )}
             >
               <div onPasteCapture={handlePasteCapture}>
-                {modelSelection.saveFailed && (
-                  <p role="alert" className="mb-2 text-xs text-msa-text-2">
-                    {t.home.modelSaveFailed}
-                  </p>
-                )}
                 <StableSender
                   ref={senderRef}
                   disabled={preparing}
                   slotConfig={ALWAYS_SLOT_MODE}
                   onChange={(v, _e, slotCfg) => {
+                    draftRevision.current++
                     setDraft(v)
                     // Backspacing a pill away cancels that pick — keep only
                     // entries whose slot key survived in the editable area.
@@ -1568,7 +1594,7 @@ export function Composer({
                             stopping={contextStopping} onStop={stopContext}
                             selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
                             onBusy={setContextBusy} onComplete={onContextComplete}
-                            onActivityChange={onContextActivityChange} />
+                            onActivityChange={onContextActivityChange} onError={onError} />
                           <span aria-hidden="true" className="h-4 w-px shrink-0 bg-msa-line-1" />
                         </>}
                         {attachable && (

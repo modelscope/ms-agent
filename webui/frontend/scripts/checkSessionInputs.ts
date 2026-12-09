@@ -1,12 +1,13 @@
 /** Replay real session event shapes through the UI's single reducer. */
 import assert from 'node:assert/strict'
-import { acknowledgePromotion, conversationMessages, initialChatState, reduceConversation, type ConversationEvent, type PendingInput } from '~/lib/sessionChat'
-import type { AgentChunk } from '~/lib/agentProvider'
-import { draftFromMessage, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
+import { acknowledgeInput, acknowledgePromotion, conversationMessages, conversationPendingInputs, createInputSubmitter, failureMessages, initialChatState, isChatRequestRejected, reduceConversation, type ChatState, type ConversationEvent, type InputReceipt, type PendingInput } from '~/lib/sessionChat'
+import type { AgentChunk, AgentInput } from '~/lib/agentProvider'
+import { ApiError, api } from '~/lib/api'
+import { draftFromMessage, readComposerDraft, saveComposerDraft, shouldRestoreSubmittedDraft } from '~/lib/composerDraft'
 
 const input = (id: string): PendingInput => ({ input_id: id,
   request: { message: { role: 'user', content: id } }, delivery: 'steer',
-  state: 'pending', held: null, revision: 1 })
+  state: 'pending', held: null, dispatching: false, revision: 1 })
 const chunk = (value: AgentChunk): ConversationEvent => ({ type: 'chunk', chunk: value, cursor: 'epoch:1' })
 const delivered = (id: string): AgentChunk => ({ type: 'input', content: '', meta: {
   input_id: id, turn_id: 'task', segment_id: `assistant-${id}`,
@@ -88,7 +89,219 @@ const committed = reduceConversation(inserting, { type: 'snapshot', cursor: 'epo
 assert.equal(conversationMessages(committed).filter(item => item.id === promoted.input_id).length, 1)
 const idle = acknowledgePromotion({ ...initialChatState(), pending: [input('waiting'), queued] }, { ...promoted, delivery: 'queue' })
 assert.deepEqual(idle.pending.map(item => item.input_id), ['promoted', 'waiting'])
-assert.equal(conversationMessages(idle).length, 1)
+assert.equal(conversationMessages(idle).length, 2)
+const dispatching: PendingInput = { ...input('direct'), delivery: 'queue', dispatching: true,
+  request: { message: { role: 'user', content: [{ type: 'text', text: 'normal input' },
+    { type: 'skill', id: 'writer', name: 'Writer' }], files: [{ name: 'note.txt', path: 'note.txt' }] } } }
+let starting = reduceConversation(initialChatState(), { type: 'state', cursor: 'epoch:43',
+  pending: [dispatching, { ...input('waiting'), delivery: 'queue' }], running: false, turn_id: null })
+assert.deepEqual(conversationMessages(starting).map(item => item.id), ['direct', 'direct-processing'])
+assert.equal(conversationMessages(starting)[0].message.content, 'normal input')
+assert.equal(conversationMessages(starting)[0].message.files?.[0].name, 'note.txt')
+assert.equal(conversationMessages(starting)[0].message.segments?.[1].type, 'skill')
+starting = reduceConversation(starting, { type: 'begin', cursor: 'epoch:44', turn_id: 'task' })
+assert.deepEqual(conversationMessages(starting).map(item => item.id), ['direct', 'direct-processing'])
+const startingReplay = reduceConversation(initialChatState(), { type: 'snapshot', cursor: 'epoch:44',
+  history: [], frames: [], pending: starting.pending, running: true, turn_id: 'task' })
+assert.deepEqual(conversationMessages(startingReplay).map(item => item.id), ['direct', 'direct-processing'])
+starting = reduceConversation(starting, chunk({ ...delivered('direct'),
+  meta: { ...delivered('direct').meta, message: dispatching.request.message } }))
+assert.equal(conversationMessages(starting).filter(item => item.id === 'direct').length, 1)
+assert.deepEqual(starting.pending.map(item => item.input_id), ['waiting'])
+assert.equal(conversationMessages({ ...initialChatState(), pending: [{ ...dispatching, held: 'stopped' }] }).length, 0)
+assert.equal(conversationMessages({ ...initialChatState(), pending: [{ ...dispatching, dispatching: false }] }).length, 0)
+
+const sending = { ...dispatching.request, input_id: dispatching.input_id }
+const optimistic = conversationMessages(initialChatState(), [sending])
+assert.equal(optimistic.length, 2)
+assert.equal(optimistic[1].message.role, 'assistant')
+assert.equal(optimistic[1].status, 'loading')
+assert.equal(optimistic[1].message.turnStartedAt, undefined, 'no invented client duration before server timing')
+assert.equal(optimistic[0].status, 'success')
+assert.equal(optimistic[0].message.content, 'normal input')
+assert.equal(optimistic[0].message.segments?.[1].type, 'skill')
+assert.equal(optimistic[0].message.files?.[0].path, 'note.txt')
+assert.equal(conversationMessages(initialChatState(), []).length, 0, 'rejection removes only the local input')
+const rejected = failureMessages('ValueError: The selected model is not available', sending.message)
+assert.deepEqual(rejected.map(item => item.message.role), ['user', 'assistant'])
+assert.equal(rejected[0].message.content, 'normal input')
+assert.equal(rejected[0].message.segments?.[1].type, 'skill')
+assert.equal(rejected[0].message.files?.[0].path, 'note.txt')
+assert.deepEqual(rejected[1].message.parts, [{ kind: 'error', text: 'ValueError: The selected model is not available', recoverable: false }])
+assert.equal(rejected[1].status, 'error')
+assert.equal(conversationMessages(initialChatState(), [], rejected).length, 2)
+const rejectedSnapshot = reduceConversation(initialChatState(), { type: 'snapshot', cursor: 'epoch:failure', history: [], frames: [], pending: [] })
+assert.equal(conversationMessages(rejectedSnapshot, [], rejected).length, 2, 'snapshot must not erase the local rejection')
+for (const code of [400, 403, 404, 409, 422]) {
+  assert.ok(isChatRequestRejected(new ApiError('Rejected', code, code)))
+  assert.ok(isChatRequestRejected(new ApiError('Gateway rejected', 200, code)))
+}
+for (const code of [0, 408, 429, 500, 502, 503]) {
+  assert.equal(isChatRequestRejected(new ApiError('Transient failure', code, code)), false)
+}
+assert.equal(isChatRequestRejected(new TypeError('Network unavailable')), false)
+for (const reason of ['Permission update failed', 'Queue revision conflict', 'Attachment upload rejected',
+  'Context compaction failed', 'Stop request rejected', 'Question response rejected', 'Fork request rejected']) {
+  const projected = conversationMessages(complete, [], failureMessages(reason))
+  assert.deepEqual(projected.slice(0, complete.history.length), complete.history)
+  assert.deepEqual(projected.at(-1)?.message.parts, [{ kind: 'error', text: reason, recoverable: false }])
+}
+const modelFailure = failureMessages('The provider is disabled')
+assert.equal(modelFailure.length, 1, 'model changes do not invent a user message')
+assert.equal(modelFailure[0].message.parts?.[0].kind, 'error')
+const workerFailure = reduceConversation(complete, { type: 'failure', cursor: 'epoch:failure', message: 'RuntimeError: Could not load tools' })
+assert.equal(conversationMessages(workerFailure).at(-1)?.message.parts?.[0].kind, 'error')
+assert.equal(conversationMessages(complete).length, 2, 'local failure projection must not change canonical history')
+const acknowledged = acknowledgeInput(initialChatState(), dispatching)
+assert.equal(conversationMessages(acknowledged)[0].status, 'success', 'HTTP admission must not leave a gap before SSE')
+assert.equal(conversationMessages(acknowledged, [sending]).length, 2)
+assert.equal(conversationMessages(acknowledged, [sending])[1].id, optimistic[1].id, 'receipt preserves the processing row')
+assert.equal(acknowledgeInput(acknowledged, dispatching), acknowledged)
+assert.equal(acknowledgeInput(starting, dispatching), starting, 'late receipt must not resurrect a delivered input')
+const heldAdmission = { ...initialChatState(), pending: [{ ...dispatching, held: 'stopped', revision: 2 }] }
+assert.equal(acknowledgeInput(heldAdmission, dispatching), heldAdmission, 'late receipt must not undo a hold')
+assert.equal(conversationMessages(heldAdmission, [sending]).length, 0)
+const waitingAdmission = acknowledgeInput(initialChatState(), { ...dispatching, dispatching: false })
+assert.equal(conversationMessages(waitingAdmission, [sending]).length, 0, 'admitted queue replaces the local bubble')
+assert.equal(acknowledgeInput(initialChatState(), { ...dispatching, state: 'delivered' }).pending.length, 0)
+const optimisticBegin = reduceConversation(initialChatState(), { type: 'begin', cursor: 'epoch:45', turn_id: 'task' })
+assert.equal(conversationMessages(optimisticBegin, [sending]).length, 2, 'begin must preserve the unacknowledged input and processing')
+const optimisticReplay = reduceConversation(optimisticBegin, { type: 'snapshot', cursor: 'epoch:46', history: [], frames: [], pending: [] })
+assert.equal(conversationMessages(optimisticReplay, [sending]).length, 2)
+const processingBegin = reduceConversation(acknowledged, { type: 'begin', cursor: 'epoch:46', turn_id: 'task', elapsed_ms: 4000 })
+const processingRow = conversationMessages(processingBegin, [sending])[1]
+assert.equal(processingRow.id, optimistic[1].id)
+assert.ok(Math.abs(Date.now() - processingRow.message.turnStartedAt! - 4000) < 100)
+const processingReplay = reduceConversation(processingBegin, { type: 'snapshot', cursor: 'epoch:46', history: [],
+  pending: [dispatching], running: true, turn_id: 'task', frames: [{ type: 'turn', content: '', meta: { elapsed_ms: 7000 } }] })
+assert.equal(conversationMessages(processingReplay)[1].id, optimistic[1].id)
+assert.ok(Math.abs(Date.now() - conversationMessages(processingReplay)[1].message.turnStartedAt! - 7000) < 100)
+const processingDelivery = reduceConversation(processingReplay, chunk({ ...delivered('direct'),
+  meta: { ...delivered('direct').meta, message: dispatching.request.message } }))
+assert.deepEqual(conversationMessages(processingDelivery, [sending]).map(item => item.id), ['direct', 'assistant-direct'])
+assert.ok(Math.abs(Date.now() - processingDelivery.active[1].message.turnStartedAt! - 7000) < 100)
+const nextQueued = { ...sending, input_id: 'next-queued', delivery: 'queue' as const }
+assert.deepEqual(conversationMessages(processingDelivery, [nextQueued]).map(item => item.id),
+  ['direct', 'assistant-direct'], 'a consecutive queue submission must not appear as a delivered user message')
+const localQueue = conversationPendingInputs(processingDelivery, [nextQueued])
+assert.deepEqual(localQueue.map(item => item.input_id), ['next-queued'])
+assert.equal(localQueue[0].dispatching, false)
+assert.equal(localQueue[0].submitted_at, undefined)
+assert.equal(localQueue[0].request.message, nextQueued.message, 'queued previews preserve skills and attachments')
+assert.equal(processingDelivery.pending.length, 0, 'a local queue preview must not mutate server state')
+assert.equal(processingDelivery.active[1].status, 'loading', 'queueing does not finish the current reply')
+const nextReceipt: PendingInput = { ...input('next-queued'), delivery: 'queue', request: nextQueued }
+const queuedReceipt = acknowledgeInput(processingDelivery, nextReceipt)
+assert.equal(conversationPendingInputs(queuedReceipt, [nextQueued])[0], nextReceipt, 'the receipt replaces the local preview')
+assert.deepEqual(conversationMessages(queuedReceipt, [nextQueued]).map(item => item.id), ['direct', 'assistant-direct'])
+assert.equal(conversationPendingInputs(processingDelivery, []).length, 0, 'failure removes the unaccepted queue preview')
+assert.deepEqual(conversationPendingInputs(acknowledged, [nextQueued]).map(item => item.input_id), ['direct', 'next-queued'])
+assert.deepEqual(conversationMessages(acknowledged, [nextQueued]).map(item => item.id), ['direct', 'direct-processing'])
+assert.equal(conversationPendingInputs(optimisticBegin, [{ ...nextQueued, expected_turn_id: 'task' }]).length, 1,
+  'a known active turn queues input even before its first output')
+assert.equal(conversationPendingInputs(optimisticBegin, [{ ...sending, expected_turn_id: null }]).length, 0,
+  'the first submission must not be queued behind its own begin')
+const nextSteer = { ...nextQueued, input_id: 'next-steer', delivery: 'steer' as const, expected_turn_id: 'task' }
+assert.deepEqual(conversationPendingInputs(processingDelivery, [nextSteer]), processingDelivery.pending)
+assert.equal(conversationMessages(processingDelivery, [nextSteer]).at(-1)?.id, 'next-steer', 'explicit steering remains immediate')
+const nextDelivery = reduceConversation(queuedReceipt, chunk(delivered('next-queued')))
+assert.equal(conversationPendingInputs(nextDelivery, [nextQueued]).length, 0, 'canonical delivery removes the queued preview')
+assert.equal(conversationMessages(nextDelivery, [nextQueued]).filter(item => item.id === 'next-queued').length, 1)
+assert.equal(conversationMessages({ ...processingDelivery, pending: [promoted] }).filter(item =>
+  item.message.role === 'assistant' && item.status === 'loading').length, 1, 'steering shares the running process')
+assert.equal(conversationMessages({ ...initialChatState(), stopping: true }, [sending]).length, 0, 'stopping keeps new submissions in the queue')
+for (const reason of ['stopped', 'error', 'restart', 'unavailable']) {
+  const paused: ChatState = { ...initialChatState(), pending: [{ ...input('paused'), delivery: 'queue', held: reason }] }
+  for (const delivery of ['queue', 'steer'] as const) {
+    const requests = [nextQueued, { ...nextQueued, input_id: 'paused-two' }]
+      .map(request => ({ ...request, delivery, expected_turn_id: null }))
+    const previews = conversationPendingInputs(paused, requests)
+    assert.deepEqual(previews.map(item => item.input_id), ['paused', ...requests.map(request => request.input_id)])
+    assert.ok(previews.every(item => item.held === reason && !item.dispatching), 'idle submissions inherit the paused queue')
+    assert.ok(previews.slice(1).every(item => item.delivery === 'queue' && item.revision === 0))
+    assert.equal(conversationMessages(paused, requests).length, 0, 'paused submissions must not flash conversation bubbles')
+    assert.equal(paused.pending.length, 1, 'previewing pause must not mutate canonical state')
+    const receipt = { ...previews[1], revision: 1 }
+    const admitted = acknowledgeInput(paused, receipt)
+    assert.equal(conversationMessages(admitted, requests).length, 0)
+    assert.equal(conversationPendingInputs(admitted, requests)[1], receipt)
+    const resumed = reduceConversation(admitted, { type: 'state', cursor: 'epoch:resume', running: false, turn_id: null,
+      pending: previews.map((item, index) => ({ ...item, held: null, revision: 1, dispatching: index === 0 })) })
+    assert.deepEqual(conversationMessages(resumed).map(item => item.id), ['paused', 'paused-processing'], 'resume dispatches only the queue head')
+  }
+  const activePaused = { ...processingDelivery, pending: paused.pending }
+  assert.equal(conversationPendingInputs(activePaused, [nextQueued]).at(-1)?.held, reason)
+  assert.equal(conversationPendingInputs(activePaused, [nextSteer]).length, 1, 'active steering still bypasses the queue')
+  assert.equal(conversationMessages(activePaused, [nextSteer]).at(-1)?.id, nextSteer.input_id)
+}
+const stoppingSteer = { ...processingDelivery, stopping: true }
+assert.equal(conversationPendingInputs(stoppingSteer, [nextSteer]).length, 1, 'stopping prevents an optimistic steering bypass')
+assert.deepEqual(conversationMessages(stoppingSteer, [nextSteer]).map(item => item.id), ['direct', 'assistant-direct'])
+const idleSteer = { ...nextSteer, expected_turn_id: null }
+assert.deepEqual(conversationPendingInputs(initialChatState(), [idleSteer]), [])
+assert.equal(conversationMessages(initialChatState(), [idleSteer])[0].id, idleSteer.input_id, 'an empty idle queue still sends directly')
+const processingDone = reduceConversation(processingDelivery, chunk({ type: 'done', content: '', meta: { duration_ms: 9000 } }))
+assert.equal(conversationMessages(processingDone, [sending])[1].message.loopDurationMs, 9000)
+assert.equal(conversationMessages(processingDone, [sending])[1].status, 'success')
+
+const inputBeforeReceipt = reduceConversation(optimisticReplay, chunk({ ...delivered('direct'),
+  meta: { ...delivered('direct').meta, message: dispatching.request.message } }))
+assert.equal(conversationMessages(inputBeforeReceipt, [sending]).filter(item => item.id === 'direct').length, 1)
+assert.equal(acknowledgeInput(inputBeforeReceipt, dispatching), inputBeforeReceipt)
+const historyBeforeReceipt = reduceConversation(inputBeforeReceipt, { type: 'snapshot', cursor: 'epoch:47',
+  history: [{ role: 'user', content: 'normal input', message_id: 'direct', turn_id: 'task' }], frames: [], pending: [] })
+assert.equal(conversationMessages(historyBeforeReceipt, [sending]).length, 1)
+assert.equal(acknowledgeInput(historyBeforeReceipt, dispatching), historyBeforeReceipt)
+
+const replyQueues: readonly AgentInput[] = [nextQueued, { ...nextQueued, input_id: 'queue-two' },
+  { ...nextQueued, input_id: 'queue-three' }]
+assert.deepEqual(conversationMessages(processingDelivery, replyQueues).map(item => item.id),
+  ['direct', 'assistant-direct'], 'multiple queued submissions must not enter the running conversation')
+const replyQueuePreviews = conversationPendingInputs(processingDelivery, replyQueues)
+assert.deepEqual(replyQueuePreviews.map(item => item.input_id), ['next-queued', 'queue-two', 'queue-three'])
+assert.ok(replyQueuePreviews.every(item => !item.dispatching && item.submitted_at === undefined))
+assert.ok(replyQueuePreviews.every(item => item.request.message === nextQueued.message))
+assert.equal(processingDelivery.pending.length, 0, 'multiple local previews must not mutate canonical pending inputs')
+const mixedSending: readonly AgentInput[] = [replyQueues[0], nextSteer, replyQueues[1]]
+assert.deepEqual(conversationPendingInputs(processingDelivery, mixedSending).map(item => item.input_id),
+  ['next-queued', 'queue-two'], 'steer is immediate while queue stays in the pending panel')
+assert.deepEqual(conversationMessages(processingDelivery, mixedSending).map(item => item.id),
+  ['direct', 'assistant-direct', 'next-steer'])
+assert.equal(conversationMessages(processingDelivery, mixedSending).filter(item =>
+  item.message.role === 'assistant' && ['loading', 'updating'].includes(item.status)).length, 1)
+
+const idleBurst: readonly AgentInput[] = ['burst-first', 'burst-second', 'burst-third'].map(input_id =>
+  ({ ...sending, input_id, delivery: 'queue', expected_turn_id: null }))
+assert.deepEqual(conversationMessages(initialChatState(), idleBurst).map(item => item.id),
+  ['burst-first', 'burst-first-processing'], 'only the first idle submission is direct')
+assert.deepEqual(conversationPendingInputs(initialChatState(), idleBurst).map(item => item.input_id),
+  ['burst-second', 'burst-third'], 'later simultaneous idle submissions preview as queued')
+const burstAdmission: PendingInput = { ...dispatching, input_id: 'burst-first', request: idleBurst[0] }
+const burstHTTPFirst = acknowledgeInput(initialChatState(), burstAdmission)
+assert.deepEqual(conversationMessages(burstHTTPFirst, idleBurst).map(item => item.id),
+  ['burst-first', 'burst-first-processing'], 'HTTP admission deduplicates only the matching local submission')
+assert.deepEqual(conversationPendingInputs(burstHTTPFirst, idleBurst).map(item => item.input_id),
+  ['burst-first', 'burst-second', 'burst-third'])
+const burstFrame = chunk({ ...delivered('burst-first'),
+  meta: { ...delivered('burst-first').meta, message: idleBurst[0].message } })
+for (const canonical of [reduceConversation(initialChatState(), burstFrame),
+  reduceConversation(burstHTTPFirst, burstFrame)]) {
+  assert.deepEqual(conversationMessages(canonical, idleBurst).map(item => item.id),
+    ['burst-first', 'assistant-burst-first'], 'canonical delivery deduplicates before or after HTTP')
+  assert.deepEqual(conversationPendingInputs(canonical, idleBurst).map(item => item.input_id),
+    ['burst-second', 'burst-third'], 'canonical delivery must not drop other local previews')
+  assert.equal(acknowledgeInput(canonical, burstAdmission), canonical, 'late HTTP receipt cannot resurrect the first input')
+}
+
+const submittedRevision = 7
+assert.equal(shouldRestoreSubmittedDraft(submittedRevision, submittedRevision), true, 'an unchanged draft may be restored')
+for (const change of ['text edit', 'attachment change', 'another submission']) {
+  let currentRevision = submittedRevision
+  currentRevision += 1
+  assert.equal(shouldRestoreSubmittedDraft(submittedRevision, currentRevision), false, `${change} prevents restoring an older draft`)
+}
+assert.equal(shouldRestoreSubmittedDraft(submittedRevision, submittedRevision - 1), false, 'restoration requires strict revision equality')
+
 const editable = draftFromMessage({ role: 'user', content: [
   { type: 'text', text: 'before\n' }, { type: 'skill', id: 'writer', name: 'Writer' },
   { type: 'text', text: '\nafter' }, { type: 'skill', id: 'writer', name: 'Writer' }
@@ -126,4 +339,261 @@ assert.equal(toolResult.active[0].message.parts!.length, 2)
 assert.equal(toolResult.active[0].message.parts![0].kind, 'step')
 const firstPart = toolResult.active[0].message.parts![0]
 assert.ok(firstPart.kind === 'step' && firstPart.step.kind === 'tool_call')
-console.log('Session inputs: ordering, segmentation, deduplication, replay, timer, completion, immediate promotion, authorization updates and queued draft restoration passed.')
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail })
+  return { promise, resolve, reject }
+}
+
+type Admission = { request: AgentInput; response: ReturnType<typeof deferred<InputReceipt>> }
+
+function mockInputSubmitter(initialState: ChatState) {
+  const originalSubmitInput = api.submitInput
+  let state = initialState
+  let sending: AgentInput[] = []
+  let alive = true
+  const receipts: InputReceipt[] = []
+  const sendingSnapshots: AgentInput[][] = []
+  const calls: Admission[] = []
+  const arrivals: ReturnType<typeof deferred<Admission>>[] = []
+  const submitter = createInputSubmitter({
+    getState: () => state,
+    isAlive: () => alive,
+    onSending: inputs => { sending = inputs; sendingSnapshots.push([...inputs]) },
+    onReceipt: receipt => { receipts.push(receipt); state = acknowledgeInput(state, receipt.input) }
+  })
+  api.submitInput = request => {
+    const call = { request: { ...request }, response: deferred<InputReceipt>() }
+    const index = calls.push(call) - 1
+    ;(arrivals[index] ??= deferred<Admission>()).resolve(call)
+    return call.response.promise
+  }
+  return {
+    get state() { return state },
+    set state(value: ChatState) { state = value },
+    get sending() { return sending },
+    receipts, sendingSnapshots, calls,
+    submit(request: AgentInput) {
+      const task = submitter.submit(request)
+      // Attach immediately; assertions may observe a rejection after another admission starts.
+      void task.catch(() => {})
+      return task
+    },
+    settled: submitter.settled,
+    deactivate() { alive = false },
+    async call(index: number): Promise<Admission> {
+      const arrival = arrivals[index] ??= deferred<Admission>()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([arrival.promise, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Admission ${index} did not start`)), 5000)
+        })])
+      } finally { clearTimeout(timer) }
+    },
+    async close() {
+      alive = false
+      for (const call of calls) call.response.reject(new ApiError('Test view closed', 400, 400))
+      try { await submitter.settled() }
+      finally { api.submitInput = originalSubmitInput }
+    }
+  }
+}
+
+async function withInputSubmitter(state: ChatState, check: (control: ReturnType<typeof mockInputSubmitter>) => Promise<void>) {
+  const control = mockInputSubmitter(state)
+  try { await check(control) }
+  finally { await control.close() }
+}
+
+function receiptFor(request: AgentInput, state: ChatState, session_id = request.session_id ?? 'created-session', dispatching = false): InputReceipt {
+  assert.ok(request.input_id, 'each HTTP admission has an independently allocated input ID')
+  const admitted: PendingInput = { input_id: request.input_id, request,
+    delivery: request.delivery ?? 'queue', state: 'pending', held: null, dispatching, revision: 1 }
+  return { session_id, project_id: request.project_id ?? 'test-project', input: admitted,
+    pending: [...state.pending, admitted], running: state.running, stopping: state.stopping, turn_id: state.turn_id }
+}
+
+await withInputSubmitter(processingDelivery, async control => {
+  const request: AgentInput = { session_id: 'running-session', delivery: 'queue', message: nextQueued.message }
+  const first = control.submit(request)
+  const second = control.submit(request)
+  const third = control.submit(request)
+  const ids = control.sending.map(item => item.input_id)
+  assert.ok(ids.every(id => typeof id === 'string' && id.length > 0))
+  assert.equal(new Set(ids).size, 3, 'identical consecutive messages need different IDs')
+  assert.deepEqual(control.sendingSnapshots.map(items => items.length), [1, 2, 3], 'every submit synchronously publishes all in-flight items')
+  assert.ok(control.sending.every(item => item.expected_turn_id === 'task'))
+  assert.equal(request.input_id, undefined, 'submission must not mutate the caller request')
+  assert.deepEqual(conversationMessages(control.state, control.sending).map(item => item.id), ['direct', 'assistant-direct'])
+  assert.deepEqual(conversationPendingInputs(control.state, control.sending).map(item => item.input_id), ids)
+  const firstCall = await control.call(0)
+  assert.equal(control.calls.length, 1, 'later HTTP requests wait for admission, not execution')
+  control.state = { ...control.state, turn_id: 'later-turn' }
+  const firstReceipt = receiptFor(firstCall.request, control.state)
+  firstCall.response.resolve(firstReceipt)
+  assert.equal(await first, firstReceipt)
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(1), 'one receipt removes only its own in-flight item')
+  assert.deepEqual(conversationPendingInputs(control.state, control.sending).map(item => item.input_id), ids)
+  assert.equal(conversationPendingInputs(control.state, control.sending)[0], firstReceipt.input)
+  const secondCall = await control.call(1)
+  assert.equal(secondCall.request.input_id, ids[1])
+  assert.equal(secondCall.request.expected_turn_id, 'task', 'expected turn is captured at submit time, not HTTP start')
+  assert.equal(control.calls.length, 2, 'third admission cannot overtake the second')
+  secondCall.response.resolve(receiptFor(secondCall.request, control.state))
+  await second
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(2))
+  const thirdCall = await control.call(2)
+  control.state = reduceConversation(control.state, chunk({ ...delivered(thirdCall.request.input_id!),
+    meta: { ...delivered(thirdCall.request.input_id!).meta, message: thirdCall.request.message } }))
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(2), 'canonical delivery deduplicates the projection before HTTP settles')
+  assert.deepEqual(conversationPendingInputs(control.state, control.sending).map(item => item.input_id), ids.slice(0, 2))
+  assert.equal(conversationMessages(control.state, control.sending).filter(item => item.id === ids[2]).length, 1)
+  thirdCall.response.resolve(receiptFor(thirdCall.request, control.state))
+  await third
+  await control.settled()
+  assert.deepEqual(control.sending, [])
+  assert.deepEqual(control.calls.map(call => call.request.input_id), ids, 'server admission order follows submit order')
+  assert.deepEqual(control.receipts.map(receipt => receipt.input.input_id), ids)
+  assert.equal(control.state.pending.some(item => item.input_id === ids[2]), false, 'late HTTP cannot resurrect a canonically delivered input')
+  assert.equal(control.state.running, true, 'all admissions finish without waiting for the running task to finish')
+})
+
+await withInputSubmitter(initialChatState(), async control => {
+  const request: AgentInput = { project_id: 'test-new-session-burst', delivery: 'queue', message: { role: 'user', content: 'same new message' } }
+  const first = control.submit(request)
+  const second = control.submit(request)
+  const third = control.submit(request)
+  const ids = control.sending.map(item => item.input_id)
+  assert.equal(new Set(ids).size, 3)
+  assert.ok(control.sending.every(item => item.expected_turn_id === null))
+  assert.deepEqual(conversationMessages(control.state, control.sending).map(item => item.id), [ids[0], `${ids[0]}-processing`])
+  assert.deepEqual(conversationPendingInputs(control.state, control.sending).map(item => item.input_id), ids.slice(1))
+  const firstCall = await control.call(0)
+  assert.equal(firstCall.request.session_id, undefined)
+  assert.equal(control.calls.length, 1)
+  firstCall.response.resolve(receiptFor(firstCall.request, control.state, 'created-once', true))
+  await first
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(1))
+  assert.deepEqual(conversationMessages(control.state, control.sending).map(item => item.id), [ids[0], `${ids[0]}-processing`])
+  control.state = reduceConversation(control.state, { type: 'begin', cursor: 'burst:begin', turn_id: 'created-turn' })
+  control.state = reduceConversation(control.state, chunk({ ...delivered(firstCall.request.input_id!),
+    meta: { ...delivered(firstCall.request.input_id!).meta, message: firstCall.request.message } }))
+  const secondCall = await control.call(1)
+  assert.equal(secondCall.request.session_id, 'created-once', 'later new-chat submissions bind to the first receipt session')
+  assert.equal(secondCall.request.expected_turn_id, null, 'session binding must not recapture the turn')
+  secondCall.response.resolve(receiptFor(secondCall.request, control.state, 'created-once'))
+  await second
+  const thirdCall = await control.call(2)
+  assert.equal(thirdCall.request.session_id, 'created-once')
+  assert.equal(thirdCall.request.expected_turn_id, null)
+  assert.deepEqual(conversationPendingInputs(control.state, control.sending).map(item => item.input_id), ids.slice(1))
+  assert.deepEqual(conversationMessages(control.state, control.sending).map(item => item.id), [ids[0], `assistant-${ids[0]}`])
+  thirdCall.response.resolve(receiptFor(thirdCall.request, control.state, 'created-once'))
+  await third
+  await control.settled()
+  assert.deepEqual(control.calls.map(call => call.request.session_id), [undefined, 'created-once', 'created-once'])
+  assert.deepEqual(control.calls.map(call => call.request.input_id), ids)
+  assert.equal(request.session_id, undefined)
+  assert.deepEqual(control.sending, [])
+  assert.equal(control.state.running, true)
+})
+
+await withInputSubmitter(processingDelivery, async control => {
+  const request: AgentInput = { session_id: 'failure-session', delivery: 'queue', message: { role: 'user', content: 'invalid input' } }
+  const first = control.submit(request)
+  const second = control.submit({ ...request, message: { role: 'user', content: 'after invalid' } })
+  const third = control.submit({ ...request, message: { role: 'user', content: 'still waiting' } })
+  const ids = control.sending.map(item => item.input_id)
+  const firstCall = await control.call(0)
+  const rejection = new ApiError('Input validation failed', 422, 422)
+  const rejectedTask = assert.rejects(first, error => error === rejection)
+  firstCall.response.reject(rejection)
+  await rejectedTask
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(1), 'deterministic 4xx removes only the failed request')
+  assert.equal(control.receipts.length, 0)
+  assert.deepEqual(conversationPendingInputs(control.state, control.sending).map(item => item.input_id), ids.slice(1))
+  const failures = failureMessages(rejection.message, request.message)
+  assert.deepEqual(conversationMessages(control.state, control.sending, failures).slice(0, 2).map(item => item.id),
+    ['direct', 'assistant-direct'], 'failed-input reporting must not project surviving queues into the conversation')
+  assert.equal(conversationMessages(control.state, control.sending, failures).at(-1)?.status, 'error')
+  const secondCall = await control.call(1)
+  assert.equal(secondCall.request.input_id, ids[1], 'a rejected admission must not poison later submissions')
+  secondCall.response.resolve(receiptFor(secondCall.request, control.state))
+  await second
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(2))
+  const thirdCall = await control.call(2)
+  thirdCall.response.resolve(receiptFor(thirdCall.request, control.state))
+  await third
+  await control.settled()
+  assert.deepEqual(control.calls.map(call => call.request.input_id), ids, 'deterministic failures are not retried')
+  assert.deepEqual(control.receipts.map(receipt => receipt.input.input_id), ids.slice(1))
+  assert.deepEqual(control.state.pending.map(item => item.input_id), ids.slice(1))
+  assert.deepEqual(control.sending, [])
+})
+
+for (const code of [400, 403]) {
+  await withInputSubmitter(complete, async control => {
+    const request: AgentInput = { session_id: `gateway-${code}`, message: { role: 'user', content: 'rejected by gateway' } }
+    const task = control.submit(request)
+    const call = await control.call(0)
+    const rejection = new ApiError('Fixture gateway refused this input', 200, code)
+    const rejectedTask = assert.rejects(task, error => error === rejection)
+    call.response.reject(rejection)
+    await rejectedTask
+    await control.settled()
+    assert.equal(control.calls.length, 1, 'a gateway 4xx envelope must not enter the transient retry loop')
+    assert.deepEqual(control.state, complete, 'gateway rejection must preserve canonical history')
+    assert.deepEqual(control.sending, [])
+    assert.deepEqual(control.receipts, [])
+  })
+}
+
+await withInputSubmitter(processingDelivery, async control => {
+  const request: AgentInput = { session_id: 'retry-session', delivery: 'queue', message: { role: 'user', content: 'retry message' } }
+  const first = control.submit(request)
+  const second = control.submit(request)
+  const third = control.submit(request)
+  const ids = control.sending.map(item => item.input_id)
+  const firstCall = await control.call(0)
+  firstCall.response.resolve(receiptFor(firstCall.request, control.state))
+  await first
+  const secondCall = await control.call(1)
+  secondCall.response.reject(new ApiError('Temporary server failure', 500, 500))
+  control.state = { ...control.state, turn_id: 'changed-during-retry' }
+  const retryCall = await control.call(2) // The production retry waits 1.5 seconds; no polling or mocked timers.
+  assert.deepEqual(retryCall.request, secondCall.request, '500 retry preserves the exact input ID, session and expected turn')
+  assert.equal(retryCall.request.expected_turn_id, 'task')
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(1), 'retry must retain both the failed attempt and later queued input')
+  assert.deepEqual(control.receipts.map(receipt => receipt.input.input_id), ids.slice(0, 1))
+  assert.equal(control.calls.length, 3, 'later admission stays blocked until the retry receives its receipt')
+  retryCall.response.resolve(receiptFor(retryCall.request, control.state))
+  await second
+  assert.deepEqual(control.sending.map(item => item.input_id), ids.slice(2))
+  const thirdCall = await control.call(3)
+  assert.equal(thirdCall.request.input_id, ids[2])
+  assert.equal(thirdCall.request.expected_turn_id, 'task')
+  thirdCall.response.resolve(receiptFor(thirdCall.request, control.state))
+  await third
+  await control.settled()
+  assert.deepEqual(control.calls.map(call => call.request.input_id), [ids[0], ids[1], ids[1], ids[2]])
+  assert.deepEqual(control.receipts.map(receipt => receipt.input.input_id), ids, 'retry acknowledgment does not replay an earlier accepted input')
+  assert.deepEqual(control.sending, [])
+})
+
+await withInputSubmitter(processingDelivery, async control => {
+  const request: AgentInput = { session_id: 'closing-session', delivery: 'queue', message: { role: 'user', content: 'before navigation' } }
+  const first = control.submit(request)
+  const second = control.submit({ ...request, message: { role: 'user', content: 'still awaiting admission' } })
+  const call = await control.call(0)
+  const rejected = assert.rejects(second, /View closed/)
+  control.deactivate()
+  call.response.resolve(receiptFor(call.request, control.state))
+  await first
+  await rejected
+  await control.settled()
+  assert.equal(control.calls.length, 1, 'a closed view must not start queued admissions')
+  assert.equal(control.receipts.length, 0, 'a closed view must not update its state from a late receipt')
+})
+
+console.log('Session inputs: ordering, segmentation, deduplication, replay, timer, completion, burst submission, serial admission, receipt/failure isolation, new-session binding, 500 retry identity, queue/steer projection, paused queue inheritance/resume, promotion, authorization updates, closed-view admission and revision-safe draft restoration passed.')

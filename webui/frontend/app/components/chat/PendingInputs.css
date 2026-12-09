@@ -1,3 +1,8 @@
+.pi-list {
+  scrollbar-gutter: stable;
+  overflow-anchor: none;
+}
+
 .pi-drag-handle {
   touch-action: none;
 }

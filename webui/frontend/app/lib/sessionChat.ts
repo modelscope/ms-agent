@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ApiError, api } from './api'
+import { ApiError, api, describeFailure } from './api'
+import { useT } from './i18n'
 import { applyChunk, assertChatStream, historyToAgentMessages } from './agentProvider'
 import type { AgentChunk, AgentInput, AgentMessage, HistoryMessage, MessageSegment } from './agentProvider'
 import type { ChatMessageItem } from '~/components/messages/MessageList'
@@ -11,6 +12,7 @@ export interface PendingInput {
   revision: number
   state: 'pending' | 'delivered' | 'cancelled'
   held: string | null
+  dispatching: boolean
   submitted_at?: number
   error?: string
 }
@@ -33,6 +35,7 @@ export interface ConversationEvent extends Partial<ConversationState> {
   cursor: string
   history?: HistoryMessage[]
   frames?: AgentChunk[]
+  elapsed_ms?: number
   chunk?: AgentChunk
   message?: string
 }
@@ -51,11 +54,41 @@ export function initialChatState(messages: AgentMessage[] = []): ChatState {
   }
 }
 
-export function conversationMessages(state: ChatState): ChatMessageItem[] {
+export function failureMessages(text: string, message?: AgentInput['message']): ChatMessageItem[] {
+  const items: ChatMessageItem[] = []
+  if (message) {
+    const { content, files } = message
+    items.push({ id: 'failed-input', status: 'error', message: {
+      role: 'user', content: typeof content === 'string' ? content
+        : content.filter(segment => segment.type === 'text').map(segment => segment.text).join('\n'),
+      segments: Array.isArray(content) ? content : undefined, files
+    } })
+  }
+  items.push({ id: 'request-error', status: 'error', message: applyChunk({ role: 'assistant', content: '' },
+    { type: 'error', content: '', meta: { message: text, recoverable: false } }) })
+  return items
+}
+
+export function conversationPendingInputs(state: ChatState, sending: readonly AgentInput[] = []): PendingInput[] {
+  let pending = state.pending
+  for (const [index, request] of sending.entries()) {
+    if (!request.input_id || (request.delivery === 'steer' && !!state.turn_id && !state.stopping)
+      || (!index && !state.stopping && !pending.length && !(state.running
+        && (request.expected_turn_id === state.turn_id || state.active.length > 0)))
+      || pending.some(item => item.input_id === request.input_id)
+      || [...state.history, ...state.active].some(item => item.id === request.input_id)) continue
+    pending = [...pending, { input_id: request.input_id, request, delivery: 'queue',
+      revision: 0, state: 'pending', held: pending.find(item => item.held)?.held ?? null, dispatching: false }]
+  }
+  return pending
+}
+
+export function conversationMessages(state: ChatState, sending: readonly AgentInput[] = [], failures: ChatMessageItem[] = []): ChatMessageItem[] {
   const items = [...state.history, ...state.active]
   const ids = new Set(items.map(item => item.id))
-  const submitted = state.pending.filter(item => item.submitted_at !== undefined && !item.held && !ids.has(item.input_id))
-    .sort((a, b) => a.submitted_at! - b.submitted_at!)
+  const pending = conversationPendingInputs(state, sending)
+  const submitted = pending.filter(item => (item.dispatching || item.submitted_at !== undefined) && !item.held && !ids.has(item.input_id))
+    .sort((a, b) => (a.submitted_at ?? 0) - (b.submitted_at ?? 0))
   for (const item of submitted) {
     const { content, files } = item.request.message
     items.push({ id: item.input_id, status: 'success', message: {
@@ -64,7 +97,32 @@ export function conversationMessages(state: ChatState): ChatMessageItem[] {
       segments: Array.isArray(content) ? content : undefined, files
     } })
   }
+  for (const request of sending) {
+    if (!request.input_id || ids.has(request.input_id)
+      || pending.some(item => item.input_id === request.input_id)) continue
+    const { content, files } = request.message
+    items.push({ id: request.input_id, status: 'success', message: {
+      messageId: request.input_id, role: 'user',
+      content: typeof content === 'string' ? content : content.filter(segment => segment.type === 'text').map(segment => segment.text).join('\n'),
+      segments: Array.isArray(content) ? content : undefined, files
+    } })
+  }
+  const awaiting = items.at(-1)
+  if (awaiting?.message.role === 'user' && !ids.has(awaiting.id) && !state.stopping && !state.failure
+    && !state.active.some(item => item.message.role === 'assistant' && ['loading', 'updating'].includes(item.status))) {
+    items.push({ id: `${awaiting.id}-processing`, status: 'loading', message: {
+      role: 'assistant', content: '', turnStartedAt: state.running ? state.origin : undefined
+    } })
+  }
+  if (state.failure) items.push(...failureMessages(state.failure).map(item => ({ ...item, id: 'conversation-error' })))
+  items.push(...failures)
   return items
+}
+
+export function acknowledgeInput(state: ChatState, input: PendingInput): ChatState {
+  if (input.state !== 'pending' || state.pending.some(item => item.input_id === input.input_id)
+    || [...state.history, ...state.active].some(item => item.id === input.input_id)) return state
+  return { ...state, pending: [...state.pending, input] }
 }
 
 export function acknowledgePromotion(state: ChatState, input: PendingInput): ChatState {
@@ -129,26 +187,111 @@ export function reduceConversation(state: ChatState, event: ConversationEvent): 
     pending: event.pending ?? state.pending, running: !!event.running,
     stopping: !!event.stopping, turn_id: event.turn_id ?? null }
   if (event.type === 'begin') return { ...state, active: [], running: true,
-    turn_id: event.turn_id ?? null, origin: Date.now(), failure: undefined }
+    turn_id: event.turn_id ?? null,
+    origin: event.elapsed_ms != null ? Date.now() - event.elapsed_ms : undefined, failure: undefined }
   if (event.type === 'chunk' && event.chunk) return chunkState(state, event.chunk)
   if (event.type === 'failure') return { ...state, failure: event.message }
   return state
 }
 
+export function isChatRequestRejected(error: unknown): error is ApiError {
+  return error instanceof ApiError && [error.status, error.code].some(code =>
+    code >= 400 && code < 500 && ![408, 429].includes(code))
+}
+
+export function createInputSubmitter({ getState, isAlive, onSending, onReceipt }: {
+  getState: () => ChatState
+  isAlive: () => boolean
+  onSending: (inputs: AgentInput[]) => void
+  onReceipt: (receipt: InputReceipt) => void
+}) {
+  let tail: Promise<unknown> = Promise.resolve()
+  let createdSession: string | null = null
+  let waiting: { signature: string; request: AgentInput }[] = []
+  const publish = () => { if (isAlive()) onSending(waiting.map(item => item.request)) }
+  const submit = (request: AgentInput): Promise<InputReceipt> => {
+    const signature = JSON.stringify(request)
+    const storageKey = `msa:input:${request.session_id ?? `new:${request.project_id ?? ''}`}`
+    let cached: { signature: string; request: AgentInput } | null = null
+    if (!waiting.length) {
+      try { cached = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null') }
+      catch { /* Storage may be disabled; in-view retries still deduplicate. */ }
+    }
+    const item = { signature, request: cached?.signature === signature ? cached.request
+      : { ...request, input_id: crypto.randomUUID(), expected_turn_id: getState().turn_id } }
+    waiting.push(item)
+    publish()
+    // Serialize admission, not execution: preparation latency must not reorder inputs.
+    const task = tail.then(async () => {
+      if (!isAlive()) throw new Error('View closed')
+      if (!item.request.session_id && createdSession) {
+        item.request = { ...item.request, session_id: createdSession }
+        publish()
+      }
+      try { sessionStorage.setItem(storageKey, JSON.stringify(item)) } catch { /* optional */ }
+      try {
+        while (isAlive()) {
+          try {
+            const receipt = await api.submitInput(item.request)
+            createdSession = receipt.session_id
+            if (isAlive()) onReceipt(receipt)
+            try { sessionStorage.removeItem(storageKey) } catch { /* optional */ }
+            return receipt
+          } catch (error) {
+            if (isChatRequestRejected(error)) {
+              try { sessionStorage.removeItem(storageKey) } catch { /* optional */ }
+              throw error
+            }
+            await new Promise(resolve => setTimeout(resolve, 1500))
+          }
+        }
+        throw new Error('View closed')
+      } finally {
+        waiting = waiting.filter(input => input !== item)
+        publish()
+      }
+    })
+    tail = task.catch(() => {})
+    return task
+  }
+  const settled = async () => {
+    let last: Promise<unknown>
+    do { last = tail; await last } while (last !== tail)
+  }
+  return { submit, settled }
+}
+
 export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = []) {
+  const { t } = useT()
+  const errorsRef = useRef(t.errors)
+  errorsRef.current = t.errors
   const [state, setState] = useState(() => initialChatState(seed))
   const [generation, setGeneration] = useState(0)
-  const [confirming, setConfirming] = useState(false)
-  const [submitting, setSubmitting] = useState(false)
+  const [createdSessionId, setCreatedSessionId] = useState<string | null>(null)
+  const sid = sessionId ?? createdSessionId
+  const [sending, setSending] = useState<AgentInput[]>([])
+  const [failures, setFailures] = useState<ChatMessageItem[]>([])
+  const reportFailure = useCallback((text: string, message?: AgentInput['message']) => {
+    const id = crypto.randomUUID()
+    if (alive.current) setFailures(previous => [...previous,
+      ...failureMessages(text, message).map(item => ({ ...item, id: `${id}-${item.id}` }))])
+  }, [])
   const [connectionError, setConnectionError] = useState(false)
   const stateRef = useRef(state)
   stateRef.current = state
-  const retry = useRef<{ signature: string; request: AgentInput } | null>(null)
   const alive = useRef(true)
   useEffect(() => { alive.current = true; return () => { alive.current = false } }, [])
+  const submitter = useRef<ReturnType<typeof createInputSubmitter> | null>(null)
+  if (!submitter.current) submitter.current = createInputSubmitter({
+    getState: () => stateRef.current, isAlive: () => alive.current, onSending: setSending,
+    onReceipt: receipt => {
+      setCreatedSessionId(receipt.session_id)
+      setState(previous => acknowledgeInput(previous, receipt.input))
+    }
+  })
 
   useEffect(() => {
-    if (!sessionId) return
+    if (!sid) return
     const abort = new AbortController()
     let cursor = ''
     let raf = 0
@@ -166,7 +309,7 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
     const consume = async () => {
       while (!abort.signal.aborted) {
         try {
-          const response = await assertChatStream(await fetch(`/api/chat/sessions/${sessionId}/events`, {
+          const response = await assertChatStream(await fetch(`/api/chat/sessions/${sid}/events`, {
             signal: abort.signal, headers: cursor ? { 'Last-Event-ID': cursor } : {}
           }))
           setConnectionError(false)
@@ -195,9 +338,15 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
             }
           } finally { reader.releaseLock() }
           flush()
-        } catch {
+          if (!abort.signal.aborted) setConnectionError(true)
+        } catch (error) {
           if (abort.signal.aborted) break
           flush()
+          if (isChatRequestRejected(error)) {
+            setConnectionError(false)
+            reportFailure(describeFailure(error, errorsRef.current))
+            break
+          }
           setConnectionError(true)
         }
         if (!abort.signal.aborted) await new Promise<void>(resolve => {
@@ -209,51 +358,18 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
     }
     void consume()
     return () => { abort.abort(); cancelAnimationFrame(raf); clearTimeout(fallback) }
-  }, [sessionId, generation])
+  }, [sid, generation])
 
-  const submit = useCallback(async (request: AgentInput): Promise<InputReceipt> => {
-    const signature = JSON.stringify(request)
-    const storageKey = `msa:input:${request.session_id ?? `new:${request.project_id ?? ''}`}`
-    if (!retry.current) {
-      try { retry.current = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null') }
-      catch { /* Storage may be disabled; same-view retries still deduplicate. */ }
-    }
-    if (retry.current?.signature !== signature) {
-      retry.current = { signature, request: { ...request, input_id: crypto.randomUUID(),
-        expected_turn_id: stateRef.current.turn_id } }
-    }
-    const body = retry.current.request
-    try { sessionStorage.setItem(storageKey, JSON.stringify(retry.current)) } catch { /* optional */ }
-    setSubmitting(true)
-    const timer = setTimeout(() => setConfirming(true), 8000)
-    try {
-      while (alive.current) {
-        try {
-          const receipt = await api.submitInput(body)
-          retry.current = null
-          try { sessionStorage.removeItem(storageKey) } catch { /* optional */ }
-          return receipt
-        } catch (error) {
-          if (error instanceof ApiError && error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) {
-            retry.current = null
-            try { sessionStorage.removeItem(storageKey) } catch { /* optional */ }
-            throw error
-          }
-          setConfirming(true)
-          await new Promise(resolve => setTimeout(resolve, 1500))
-        }
-      }
-      throw new Error('View closed')
-    } finally {
-      clearTimeout(timer)
-      if (alive.current) { setConfirming(false); setSubmitting(false) }
-    }
+  const submit = useCallback((request: AgentInput): Promise<InputReceipt> => {
+    setState(previous => ({ ...previous, failure: undefined }))
+    return submitter.current!.submit(request)
   }, [])
 
   const onInputPromoted = useCallback((input: PendingInput) => {
     if (alive.current) setState(previous => acknowledgePromotion(previous, input))
   }, [])
 
-  return { state, submit, submitting, confirming, connectionError, onInputPromoted,
+  return { state, sessionId: sid, pendingInputs: conversationPendingInputs(state, sending), submit, sending,
+    settled: submitter.current.settled, failures, reportFailure, connectionError, onInputPromoted,
     refresh: useCallback(() => setGeneration(value => value + 1), []) }
 }

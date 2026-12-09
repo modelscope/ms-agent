@@ -335,12 +335,13 @@ export const api = {
       mcp_auto_attach: boolean
       skill_auto_attach: boolean
       permission_mode: 'ask' | 'auto' | 'full-access'
-    }>
+    }>,
+    opts?: ApiCallOpts
   ) =>
     json<Project>(`/api/projects/${pid(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body)
-    }),
+    }, opts),
   deleteProject: (id: string) =>
     json<void>(`/api/projects/${pid(id)}`, { method: 'DELETE' }),
 
@@ -348,19 +349,19 @@ export const api = {
   listSessions: (projectId?: string) =>
     json<Session[]>(`/api/sessions${q({ project_id: projectId })}`),
   getContext: (id: string, opts: ApiCallOpts = { silent: true }) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, opts),
-  retryContext: (id: string) => json<{ status: string }>(`/api/sessions/${id}/context/retry`, { method: 'POST' }),
-  compactContext: (id: string) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }),
+  retryContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/context/retry`, { method: 'POST' }, opts),
+  compactContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }, opts),
   getSession: (id: string, opts?: ApiCallOpts) =>
     json<Session>(`/api/sessions/${pid(id)}`, {}, opts),
   listSessionMessages: (id: string, opts?: ApiCallOpts) =>
     json<SessionMessage[]>(`/api/sessions/${pid(id)}/messages`, {}, opts),
   getSessionPlan: (id: string, opts?: ApiCallOpts) =>
     json<SessionPlan>(`/api/sessions/${pid(id)}/plan`, {}, opts),
-  forkSession: (id: string, afterSeq: number, requestId: string) =>
+  forkSession: (id: string, afterSeq: number, requestId: string, opts?: ApiCallOpts) =>
     json<Session>(`/api/sessions/${pid(id)}/fork`, {
       method: 'POST',
       body: JSON.stringify({ after_seq: afterSeq, request_id: requestId })
-    }),
+    }, opts),
   createSession: (body: {
     title: string
     project_id?: string
@@ -372,15 +373,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body)
     }),
-  updateSessionThinking: (id: string, modelId: string, effort: ReasoningEffort) =>
+  updateSessionThinking: (id: string, modelId: string, effort: ReasoningEffort, opts?: ApiCallOpts) =>
     json<Session>(`/api/sessions/${pid(id)}/thinking`, {
       method: 'PATCH', body: JSON.stringify({ model_id: modelId, reasoning_effort: effort })
-    }),
-  updateSessionModel: (id: string, modelId: string) =>
+    }, opts),
+  updateSessionModel: (id: string, modelId: string, opts?: ApiCallOpts) =>
     json<{ session: Session; settings: AgentSettings }>(`/api/sessions/${pid(id)}/model`, {
       method: 'PATCH',
       body: JSON.stringify({ model_id: modelId })
-    }),
+    }, opts),
   deleteSession: (id: string) =>
     json<void>(`/api/sessions/${pid(id)}`, { method: 'DELETE' }),
   updateSession: (id: string, body: { title?: string }) =>
@@ -826,12 +827,13 @@ export const api = {
       reasoning_effort: ReasoningEffort
       supports_vision: boolean | null
       context_limit: number | null
-    }>
+    }>,
+    opts?: ApiCallOpts
   ) =>
     json<Model>(`/api/models/${pid(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body)
-    }),
+    }, opts),
   deleteModel: (id: string) =>
     json<void>(`/api/models/${pid(id)}`, { method: 'DELETE' }),
   /** Forget that this model was seen refusing images, and try again.
@@ -844,11 +846,11 @@ export const api = {
     json<Model>(`/api/models/${pid(id)}/vision/retry`, { method: 'POST' }),
 
   getAgentSettings: () => json<AgentSettings>('/api/agent-settings'),
-  putAgentSettings: (body: Partial<AgentSettings>) =>
+  putAgentSettings: (body: Partial<AgentSettings>, opts?: ApiCallOpts) =>
     json<AgentSettings>('/api/agent-settings', {
       method: 'PUT',
       body: JSON.stringify(body)
-    }),
+    }, opts),
 
   listSearchProviders: () =>
     json<SearchProvider[]>('/api/search-settings/providers'),
@@ -865,11 +867,11 @@ export const api = {
     session_id: string
     request_id: string
     action: 'allow_once' | 'allow_always' | 'deny'
-  }) =>
+  }, opts?: ApiCallOpts) =>
     json<{ resolved: boolean }>('/api/chat/permission', {
       method: 'POST',
       body: JSON.stringify(body)
-    }),
+    }, opts),
 
   // Answer (or skip) a question the model asked. `resolved: false` means the ask
   // is already closed — it expired, the turn was stopped, or another viewer
@@ -884,11 +886,11 @@ export const api = {
       option_ids: string[]
       custom_text: string
     }[]
-  }) =>
+  }, opts?: ApiCallOpts) =>
     json<{ resolved: boolean }>('/api/chat/question', {
       method: 'POST',
       body: JSON.stringify(body)
-    }),
+    }, opts),
 
   // Explicitly stop a session's in-flight turn (the composer Stop button).
   // Distinct from merely closing the SSE (navigating away), which keeps the turn

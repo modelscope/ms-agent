@@ -1,13 +1,14 @@
 import { Typography } from 'antd'
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { MsaButton } from '~/components/common/MsaButton'
+import { AnimatedHeight } from '~/components/common/AnimatedHeight'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import { useCollapseTransition } from '../useCollapseTransition'
 import { deniedNote } from '../authOutcome'
 import { InlineCode, stepTitleLine } from '../InlineCode'
 import type { AgentStep } from '~/lib/agentProvider'
-import type { OnOpenStep } from '../types'
+import { MessageErrorContext, type OnOpenStep } from '../types'
 import TerminalIcon from '~/assets/icons/terminal.svg?react'
 import ArrowDownIcon from '~/assets/icons/arrow-down.svg?react'
 import SpinnerIcon from '~/assets/icons/generating.svg?react'
@@ -69,6 +70,7 @@ export function TerminalStepCard({
   isLast?: boolean
 }) {
   const { t } = useT()
+  const onError = useContext(MessageErrorContext)
   const code = String(step.meta.code ?? '')
   // One-line preview of the command for the header, the same way a file search
   // titles itself with its query: collapsed still says WHAT is about to run, so
@@ -139,14 +141,17 @@ export function TerminalStepCard({
     try {
       // allow_always also records the tool in the project's permission memory
       // (SDK side), so later commands skip the ask entirely.
-      const { resolved } = await api.resolvePermission({
-        session_id: sessionId,
-        request_id: requestId,
-        action
-      })
+      const { resolved } = await api.resolvePermission(
+        {
+          session_id: sessionId,
+          request_id: requestId,
+          action
+        },
+        { silent: !!onError }
+      )
       if (resolved) setState(next)
-    } catch {
-      // Global api error toast already fired; keep actionable.
+    } catch (error) {
+      onError?.(error)
     } finally {
       setBusy(false)
     }
@@ -171,7 +176,7 @@ export function TerminalStepCard({
         {executing ? (
           <SpinnerIcon
             aria-hidden
-            className="h-4 w-4 shrink-0 animate-spin text-msa-text-brand1"
+            className="h-4 w-4 shrink-0 motion-safe:animate-spin text-msa-text-brand1"
           />
         ) : (
           <TerminalIcon className="h-5 w-5 shrink-0 text-msa-text-3" />
@@ -203,7 +208,7 @@ export function TerminalStepCard({
           </span>
         )}
         <ArrowDownIcon
-          className={`h-3.5 w-3.5 shrink-0 text-msa-text-3 transition-transform duration-200 ${
+          className={`h-3.5 w-3.5 shrink-0 text-msa-text-3 transition-transform duration-200 motion-reduce:duration-[1ms] ${
             expanded ? 'rotate-180' : ''
           }`}
         />
@@ -211,14 +216,18 @@ export function TerminalStepCard({
 
       {/* Body: animated accordion via grid-template-rows transition */}
       <div
-        className={`grid duration-200 ease-in-out ${
+        className={`grid duration-200 ease-in-out motion-reduce:duration-[1ms] ${
           animating ? 'transition-[grid-template-rows]' : ''
         }`}
         style={{ gridTemplateRows: expanded ? '1fr' : '0fr' }}
         onTransitionEnd={onTransitionEnd}
       >
         <div className="overflow-hidden">
-          <div className="border-t border-msa-line-1">
+          {/* The grid alone owns toggles; nested height animations would lag it. */}
+          <AnimatedHeight
+            className={expanded && !animating ? undefined : 'contents'}
+            contentClassName="border-t border-msa-line-1"
+          >
             <div className="max-h-[200px] overflow-y-auto px-3 py-2">
               <pre className="m-0 whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-msa-text-2">
                 {code}
@@ -278,7 +287,7 @@ export function TerminalStepCard({
                 </MsaButton>
               </div>
             )}
-          </div>
+          </AnimatedHeight>
         </div>
       </div>
     </div>

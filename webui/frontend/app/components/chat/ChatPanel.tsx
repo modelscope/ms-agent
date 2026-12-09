@@ -1,19 +1,20 @@
-import { App, Button } from 'antd'
+import { Button } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRevalidator } from 'react-router'
 import { Composer } from '~/components/common/Composer'
 import type { ContextActivity } from '~/components/common/ContextMeter'
 import TaskIcon from '~/assets/icons/task.svg?react'
-import { api } from '~/lib/api'
+import { ApiError, api, describeFailure } from '~/lib/api'
 import { dispatchUrlChange, dispatchSessionDone, dispatchSessionStarted, dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import { useHydrated } from '~/lib/useHydrated'
+import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
 import { conversationMessages, useSessionChat, type PendingInput } from '~/lib/sessionChat'
 import { ArtifactDeletedProvider } from '~/lib/workspaceFiles'
 import { MessageList, type MessageListHandle } from '~/components/messages/MessageList'
 import { MessageListSkeleton } from '~/components/messages/MessageListSkeleton'
 import { MessageNavRail } from '~/components/messages/MessageNavRail'
-import type { AgentMessage, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
+import type { AgentInput, AgentMessage, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import type { Artifact, SessionPlan, SessionPlanTask, ReasoningEffort } from '~/lib/types'
 import type { ArtifactRef, OnOpenStep, OnOpenFile } from '~/components/messages/types'
 import type { ThinkingFile, ThinkingState, ThinkingTask } from '~/components/common/Composer'
@@ -21,6 +22,7 @@ import type { ThinkingFile, ThinkingState, ThinkingTask } from '~/components/com
 export type { ArtifactRef }
 
 export interface ChatComposerCtx {
+  onError: (error: unknown, message?: AgentInput['message']) => void
   refreshMessages: () => void
   onContextActivityChange: (activity: ContextActivity) => void
   submit: (
@@ -29,7 +31,7 @@ export interface ChatComposerCtx {
     segments?: MessageSegment[],
     modelId?: string,
     reasoningEffort?: ReasoningEffort,
-    delivery?: 'queue'
+    delivery?: 'queue' | 'steer'
   ) => Promise<void>
   loading: boolean
   abort: () => void
@@ -143,7 +145,6 @@ export function ChatPanel({
   initialRunning, onSessionStarted
 }: ChatPanelProps) {
   const { t } = useT()
-  const { message: toast } = App.useApp()
   const revalidator = useRevalidator()
   const revalidateRef = useRef(revalidator.revalidate)
   revalidateRef.current = revalidator.revalidate
@@ -151,15 +152,21 @@ export function ChatPanel({
   const listRef = useRef<MessageListHandle>(null)
   const [projectOverride, setProjectOverride] = useState<string | null>(null)
   const [startedSessionId, setStartedSessionId] = useState<string | null>(null)
+  const announcedSession = useRef(sessionId)
   const sid = sessionId ?? startedSessionId
   const effectiveProject = projectOverride ?? projectId
   const chat = useSessionChat(sid, initialMessages)
   const { state } = chat
-  const items = useMemo(() => conversationMessages(state), [state.history, state.active, state.pending])
+  const onError = useCallback((error: unknown, message?: AgentInput['message']) => {
+    chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
+      : error instanceof Error && error.message ? error.message : t.errors.requestFailed, message)
+  }, [chat.reportFailure, t.errors])
+  const items = useMemo(() => conversationMessages(state, chat.sending, chat.failures),
+    [state, chat.sending, chat.failures])
   const [hasConversation, setHasConversation] = useState(false)
   useEffect(() => {
-    if (items.length || state.pending.length) setHasConversation(true)
-  }, [items.length, state.pending.length])
+    if (state.history.length || state.active.length || state.pending.length) setHasConversation(true)
+  }, [state.history.length, state.active.length, state.pending.length])
   const [stopping, setStopping] = useState(false)
   const [contextActivity, setContextActivity] = useState<ContextActivity>(null)
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
@@ -197,10 +204,11 @@ export function ChatPanel({
   }, [fileSignature, refreshArtifacts])
 
   const wasRunning = useRef(false)
+  const completedHistory = useRef(initialMessages?.length ?? 0)
   useEffect(() => {
     if (!sid) return
     if (state.running && !wasRunning.current) dispatchSessionStarted(sid)
-    else if (!state.running && wasRunning.current) {
+    else if (!state.running && (wasRunning.current || state.history.length !== completedHistory.current)) {
       dispatchSessionDone(sid)
       revalidateRef.current()
       refreshPlan()
@@ -208,11 +216,11 @@ export function ChatPanel({
       dispatchWorkspaceChanged()
     }
     wasRunning.current = state.running
-  }, [sid, state.running, refreshPlan, refreshArtifacts])
+    completedHistory.current = state.history.length
+  }, [sid, state.running, state.history.length, refreshPlan, refreshArtifacts])
 
   const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[],
-    modelId?: string, reasoningEffort?: ReasoningEffort, delivery?: 'queue') => {
-    if (chat.submitting) return
+    modelId?: string, reasoningEffort?: ReasoningEffort, delivery?: 'queue' | 'steer') => {
     const text = value.trim()
     if (!text && !files?.length && !segments?.length) return
     // Session model controls already persist selection. Steer never overrides
@@ -223,7 +231,11 @@ export function ChatPanel({
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    if (!sid) {
+    if (!sid && announcedSession.current !== receipt.session_id) {
+      announcedSession.current = receipt.session_id
+      preserveComposerDraft('new-chat')
+      const draft = readComposerDraft('new-chat')
+      if (draft) saveComposerDraft(receipt.session_id, draft)
       setStartedSessionId(receipt.session_id)
       window.history.replaceState(window.history.state, '',
         `/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
@@ -238,7 +250,7 @@ export function ChatPanel({
     if (!sid || stopping) return
     setStopping(true)
     try { await api.interruptChat(sid, state.turn_id) }
-    catch (error) { toast.error(error instanceof Error ? error.message : t.errors.requestFailed) }
+    catch (error) { onError(error) }
     finally { setStopping(false); chat.refresh() }
   }
 
@@ -247,7 +259,10 @@ export function ChatPanel({
   const submitPrefill = async () => {
     setAutoFailed(false)
     try { await handleSubmit(autoSubmitMessage ?? '', autoSubmitFiles, autoSubmitSegments) }
-    catch { setAutoFailed(true); toast.error(t.errors.requestFailed) }
+    catch (error) {
+      setAutoFailed(true)
+      onError(error, { role: 'user', content: autoSubmitSegments?.length ? autoSubmitSegments : autoSubmitMessage ?? '', files: autoSubmitFiles })
+    }
   }
   useEffect(() => {
     if (autoSent.current || (!autoSubmitMessage && !autoSubmitSegments?.length && !autoSubmitFiles?.length)) return
@@ -259,16 +274,23 @@ export function ChatPanel({
 
   const ctx: ChatComposerCtx = {
     refreshMessages: chat.refresh, onContextActivityChange: setContextActivity,
-    submit: handleSubmit, loading,
+    submit: handleSubmit, onError, loading,
     abort: () => { void stop() }, setProjectOverride, thinking,
-    pendingInputs: state.pending, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
+    pendingInputs: chat.pendingInputs, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
     scrollToBottom: () => listRef.current?.scrollToBottom()
   }
   // Withdrawing the last queued input must not remount its draft editor.
-  if (!hasConversation && !items.length && !state.pending.length && !loading && renderEmpty) {
-    return <div className="flex min-h-0 flex-1 flex-col rounded-[16px] bg-msa-fill-0">{renderEmpty(ctx)}</div>
+  // Keep the empty-state editor mounted until admission, so rejection restores its draft.
+  if (!hasConversation && !state.history.length && !state.active.length && !state.pending.length && !loading && renderEmpty) {
+    return <div className="flex min-h-0 flex-1 flex-col rounded-[16px] bg-msa-fill-0">
+      {items.length > 0 && <div className="flex max-h-[40%] min-h-0 flex-col px-4 pt-4 sm:px-9">
+        <MessageList items={items} onOpenFile={onOpenFile} onError={onError} />
+      </div>}
+      {autoFailed && <div className="px-4 sm:px-9"><Button onClick={() => void submitPrefill()}>{t.home.send}</Button></div>}
+      {renderEmpty(ctx)}
+    </div>
   }
-  const columnCls = `mx-auto flex w-full flex-col transition-[width] duration-300 ${!workspaceOpen ? 'xl:w-[80%]' : ''}`
+  const columnCls = `mx-auto flex w-full max-w-full flex-col motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)] ${workspaceOpen ? 'xl:w-[calc(100cqw-var(--chat-rail-width)-72px)]' : 'xl:w-[calc((100cqw-72px)*0.8)]'}`
   return (
     <div className="flex min-h-0 flex-1 flex-col py-[14px]">
       <div className="relative flex min-h-0 flex-1 flex-col px-4 sm:px-9">
@@ -276,7 +298,7 @@ export function ChatPanel({
         <div className={`${columnCls} min-h-0 flex-1`}>
           {hydrated ? <ArtifactDeletedProvider value={artifactDeleted}>
             <MessageList ref={listRef} items={items} sessionId={sid}
-              onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
+              onOpenStep={onOpenStep} onOpenFile={onOpenFile} onError={onError} />
           </ArtifactDeletedProvider> : <MessageListSkeleton items={items} />}
           {contextActivity && <div role="status" className="flex shrink-0 items-center gap-1.5 py-3 text-sm font-medium text-msa-text-3">
             <span aria-hidden="true" className={`flex h-5 w-5 shrink-0 items-center justify-center ${contextActivity === 'stopping' ? '' : 'msa-agent-working'}`}>
@@ -288,16 +310,14 @@ export function ChatPanel({
       </div>
       <div className="px-4 sm:px-9">
         <div className={columnCls}>
-          {state.failure && <p role="alert" className="mb-2 text-sm text-msa-text-2">{state.failure}</p>}
-          {autoFailed && <div role="alert" className="mb-3 rounded-lg border border-msa-line-1 p-3 text-sm">
-            <p className="whitespace-pre-wrap">{autoSubmitMessage}</p>
-            <p>{autoSubmitFiles?.map(file => file.name).join(', ')}</p>
-            <Button onClick={() => void submitPrefill()}>{t.home.send}</Button>
-          </div>}
-          {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid}
+          {chat.connectionError && <p role="status" className="mb-2 text-xs text-msa-text-3">
+            {t.followUp.reconnecting}
+          </p>}
+          {autoFailed && <Button className="mb-3" onClick={() => void submitPrefill()}>{t.home.send}</Button>}
+          {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid ?? 'new-chat'}
             onContextActivityChange={setContextActivity} onContextComplete={chat.refresh}
-            onSubmit={handleSubmit} loading={loading} onCancel={() => void stop()}
-            thinking={thinking} pendingInputs={state.pending} onInputPromoted={chat.onInputPromoted} turnId={state.turn_id} />}
+            onSubmit={handleSubmit} onError={onError} loading={loading} onCancel={() => void stop()}
+            thinking={thinking} pendingInputs={chat.pendingInputs} onInputPromoted={chat.onInputPromoted} turnId={state.turn_id} />}
         </div>
       </div>
     </div>

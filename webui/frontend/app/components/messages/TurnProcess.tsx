@@ -44,16 +44,19 @@ export function TurnProcess({
 }) {
   const { t } = useT()
   const [expanded, setExpanded] = useState(false)
-  const { animating, onTransitionEnd } = useCollapseTransition(expanded)
+  const open = !done || expanded
+  const { animating, onTransitionEnd } = useCollapseTransition(open)
+  // Auto-collapse must not first enlarge the body with card padding.
+  const showCard = done && expanded
 
   // Live elapsed seconds, ticked once a second while the turn is in flight.
   // FLOOR (not round) so the number matches wall-clock reading and formatDuration
   // — rounding showed "1s" at 0.5s and could tick backwards on timer drift.
-  const [elapsed, setElapsed] = useState(() =>
-    startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : 0
+  const [elapsed, setElapsed] = useState<number | null>(() =>
+    startedAt != null ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : null
   )
   useEffect(() => {
-    if (!live || !startedAt) return
+    if (!live || startedAt == null) return
     const tick = () =>
       setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)))
     tick()
@@ -61,72 +64,54 @@ export function TurnProcess({
     return () => clearInterval(id)
   }, [live, startedAt])
 
-  // Prefer the server's loop duration (authoritative and identical across live /
-  // replay); while the turn runs, fall back to the live tick. `elapsed` is
-  // rendered even at 0 — hiding it for the first second made the header text
-  // change width one tick later, which read as a jitter.
-  //
-  // A FINISHED turn with no server duration shows NO time at all. Replayed
-  // history carries no `startedAt`, so the live tick is a constant 0 there:
-  // printing it produced "done 0s" on turns whose own thought block reported
-  // 1s — an outer total smaller than a step inside it. Turns persisted without a
-  // `loop_end` marker (interrupts, and every round written before that marker
-  // existed) hit exactly this path. Treat 0 like missing for the same reason the
-  // thought header does: a zero here means "unknown", never "instant".
+  // Do not invent elapsed time before the server supplies a turn origin.
   const reported =
     durationMs != null && durationMs > 0 ? Math.floor(durationMs / 1000) : null
-  const shown = reported ?? (live ? elapsed : null)
+  const shown = reported ?? (live && startedAt != null ? elapsed : null)
   const timing = shown != null ? ` ${formatDuration(shown)}` : ''
 
-  if (!done) {
-    return (
-      <div className="space-y-3">
-        <div className="flex items-center gap-1.5 text-sm font-medium text-msa-text-3">
+  return (
+    <div>
+      <div
+        onClick={done ? () => setExpanded((v) => !v) : undefined}
+        className={`flex items-center gap-1.5 text-msa-text-3 ${
+          done ? 'w-fit cursor-pointer text-md' : 'text-sm font-medium'
+        }`}
+      >
+        {!done && (
           <span
             className={`flex h-5 w-5 shrink-0 items-center justify-center ${live ? 'msa-agent-working' : ''}`}
           >
             <TaskIcon className="h-5 w-5" />
           </span>
-          <span>
-            {t.chat.processing}
-            {timing}
-            {/* The trailing ellipsis means "still running" — an interrupted turn
-                keeps the "processing" wording but its clock has stopped. */}
-            {live ? ' ...' : ''}
-          </span>
-        </div>
-        {children}
-      </div>
-    )
-  }
-
-  return (
-    <div>
-      <div
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-fit cursor-pointer items-center gap-1.5 text-md text-msa-text-3"
-      >
+        )}
         <span>
-          {t.chat.processed}
+          {done ? t.chat.processed : t.chat.processing}
           {timing}
+          {/* Interrupted turns keep "processing" without the live ellipsis. */}
+          {!done && live ? ' ...' : ''}
         </span>
-        <ArrowDownIcon
-          className={`h-3.5 w-3.5 transition-transform duration-200 ${
-            expanded ? 'rotate-180' : ''
-          }`}
-        />
+        {done && (
+          <ArrowDownIcon
+            className={`h-3.5 w-3.5 transition-transform duration-200 motion-reduce:duration-[1ms] ${
+              expanded ? 'rotate-180' : ''
+            }`}
+          />
+        )}
       </div>
+      {/* Opacity lets an empty body still settle the transition state. */}
       <div
-        className={`grid duration-200 ease-out ${
-          animating ? 'transition-all' : ''
-        } ${
-          expanded ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
-        }`}
+        className={`grid duration-200 ease-out motion-reduce:duration-[1ms] ${
+          animating ? 'transition-[grid-template-rows,opacity]' : ''
+        } ${open ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`}
         onTransitionEnd={onTransitionEnd}
       >
-        <div className="overflow-hidden">
-          {/* Expanded process history gets its own bordered card (design). */}
-          <div className="mt-2 space-y-3 rounded-2xl border border-msa-line-1 p-4">
+        <div className="min-h-0 overflow-hidden">
+          <div
+            className={`space-y-3 rounded-2xl border-msa-line-1 duration-200 ease-out motion-reduce:duration-[1ms] ${
+              animating ? 'transition-[margin,padding,border-width]' : ''
+            } ${showCard ? 'mt-2 border p-4' : 'mt-3 border-0 p-0 empty:mt-0'}`}
+          >
             {children}
           </div>
         </div>

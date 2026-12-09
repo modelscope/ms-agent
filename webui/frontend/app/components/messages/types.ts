@@ -1,4 +1,9 @@
+import { createContext } from 'react'
 import type { AgentStep, AgentTask, StepKind } from '~/lib/agentProvider'
+
+export const MessageErrorContext = createContext<
+  ((error: unknown) => void) | undefined
+>(undefined)
 
 /**
  * Reference to an artifact/step the host can open in the workspace rail.

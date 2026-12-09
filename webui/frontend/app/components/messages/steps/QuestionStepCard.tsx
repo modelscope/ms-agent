@@ -1,11 +1,12 @@
 import { Tooltip } from 'antd'
 import { IconButton } from '~/components/common/IconButton'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { MsaButton } from '~/components/common/MsaButton'
 import { MsaTextArea } from '~/components/common/MsaTextArea'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import type { AgentStep } from '~/lib/agentProvider'
+import { MessageErrorContext } from '../types'
 import {
   CUSTOM_OPTION_ID,
   allAnswered,
@@ -41,6 +42,7 @@ interface AnswerRecord {
 /** Submit answers together, then show the full question-and-answer summary. */
 export function QuestionStepCard({ step }: { step: AgentStep }) {
   const { t } = useT()
+  const onError = useContext(MessageErrorContext)
   const metaState = (step.meta.state as AskState) ?? 'pending'
   const [localState, setLocalState] = useState<AskState | null>(null)
   const state = metaState !== 'pending' ? metaState : localState ?? metaState
@@ -71,11 +73,12 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
     inFlight.current = true
     setQs((prev) => ({ ...prev, submitting: true }))
     try {
-      const { resolved } = await api.answerQuestion(body)
+      const { resolved } = await api.answerQuestion(body, { silent: !!onError })
       // A stale submission is not a cancellation; the server outcome wins.
       setLocalState(resolved ? next : 'closed')
-    } catch {
+    } catch (error) {
       // Preserve input on network failure so the user can retry.
+      onError?.(error)
     } finally {
       inFlight.current = false
       setQs((prev) => ({ ...prev, submitting: false }))
