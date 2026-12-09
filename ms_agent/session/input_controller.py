@@ -158,6 +158,18 @@ class SessionInputController:
             if item['state'] == 'pending'
         ]
 
+    @staticmethod
+    def persisted_pending(log):
+        inputs = {}
+        for row in log.records():
+            if row.get('_type') == 'input_event' and row.get('input'):
+                item = row['input']
+                inputs[item['input_id']] = item
+            elif row.get('role') == 'user' and row.get('input_id') in inputs:
+                inputs.pop(row['input_id'])
+        return [deepcopy(item) for item in inputs.values()
+                if item['state'] == 'pending']
+
     def validate_files(self, request):
         if self.workspace is None:
             return
@@ -215,6 +227,12 @@ class SessionInputController:
                 if mode == 'steer' and target != self.active_turn:
                     raise InputConflict(
                         'The target task has ended; submit again')
+                held = ('stopped' if self.stopping or
+                        hold_generation != self._hold_generation else None)
+                if held is None and mode == 'queue':
+                    held = next((item['held'] for item in self.inputs.values()
+                                 if item['state'] == 'pending' and
+                                 item.get('held')), None)
                 item = dict(
                     input_id=input_id,
                     request=deepcopy(request),
@@ -223,8 +241,7 @@ class SessionInputController:
                     target_turn_id=target if mode == 'steer' else None,
                     revision=1,
                     state='pending',
-                    held=('stopped' if self.stopping or
-                          hold_generation != self._hold_generation else None))
+                    held=held)
                 self._record(item)
                 self.inputs[input_id] = item
                 self._notify()

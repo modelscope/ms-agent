@@ -115,7 +115,7 @@ async def _run(rt) -> None:
         raise
     except Exception as error:
         rt.context_state = {'status': 'failed', 'trigger': 'manual',
-                            'error_type': type(error).__name__}
+                            'error_type': type(error).__name__, 'error': str(error)}
     finally:
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)

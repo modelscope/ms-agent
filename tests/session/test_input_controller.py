@@ -91,26 +91,136 @@ async def test_concurrent_retry_and_disconnect_do_not_repeat_preparation(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_stop_holds_only_covered_inputs_and_resume_does_not_restart_task(tmp_path):
+async def test_stop_holds_new_inputs_until_resume_without_replaying_delivery(tmp_path):
     c = controller(tmp_path)
     await accept(c, 'a')
     deliver(c, c.start_next())
     await accept(c, 'b')
     c.hold()
-    await accept(c, 'during-stop')
+    assert (await accept(c, 'during-stop'))['held'] == 'stopped'
     c.stopped()
+    assert (await accept(c, 'after-stop'))['held'] == 'stopped'
+    identities = ['b', 'during-stop', 'after-stop']
+    assert [item['input_id'] for item in c.pending()] == identities
+    assert all(item['held'] == 'stopped' for item in c.pending())
     assert c.start_next() is None
-    await accept(c, 'manual-new-task')
-    new = c.start_next()
-    assert new['input_id'] == 'manual-new-task'
-    deliver(c, new)
-    await accept(c, 'new-followup')
-    assert c.finish()
-    assert c.start_next()['input_id'] == 'new-followup'
-    deliver(c, c.inputs['new-followup'])
-    c.finish()
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['a']
     c.resume()
-    assert c.start_next()['input_id'] == 'b'
+    for identity in identities:
+        item = c.start_next()
+        assert item['input_id'] == identity
+        deliver(c, item)
+        assert c.finish()
+    assert c.start_next() is None
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['a', *identities]
+    assert controller(tmp_path).pending() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['stopped', 'error', 'restart', 'unavailable'])
+@pytest.mark.parametrize('mode', ['queue', 'steer'])
+async def test_new_queue_and_idle_steering_inherit_held_pending(tmp_path, reason, mode):
+    c = controller(tmp_path)
+    await accept(c, 'old')
+    if reason == 'restart':
+        c = controller(tmp_path)
+    else:
+        c.hold(reason)
+        c.stopped()
+    receipt = await accept(c, 'new', mode)
+    assert receipt['held'] == reason
+    assert receipt['delivery'] == 'queue' and receipt['target_turn_id'] is None
+    assert [item['input_id'] for item in c.pending()] == ['old', 'new']
+    assert c.start_next() is None and c.log.get_all_messages() == []
+    restored = controller(tmp_path)
+    assert [item['held'] for item in restored.pending()] == [reason, reason]
+    assert restored.start_next() is None
+
+
+@pytest.mark.asyncio
+async def test_withdrawing_last_held_input_allows_new_queue_without_resume(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'old')
+    c.hold()
+    c.stopped()
+    c.withdraw('old', 1)
+    receipt = await accept(c, 'new')
+    assert receipt['held'] is None
+    assert c.start_next()['input_id'] == 'new'
+
+
+@pytest.mark.asyncio
+async def test_promoted_task_accepts_steering_without_releasing_held_queue(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'old')
+    await accept(c, 'promoted')
+    c.hold()
+    c.stopped()
+    promoted = c.promote('promoted', 1, None)
+    assert promoted['held'] is None and promoted['revision'] == 2
+    assert c.inputs['old']['held'] == 'stopped'
+    assert (await accept(c, 'before-dispatch'))['held'] == 'stopped'
+    item = c.start_next()
+    assert item['input_id'] == 'promoted'
+    deliver(c, item)
+    turn = c.active_turn
+    assert (await accept(c, 'queued'))['held'] == 'stopped'
+    steered = await accept(c, 'steered', 'steer', turn)
+    assert steered['held'] is None
+    assert steered['delivery'] == 'steer' and steered['target_turn_id'] == turn
+    assert c.finish() is False
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['steered']
+    deliver(c, batch[0])
+    assert c.active_turn == turn and c.take_steering() == []
+    assert c.finish() and c.start_next() is None
+    assert (await accept(c, 'after-dispatch'))['held'] == 'stopped'
+    assert [item['input_id'] for item in c.pending()] == [
+        'old', 'before-dispatch', 'queued', 'after-dispatch']
+    assert all(item['held'] == 'stopped' for item in c.pending())
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['promoted', 'steered']
+    assert all(row['turn_id'] == turn for row in c.log.get_all_messages())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['resume', 'error', 'unavailable'])
+async def test_preparation_observes_resume_and_intervening_stop(tmp_path, action):
+    c = controller(tmp_path)
+    await accept(c, 'old')
+    c.hold()
+    c.stopped()
+    entered, gate = asyncio.Event(), asyncio.Event()
+
+    async def slow(request):
+        entered.set()
+        await gate.wait()
+        return await prepare(request)
+
+    task = asyncio.create_task(c.accept('slow', {'message': {'content': 'slow'}}, slow))
+    try:
+        await entered.wait()
+        if action == 'resume':
+            c.resume()
+        else:
+            c.hold(action)
+            c.stopped()
+        gate.set()
+        receipt = await task
+        if action == 'resume':
+            assert all(item['held'] is None for item in c.pending())
+            for identity in ['old', 'slow']:
+                item = c.start_next()
+                assert item['input_id'] == identity
+                deliver(c, item)
+                assert c.finish()
+        else:
+            assert receipt['held'] == 'stopped'
+            assert c.inputs['old']['held'] == action
+        assert c.start_next() is None
+    finally:
+        gate.set()
+        await c.close()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

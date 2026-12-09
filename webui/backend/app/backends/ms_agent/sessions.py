@@ -55,7 +55,7 @@ def list_sessions(project_id: str | None = None) -> list[Session]:
     pairs.sort(key=lambda p: p[1].updated_at, reverse=True)
     out: list[Session] = []
     for sm, s in pairs:
-        schema = _with_running(session_to_schema(s))
+        schema = _with_status(session_to_schema(s), sm.get_session_log(s))
         # Preview = the user's LAST message, read live from the log, not the
         # sidecar snapshot (which only ever held the FIRST message, and only for
         # sessions started via the project-page first-message path). Falls back
@@ -67,12 +67,18 @@ def list_sessions(project_id: str | None = None) -> list[Session]:
     return out
 
 
-def _with_running(schema: Session) -> Session:
-    """Stamp the live turn-in-flight flag (registry state; lazy import keeps
-    mapping.py free of a runtime dependency)."""
+def _with_status(schema: Session, log) -> Session:
+    from app.backends.ms_agent import conversations
     from app.backends.ms_agent.runtime import registry
+    from ms_agent.session.input_controller import SessionInputController
 
     schema.running = registry.is_running(schema.id)
+    conversation = conversations.conversations.get(schema.id)
+    if conversation is not None:
+        schema.pending_status = conversations.pending_status(conversation.state())
+    elif SessionInputController.persisted_pending(log):
+        # Recovered admissions wait for explicit resume; reading must not recover them.
+        schema.pending_status = 'paused'
     return schema
 
 
@@ -113,7 +119,7 @@ def get_session(sid: str) -> Session:
     if not found:
         raise NotFound("Conversation not found.")
     _project, session, sm = found
-    schema = _with_running(session_to_schema(session))
+    schema = _with_status(session_to_schema(session), sm.get_session_log(session))
     preview = _last_user_preview(sm, session)
     if preview:
         schema.preview = preview

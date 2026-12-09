@@ -159,6 +159,11 @@ class QueueEventSink:
     def size(self) -> int:
         return len(self._events)
 
+    @property
+    def error_message(self) -> str | None:
+        return next((event.get('message') for event in reversed(self._events)
+                     if event['type'] in (DRIVER_ERROR, 'error') and event.get('message')), None)
+
     def emit(self, event) -> None:  # ms_agent.ui.events.AgentEventSink
         try:
             self.push(event.to_dict())

@@ -24,6 +24,7 @@ interface Props {
   /** Sibling skills shown in the top-left switcher dropdown. */
   allSkills: Skill[]
   onClose: () => void
+  afterOpenChange?: (open: boolean) => void
   onSkillChange: (skill: Skill) => void
   onUpdated?: () => void
 }
@@ -80,13 +81,24 @@ function buildTree(paths: string[]): TreeDataNode[] {
 
 export function SkillDetailDrawer({
   open,
-  skill,
+  skill: currentSkill,
   allSkills,
   onClose,
+  afterOpenChange,
   onSkillChange,
   onUpdated
 }: Props) {
   const { t } = useT()
+  const [retained, setRetained] = useState({ skill: currentSkill, open })
+  // Always render live data. Retain it only for the leave animation if the
+  // selected skill disappears from the list; never use it to reopen a skill.
+  if (
+    open !== retained.open ||
+    (currentSkill && currentSkill !== retained.skill)
+  ) {
+    setRetained({ skill: currentSkill ?? (open ? null : retained.skill), open })
+  }
+  const skill = currentSkill ?? (!open ? retained.skill : null)
   const [managementView, setManagementView] = useState<
     'files' | 'update' | 'restore' | 'link'
   >('files')
@@ -94,6 +106,7 @@ export function SkillDetailDrawer({
   const [linkPlan, setLinkPlan] = useState<SkillPlan | null>(null)
   useEffect(() => {
     setLinkOpen(false)
+    if (!open || !currentSkill) return
     setLinkPlan(null)
     setManagementView(
       skill?.update?.remote_status === 'available' ? 'update' : 'files'
@@ -180,7 +193,22 @@ export function SkillDetailDrawer({
     <Drawer
       open={open}
       onClose={onClose}
+      afterOpenChange={(visible) => {
+        if (!visible) {
+          setRetained((current) =>
+            current === retained && !current.open
+              ? { ...current, skill: null }
+              : current
+          )
+        }
+        afterOpenChange?.(visible)
+      }}
       placement="right"
+      drawerRender={(panel) => (
+        <div className="contents" inert={!open}>
+          {panel}
+        </div>
+      )}
       size={
         managementView === 'files' ? 'min(1100px, 100vw)' : 'min(760px, 100vw)'
       }
@@ -205,13 +233,16 @@ export function SkillDetailDrawer({
             )}
             {skill.capabilities?.can_restore && (
               <Dropdown
+                disabled={!open}
                 trigger={['click']}
                 menu={{
                   items: [
                     {
                       key: 'restore',
                       label: t.skillManagement.restore,
-                      onClick: () => setManagementView('restore')
+                      onClick: () => {
+                        if (open && currentSkill) setManagementView('restore')
+                      }
                     }
                   ]
                 }}
@@ -249,6 +280,7 @@ export function SkillDetailDrawer({
               <Select
                 value={skill.id}
                 onChange={(id) => {
+                  if (!open || !currentSkill) return
                   const next = allSkills.find((s) => s.id === id)
                   if (next) onSkillChange(next)
                 }}
@@ -349,7 +381,7 @@ export function SkillDetailDrawer({
       )}
       {skill && (
         <SkillsFromLinkModal
-          open={linkOpen}
+          open={open && !!currentSkill && linkOpen}
           scope={skill.scope}
           linkSkill={skill}
           onClose={() => setLinkOpen(false)}

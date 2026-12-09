@@ -1,5 +1,5 @@
 import { Button } from 'antd'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { useLocation } from 'react-router'
 import { ChatBackdrop } from '~/components/chat/ChatBackdrop'
 import { ChatPanel } from '~/components/chat/ChatPanel'
@@ -18,6 +18,7 @@ import type { AgentMessage } from '~/lib/agentProvider'
 import type { ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import type { ReasoningEffort } from '~/lib/types'
 import { useSessionModel } from '~/lib/sessionModel'
+import { useMarkSessionRead } from '~/lib/sessionRead'
 import { useRouteLoaderData } from 'react-router'
 import type { loader as appLoader } from '~/layouts/app'
 import type { SessionPlan, Artifact } from '~/lib/types'
@@ -28,6 +29,7 @@ interface Props {
   project: Project | null
   /** `null` = new-chat mode; a string = existing session (detail) mode. */
   sessionId: string | null
+  unread?: boolean
   initialModelId?: string
   initialReasoningEfforts?: Record<string, ReasoningEffort>
   /** Auto-submit this message once on mount (carried draft from overview). */
@@ -51,6 +53,7 @@ interface Props {
 export function ChatView({
   project,
   sessionId,
+  unread = false,
   initialModelId,
   initialReasoningEfforts,
   autoSubmitMessage,
@@ -127,6 +130,8 @@ export function ChatView({
   const appData = useRouteLoaderData('layouts/app') as
     | Awaited<ReturnType<typeof appLoader>>
     | undefined
+  useMarkSessionRead(activeSessionId,
+    unread || !!appData?.sessions.find(session => session.id === activeSessionId)?.unread)
   const modelSelection = useSessionModel(
     activeSessionId,
     sessionId
@@ -232,6 +237,10 @@ export function ChatView({
   const [railWidth, setRailWidth] = useState<number | null>(null)
   const effectiveRailWidth = Math.min(railWidth ?? contentWidth, railMax)
   const [railDragging, setRailDragging] = useState(false)
+  const railLayoutStyle = {
+    '--chat-rail-width': `${effectiveRailWidth}px`,
+    '--chat-column-duration': railDragging ? '0ms' : '300ms'
+  } as CSSProperties
   const railDragStart = useRef({ x: 0, w: 0 })
   const onRailHandlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
@@ -295,10 +304,10 @@ export function ChatView({
   const renderEmpty = (ctx: ChatComposerCtx) => (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden justify-center px-4 sm:px-[24px]">
       <div
-        className={`mx-auto flex transition-[width] duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] ${
+        className={`mx-auto flex w-full motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)] ease-[cubic-bezier(0.4,0,0.2,1)] ${
           railOpen
-            ? 'w-full max-w-[900px]'
-            : 'w-full xl:w-[80%] xl:max-w-[900px]'
+            ? 'max-w-[900px] xl:w-[calc(100cqw-var(--chat-rail-width)-48px)]'
+            : 'xl:max-w-[900px] xl:w-[calc((100cqw-48px)*0.8)]'
         } flex-col`}
       >
         <ChatBackdrop className="mb-10 w-full">
@@ -310,7 +319,7 @@ export function ChatView({
           </p>
         </ChatBackdrop>
         <Composer
-          draftKey={activeSessionId}
+          draftKey={activeSessionId ?? 'new-chat'}
           focusOnMount={!!location.state?.focusComposer}
 
           sessionId={activeSessionId}
@@ -320,6 +329,7 @@ export function ChatView({
           modelSelectionDisabled={isNewChat && ctx.loading}
           project={activeProject}
           onSubmit={ctx.submit}
+          onError={ctx.onError}
           loading={ctx.loading}
           onCancel={ctx.abort}
           onType={ctx.scrollToBottom}
@@ -340,7 +350,7 @@ export function ChatView({
   const renderSender = (ctx: ChatComposerCtx) => (
     <div>
       <Composer
-        draftKey={activeSessionId}
+        draftKey={activeSessionId ?? 'new-chat'}
         focusOnMount={!!location.state?.focusComposer}
 
           sessionId={activeSessionId}
@@ -350,6 +360,7 @@ export function ChatView({
         modelSelectionDisabled={isNewChat && ctx.loading}
         project={activeProject}
         onSubmit={ctx.submit}
+        onError={ctx.onError}
         loading={ctx.loading}
         onCancel={ctx.abort}
         onType={ctx.scrollToBottom}
@@ -418,7 +429,7 @@ export function ChatView({
       className={`overflow-hidden shrink-0 ${
         railDragging
           ? ''
-          : 'transition-[width] duration-300 ease-[cubic-bezier(0.4,0,0.2,1)]'
+          : 'transition-[width] duration-300 motion-reduce:duration-[1ms] ease-[cubic-bezier(0.4,0,0.2,1)]'
       }`}
       style={{ width: railOpen ? effectiveRailWidth : 0 }}
     >
@@ -465,7 +476,7 @@ export function ChatView({
     return (
       <WorkspaceFilesProvider projectId={null}>
         <div className="flex h-full min-h-0">
-          <section className="relative flex min-h-0 min-w-0 flex-1">
+          <section className="@container relative flex min-h-0 min-w-0 flex-1" style={railLayoutStyle}>
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
               {chatPanel}
             </div>
@@ -481,7 +492,7 @@ export function ChatView({
   return (
     <WorkspaceFilesProvider projectId={activeProject?.id ?? null}>
       <div className="flex h-full min-h-0">
-        <section className="relative flex min-h-0 min-w-0 flex-1 rounded-xl bg-msa-fill-0">
+        <section className="@container relative flex min-h-0 min-w-0 flex-1 rounded-xl bg-msa-fill-0" style={railLayoutStyle}>
           {/* Chat area */}
           <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             {!railOpen && (

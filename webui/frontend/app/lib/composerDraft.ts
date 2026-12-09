@@ -34,6 +34,10 @@ export function draftFromMessage(message: AgentInput['message']): ComposerDraft 
   }
 }
 
+export function shouldRestoreSubmittedDraft(submittedRevision: number, currentRevision: number): boolean {
+  return submittedRevision === currentRevision
+}
+
 // Tab-local drafts retain uploaded attachments and skill slots across navigation.
 const drafts = new Map<string, ComposerDraft>()
 const editors = new Map<string, () => boolean>()

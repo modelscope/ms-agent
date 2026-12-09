@@ -36,6 +36,8 @@ import NewProjectIcon from '~/assets/icons/new-project.svg?react'
 import MoreIcon from '~/assets/icons/more.svg?react'
 import ExpandIcon from '~/assets/icons/expand.svg?react'
 import GithubIcon from '~/assets/icons/github.svg?react'
+import WaitingIcon from '~/assets/icons/task-waiting.svg?react'
+import PausedIcon from '~/assets/icons/task-paused.svg?react'
 
 const REPO_URL = 'https://github.com/modelscope/ms-agent'
 
@@ -923,7 +925,8 @@ function SessionItem({
   const navigate = useNavigate()
   const location = useLocation()
   const revalidator = useRevalidator()
-  const { running, seeded } = usePresence()
+  const { running, pending, seeded } = usePresence()
+  const pendingStatus = session.id in pending ? pending[session.id] : session.pending_status
   // Presence is the authority once it has answered; `session.running` is only a
   // loader snapshot, covering the frames before the first heartbeat lands so a
   // genuinely running row doesn't have to wait a round-trip for its spinner.
@@ -1092,6 +1095,19 @@ function SessionItem({
           ) : session.unread ? (
             <UnreadDot spinnerSlot label={t.sidebar.unreadSession} />
           ) : null}
+          {pendingStatus && (
+            <Tooltip title={pendingStatus === 'paused' ? t.followUp.paused : t.followUp.pendingTitle}>
+              <span
+                role="img"
+                aria-label={pendingStatus === 'paused' ? t.followUp.paused : t.followUp.pendingTitle}
+                className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center ${
+                  pendingStatus === 'paused' ? 'text-msa-deco-yellow' : 'text-msa-text-brand1'
+                }`}
+              >
+                {pendingStatus === 'paused' ? <PausedIcon className="h-4 w-4" /> : <WaitingIcon className="h-4 w-4" />}
+              </span>
+            </Tooltip>
+          )}
         </span>
         {/* More menu — hover-triggered, hence no tooltip (it would sit on top of
             the menu); the label lives on `aria-label` instead. The wrapper keeps

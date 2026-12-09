@@ -43,6 +43,7 @@ export interface Session {
   preview?: string
   /** True while the session has a turn in flight (live or background). */
   running?: boolean
+  pending_status?: 'queued' | 'paused' | null
   /** A turn finished with nobody watching, and the session has not been opened
    * since. Once the spinner goes away nothing else says the answer is ready, so
    * this drives the sidebar's unread dot; cleared by `markSessionRead`. */
@@ -583,7 +584,7 @@ export interface ContextStatus {
     buckets: Record<string, number>
     measured_at: string
   } | null
-  operation: { id?: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'interrupted' | 'not_needed'; trigger?: string; memory_status?: string } | null
+  operation: { id?: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'interrupted' | 'not_needed'; trigger?: string; memory_status?: string; error?: string; error_type?: string } | null
   can_compact: boolean
   busy?: boolean
 }

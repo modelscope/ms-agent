@@ -958,7 +958,7 @@ class _TurnMapper:
 
 
 def _seal_errored_turn(rt, session_id: str, prompt: str,
-                       message: str = '') -> None:
+                       message: str = '', *, controller=None, attachments=None) -> None:
     """Make a failed turn survive a reload.
 
     A turn can raise before the SDK has written anything — credential
@@ -972,7 +972,7 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
     close the round with an ``errored`` assistant row. ``errored`` rather than
     ``interrupted`` because UIs badge the latter as a user-initiated Stop.
     """
-    log = getattr(getattr(rt, "agent", None), "session_log", None)
+    log = controller.log if controller is not None else getattr(getattr(rt, "agent", None), "session_log", None)
     # A live agent persists its own turns: it consumed the prompt (writing the
     # user row) and its exception handler seals the round. When it exists, a
     # closed tail means "already sealed by the SDK" — re-appending the prompt
@@ -993,6 +993,9 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
             logger.debug("seal errored turn: no session log", exc_info=True)
             return
     try:
+        if (controller is not None and controller.active_input
+                and controller.inputs[controller.active_input]['state'] == 'pending'):
+            controller.append_message({'role': 'user', 'content': prompt, 'attachments': attachments})
         msgs = log.get_all_messages()
         # Only a pre-agent failure can leave the turn entirely unpersisted; for
         # it, a closed tail (assistant, or an empty log) proves the prompt never
@@ -1003,11 +1006,13 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
             log.append({"role": "user", "content": prompt})
             msgs = log.get_all_messages()
         if msgs and msgs[-1].get("role") in ("user", "tool"):
-            log.append({
+            append = controller.append_message if controller is not None else log.append
+            append({
                 "role": "assistant",
                 "content": _INTERRUPTED_PLACEHOLDER,
                 "content_placeholder": True,
                 "errored": True,
+                **({'message_id': controller.segment_id} if controller is not None else {}),
             })
         # The SDK records the error itself, but only from run_loop's handler —
         # a failure during agent construction never gets there, so replay would
@@ -1421,10 +1426,7 @@ def _expand_skill_request(rt, prompt: str,
 
 
 async def _apply_title(project, session_id: str, text: str) -> dict | None:
-    """Generate an agent title + topic category for a session's first message and
-    persist them (session name + ``category`` sidecar). Returns the applied
-    ``{title, category}`` for the ``done`` frame, or None when generation failed
-    (the cheap first-line title from ``autoname_session`` then stands)."""
+    """Persist a best-effort title without overwriting a concurrent rename."""
     manager = sm_for(project)
     before = await asyncio.to_thread(manager.get, session_id)
     if before is None or not (_is_default_name(before.name) or _is_cheap_title(before.name, text)):
@@ -1558,7 +1560,7 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # Turn wall-clock origin on the runtime, so whoever observes the turn's
         # end (the live stream OR the background drain) records the same
         # loop_end duration regardless of when the client left.
-        rt.turn_started_at = time.monotonic()
+        rt.turn_started_at = prepared['started_at'] if prepared is not None else time.monotonic()
         # Wall-clock twin of the origin, for comparisons against file mtimes
         # (e.g. "was plan.json written during THIS turn" in sessions.read_plan).
         rt.turn_started_wall = time.time()
@@ -1717,6 +1719,38 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
         meta={"session_id": session_id, "project_id": project.id},
     ))
 
+    controller = prepared.get('_input_controller') if prepared is not None else None
+
+    async def failed_start(message):
+        try:
+            _seal_errored_turn(None, session_id, prompt, message=message,
+                               controller=controller, attachments=attachments)
+            duration_ms = int((time.monotonic() - prepared.get('started_at', time.monotonic())) * 1000) if prepared is not None else 0
+            if controller is not None:
+                controller.log.record_loop_end({'duration_ms': duration_ms, 'changed_files': []})
+                yield _delta(ChatChunk(type='input', meta={
+                    'input_id': controller.active_input, 'turn_id': controller.active_turn,
+                    'segment_id': controller.segment_id, 'message': user_msg.model_dump(mode='json')}))
+            yield _delta(ChatChunk(type='error', meta={'message': message, 'recoverable': False}))
+            title_meta = {}
+            if title_task is not None:
+                try:
+                    title_meta = await title_task or {}
+                except Exception:
+                    logger.debug('title generation failed', exc_info=True)
+            yield _delta(ChatChunk(type='done', meta={
+                'session_id': session_id, 'project_id': project.id,
+                'duration_ms': duration_ms, **title_meta}))
+        finally:
+            if title_task is not None and not title_task.done():
+                title_task.cancel()
+                await asyncio.gather(title_task, return_exceptions=True)
+
+    if prepared is not None and prepared.get('initialization_error'):
+        async for frame in failed_start(prepared['initialization_error']):
+            yield frame
+        return
+
     # Getting this turn onto the queue is shielded from the client's
     # connection — see `_start_turn`. "Leaving a conversation lets its turn
     # finish" is the contract `_drain_abandoned_turn` documents, but it used to
@@ -1730,13 +1764,10 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
         # an explicit Stop/shutdown and must cancel startup as well.
         rt, enqueued, intro, sent = await (
             prep if prepared is not None else asyncio.shield(prep))
-    except (SecretError, HTTPException) as exc:
-        if title_task is not None:
-            title_task.cancel()
-            await asyncio.gather(title_task, return_exceptions=True)
-        message = exc.detail if isinstance(exc, HTTPException) else str(exc)
-        yield _delta(ChatChunk(type="error", meta={"message": message, "recoverable": True}))
-        yield _delta(ChatChunk(type="done", meta={"session_id": session_id, "project_id": project.id}))
+    except Exception as exc:
+        message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+        async for frame in failed_start(message):
+            yield frame
         return
     except asyncio.CancelledError:
         # This stream dies here; the enqueue behind the shield does not. Hand
@@ -1883,12 +1914,14 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                 _persist_loop_end()  # durable loop boundary (before the done frame)
                 from ms_agent.session.replay import fork_points
                 log = getattr(getattr(rt, "agent", None), "session_log", None)
-                positions = fork_points(log.records()) if log is not None else []
-                latest = next((r for r in reversed(log.records()) if r.get("role")
-                               and r.get("_source") != "compaction"), {}) if log is not None else {}
+                records = log.records() if log is not None else []
+                positions = fork_points(records)
+                latest = next((r for r in reversed(records) if r.get("role")
+                               and r.get("_source") != "compaction"), {})
                 positions = [p for p in positions if p.assistant_seq == latest.get("seq")]
                 fork_meta = ({"fork_after_seq": positions[-1].after_seq,
                               "log_seq": positions[-1].assistant_seq} if positions else {})
+                completed = True
                 done = ChatChunk(
                     type="done",
                     meta={
@@ -1900,7 +1933,6 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                         **(await _title_meta()),
                     },
                 )
-                completed = True
                 yield {"data": done.model_dump_json()}
                 return
             if t == DRIVER_ERROR:
@@ -1928,7 +1960,8 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                 # (the SDK seals too, but only once the round loop was reached).
                 _seal_errored_turn(
                     rt, session_id, sent,
-                    message=payload.get("message", ""))
+                    message=payload.get("message", ""), controller=controller,
+                    attachments=attachments)
                 _persist_loop_end()
                 done = ChatChunk(
                     type="done",

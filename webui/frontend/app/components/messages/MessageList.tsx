@@ -17,7 +17,7 @@ import type { AgentMessage } from '~/lib/agentProvider'
 import { AssistantMessage } from './AssistantMessage'
 import { splitTurn } from './turnSplit'
 import { UserBubble } from './UserBubble'
-import type { OnOpenStep, OnOpenFile } from './types'
+import { MessageErrorContext, type OnOpenStep, type OnOpenFile } from './types'
 import { IconButton } from '../common/IconButton'
 import DownloadIcon from '~/assets/icons/download.svg?react'
 import CopyIcon from '~/assets/icons/copy.svg?react'
@@ -91,13 +91,7 @@ interface BubbleContent {
   id: string
 }
 
-/**
- * Chat bubble list. Scrolling and auto-follow on new messages are delegated to
- * Bubble.List's built-in scroll container (`autoScroll`) — no external overflow
- * wrapper. The back-to-bottom button also rides on Bubble.List's own API: it
- * toggles from the built-in scroll-box position and scrolls via the list ref's
- * `scrollTo({ top: 'bottom' })`, so no hand-rolled scroll container is added.
- */
+// Bubble.List owns the scroll container and automatic following.
 export const MessageList = forwardRef<
   MessageListHandle,
   {
@@ -107,8 +101,9 @@ export const MessageList = forwardRef<
     sessionId?: string | null
     onOpenStep?: OnOpenStep
     onOpenFile?: OnOpenFile
+    onError?: (error: unknown) => void
   }
->(function MessageList({ items, sessionId, onOpenStep, onOpenFile }, ref) {
+>(function MessageList({ items, sessionId, onOpenStep, onOpenFile, onError }, ref) {
   const { t } = useT()
   const listRef = useRef<ComponentRef<typeof Bubble.List>>(null)
   const [showScrollDown, setShowScrollDown] = useState(false)
@@ -119,7 +114,25 @@ export const MessageList = forwardRef<
   // hand-rolled offset calculation into the navigator.
   const scrollToKey = useCallback((key: string) => {
     if (!listRef.current?.scrollBoxNativeElement) return
-    listRef.current.scrollTo({ key, block: 'start', behavior: 'smooth' })
+    listRef.current.scrollTo({
+      key,
+      block: 'start',
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'instant'
+        : 'smooth'
+    })
+  }, [])
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const box = listRef.current?.scrollBoxNativeElement
+    if (!box) return
+    // The list's API interrupts smooth bottom scrolling when streaming content resizes.
+    box.scrollTo({
+      top: 0,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        ? 'instant'
+        : behavior
+    })
   }, [])
 
   // Stable identity: the navigator holds this in an effect dependency.
@@ -131,17 +144,11 @@ export const MessageList = forwardRef<
   useImperativeHandle(
     ref,
     () => ({
-      scrollToBottom: () => {
-        // Guard: before the list renders its scroll box (empty conversation),
-        // Bubble.List's scrollTo destructures an undefined scrollBoxDom and
-        // throws ("Cannot destructure property 'scrollHeight'…").
-        if (!listRef.current?.scrollBoxNativeElement) return
-        listRef.current.scrollTo({ top: 'bottom' })
-      },
+      scrollToBottom,
       scrollToKey,
       getScrollBox
     }),
-    [scrollToKey, getScrollBox]
+    [scrollToBottom, scrollToKey, getScrollBox]
   )
 
   const location = useLocation()
@@ -178,7 +185,6 @@ export const MessageList = forwardRef<
     .find(({ message }) => message.role === 'assistant')?.id
 
   const bubbleItems = items.map(({ id, message, status }) => {
-    const hasBody = !!message.content || (message.parts?.length ?? 0) > 0
     const inFlight = status === 'loading' || status === 'updating'
     const interrupted =
       message.role === 'assistant' &&
@@ -204,15 +210,6 @@ export const MessageList = forwardRef<
         streaming: inFlight,
         id
       } satisfies BubbleContent,
-      // Show the built-in loading indicator for the in-flight assistant bubble
-      // until it has actual body. `updating` (not just `loading`) is included
-      // because the turn's first frame is a metadata `session` frame that flips
-      // the status to `updating` while the body is still empty (backend still
-      // "thinking" before the first content token).
-      // Once the turn frame lands (`turnStartedAt`), AssistantMessage renders
-      // its own "processing Ns" header — the dots would then be a second,
-      // redundant progress hint stacked above it.
-      loading: inFlight && !hasBody && message.turnStartedAt == null,
       footer:
         copyText || interrupted || message.forkOrigin || message.forkAfterSeq != null ? (
           <div className="w-full">
@@ -236,60 +233,59 @@ export const MessageList = forwardRef<
   })
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      <Bubble.List
-        ref={listRef}
-        autoScroll
-        className="min-h-0 flex-1"
-        role={{
-          user: {
-            placement: 'end',
-            contentRender: (content: BubbleContent) => (
-              <UserBubble
-                id={content.id}
-                message={content.message}
-                onOpenFile={onOpenFile}
-              />
-            ),
-            classNames: {
-              root: 'px-0',
-              // 38px for a single line: 8px padding + 22px line box + 8px.
-              content: 'min-h-[38px] py-2'
-            }
-          },
-          assistant: {
-            placement: 'start',
-            variant: 'borderless',
-            classNames: {
-              body: 'w-full',
-              root: 'px-0'
+    <MessageErrorContext.Provider value={onError}>
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <Bubble.List
+          ref={listRef}
+          autoScroll
+          className="min-h-0 flex-1"
+          role={{
+            user: {
+              placement: 'end',
+              contentRender: (content: BubbleContent) => (
+                <UserBubble
+                  id={content.id}
+                  message={content.message}
+                  onOpenFile={onOpenFile}
+                />
+              ),
+              classNames: {
+                root: 'px-0',
+                // 38px for a single line: 8px padding + 22px line box + 8px.
+                content: 'min-h-[38px] py-2'
+              }
             },
-            contentRender: (content: BubbleContent) => (
-              <AssistantMessage
-                message={content.message}
-                streaming={content.streaming}
-                sessionId={sessionId}
-                onOpenStep={onOpenStep}
-                onOpenFile={onOpenFile}
-              />
-            )
-          }
-        }}
-        items={bubbleItems}
-      />
-      {showScrollDown && (
-        <Tooltip title={t.chat.backToBottom} placement="left">
-          <IconButton
-            onClick={() => {
-              if (!listRef.current?.scrollBoxNativeElement) return
-              listRef.current.scrollTo({ top: 'bottom', behavior: 'smooth' })
-            }}
-            className="absolute bottom-5 right-5 z-10 !rounded-full"
-            variant="tonal"
-            icon={<DownloadIcon className="h-5 w-5" />}
-          ></IconButton>
-        </Tooltip>
-      )}
-    </div>
+            assistant: {
+              placement: 'start',
+              variant: 'borderless',
+              classNames: {
+                body: 'w-full',
+                root: 'px-0'
+              },
+              contentRender: (content: BubbleContent) => (
+                <AssistantMessage
+                  message={content.message}
+                  streaming={content.streaming}
+                  sessionId={sessionId}
+                  onOpenStep={onOpenStep}
+                  onOpenFile={onOpenFile}
+                />
+              )
+            }
+          }}
+          items={bubbleItems}
+        />
+        {showScrollDown && (
+          <Tooltip title={t.chat.backToBottom} placement="left">
+            <IconButton
+              onClick={() => scrollToBottom('smooth')}
+              className="absolute bottom-5 right-5 z-10 !rounded-full"
+              variant="tonal"
+              icon={<DownloadIcon className="h-5 w-5" />}
+            ></IconButton>
+          </Tooltip>
+        )}
+      </div>
+    </MessageErrorContext.Provider>
   )
 })

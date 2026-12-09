@@ -354,37 +354,7 @@ export class AgentChatProvider extends AbstractChatProvider<
           typeof meta.category === "string" ? meta.category : undefined;
         this.onSessionMeta?.({ sessionId: sid, title, category });
       }
-      // The loop boundary (SDK loop_end): its wall-clock duration is what the
-      // turn header shows once processing is done; changed_files are the
-      // turn's deliverables (file cards after the summary).
-      const durationMs =
-        typeof meta.duration_ms === "number" ? meta.duration_ms : undefined;
-      const changed = Array.isArray(meta.changed_files)
-        ? (meta.changed_files as unknown[]).filter(
-            (p): p is string => typeof p === "string" && !!p,
-          )
-        : undefined;
-      const planFile =
-        typeof meta.plan_file === "string" && meta.plan_file
-          ? meta.plan_file
-          : undefined;
-      let out = base;
-      if (typeof meta.fork_after_seq === "number") out = { ...out, forkAfterSeq: meta.fork_after_seq };
-      if (typeof meta.log_seq === "number") out = { ...out, logSeq: meta.log_seq };
-      if (durationMs != null) out = { ...out, loopDurationMs: durationMs };
-      if (changed?.length) out = { ...out, changedFiles: changed };
-      if (planFile) out = { ...out, planFile };
-      // The turn is over: close any thought still marked live. A thought
-      // normally closes on `reasoning_ended`, so this only bites when an error
-      // ended the turn while reasoning was still streaming AND the `error` frame
-      // didn't already run this cleanup (e.g. it was suppressed as a duplicate) —
-      // last-resort stop for the "thinking Ns" counter.
-      if (out.parts?.some((p) => p.kind === "thought" && !p.done)) {
-        const parts = [...out.parts];
-        finalizeOpenThoughts(parts);
-        out = { ...out, parts };
-      }
-      return out;
+      return applyChunk(base, c);
     }
     // Content-bearing frames fold in via the shared reducer (also used by the
     // attach reader, so live turns and rejoined turns render identically).
@@ -395,8 +365,7 @@ export class AgentChatProvider extends AbstractChatProvider<
 /**
  * Fold one streamed AgentChunk into an assistant message (immutably). Shared
  * by the useXChat provider (live turns) and the attach reader (re-joining a
- * background turn), so both render identically. `done` is a no-op here —
- * terminal handling is the caller's business.
+ * background turn), so both render identically.
  */
 export function applyChunk(base: AgentMessage, c: AgentChunk): AgentMessage {
   const parts: AgentPart[] = base.parts ? [...base.parts] : [];
@@ -407,6 +376,22 @@ export function applyChunk(base: AgentMessage, c: AgentChunk): AgentMessage {
   if (base.turnStartedAt == null) base = { ...base, turnStartedAt: Date.now() };
 
   switch (c.type) {
+    case "done": {
+      let out = base;
+      if (typeof meta.duration_ms === "number") out = { ...out, loopDurationMs: meta.duration_ms };
+      if (typeof meta.fork_after_seq === "number") out = { ...out, forkAfterSeq: meta.fork_after_seq };
+      if (typeof meta.log_seq === "number") out = { ...out, logSeq: meta.log_seq };
+      const changed = Array.isArray(meta.changed_files)
+        ? meta.changed_files.filter((p): p is string => typeof p === "string" && !!p)
+        : [];
+      if (changed.length) out = { ...out, changedFiles: changed };
+      if (typeof meta.plan_file === "string" && meta.plan_file) out = { ...out, planFile: meta.plan_file };
+      if (parts.some((p) => p.kind === "thought" && !p.done)) {
+        finalizeOpenThoughts(parts);
+        out = { ...out, parts };
+      }
+      return out;
+    }
     case "turn": {
       // Server-reported age of the running turn: re-base the local counter so
       // it survives a reload (re-attach) and can't drift from the server.

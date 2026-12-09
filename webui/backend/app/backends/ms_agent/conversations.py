@@ -48,10 +48,18 @@ class Conversation:
         return [m.model_dump(mode='json') for m in list_messages(self.session.id)]
 
     def state(self):
+        from app.backends.ms_agent.context import is_busy
+
+        items = self.controller.pending()
+        dispatching = self.controller.active_input
+        if not self.controller.active_turn and not self.controller.stopping and not is_busy(self.session.id):
+            dispatching = next((item['input_id'] for item in items if not item.get('held')), None)
         # Prepared prompts/hook context are SDK-only; never send them to the UI.
-        pending = [{k: deepcopy(v) for k, v in item.items()
-                    if k not in ('prepared', 'claimed')}
-                   for item in self.controller.pending()]
+        pending = [{**{k: deepcopy(v) for k, v in item.items()
+                       if k not in ('prepared', 'claimed')},
+                    'dispatching': item['input_id'] == dispatching and not item.get('held')
+                                   and not self.controller.stopping}
+                   for item in items]
         return dict(pending=pending, turn_id=self.turn_id or self.controller.active_turn,
                     running=bool(self.turn_id), stopping=self.controller.stopping)
 
@@ -79,6 +87,7 @@ class Conversation:
     async def prepare(self, request):
         from app.backends.ms_agent import chat
         from app.backends.ms_agent.runtime import registry
+        from fastapi import HTTPException
         from ms_agent.hooks.context import apply_hook_result_to_messages
         from ms_agent.llm.utils import Message
         req = ChatRequest.model_validate(request)
@@ -88,16 +97,25 @@ class Conversation:
         typed, skills = chat._content_parts(req.message)
         if not prompt and not skills:
             raise BadRequest('The message is empty')
-        rt = await registry.get(self.project, self.session)
+        marker = {'original_text': prompt, 'skill_ids': skills}
+        if isinstance(req.message.content, list):
+            marker['segments'] = [s.model_dump() for s in req.message.content]
+        prepared = dict(prompt=prompt, attachments=attachments, marker=marker)
+        try:
+            rt = await registry.get(self.project, self.session)
+        except Exception as exc:
+            message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+            return {**prepared, 'initialization_error': message}
         rt.agent._input_controller = self.controller
         # On cold build the SDK initializes hooks/tools before reading input.
-        if not getattr(rt.agent, 'session_log', None):
+        if not getattr(rt.agent, 'session_log', None) or rt.run_task.done():
             waiting = asyncio.create_task(rt.input_source.waiting.wait())
             try:
                 done, _ = await asyncio.wait(
                     [waiting, rt.run_task], return_when=asyncio.FIRST_COMPLETED)
-                if waiting not in done:
-                    raise BadRequest('The agent could not initialize')
+                if rt.run_task in done:
+                    return {**prepared, 'initialization_error': rt.sink.error_message
+                            or 'The agent stopped before it could accept input.'}
             finally:
                 waiting.cancel()
                 await asyncio.gather(waiting, return_exceptions=True)
@@ -142,7 +160,8 @@ class Conversation:
             self.worker = asyncio.create_task(self._run())
 
     async def _run(self):
-        from app.backends.ms_agent.chat import run_turn, _LOCK_ACQUIRE_TIMEOUT
+        from app.backends.ms_agent.chat import run_turn, _seal_errored_turn, _LOCK_ACQUIRE_TIMEOUT
+        from fastapi import HTTPException
         from app.backends.ms_agent.runtime import registry
         from ms_agent.config.skills_manager import SkillsConfigManager
         from ms_agent.skill.management.io import complete_io
@@ -162,6 +181,7 @@ class Conversation:
                 item = self.controller.start_next()
                 if item is None:
                     break
+                self.started_at = time.monotonic() - item['prepared'].get('preparation_ms', 0) / 1000
                 if lease is None:
                     # Keep managed skill mutations blocked across consecutive
                     # queued turns, including the gap between runtime locks.
@@ -173,22 +193,27 @@ class Conversation:
                     await complete_io(lease.__enter__)
                 self.history = self._history()
                 self.turn_id = self.controller.active_turn
-                self.started_at = time.monotonic()
                 self.active_frames = []
-                self.publish({'type': 'begin', 'turn_id': self.turn_id})
+                self.publish({'type': 'begin', 'turn_id': self.turn_id,
+                              'elapsed_ms': int((time.monotonic() - self.started_at) * 1000)})
                 # A queue item keeps its selected model even if settings changed
                 # while it waited. The normal SDK resolver revalidates access.
                 from app.backends.ms_agent import session_models
                 from app.backends.ms_agent.mapping import decode_model_id
                 current = sm_for(self.project).get(self.session.id)
                 model_id = item['prepared'].get('model_id')
+                prepared = item['prepared']
                 if model_id:
-                    key = decode_model_id(model_id)
-                    session_models.validate_selection(*key)
-                    efforts = deepcopy(current.reasoning_efforts)
-                    efforts.setdefault(key[0], {})[key[1]] = item['prepared']['reasoning_effort']
-                    self.session = sm_for(self.project).update(
-                        current.id, model_provider=key[0], model=key[1], reasoning_efforts=efforts)
+                    try:
+                        key = decode_model_id(model_id)
+                        session_models.validate_selection(*key)
+                        efforts = deepcopy(current.reasoning_efforts)
+                        efforts.setdefault(key[0], {})[key[1]] = prepared['reasoning_effort']
+                        self.session = sm_for(self.project).update(
+                            current.id, model_provider=key[0], model=key[1], reasoning_efforts=efforts)
+                    except Exception as exc:
+                        message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+                        prepared = {**prepared, 'initialization_error': message}
                 is_command = item['prepared'].get('command')
                 if is_command:
                     self.controller.deliver_command(item['input_id'])
@@ -201,7 +226,8 @@ class Conversation:
                 req = ChatRequest.model_validate({**item['request'],
                                                   'session_id': self.session.id})
                 failed = False
-                async for frame in run_turn(req, prepared=item['prepared']):
+                async for frame in run_turn(req, prepared={**prepared, 'started_at': self.started_at,
+                                                         '_input_controller': self.controller}):
                     chunk = json.loads(frame['data'])
                     if chunk['type'] == 'done' and not self.viewers and not self.controller.stopping:
                         from app.backends.ms_agent import sidecar
@@ -229,12 +255,25 @@ class Conversation:
             raise
         except Exception as exc:
             logger.exception('Conversation task failed')
+            message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+            active = self.controller.inputs.get(self.controller.active_input)
+            if active is not None:
+                _seal_errored_turn(
+                    None, self.session.id, active['prepared']['prompt'], message=message,
+                    controller=self.controller, attachments=active['prepared'].get('attachments'))
+                self.controller.log.record_loop_end({
+                    'duration_ms': int((time.monotonic() - self.started_at) * 1000),
+                    'changed_files': []})
+                if not self.viewers and not self.controller.stopping:
+                    from app.backends.ms_agent import sidecar
+                    sidecar.merge('sessions', self.session.id, {'unread': True})
             self.controller.hold('error')
             self.controller.stopped()
             self.turn_id = None
             self.active_frames = []
             self.publish(self.snapshot())
-            self.publish({'type': 'failure', 'message': str(exc)})
+            if active is None:
+                self.publish({'type': 'failure', 'message': message})
         finally:
             if lease is not None:
                 lease.close()
@@ -291,6 +330,15 @@ class Conversation:
             await self.pulse.wait()
 
 
+def pending_status(state):
+    items = [item for item in state['pending']
+             if item.get('held') or (not item['dispatching'] and
+                                     item.get('submitted_at') is None)]
+    if any(item.get('held') for item in items):
+        return 'paused'
+    return 'queued' if items else None
+
+
 def get(session_id):
     found = find_session(session_id)
     if not found:
@@ -302,12 +350,28 @@ def get(session_id):
 
 
 async def submit(req: ChatRequest):
-    from app.backends.ms_agent.chat import _resolve_or_create
-    from app.backends.ms_agent.context import is_busy
     if not req.input_id:
         req = req.model_copy(update={'input_id': uuid4().hex})
-    project, session = _resolve_or_create(req)
-    conversation = get(session.id)
+    # A disconnected first request still owns creation and admission.
+    return await _submit(req) if req.session_id else await asyncio.shield(_submit(req))
+
+
+async def _submit(req):
+    started_at = time.monotonic()
+    from app.backends.ms_agent.chat import _resolve_or_create
+
+    _, session = _resolve_or_create(req)
+    return await _accept(req, get(session.id), started_at)
+
+
+async def _accept(req, conversation, started_at):
+    from app.backends.ms_agent.context import is_busy
+
+    async def prepare(request):
+        prepared = await conversation.prepare(request)
+        return {**prepared, 'preparation_ms': int((time.monotonic() - started_at) * 1000)}
+
+    project, session = conversation.project, conversation.session
     request = req.model_dump(exclude={
         'input_id', 'expected_turn_id', 'session_id', 'project_id', 'delivery'})
     mode = req.delivery or InteractionSettings(home()).get()
@@ -320,16 +384,19 @@ async def submit(req: ChatRequest):
             raise Conflict('An in-task input cannot change the model')
     try:
         receipt = await conversation.controller.accept(
-            req.input_id, request, conversation.prepare, mode, req.expected_turn_id)
+            req.input_id, request, prepare, mode, req.expected_turn_id)
     except InputConflict as exc:
         raise Conflict(str(exc)) from None
     except ValueError as exc:
         raise BadRequest(str(exc)) from None
     conversation.kick()
+    state = conversation.state()
     return dict(session_id=session.id, project_id=project.id,
                 cursor=f'{conversation.epoch}:{conversation.sequence}',
-                input={k: v for k, v in receipt.items() if k != 'prepared'},
-                **conversation.state())
+                input={**{k: v for k, v in receipt.items() if k not in ('prepared', 'claimed')},
+                       'dispatching': any(item['input_id'] == req.input_id and item['dispatching']
+                                          for item in state['pending'])},
+                **state)
 
 
 async def interrupt(session_id, expected_turn_id=None):

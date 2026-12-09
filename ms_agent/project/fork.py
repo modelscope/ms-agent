@@ -140,7 +140,8 @@ def fork_session(manager,
                                          request_id)
             if previous:
                 return previous
-            if manager.get(session_id) is None:
+            source = manager.get(session_id)
+            if source is None:
                 raise FileNotFoundError('Source conversation was deleted.')
             with path.open('rb') as current:
                 stat = os.fstat(current.fileno())
@@ -150,8 +151,12 @@ def fork_session(manager,
                     raise InvalidForkPoint(
                         'Source history changed. Reload before branching.')
             source_origin = source.forked_from or {}
-            group = source_origin.get('group_id', source.id)
-            base_name = source_origin.get('base_name', source.name)
+            group, base_name = source.id, source.name
+            if source_origin and source.name == (
+                    f"{source_origin['base_name'][:150]} "
+                    f"({source_origin['index']})"):
+                group = source_origin['group_id']
+                base_name = source_origin['base_name']
             counter_path = stage_root / 'indices.json'
             from ms_agent.project.store import JSONFileStore
             counters = JSONFileStore(counter_path).read() or {}

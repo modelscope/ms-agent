@@ -14,7 +14,6 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
     efforts.current = values
     setReasoningEfforts(values)
   }
-  const [saveFailed, setSaveFailed] = useState(false)
   const selected = useRef(initialId)
   const saved = useRef(initialId)
   const pending = useRef<Promise<unknown>>(Promise.resolve())
@@ -55,20 +54,18 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
     saving.current += 1
     const request = pending.current.catch(() => {}).then(async () => {
       const result = sessionId
-        ? await api.updateSessionModel(sessionId, nextId)
-        : { settings: await api.putAgentSettings({ default_provider_id: providerId, default_model_id: nextId }) }
+        ? await api.updateSessionModel(sessionId, nextId, { silent: true })
+        : { settings: await api.putAgentSettings({ default_provider_id: providerId, default_model_id: nextId }, { silent: true }) }
       if ('session' in result && revision.current === version) remember(result.session.reasoning_efforts ?? {})
       saved.current = nextId
       if (revision.current === version) {
         error.current = null
-        setSaveFailed(false)
       }
       if (sessionId) channel.current?.postMessage(sessionId)
       return result.settings
     }).catch(async (failure) => {
       if (revision.current === version) {
         error.current = failure
-        setSaveFailed(true)
         // A multi-file save may have partly succeeded. Read the actual state.
         if (sessionId) {
           try { saved.current = (await api.getSession(sessionId, { silent: true })).model_id || '' } catch { /* keep last known selection */ }
@@ -92,20 +89,18 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
     saving.current += 1
     const request = pending.current.catch(() => {}).then(async () => {
       if (sessionId) {
-        const session = await api.updateSessionThinking(sessionId, nextId, effort)
+        const session = await api.updateSessionThinking(sessionId, nextId, effort, { silent: true })
         if (revision.current === version) remember(session.reasoning_efforts ?? {})
         channel.current?.postMessage(sessionId)
       } else {
-        await api.updateModel(nextId, { reasoning_effort: effort })
+        await api.updateModel(nextId, { reasoning_effort: effort }, { silent: true })
       }
       if (revision.current === version) {
         error.current = null
-        setSaveFailed(false)
       }
     }).catch(async (failure) => {
       if (revision.current === version) {
         error.current = failure
-        setSaveFailed(true)
         let restoredEfforts = previousEfforts
         if (sessionId) {
           try { restoredEfforts = (await api.getSession(sessionId, { silent: true })).reasoning_efforts ?? {} } catch {}
@@ -133,7 +128,7 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
     const modelId = await ready()
     return { modelId, reasoningEffort: efforts.current[modelId] }
   }
-  return { modelId, select, ready, readySelection, saveFailed, reasoningEfforts, setThinking }
+  return { modelId, select, ready, readySelection, reasoningEfforts, setThinking }
 }
 
 export type SessionModelSelection = ReturnType<typeof useSessionModel>

@@ -10,7 +10,9 @@ import {
 import type { ReactNode } from 'react'
 import { useRevalidator } from 'react-router'
 import { api } from '~/lib/api'
-import { useOnSessionDone, useOnSessionStarted } from '~/lib/events'
+import { useOnSessionDone, useOnSessionInputsChanged, useOnSessionStarted } from '~/lib/events'
+import type { SessionInputsStatus } from '~/lib/events'
+import type { Session } from '~/lib/types'
 
 /**
  * Live running-session state poll.
@@ -37,12 +39,14 @@ const OPTIMISTIC_TTL_MS = 30_000
 interface PresenceValue {
   /** Ids of sessions with a turn currently in flight. */
   running: ReadonlySet<string>
+  pending: Readonly<Record<string, Session['pending_status']>>
   /** False until the first heartbeat has answered. */
   seeded: boolean
 }
 
 const PresenceContext = createContext<PresenceValue>({
   running: new Set(),
+  pending: {},
   seeded: false
 })
 
@@ -50,6 +54,10 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   const [running, setRunning] = useState<ReadonlySet<string>>(() => new Set())
   const [seeded, setSeeded] = useState(false)
   const prevRef = useRef<ReadonlySet<string>>(new Set())
+  const runningRevision = useRef(0)
+  const [pending, setPending] = useState<Record<string, Session['pending_status']>>({})
+  const pendingRef = useRef(pending)
+  const pendingRevision = useRef(0)
   const revalidator = useRevalidator()
   const revalidateRef = useRef(revalidator.revalidate)
   revalidateRef.current = revalidator.revalidate
@@ -62,6 +70,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let alive = true
     let timer = 0
+    let requestSequence = 0
 
     /** Replaces any pending timer with the next beat; no-op while hidden. */
     const schedule = () => {
@@ -74,36 +83,51 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
     }
 
     const beat = async () => {
+      const request = ++requestSequence
       try {
+        const revision = pendingRevision.current
+        const runningAtRequest = runningRevision.current
         const res = await api.postPresence()
-        if (!alive) return
+        if (!alive || request !== requestSequence) return
         // Set before the unchanged-set bail-out below, which an all-empty first
         // answer takes.
         setSeeded(true)
-        // Expire optimistic marks: confirmed by the server, or past the TTL.
-        const now = Date.now()
-        const optimistic = optimisticRef.current
-        const reported = new Set(res.running)
-        for (const [sid, at] of optimistic) {
-          if (reported.has(sid) || now - at > OPTIMISTIC_TTL_MS) {
-            optimistic.delete(sid)
+        let changed = false
+        // A newer start/completion event takes precedence over an in-flight poll.
+        if (runningAtRequest === runningRevision.current) {
+          const now = Date.now()
+          const optimistic = optimisticRef.current
+          const reported = new Set(res.running)
+          for (const [sid, at] of optimistic) {
+            if (reported.has(sid) || now - at > OPTIMISTIC_TTL_MS) {
+              optimistic.delete(sid)
+            }
+          }
+          const next = new Set([...res.running, ...optimistic.keys()])
+          const prev = prevRef.current
+          changed = next.size !== prev.size || [...next].some((id) => !prev.has(id))
+          if (changed) {
+            prevRef.current = next
+            setRunning(next)
           }
         }
-        const next = new Set([...res.running, ...optimistic.keys()])
-        const prev = prevRef.current
-        const changed =
-          next.size !== prev.size || [...next].some((id) => !prev.has(id))
-        // Only publish a changed set; an identical one would hand consumers a new
-        // Set identity and re-run their effects.
-        if (!changed) return
-        prevRef.current = next
-        setRunning(next)
-        revalidateRef.current()
+        const nextPending = res.pending
+        const previousPending = pendingRef.current
+        // A receipt or SSE update newer than this request must win over its response.
+        const pendingChanged = revision === pendingRevision.current && (
+          Object.keys(nextPending).length !== Object.keys(previousPending).length
+          || Object.entries(nextPending).some(([sid, status]) =>
+            !(sid in previousPending) || previousPending[sid] !== status)
+        )
+        if (pendingChanged) {
+          pendingRef.current = nextPending
+          setPending(nextPending)
+        }
+        if (changed || pendingChanged) revalidateRef.current()
       } catch {
         // Offline/unreachable backend: keep beating; the next success resyncs.
       } finally {
-        // In `finally` so the early returns above still arm the next beat.
-        schedule()
+        if (request === requestSequence) schedule()
       }
     }
     beatRef.current = () => void beat()
@@ -126,6 +150,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   // A turn was sent from this tab: mark it running now and poll immediately.
   const handleStarted = useCallback((sid: string) => {
     if (!sid) return
+    runningRevision.current += 1
     optimisticRef.current.set(sid, Date.now())
     setRunning((prev) => (prev.has(sid) ? prev : new Set(prev).add(sid)))
     // Keep the diff baseline equal to what is rendered.
@@ -139,6 +164,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   // A turn finished in this tab: drop it from the running set without waiting
   // for the next heartbeat.
   const handleDone = useCallback((sid: string) => {
+    runningRevision.current += 1
     optimisticRef.current.delete(sid)
     setRunning((prev) => {
       if (!prev.has(sid)) return prev
@@ -154,7 +180,16 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   }, [])
   useOnSessionDone(handleDone)
 
-  const value = useMemo(() => ({ running, seeded }), [running, seeded])
+  const handleInputsChanged = useCallback(({ sessionId, status }: SessionInputsStatus) => {
+    pendingRevision.current += 1
+    if (sessionId in pendingRef.current && pendingRef.current[sessionId] === status) return
+    const next = { ...pendingRef.current, [sessionId]: status }
+    pendingRef.current = next
+    setPending(next)
+  }, [])
+  useOnSessionInputsChanged(handleInputsChanged)
+
+  const value = useMemo(() => ({ running, pending, seeded }), [running, pending, seeded])
   return (
     <PresenceContext.Provider value={value}>
       {children}

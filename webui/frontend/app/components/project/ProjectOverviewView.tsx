@@ -21,10 +21,13 @@ import { IconButton } from '~/components/common/IconButton'
 import { McpTabPanel } from '~/components/project/McpTabPanel'
 import { SkillTabPanel } from '~/components/project/SkillTabPanel'
 import { ProjectWidgetRail } from '~/components/project/ProjectWidgetRail'
-import { api } from '~/lib/api'
+import { ApiError, api, describeFailure } from '~/lib/api'
+import { conversationMessages, useSessionChat } from '~/lib/sessionChat'
+import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
+import { MessageList } from '~/components/messages/MessageList'
 import { dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
 import { useSpin } from '~/lib/useSpin'
-import type { ChatFileRef, MessageSegment } from '~/lib/agentProvider'
+import type { AgentInput, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import {
   DownloadEmptyError,
   downloadErrorText,
@@ -73,6 +76,14 @@ export function ProjectOverviewView({
   const navigate = useNavigate()
   const revalidator = useRevalidator()
   const [searchParams, setSearchParams] = useSearchParams()
+  const chat = useSessionChat(null)
+  const draftKey = `project:${project.id}:new`
+  const navigating = useRef(false)
+  const items = conversationMessages(chat.state, chat.sending, chat.failures)
+  const onError = (error: unknown, message?: AgentInput['message']) => {
+    chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
+      : error instanceof Error && error.message ? error.message : t.errors.requestFailed, message)
+  }
   const VALID_TABS = ['recent', 'workspace', 'mcps', 'skills'] as const
   const tabFromUrl = searchParams.get('tab') ?? 'recent'
   const activeTab = VALID_TABS.includes(tabFromUrl as any)
@@ -95,28 +106,22 @@ export function ProjectOverviewView({
     files?: ChatFileRef[],
     segments?: MessageSegment[],
     modelId?: string,
-    reasoningEffort?: ReasoningEffort
+    reasoningEffort?: ReasoningEffort,
+    delivery?: 'queue' | 'steer'
   ) => {
-    const session = await api.createSession({
-      title: text.slice(0, 60) || 'New chat',
-      project_id: project.id,
-      preview: text,
-      model_id: modelId,
-      reasoning_effort: reasoningEffort
+    const receipt = await chat.submit({
+      project_id: project.id, model_id: modelId, reasoning_effort: reasoningEffort, delivery,
+      message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    // Refresh the sidebar's session list BEFORE leaving: the app layout no
-    // longer revalidates on a route change (see its `shouldRevalidate`), so
-    // without this the session just created would be missing from the list
-    // until the next explicit refresh. Awaited so the navigation below cannot
-    // interrupt it.
+    if (navigating.current) return
+    navigating.current = true
+    await chat.settled()
     await revalidator.revalidate()
-    // Carry the composer's FULL submission across the navigation. `segments` is
-    // the ordered text+skill-pill layout: dropping it here downgraded a
-    // "/skill …" first message to plain text, so the skill never ran for a
-    // conversation started from this page (it worked from inside a session).
-    navigate(`/projects/${project.id}/sessions/${session.id}`, {
-      state: { prefill: text, prefillFiles: files, prefillSegments: segments }
-    })
+    await chat.settled()
+    preserveComposerDraft(draftKey)
+    const draft = readComposerDraft(draftKey)
+    if (draft) saveComposerDraft(receipt.session_id, draft)
+    navigate(`/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
   }
 
   // Right widget rail is side-by-side on >=lg; on smaller screens it collapses
@@ -217,10 +222,19 @@ export function ProjectOverviewView({
             </Tooltip>
           </div>
 
+          {items.length > 0 && <div className="flex max-h-[240px] min-h-0 flex-col">
+            <MessageList items={items} />
+          </div>}
           {/* Composer */}
           <Composer
             project={project}
+            draftKey={draftKey}
+            sessionId={chat.sessionId}
+            pendingInputs={chat.pendingInputs}
+            turnId={chat.state.turn_id}
+            onInputPromoted={chat.onInputPromoted}
             onSubmit={handleSubmit}
+            onError={onError}
             autoSize={{
               minRows: 2,
               maxRows: 6

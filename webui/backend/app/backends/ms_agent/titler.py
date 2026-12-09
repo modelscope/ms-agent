@@ -53,12 +53,7 @@ _SYSTEM = (
 
 
 def _llm_config() -> tuple[str, str, str, str]:
-    """(model, api_key, base_url, protocol) from settings.json llm — plus the
-    active provider's ``protocol`` override — then OPENAI_* env.
-
-    ``protocol == "anthropic"`` means the active provider speaks the Anthropic
-    Messages API (e.g. DeepSeek's ``/anthropic`` gateway): posting to
-    ``/chat/completions`` there 404s, which would silently disable titling."""
+    """Resolve the default model with environment fallbacks."""
     cfg: dict = {}
     providers: dict = {}
     try:
@@ -69,17 +64,15 @@ def _llm_config() -> tuple[str, str, str, str]:
             providers = data["providers"]
     except (OSError, ValueError):
         cfg = {}
-    model = cfg.get("model") or os.environ.get("MS_AGENT_LLM_MODEL") or ""
     from ms_agent.config.model_settings import resolve_model_settings
     from ms_agent.config.secrets import resolve_secret
     provider = cfg.get("provider")
+    model = cfg.get("model") or os.environ.get("MS_AGENT_LLM_MODEL") or ""
     if provider and model:
         cfg = resolve_model_settings({"llm": cfg, "providers": providers}, provider, model)
     api_key = resolve_secret(cfg.get("api_key"), home=home()) or os.environ.get("OPENAI_API_KEY") or ""
     base_url = cfg.get("base_url") or os.environ.get("OPENAI_BASE_URL") or ""
-    entry = providers.get(str(cfg.get("provider") or ""))
-    protocol = str(entry.get("protocol") or "") if isinstance(entry, dict) else ""
-    return str(model), str(api_key), str(base_url), protocol.lower()
+    return str(model), str(api_key), str(base_url), str(cfg.get("protocol") or "").lower()
 
 
 def _parse(content: str) -> tuple[str, str] | None:
@@ -160,10 +153,7 @@ def _anthropic_text(data: dict) -> str:
 
 
 async def generate_title_and_category(text: str) -> tuple[str, str] | None:
-    """Summarize the first user message into (title, category), or None on any
-    failure (missing creds/model, network error, unparseable reply). Speaks the
-    active provider's wire protocol: Anthropic Messages when its ``protocol``
-    override says so, OpenAI-compatible chat/completions otherwise."""
+    """Summarize the first user message; return None on failure."""
     text = (text or "").strip()
     if not text:
         return None

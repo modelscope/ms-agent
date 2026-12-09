@@ -2,12 +2,13 @@ import { preserveComposerDraft } from '~/lib/composerDraft'
 import { clientId } from '~/lib/clientId'
 import { App, Tooltip } from 'antd'
 import { BranchesOutlined } from '@ant-design/icons'
-import { useRef, useState } from 'react'
+import { useContext, useRef, useState } from 'react'
 import { Link, useNavigate, useRevalidator } from 'react-router'
 import { api, ApiError } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import type { ForkOrigin } from '~/lib/types'
 import { IconButton } from '../common/IconButton'
+import { MessageErrorContext } from './types'
 
 export function ForkReplyButton({
   sessionId,
@@ -17,6 +18,7 @@ export function ForkReplyButton({
   afterSeq: number
 }) {
   const { t } = useT()
+  const onError = useContext(MessageErrorContext)
   const { message } = App.useApp()
   const navigate = useNavigate()
   const revalidator = useRevalidator()
@@ -38,7 +40,8 @@ export function ForkReplyButton({
       const child = await api.forkSession(
         sessionId,
         afterSeq,
-        request.current.id
+        request.current.id,
+        { silent: !!onError }
       )
       revalidator.revalidate()
       navigate(
@@ -46,7 +49,8 @@ export function ForkReplyButton({
         { state: { focusComposer: true } }
       )
     } catch (error) {
-      if (!(error instanceof ApiError)) message.error(t.chat.forkFailed)
+      if (onError) onError(error)
+      else if (!(error instanceof ApiError)) message.error(t.chat.forkFailed)
     } finally {
       inFlight.current = false
       setPending(false)

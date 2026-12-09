@@ -50,6 +50,31 @@ async def test_manual_compaction_ownership_cancel_and_completion(monkeypatch):
         await asyncio.gather(driver, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_manual_compaction_failure_preserves_specific_reason(monkeypatch):
+    ready = asyncio.Event()
+    ready.set()
+    driver = asyncio.create_task(asyncio.Event().wait())
+    rt = NS(turn_lock=asyncio.Lock(), run_task=driver,
+            input_source=NS(waiting=ready), agent=NS(
+                context_operation=None,
+                compact_context=AsyncMock(side_effect=RuntimeError('Fixture compaction provider unavailable'))),
+            needs_rebuild=False)
+    monkeypatch.setattr(context, 'find_session', lambda sid: (None, None, None))
+    monkeypatch.setattr(context.registry, 'is_running', lambda sid: False)
+    monkeypatch.setattr(context.registry, 'get', AsyncMock(return_value=rt))
+    try:
+        await context.start('sid')
+        await rt.context_task
+        assert rt.context_state == {'status': 'failed', 'trigger': 'manual',
+                                    'error_type': 'RuntimeError',
+                                    'error': 'Fixture compaction provider unavailable'}
+        assert rt.needs_rebuild and not rt.turn_lock.locked()
+    finally:
+        driver.cancel()
+        await asyncio.gather(driver, return_exceptions=True)
+
+
 @pytest.mark.parametrize('operation_status', [
     'running', 'completed', 'failed', 'cancelled', 'blocked', 'not_needed'])
 def test_status_reports_live_automatic_compaction(tmp_path, monkeypatch, operation_status):

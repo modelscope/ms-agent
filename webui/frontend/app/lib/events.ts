@@ -149,6 +149,26 @@ export function useOnSessionStarted(callback: (sessionId: string) => void) {
   }, [callback])
 }
 
+/** Accepted queue state from receipts or SSE; null clears the session's marker. */
+export interface SessionInputsStatus {
+  sessionId: string
+  status: 'queued' | 'paused' | null
+}
+
+export function dispatchSessionInputsChanged(detail: SessionInputsStatus) {
+  if (typeof window !== 'undefined')
+    window.dispatchEvent(new CustomEvent('msa:session-inputs-changed', { detail }))
+}
+
+export function useOnSessionInputsChanged(callback: (detail: SessionInputsStatus) => void) {
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handler = (event: Event) => callback((event as CustomEvent<SessionInputsStatus>).detail)
+    window.addEventListener('msa:session-inputs-changed', handler)
+    return () => window.removeEventListener('msa:session-inputs-changed', handler)
+  }, [callback])
+}
+
 // ─── Project settings changed ───────────────────────────────
 
 /** Dispatch after saving a project's editable settings (instructions, memory
