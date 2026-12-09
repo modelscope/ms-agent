@@ -159,14 +159,18 @@ def _anthropic_text(data: dict) -> str:
     return ""
 
 
-async def generate_title_and_category(text: str) -> tuple[str, str] | None:
-    """Summarize the first user message into (title, category), or None on any
-    failure (missing creds/model, network error, unparseable reply). Speaks the
-    active provider's wire protocol: Anthropic Messages when its ``protocol``
-    override says so, OpenAI-compatible chat/completions otherwise."""
+async def generate_title_and_category(text: str, *, reply: str | None = None) -> tuple[str, str] | None:
+    """Summarize a first message or successful fork reply; return None on failure."""
     text = (text or "").strip()
     if not text:
         return None
+    system = _SYSTEM
+    if reply is not None:
+        system = _SYSTEM.replace(
+            "from the user's first message",
+            "primarily from the assistant's reply, using the user message for context",
+        )
+        text = f"Assistant reply:\n{reply[:1400]}\n\nUser message:\n{text[:500]}"
     model, api_key, base_url, protocol = _llm_config()
     if not (model and api_key and base_url):
         return None
@@ -175,7 +179,7 @@ async def generate_title_and_category(text: str) -> tuple[str, str] | None:
         headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
         payload = {
             "model": model,
-            "system": _SYSTEM,
+            "system": system,
             "messages": [{"role": "user", "content": text[:2000]}],
             "max_tokens": _MAX_TOKENS,
             # Thinking-default gateways (DeepSeek /anthropic) otherwise spend
@@ -191,7 +195,7 @@ async def generate_title_and_category(text: str) -> tuple[str, str] | None:
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": _SYSTEM},
+                {"role": "system", "content": system},
                 {"role": "user", "content": text[:2000]},
             ],
             "max_tokens": _MAX_TOKENS,
