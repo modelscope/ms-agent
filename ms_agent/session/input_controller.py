@@ -215,6 +215,12 @@ class SessionInputController:
                 if mode == 'steer' and target != self.active_turn:
                     raise InputConflict(
                         'The target task has ended; submit again')
+                held = ('stopped' if self.stopping or
+                        hold_generation != self._hold_generation else None)
+                if held is None and mode == 'queue':
+                    held = next((item['held'] for item in self.inputs.values()
+                                 if item['state'] == 'pending' and
+                                 item.get('held')), None)
                 item = dict(
                     input_id=input_id,
                     request=deepcopy(request),
@@ -223,8 +229,7 @@ class SessionInputController:
                     target_turn_id=target if mode == 'steer' else None,
                     revision=1,
                     state='pending',
-                    held=('stopped' if self.stopping or
-                          hold_generation != self._hold_generation else None))
+                    held=held)
                 self._record(item)
                 self.inputs[input_id] = item
                 self._notify()
