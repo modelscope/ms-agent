@@ -362,6 +362,7 @@ function mockInputSubmitter(initialState: ChatState) {
   let state = initialState
   let sending: AgentInput[] = []
   let alive = true
+  let closing = false
   const receipts: InputReceipt[] = []
   const sendingSnapshots: AgentInput[][] = []
   const calls: Admission[] = []
@@ -373,6 +374,7 @@ function mockInputSubmitter(initialState: ChatState) {
     onReceipt: receipt => { receipts.push(receipt); state = acknowledgeInput(state, receipt.input) }
   })
   api.submitInput = request => {
+    if (closing) return Promise.reject(new ApiError('Test finished', 400, 400))
     const call = { request: { ...request }, response: deferred<InputReceipt>() }
     const index = calls.push(call) - 1
     ;(arrivals[index] ??= deferred<Admission>()).resolve(call)
@@ -401,6 +403,7 @@ function mockInputSubmitter(initialState: ChatState) {
       } finally { clearTimeout(timer) }
     },
     async close() {
+      closing = true
       alive = false
       for (const call of calls) call.response.reject(new ApiError('Test view closed', 400, 400))
       try { await submitter.settled() }
@@ -590,19 +593,32 @@ await withInputSubmitter(processingDelivery, async control => {
   assert.deepEqual(control.sending, [])
 })
 
-await withInputSubmitter(processingDelivery, async control => {
-  const request: AgentInput = { session_id: 'closing-session', delivery: 'queue', message: { role: 'user', content: 'before navigation' } }
-  const first = control.submit(request)
-  const second = control.submit({ ...request, message: { role: 'user', content: 'still awaiting admission' } })
-  const call = await control.call(0)
-  const rejected = assert.rejects(second, /View closed/)
-  control.deactivate()
-  call.response.resolve(receiptFor(call.request, control.state))
-  await first
-  await rejected
-  await control.settled()
-  assert.equal(control.calls.length, 1, 'a closed view must not start queued admissions')
-  assert.equal(control.receipts.length, 0, 'a closed view must not update its state from a late receipt')
-})
+for (const session_id of [undefined, 'closing-session']) {
+  await withInputSubmitter(initialChatState(), async control => {
+    const request: AgentInput = { session_id, project_id: 'navigation-test', delivery: 'queue',
+      message: { role: 'user', content: 'before navigation' } }
+    const first = control.submit(request)
+    const second = control.submit({ ...request, message: { role: 'user', content: 'still awaiting admission' } })
+    const ids = control.sending.map(item => item.input_id)
+    // Cover leaving before HTTP starts as well as during the first admission.
+    if (!session_id) control.deactivate()
+    const firstCall = await control.call(0)
+    control.deactivate()
+    const snapshots = control.sendingSnapshots.length
+    firstCall.response.resolve(receiptFor(firstCall.request, control.state))
+    const receipt = await first
+    const secondCall = await control.call(1)
+    assert.equal(secondCall.request.session_id, receipt.session_id, 'navigation must not split a new conversation')
+    secondCall.response.reject(new TypeError('Connection interrupted'))
+    const retry = await control.call(2)
+    assert.deepEqual(retry.request, secondCall.request, 'background retry keeps the original input identity')
+    retry.response.resolve(receiptFor(retry.request, control.state))
+    await second
+    await control.settled()
+    assert.deepEqual(control.calls.map(call => call.request.input_id), [ids[0], ids[1], ids[1]])
+    assert.equal(control.receipts.length, 0, 'late receipts must not update an unmounted view')
+    assert.equal(control.sendingSnapshots.length, snapshots, 'background submission must not publish to an unmounted view')
+  })
+}
 
 console.log('Session inputs: ordering, segmentation, deduplication, replay, timer, completion, burst submission, serial admission, receipt/failure isolation, new-session binding, 500 retry identity, queue/steer projection, paused queue inheritance/resume, promotion, authorization updates, closed-view admission and revision-safe draft restoration passed.')

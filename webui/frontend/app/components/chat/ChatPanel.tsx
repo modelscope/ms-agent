@@ -153,6 +153,8 @@ export function ChatPanel({
   const [projectOverride, setProjectOverride] = useState<string | null>(null)
   const [startedSessionId, setStartedSessionId] = useState<string | null>(null)
   const announcedSession = useRef(sessionId)
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const sid = sessionId ?? startedSessionId
   const effectiveProject = projectOverride ?? projectId
   const chat = useSessionChat(sid, initialMessages)
@@ -231,6 +233,7 @@ export function ChatPanel({
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
+    if (!mounted.current) return
     if (!sid && announcedSession.current !== receipt.session_id) {
       announcedSession.current = receipt.session_id
       preserveComposerDraft('new-chat')

@@ -227,16 +227,16 @@ export function createInputSubmitter({ getState, isAlive, onSending, onReceipt }
       : { ...request, input_id: crypto.randomUUID(), expected_turn_id: getState().turn_id } }
     waiting.push(item)
     publish()
-    // Serialize admission, not execution: preparation latency must not reorder inputs.
+    // Submitted inputs outlive the view. Only UI callbacks stop on unmount;
+    // admission and retries must finish in order, even after navigation.
     const task = tail.then(async () => {
-      if (!isAlive()) throw new Error('View closed')
       if (!item.request.session_id && createdSession) {
         item.request = { ...item.request, session_id: createdSession }
         publish()
       }
       try { sessionStorage.setItem(storageKey, JSON.stringify(item)) } catch { /* optional */ }
       try {
-        while (isAlive()) {
+        while (true) {
           try {
             const receipt = await api.submitInput(item.request)
             createdSession = receipt.session_id
@@ -251,7 +251,6 @@ export function createInputSubmitter({ getState, isAlive, onSending, onReceipt }
             await new Promise(resolve => setTimeout(resolve, 1500))
           }
         }
-        throw new Error('View closed')
       } finally {
         waiting = waiting.filter(input => input !== item)
         publish()
