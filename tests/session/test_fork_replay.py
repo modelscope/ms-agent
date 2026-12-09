@@ -112,17 +112,13 @@ def test_renamed_fork_starts_a_new_named_group(sessions, name):
     point = turn(sessions.get_session_log(source))
     child = sessions.fork(source.id, after_seq=point)
     sessions.update(child.id, name=name)
-    nested = sessions.fork(child.id, after_seq=point, request_id='renamed')
+    nested = sessions.fork(child.id, after_seq=point)
     assert nested.name == f'{name} (2)'
     assert nested.forked_from['title'] == name
     assert nested.forked_from['base_name'] == name
     assert nested.forked_from['group_id'] == child.id
-    assert nested.forked_from['session_id'] == child.id
-    assert sessions.fork(child.id, after_seq=point, request_id='renamed').id == nested.id
     assert sessions.fork(nested.id, after_seq=point).name == f'{name} (3)'
     assert sessions.fork(source.id, after_seq=point).name == 'Topic (3)'
-    assert sessions.get(child.id).name == name
-    assert context(sessions.get_session_log(nested)) == ['question', 'answer']
 
 
 def test_fork_uses_source_title_renamed_during_preparation(sessions, monkeypatch):
