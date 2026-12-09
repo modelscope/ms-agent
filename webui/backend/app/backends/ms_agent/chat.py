@@ -1427,7 +1427,8 @@ def _expand_skill_request(rt, prompt: str,
 
 
 async def _apply_title(project, session_id: str, text: str, *,
-                       expected_name: str | None = None, reply: str | None = None) -> dict | None:
+                       expected_name: str | None = None, reply: str | None = None,
+                       model_key: tuple[str, str] | None = None) -> dict | None:
     """Persist a best-effort title without overwriting a concurrent rename."""
     manager = sm_for(project)
     before = await asyncio.to_thread(manager.get, session_id)
@@ -1438,16 +1439,21 @@ async def _apply_title(project, session_id: str, text: str, *,
             return None
     elif not (_is_default_name(before.name) or _is_cheap_title(before.name, text)):
         return None
-    if reply is None:
+    if model_key is not None:
+        res = await titler.generate_title_and_category(text, reply=reply, model_key=model_key)
+    elif reply is None:
         res = await titler.generate_title_and_category(text)
     else:
         res = await titler.generate_title_and_category(text, reply=reply)
     if not res:
         return None
     title, category = res
+    updates = {"name": title}
+    if expected_name is not None and before.forked_from:
+        updates["forked_from"] = {**before.forked_from, "title_generated": True}
     try:
         saved = await asyncio.to_thread(manager.update_if, session_id,
-                                        expected={"name": before.name, "updated_at": before.updated_at}, name=title)
+                                        expected={"name": before.name, "updated_at": before.updated_at}, **updates)
         if saved is None or saved.name != title:
             return None
     except Exception:  # naming is best-effort; keep the fallback title
@@ -1713,7 +1719,7 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
     fork_title_name = None
     if fork_origin:
         inherited_name = f"{fork_origin['base_name'][:150]} ({fork_origin['index']})"
-        if session.name == inherited_name:
+        if session.name == inherited_name and not fork_origin.get('title_generated'):
             fork_title_name = inherited_name
     needs_title = not fork_origin and (
         _is_default_name(session.name) or _is_cheap_title(session.name, first_text)
@@ -1936,14 +1942,19 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                 latest = next((r for r in reversed(records) if r.get("role")
                                and r.get("_source") != "compaction"), {})
                 if fork_title_name is not None and not error_sent:
-                    first_success = next((p for p in positions
-                                          if p.assistant_seq > fork_origin['after_seq']), None)
-                    if first_success is not None and first_success.assistant_seq == latest.get('seq'):
-                        reply = _message_text(latest.get('content')).strip()
+                    successes = [p for p in positions if p.assistant_seq > fork_origin['after_seq']]
+                    if successes and any(p.assistant_seq == latest.get('seq') for p in successes):
+                        first_reply = next(r for r in records if r.get('seq') == successes[0].assistant_seq
+                                           and r.get('_source') != 'compaction')
+                        first_user = next((r for r in reversed(records) if r.get('role') == 'user'
+                                           and fork_origin['after_seq'] < r.get('seq', 0) < first_reply['seq']
+                                           and r.get('_source') != 'compaction'), {})
+                        reply = _message_text(first_reply.get('content')).strip()
                         if reply:
                             title_task = asyncio.create_task(_apply_title(
-                                project, session_id, first_text,
-                                expected_name=fork_title_name, reply=reply))
+                                project, session_id, _message_text(first_user.get('content')),
+                                expected_name=fork_title_name, reply=reply,
+                                model_key=getattr(rt, 'model_key', None)))
                 positions = [p for p in positions if p.assistant_seq == latest.get("seq")]
                 fork_meta = ({"fork_after_seq": positions[-1].after_seq,
                               "log_seq": positions[-1].assistant_seq} if positions else {})

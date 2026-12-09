@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 from app.schemas.model import ReasoningEffort
@@ -13,6 +14,7 @@ class Session(BaseModel):
     # True while this session has a turn in flight (live or continuing in the
     # background after its viewer navigated away) — drives the sidebar spinner.
     running: bool = False
+    pending_status: Literal['queued', 'paused'] | None = None
     # A turn finished with nobody watching this session, and it has not been
     # opened since — drives the sidebar's unread dot, which is the only hint
     # a background answer is waiting once the spinner goes away. Set on the

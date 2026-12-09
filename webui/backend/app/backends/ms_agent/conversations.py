@@ -330,6 +330,15 @@ class Conversation:
             await self.pulse.wait()
 
 
+def pending_status(state):
+    items = [item for item in state['pending']
+             if item.get('held') or (not item['dispatching'] and
+                                     item.get('submitted_at') is None)]
+    if any(item.get('held') for item in items):
+        return 'paused'
+    return 'queued' if items else None
+
+
 def get(session_id):
     found = find_session(session_id)
     if not found:

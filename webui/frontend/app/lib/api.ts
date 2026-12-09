@@ -924,7 +924,7 @@ export const api = {
   // background turns alive across refresh/navigation and returns the sessions
   // with a turn in flight (drives the sidebar running spinners).
   postPresence: () =>
-    json<{ running: string[] }>('/api/presence', { method: 'POST' })
+    json<{ running: string[]; pending: Record<string, Session['pending_status']> }>('/api/presence', { method: 'POST' })
 }
 
 /** Status a loader failure reaches the error page as.

@@ -1,6 +1,6 @@
 /** Replay real session event shapes through the UI's single reducer. */
 import assert from 'node:assert/strict'
-import { acknowledgeInput, acknowledgePromotion, conversationMessages, conversationPendingInputs, createInputSubmitter, failureMessages, initialChatState, isChatRequestRejected, reduceConversation, type ChatState, type ConversationEvent, type InputReceipt, type PendingInput } from '~/lib/sessionChat'
+import { acknowledgeInput, acknowledgePromotion, conversationMessages, conversationPendingInputs, conversationPendingStatus, createInputSubmitter, failureMessages, initialChatState, isChatRequestRejected, reduceConversation, type ChatState, type ConversationEvent, type InputReceipt, type PendingInput } from '~/lib/sessionChat'
 import type { AgentChunk, AgentInput } from '~/lib/agentProvider'
 import { ApiError, api } from '~/lib/api'
 import { draftFromMessage, readComposerDraft, saveComposerDraft, shouldRestoreSubmittedDraft } from '~/lib/composerDraft'
@@ -8,6 +8,15 @@ import { draftFromMessage, readComposerDraft, saveComposerDraft, shouldRestoreSu
 const input = (id: string): PendingInput => ({ input_id: id,
   request: { message: { role: 'user', content: id } }, delivery: 'steer',
   state: 'pending', held: null, dispatching: false, revision: 1 })
+assert.equal(conversationPendingStatus([]), null)
+assert.equal(conversationPendingStatus([{ ...input('direct'), dispatching: true }]), null)
+assert.equal(conversationPendingStatus([{ ...input('promoted'), submitted_at: 1 }]), null)
+assert.equal(conversationPendingStatus([input('queued')]), 'queued')
+for (const held of ['stopped', 'error', 'restart', 'unavailable']) {
+  assert.equal(conversationPendingStatus([{ ...input('paused'), held }]), 'paused')
+  assert.equal(conversationPendingStatus([input('queued'), { ...input('paused'), held }]), 'paused')
+  assert.equal(conversationPendingStatus([{ ...input('paused'), held, submitted_at: 1 }]), 'paused')
+}
 const chunk = (value: AgentChunk): ConversationEvent => ({ type: 'chunk', chunk: value, cursor: 'epoch:1' })
 const delivered = (id: string): AgentChunk => ({ type: 'input', content: '', meta: {
   input_id: id, turn_id: 'task', segment_id: `assistant-${id}`,

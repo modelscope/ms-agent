@@ -22,6 +22,9 @@ router = APIRouter(prefix="/api", tags=["presence"], route_class=EnvelopeRoute)
 
 @router.post("/presence")
 async def presence() -> dict:
+    from app.backends.ms_agent import conversations
     from app.backends.ms_agent.runtime import registry
 
-    return {"running": registry.running_sessions()}
+    return {"running": registry.running_sessions(),
+            "pending": {sid: conversations.pending_status(conversation.state())
+                        for sid, conversation in conversations.conversations.items()}}

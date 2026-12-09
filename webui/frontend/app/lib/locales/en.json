@@ -14,7 +14,7 @@
     "moveDown": "Move down",
     "thisTurn": "This task",
     "nextTurn": "Next task",
-    "paused": "Pending messages paused",
+    "paused": "Queued messages paused",
     "resume": "Continue sending",
     "edit": "Edit",
     "withdraw": "Delete",

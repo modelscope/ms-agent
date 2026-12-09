@@ -158,6 +158,18 @@ class SessionInputController:
             if item['state'] == 'pending'
         ]
 
+    @staticmethod
+    def persisted_pending(log):
+        inputs = {}
+        for row in log.records():
+            if row.get('_type') == 'input_event' and row.get('input'):
+                item = row['input']
+                inputs[item['input_id']] = item
+            elif row.get('role') == 'user' and row.get('input_id') in inputs:
+                inputs.pop(row['input_id'])
+        return [deepcopy(item) for item in inputs.values()
+                if item['state'] == 'pending']
+
     def validate_files(self, request):
         if self.workspace is None:
             return

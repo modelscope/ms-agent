@@ -14,7 +14,7 @@
     "moveDown": "下移",
     "thisTurn": "本轮",
     "nextTurn": "下一轮",
-    "paused": "待发送已暂停",
+    "paused": "排队任务已暂停",
     "resume": "继续发送",
     "edit": "编辑",
     "withdraw": "删除",

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, api, describeFailure } from './api'
 import { useT } from './i18n'
+import { dispatchSessionInputsChanged } from './events'
 import { applyChunk, assertChatStream, historyToAgentMessages } from './agentProvider'
 import type { AgentChunk, AgentInput, AgentMessage, HistoryMessage, MessageSegment } from './agentProvider'
 import type { ChatMessageItem } from '~/components/messages/MessageList'
@@ -81,6 +82,11 @@ export function conversationPendingInputs(state: ChatState, sending: readonly Ag
       revision: 0, state: 'pending', held: pending.find(item => item.held)?.held ?? null, dispatching: false }]
   }
   return pending
+}
+
+export function conversationPendingStatus(inputs: readonly PendingInput[]): 'queued' | 'paused' | null {
+  if (inputs.some(item => item.held)) return 'paused'
+  return inputs.some(item => !item.dispatching && item.submitted_at === undefined) ? 'queued' : null
 }
 
 export function conversationMessages(state: ChatState, sending: readonly AgentInput[] = [], failures: ChatMessageItem[] = []): ChatMessageItem[] {
@@ -268,6 +274,7 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
   const [state, setState] = useState(() => initialChatState(seed))
   const [generation, setGeneration] = useState(0)
   const [createdSessionId, setCreatedSessionId] = useState<string | null>(null)
+  const synchronizedSession = useRef<string | null>(null)
   const sid = sessionId ?? createdSessionId
   const [sending, setSending] = useState<AgentInput[]>([])
   const [failures, setFailures] = useState<ChatMessageItem[]>([])
@@ -285,10 +292,16 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
   if (!submitter.current) submitter.current = createInputSubmitter({
     getState: () => stateRef.current, isAlive: () => alive.current, onSending: setSending,
     onReceipt: receipt => {
+      synchronizedSession.current = receipt.session_id
       setCreatedSessionId(receipt.session_id)
       setState(previous => acknowledgeInput(previous, receipt.input))
     }
   })
+
+  useEffect(() => {
+    if (sid && synchronizedSession.current === sid)
+      dispatchSessionInputsChanged({ sessionId: sid, status: conversationPendingStatus(state.pending) })
+  }, [sid, state.pending])
 
   useEffect(() => {
     if (!sid) return
@@ -304,6 +317,7 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
       const events = batch
       batch = []
       cursor = events[events.length - 1].cursor
+      synchronizedSession.current = sid
       setState(previous => events.reduce(reduceConversation, previous))
     }
     const consume = async () => {

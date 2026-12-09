@@ -52,13 +52,8 @@ _SYSTEM = (
 )
 
 
-def _llm_config() -> tuple[str, str, str, str]:
-    """(model, api_key, base_url, protocol) from settings.json llm — plus the
-    active provider's ``protocol`` override — then OPENAI_* env.
-
-    ``protocol == "anthropic"`` means the active provider speaks the Anthropic
-    Messages API (e.g. DeepSeek's ``/anthropic`` gateway): posting to
-    ``/chat/completions`` there 404s, which would silently disable titling."""
+def _llm_config(model_key: tuple[str, str] | None = None) -> tuple[str, str, str, str]:
+    """Resolve a pinned model's credentials, or the default model with environment fallbacks."""
     cfg: dict = {}
     providers: dict = {}
     try:
@@ -69,17 +64,21 @@ def _llm_config() -> tuple[str, str, str, str]:
             providers = data["providers"]
     except (OSError, ValueError):
         cfg = {}
-    model = cfg.get("model") or os.environ.get("MS_AGENT_LLM_MODEL") or ""
     from ms_agent.config.model_settings import resolve_model_settings
     from ms_agent.config.secrets import resolve_secret
-    provider = cfg.get("provider")
+    if model_key is not None:
+        provider, model = model_key
+    else:
+        provider = cfg.get("provider")
+        model = cfg.get("model") or os.environ.get("MS_AGENT_LLM_MODEL") or ""
     if provider and model:
         cfg = resolve_model_settings({"llm": cfg, "providers": providers}, provider, model)
-    api_key = resolve_secret(cfg.get("api_key"), home=home()) or os.environ.get("OPENAI_API_KEY") or ""
-    base_url = cfg.get("base_url") or os.environ.get("OPENAI_BASE_URL") or ""
-    entry = providers.get(str(cfg.get("provider") or ""))
-    protocol = str(entry.get("protocol") or "") if isinstance(entry, dict) else ""
-    return str(model), str(api_key), str(base_url), protocol.lower()
+    api_key = resolve_secret(cfg.get("api_key"), home=home()) or ""
+    base_url = cfg.get("base_url") or ""
+    if model_key is None:
+        api_key = api_key or os.environ.get("OPENAI_API_KEY") or ""
+        base_url = base_url or os.environ.get("OPENAI_BASE_URL") or ""
+    return str(model), str(api_key), str(base_url), str(cfg.get("protocol") or "").lower()
 
 
 def _parse(content: str) -> tuple[str, str] | None:
@@ -159,10 +158,11 @@ def _anthropic_text(data: dict) -> str:
     return ""
 
 
-async def generate_title_and_category(text: str, *, reply: str | None = None) -> tuple[str, str] | None:
+async def generate_title_and_category(text: str, *, reply: str | None = None,
+                                      model_key: tuple[str, str] | None = None) -> tuple[str, str] | None:
     """Summarize a first message or successful fork reply; return None on failure."""
     text = (text or "").strip()
-    if not text:
+    if not text and not reply:
         return None
     system = _SYSTEM
     if reply is not None:
@@ -171,7 +171,7 @@ async def generate_title_and_category(text: str, *, reply: str | None = None) ->
             "primarily from the assistant's reply, using the user message for context",
         )
         text = f"Assistant reply:\n{reply[:1400]}\n\nUser message:\n{text[:500]}"
-    model, api_key, base_url, protocol = _llm_config()
+    model, api_key, base_url, protocol = _llm_config(model_key) if model_key is not None else _llm_config()
     if not (model and api_key and base_url):
         return None
     if protocol == "anthropic":

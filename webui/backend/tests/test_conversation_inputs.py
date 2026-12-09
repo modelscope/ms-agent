@@ -2105,3 +2105,242 @@ def test_paused_queue_new_send_stays_held_until_resume_across_api_and_sse(client
     module.conversations.pop(sid)
     assert client.get(f'/api/chat/sessions/{sid}/inputs').json()['data']['pending'] == []
     assert module.get(sid).controller.start_next() is None
+
+
+def _assert_session_pending_status(client, sid, expected, *, in_memory=True):
+    listed = client.get('/api/sessions')
+    detailed = client.get(f'/api/sessions/{sid}')
+    presence = client.post('/api/presence')
+    for response in (listed, detailed, presence):
+        assert response.status_code == 200 and response.json()['code'] == 0
+    session = next(item for item in listed.json()['data'] if item['id'] == sid)
+    assert session['pending_status'] == expected
+    assert detailed.json()['data']['pending_status'] == expected
+    data = presence.json()['data']
+    assert isinstance(data['running'], list)
+    if in_memory:
+        assert data['pending'][sid] == expected
+    else:
+        # Presence deliberately reports only already-loaded conversations.
+        assert sid not in data['pending']
+
+
+def test_session_pending_status_follows_dispatch_stop_resume_and_consumption(client):
+    first = send(client, 'first', content='first')
+    assert first.status_code == 200
+    sid = first.json()['data']['session_id']
+    conversation = module.get(sid)
+    c = conversation.controller
+    assert first.json()['data']['input']['dispatching'] is True
+    _assert_session_pending_status(client, sid, None)
+
+    assert send(client, 'second', sid, 'second').status_code == 200
+    _assert_session_pending_status(client, sid, 'queued')
+    assert send(client, 'third', sid, 'third').status_code == 200
+    assert [item['dispatching'] for item in conversation.state()['pending']] == [True, False, False]
+    assert c.start_next()['input_id'] == 'first'
+    _assert_session_pending_status(client, sid, 'queued')
+    c.append_message({'role': 'user', 'input_id': 'first', 'content': 'first'})
+    _assert_session_pending_status(client, sid, 'queued')
+
+    c.hold('stopped')
+    _assert_session_pending_status(client, sid, 'paused')
+    c.stopped()
+    assert all(item['held'] == 'stopped' for item in c.pending())
+    _assert_session_pending_status(client, sid, 'paused')
+    resumed = client.post(f'/api/chat/sessions/{sid}/inputs/resume')
+    assert resumed.status_code == 200
+    pending = resumed.json()['data']['pending']
+    assert [item['input_id'] for item in pending] == ['second', 'third']
+    assert [item['dispatching'] for item in pending] == [True, False]
+    assert all(item['held'] is None for item in pending)
+    _assert_session_pending_status(client, sid, 'queued')
+
+    for identity, before, after in [('second', 'queued', 'queued'), ('third', None, None)]:
+        assert c.start_next()['input_id'] == identity
+        _assert_session_pending_status(client, sid, before)
+        c.append_message({'role': 'user', 'input_id': identity, 'content': identity})
+        _assert_session_pending_status(client, sid, after)
+        assert c.finish()
+        # The remaining idle head is dispatching, not a visible queue item.
+        _assert_session_pending_status(client, sid, None)
+    assert c.pending() == [] and c.start_next() is None
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['first', 'second', 'third']
+
+
+@pytest.mark.parametrize('paused', [False, True])
+def test_session_pending_status_clears_when_last_visible_input_is_withdrawn(client, paused):
+    sid = send(client).json()['data']['session_id']
+    c = module.get(sid).controller
+    c.start_next()
+    c.append_message({'role': 'user', 'content': 'hello'})
+    assert send(client, 'last', sid).status_code == 200
+    if paused:
+        c.hold('stopped')
+        c.stopped()
+    _assert_session_pending_status(client, sid, 'paused' if paused else 'queued')
+
+    withdrawn = client.delete(f'/api/chat/sessions/{sid}/inputs/last', params={'revision': 1})
+    assert withdrawn.status_code == 200
+    assert c.inputs['last']['state'] == 'cancelled' and c.pending() == []
+    _assert_session_pending_status(client, sid, None)
+
+
+@pytest.mark.parametrize('active', [False, True])
+def test_session_pending_status_excludes_promoted_submitted_input_unless_held(client, active):
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    c = conversation.controller
+    if active:
+        c.start_next()
+        c.append_message({'role': 'user', 'content': 'hello'})
+    assert send(client, 'promoted', sid).status_code == 200
+    _assert_session_pending_status(client, sid, 'queued')
+    promoted = client.post(f'/api/chat/sessions/{sid}/inputs/promoted/promote', json={
+        'revision': 1, 'expected_turn_id': c.active_turn})
+    assert promoted.status_code == 200
+    item = next(item for item in promoted.json()['data']['pending'] if item['input_id'] == 'promoted')
+    assert item['submitted_at'] > 0 and item['held'] is None
+    assert item['dispatching'] is not active
+    if not active:
+        assert client.delete(f'/api/chat/sessions/{sid}/inputs/one', params={'revision': 1}).status_code == 200
+    _assert_session_pending_status(client, sid, None)
+
+    assert send(client, 'tail', sid).status_code == 200
+    _assert_session_pending_status(client, sid, 'queued')
+    assert client.delete(f'/api/chat/sessions/{sid}/inputs/tail', params={'revision': 1}).status_code == 200
+    _assert_session_pending_status(client, sid, None)
+    c.hold('stopped')
+    c.stopped()
+    assert c.pending()[0]['submitted_at'] > 0 and c.pending()[0]['held'] == 'stopped'
+    _assert_session_pending_status(client, sid, 'paused')
+    c.resume()
+    _assert_session_pending_status(client, sid, None)
+    assert c.start_next()['input_id'] == 'promoted'
+    c.append_message({'role': 'user', 'input_id': 'promoted', 'content': 'hello'})
+    assert c.finish() and c.pending() == []
+    _assert_session_pending_status(client, sid, None)
+
+
+def test_session_pending_status_prefers_held_over_visible_unheld_input(client):
+    sid = send(client, 'head').json()['data']['session_id']
+    assert send(client, 'held', sid).status_code == 200
+    conversation = module.get(sid)
+    c = conversation.controller
+    c.hold('stopped')
+    c.stopped()
+    promoted = client.post(f'/api/chat/sessions/{sid}/inputs/head/promote', json={
+        'revision': 1, 'expected_turn_id': None})
+    assert promoted.status_code == 200
+    assert c.start_next()['input_id'] == 'head'
+    c.append_message({'role': 'user', 'input_id': 'head', 'content': 'hello'})
+    steered = client.post('/api/chat/inputs', json={
+        'session_id': sid, 'input_id': 'unheld', 'delivery': 'steer',
+        'expected_turn_id': c.active_turn,
+        'message': {'role': 'user', 'content': 'correction'}})
+    assert steered.status_code == 200
+    pending = conversation.state()['pending']
+    assert [(item['input_id'], item['held'], item['dispatching']) for item in pending] == [
+        ('held', 'stopped', False), ('unheld', None, False)]
+    assert 'submitted_at' not in pending[1]
+    _assert_session_pending_status(client, sid, 'paused')
+    assert client.delete(f'/api/chat/sessions/{sid}/inputs/held', params={'revision': 1}).status_code == 200
+    _assert_session_pending_status(client, sid, 'queued')
+
+
+@pytest.mark.parametrize('outcome', ['queued', 'paused', 'canonical', 'withdrawn', 'promoted'])
+def test_session_pending_status_disk_fallback_is_read_only_without_rebuilding(client, monkeypatch, outcome):
+    from ms_agent.session.input_controller import SessionInputController
+    from ms_agent.session.session_log import SessionLog
+
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    c = conversation.controller
+    if outcome == 'paused':
+        c.hold('stopped')
+        c.stopped()
+    elif outcome == 'canonical':
+        c.start_next()
+        c.append_message({'role': 'user', 'content': 'hello'})
+        assert c.finish()
+        # Delivery has no replacing input_event: the canonical row is decisive.
+        events = [row for row in c.log.records() if row.get('_type') == 'input_event' and row.get('input')]
+        assert events[-1]['input']['state'] == 'pending'
+        assert c.log.get_all_messages()[0]['input_id'] == 'one'
+        _assert_session_pending_status(client, sid, None)
+    elif outcome == 'withdrawn':
+        assert client.delete(f'/api/chat/sessions/{sid}/inputs/one', params={'revision': 1}).status_code == 200
+        assert c.inputs['one']['state'] == 'cancelled'
+    elif outcome == 'promoted':
+        promoted = client.post(f'/api/chat/sessions/{sid}/inputs/one/promote', json={
+            'revision': 1, 'expected_turn_id': None})
+        assert promoted.status_code == 200 and c.pending()[0]['submitted_at'] > 0
+        _assert_session_pending_status(client, sid, None)
+
+    expected = None if outcome in ('canonical', 'withdrawn') else 'paused'
+    assert module.conversations.pop(sid) is conversation
+    directory = c.log.directory
+    original = {path.name: path.read_bytes() for path in directory.glob('*.json*')}
+    assert any(name.endswith('.jsonl') for name in original)
+    with monkeypatch.context() as guard:
+        guard.setattr(module.Conversation, '__init__', Mock(side_effect=AssertionError('GET must not construct Conversation')))
+        guard.setattr(SessionInputController, '__init__', Mock(side_effect=AssertionError('GET must not restore a writing controller')))
+        guard.setattr(SessionLog, '_append_line', Mock(side_effect=AssertionError('GET must not append journal records')))
+        for _ in range(2):
+            _assert_session_pending_status(client, sid, expected, in_memory=False)
+            assert sid not in module.conversations
+            assert {path.name: path.read_bytes() for path in directory.glob('*.json*')} == original
+
+    if expected == 'paused':
+        # Only an explicit input read reconstructs the held queue; GET above did not.
+        restored = client.get(f'/api/chat/sessions/{sid}/inputs')
+        assert restored.status_code == 200
+        pending = restored.json()['data']['pending']
+        assert pending and all(item['held'] and not item['dispatching'] for item in pending)
+        _assert_session_pending_status(client, sid, 'paused')
+        c = module.get(sid).controller
+        assert c.start_next() is None
+        assert client.post(f'/api/chat/sessions/{sid}/inputs/resume').status_code == 200
+        _assert_session_pending_status(client, sid, None)
+
+
+def test_presence_pending_uses_only_existing_conversations_without_disk_scan(client, monkeypatch):
+    from app.backends.ms_agent.runtime import registry
+    from ms_agent.project import ProjectManager, SessionManager
+    from ms_agent.session.session_log import SessionLog
+
+    idle = send(client, 'idle').json()['data']['session_id']
+    queued = send(client, 'queue-head').json()['data']['session_id']
+    assert send(client, 'queue-tail', queued).status_code == 200
+    paused = send(client, 'paused').json()['data']['session_id']
+    module.get(paused).controller.hold('stopped')
+    module.get(paused).controller.stopped()
+    cold = send(client, 'cold').json()['data']['session_id']
+    module.conversations.pop(cold)
+    _assert_session_pending_status(client, idle, None)
+    _assert_session_pending_status(client, queued, 'queued')
+    _assert_session_pending_status(client, paused, 'paused')
+    _assert_session_pending_status(client, cold, 'paused', in_memory=False)
+    expected = {idle: None, queued: 'queued', paused: 'paused'}
+    existing = dict(module.conversations)
+    running = registry.running_sessions()
+
+    with monkeypatch.context() as guard:
+        guard.setattr(module, 'get', Mock(side_effect=AssertionError('Presence must not load conversations')))
+        guard.setattr(module.Conversation, '__init__', Mock(side_effect=AssertionError('Presence must not create conversations')))
+        guard.setattr(ProjectManager, 'list', Mock(side_effect=AssertionError('Presence must not enumerate projects')))
+        guard.setattr(SessionManager, 'list', Mock(side_effect=AssertionError('Presence must not enumerate sessions')))
+        guard.setattr(SessionManager, 'get_session_log', Mock(side_effect=AssertionError('Presence must not open session logs')))
+        guard.setattr(SessionLog, 'records', Mock(side_effect=AssertionError('Presence must not scan session logs')))
+        for _ in range(2):
+            response = client.post('/api/presence')
+            assert response.status_code == 200 and response.json()['code'] == 0
+            data = response.json()['data']
+            assert data['running'] == running
+            assert data['pending'] == expected
+            assert module.conversations == existing
+        for sid in list(existing):
+            module.conversations.pop(sid)
+        empty = client.post('/api/presence')
+        assert empty.status_code == 200 and empty.json()['data']['pending'] == {}
+        assert module.conversations == {}
