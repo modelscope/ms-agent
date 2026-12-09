@@ -77,53 +77,9 @@ def titler_http(monkeypatch, request):
     return payloads
 
 
-async def test_generate_uses_reply_and_user_context(titler_http):
+async def test_generate_keeps_original_first_message_prompt(titler_http):
     text = "Please fix the login issue"
-    reply = "Fixed the expired token handling in the login flow"
-
-    result = await titler.generate_title_and_category(text, reply=reply)
-
-    assert result == ("Fix login bug", "coding")
-    assert len(titler_http) == 1
-    payload = titler_http[0]
-    system = payload.get("system", payload["messages"][0]["content"])
-    assert system == titler._SYSTEM.replace(
-        "from the user's first message",
-        "primarily from the assistant's reply, using the user message for context",
-    )
-    assert payload["messages"][-1] == {
-        "role": "user",
-        "content": f"Assistant reply:\n{reply}\n\nUser message:\n{text}",
-    }
-
-
-@pytest.mark.parametrize(
-    "reply", ["Fixed the login issue", "Assistant result " * 200],
-    ids=["short-reply", "long-reply"],
-)
-async def test_generate_bounds_input_and_retains_reply_for_long_user(titler_http, reply):
-    text = "User context " * 500
-
-    result = await titler.generate_title_and_category(text, reply=reply)
-
-    assert result == ("Fix login bug", "coding")
-    assert len(titler_http) == 1
-    content = titler_http[0]["messages"][-1]["content"]
-    assert len(content) <= 2000
-    assert content == f"Assistant reply:\n{reply[:1400]}\n\nUser message:\n{text[:500]}"
-
-
-async def test_generate_uses_reply_without_user_text(titler_http):
-    result = await titler.generate_title_and_category('', reply='Completed the attached file analysis')
-    assert result == ('Fix login bug', 'coding')
-    assert titler_http[0]['messages'][-1]['content'].startswith('Assistant reply:\nCompleted the attached file analysis')
-
-
-async def test_generate_without_reply_keeps_original_prompt(titler_http):
-    text = "Please fix the login issue"
-
     result = await titler.generate_title_and_category(text)
-
     assert result == ("Fix login bug", "coding")
     assert len(titler_http) == 1
     payload = titler_http[0]
@@ -131,6 +87,13 @@ async def test_generate_without_reply_keeps_original_prompt(titler_http):
     assert system == titler._SYSTEM
     assert "from the user's first message" in system
     assert payload["messages"][-1] == {"role": "user", "content": text}
+
+
+async def test_generate_bounds_first_message(titler_http):
+    text = "User context " * 500
+    assert await titler.generate_title_and_category(text) == ("Fix login bug", "coding")
+    assert len(titler_http) == 1
+    assert titler_http[0]["messages"][-1] == {"role": "user", "content": text[:2000]}
 
 
 @pytest.fixture
@@ -148,40 +111,14 @@ def model_settings(tmp_path, monkeypatch):
     return manager
 
 
-@pytest.fixture(params=("openai", "anthropic"))
-def pinned_model_settings(model_settings, request):
-    protocol = request.param
-    model_settings.add_provider("pinned", api_key="pinned-test-key", protocol=protocol,
-                                base_url="https://pinned.invalid/gateway/", models=["pinned-model"])
-    return model_settings, protocol
-
-
-def test_llm_config_uses_pinned_model_despite_keyless_default(pinned_model_settings, tmp_path):
-    _, protocol = pinned_model_settings
+def test_llm_config_keeps_default_model(model_settings, tmp_path):
     before = (tmp_path / "settings.json").read_bytes()
-
     assert titler._llm_config() == ("default-model", "", "https://default.invalid/v1", "openai")
-    assert titler._llm_config(("pinned", "pinned-model")) == (
-        "pinned-model", "pinned-test-key", "https://pinned.invalid/gateway/", protocol,
-    )
-    assert (tmp_path / "settings.json").read_bytes() == before
-
-
-def test_llm_config_does_not_inherit_another_providers_key(model_settings, tmp_path, monkeypatch):
-    monkeypatch.setenv('OPENAI_API_KEY', 'global-environment-key')
-    model_settings.add_provider("default", api_key="other-provider-key")
-    model_settings.add_provider("pinned", protocol="anthropic",
-                                base_url="https://pinned.invalid", models=["pinned-model"])
-    before = (tmp_path / "settings.json").read_bytes()
-
-    assert titler._llm_config(("pinned", "pinned-model")) == (
-        "pinned-model", "", "https://pinned.invalid", "anthropic",
-    )
     assert (tmp_path / "settings.json").read_bytes() == before
 
 
 @pytest.mark.parametrize("provider,protocol", [("legacy", "anthropic"), ("anthropic", None)])
-def test_llm_config_uses_same_provider_legacy_credentials_and_resolved_protocol(
+def test_llm_config_keeps_legacy_credentials_and_resolved_protocol(
     model_settings, tmp_path, provider, protocol,
 ):
     data = model_settings._load_raw()
@@ -194,58 +131,7 @@ def test_llm_config_uses_same_provider_legacy_credentials_and_resolved_protocol(
     data["default_model"] = f"{provider}/legacy-default"
     model_settings._save_raw(data)
     before = (tmp_path / "settings.json").read_bytes()
-
-    assert titler._llm_config((provider, "pinned-model")) == (
-        "pinned-model", "legacy-test-key", "https://legacy.invalid", "anthropic",
+    assert titler._llm_config() == (
+        "legacy-default", "legacy-test-key", "https://legacy.invalid", "anthropic",
     )
-    assert (tmp_path / "settings.json").read_bytes() == before
-
-
-async def test_generate_sends_pinned_model_request_with_keyless_default(
-    pinned_model_settings, tmp_path, monkeypatch,
-):
-    _, protocol = pinned_model_settings
-    requests = []
-    content = '{"title": "Fix login bug", "category": "coding"}'
-
-    def handle_request(request):
-        requests.append(request)
-        if protocol == "anthropic":
-            data = {"content": [{"type": "text", "text": content}]}
-        else:
-            data = {"choices": [{"message": {"content": content}}]}
-        return httpx.Response(200, json=data)
-
-    original_factory = httpx.AsyncClient
-    transport = httpx.MockTransport(handle_request)
-    monkeypatch.setattr(
-        titler.httpx, "AsyncClient",
-        lambda *args, **kwargs: original_factory(*args, transport=transport, **kwargs),
-    )
-    before = (tmp_path / "settings.json").read_bytes()
-    text = "Please fix the login issue"
-    reply = "Fixed the expired token handling in the login flow"
-
-    result = await titler.generate_title_and_category(
-        text, reply=reply, model_key=("pinned", "pinned-model"),
-    )
-
-    assert result == ("Fix login bug", "coding")
-    assert len(requests) == 1
-    request = requests[0]
-    endpoint = "v1/messages" if protocol == "anthropic" else "chat/completions"
-    assert str(request.url) == f"https://pinned.invalid/gateway/{endpoint}"
-    assert request.method == "POST"
-    if protocol == "anthropic":
-        assert request.headers["x-api-key"] == "pinned-test-key"
-        assert request.headers["anthropic-version"] == "2023-06-01"
-        assert "authorization" not in request.headers
-    else:
-        assert request.headers["authorization"] == "Bearer pinned-test-key"
-        assert "x-api-key" not in request.headers
-    payload = json.loads(request.content)
-    assert payload["model"] == "pinned-model"
-    assert payload["messages"][-1] == {
-        "role": "user", "content": f"Assistant reply:\n{reply}\n\nUser message:\n{text}",
-    }
     assert (tmp_path / "settings.json").read_bytes() == before

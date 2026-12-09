@@ -52,8 +52,8 @@ _SYSTEM = (
 )
 
 
-def _llm_config(model_key: tuple[str, str] | None = None) -> tuple[str, str, str, str]:
-    """Resolve a pinned model's credentials, or the default model with environment fallbacks."""
+def _llm_config() -> tuple[str, str, str, str]:
+    """Resolve the default model with environment fallbacks."""
     cfg: dict = {}
     providers: dict = {}
     try:
@@ -66,18 +66,12 @@ def _llm_config(model_key: tuple[str, str] | None = None) -> tuple[str, str, str
         cfg = {}
     from ms_agent.config.model_settings import resolve_model_settings
     from ms_agent.config.secrets import resolve_secret
-    if model_key is not None:
-        provider, model = model_key
-    else:
-        provider = cfg.get("provider")
-        model = cfg.get("model") or os.environ.get("MS_AGENT_LLM_MODEL") or ""
+    provider = cfg.get("provider")
+    model = cfg.get("model") or os.environ.get("MS_AGENT_LLM_MODEL") or ""
     if provider and model:
         cfg = resolve_model_settings({"llm": cfg, "providers": providers}, provider, model)
-    api_key = resolve_secret(cfg.get("api_key"), home=home()) or ""
-    base_url = cfg.get("base_url") or ""
-    if model_key is None:
-        api_key = api_key or os.environ.get("OPENAI_API_KEY") or ""
-        base_url = base_url or os.environ.get("OPENAI_BASE_URL") or ""
+    api_key = resolve_secret(cfg.get("api_key"), home=home()) or os.environ.get("OPENAI_API_KEY") or ""
+    base_url = cfg.get("base_url") or os.environ.get("OPENAI_BASE_URL") or ""
     return str(model), str(api_key), str(base_url), str(cfg.get("protocol") or "").lower()
 
 
@@ -158,20 +152,12 @@ def _anthropic_text(data: dict) -> str:
     return ""
 
 
-async def generate_title_and_category(text: str, *, reply: str | None = None,
-                                      model_key: tuple[str, str] | None = None) -> tuple[str, str] | None:
-    """Summarize a first message or successful fork reply; return None on failure."""
+async def generate_title_and_category(text: str) -> tuple[str, str] | None:
+    """Summarize the first user message; return None on failure."""
     text = (text or "").strip()
-    if not text and not reply:
+    if not text:
         return None
-    system = _SYSTEM
-    if reply is not None:
-        system = _SYSTEM.replace(
-            "from the user's first message",
-            "primarily from the assistant's reply, using the user message for context",
-        )
-        text = f"Assistant reply:\n{reply[:1400]}\n\nUser message:\n{text[:500]}"
-    model, api_key, base_url, protocol = _llm_config(model_key) if model_key is not None else _llm_config()
+    model, api_key, base_url, protocol = _llm_config()
     if not (model and api_key and base_url):
         return None
     if protocol == "anthropic":
@@ -179,7 +165,7 @@ async def generate_title_and_category(text: str, *, reply: str | None = None,
         headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
         payload = {
             "model": model,
-            "system": system,
+            "system": _SYSTEM,
             "messages": [{"role": "user", "content": text[:2000]}],
             "max_tokens": _MAX_TOKENS,
             # Thinking-default gateways (DeepSeek /anthropic) otherwise spend
@@ -195,7 +181,7 @@ async def generate_title_and_category(text: str, *, reply: str | None = None,
         payload = {
             "model": model,
             "messages": [
-                {"role": "system", "content": system},
+                {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": text[:2000]},
             ],
             "max_tokens": _MAX_TOKENS,

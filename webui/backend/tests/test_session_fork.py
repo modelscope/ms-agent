@@ -1,20 +1,16 @@
 """Fork API keeps history boundaries, models and origin links consistent."""
 import asyncio
-import base64
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from app.backends.ms_agent import chat, common, model_link, sidecar
+from app.backends.ms_agent import chat, common, sidecar
 from app.backends.ms_agent.runtime import DRIVER_DONE, DRIVER_ERROR, TURN_END, QueueEventSink
-from app.backends.ms_agent.titler import generate_title_and_category
 from app.core.settings import settings
 from app.schemas.chat import ChatMessage, ChatRequest
-from ms_agent.config.model_settings import ModelSettingsManager
 from ms_agent.session.replay import fork_points
 
 
@@ -118,11 +114,11 @@ def fork_state(tmp_path, monkeypatch):
 
 
 async def _fork_turn(monkeypatch, state, *, text='New question', reply='New answer',
-                     outcome='completed', terminal=TURN_END, on_start=None, model_key=None):
+                     outcome='completed', terminal=TURN_END, on_start=None):
     project, manager, _, child, _ = state
     log = manager.get_session_log(child)
     rt = SimpleNamespace(agent=SimpleNamespace(session_log=log), sink=QueueEventSink(),
-                         turn_lock=asyncio.Lock(), watchers=0, model_key=model_key)
+                         turn_lock=asyncio.Lock(), watchers=0)
 
     async def start(_project, _session, _message, prompt, _attachments, _prepared):
         await rt.turn_lock.acquire()
@@ -158,16 +154,18 @@ async def _fork_turn(monkeypatch, state, *, text='New question', reply='New answ
 
 
 @pytest.mark.parametrize('terminal', [TURN_END, DRIVER_DONE])
-async def test_fork_titles_only_after_its_new_successful_reply(fork_state, monkeypatch, terminal):
+async def test_successful_fork_turn_keeps_inherited_title(fork_state, monkeypatch, terminal):
     _, manager, source, child, title = fork_state
     source_records = list(manager.get_session_log(source).records())
     frames = await _fork_turn(monkeypatch, fork_state, terminal=terminal,
                               on_start=title.assert_not_awaited)
-    title.assert_awaited_once_with('New question', reply='New answer')
-    assert frames[-1]['meta']['title'] == 'New reply topic'
-    assert frames[-1]['meta']['category'] == 'coding'
-    assert manager.get(child.id).name == 'New reply topic'
-    assert sidecar.get('sessions', child.id)['category'] == 'coding'
+    title.assert_not_awaited()
+    saved = manager.get(child.id)
+    assert saved.name == child.name == 'Source (2)'
+    assert saved.forked_from == child.forked_from
+    assert 'title' not in frames[-1]['meta']
+    assert 'category' not in frames[-1]['meta']
+    assert sidecar.get('sessions', child.id) is None
     assert manager.get(source.id) == source
     assert manager.get_session_log(source).records() == source_records
 
@@ -183,142 +181,45 @@ async def test_unsuccessful_fork_turn_keeps_inherited_title(fork_state, monkeypa
 
 
 @pytest.mark.parametrize('outcome', ['initialization_error', 'driver_error', 'interrupted'])
-async def test_fork_first_success_can_title_after_failed_turn(fork_state, monkeypatch, outcome):
+async def test_successful_fork_retry_keeps_inherited_title(fork_state, monkeypatch, outcome):
     await _fork_turn(monkeypatch, fork_state, outcome=outcome)
     frames = await _fork_turn(monkeypatch, fork_state, text='Successful retry', reply='Retry answer')
-    fork_state[-1].assert_awaited_once_with('Successful retry', reply='Retry answer')
-    assert frames[-1]['meta']['title'] == 'New reply topic'
-
-
-async def test_fork_does_not_title_later_successes_after_title_generated(fork_state, monkeypatch):
     _, manager, _, child, title = fork_state
-    await _fork_turn(monkeypatch, fork_state)
-    assert manager.get(child.id).name == 'New reply topic'
-    assert manager.get(child.id).forked_from['title_generated']
-    manager.update(child.id, name=child.name)
-    frames = await _fork_turn(monkeypatch, fork_state, text='Later question', reply='Later answer')
-    assert title.await_count == 1
+    title.assert_not_awaited()
     assert manager.get(child.id).name == child.name
     assert 'title' not in frames[-1]['meta']
 
 
-@pytest.mark.parametrize('result', [None, RuntimeError('Fixture titler failed')])
-async def test_fork_retries_failed_title_using_first_successful_reply(fork_state, monkeypatch, result):
+async def test_later_fork_turns_do_not_regenerate_title(fork_state, monkeypatch):
     _, manager, _, child, title = fork_state
-    title.side_effect = [result, ('Recovered title', 'coding')]
     await _fork_turn(monkeypatch, fork_state)
-    assert manager.get(child.id).name == child.name
-    assert not manager.get(child.id).forked_from.get('title_generated')
     frames = await _fork_turn(monkeypatch, fork_state, text='Later question', reply='Later answer')
-    assert title.await_count == 2
-    title.assert_awaited_with('New question', reply='New answer')
-    assert manager.get(child.id).name == 'Recovered title'
-    assert manager.get(child.id).forked_from['title_generated']
-    assert frames[-1]['meta']['title'] == 'Recovered title'
+    title.assert_not_awaited()
+    assert manager.get(child.id).name == child.name
+    assert 'title' not in frames[-1]['meta']
 
 
-@pytest.mark.parametrize('outcome', ['completed', 'driver_error', 'uncheckpointed', 'interrupted', 'error_event'])
-async def test_old_untitled_fork_can_title_only_after_another_success(fork_state, monkeypatch, outcome):
+@pytest.mark.parametrize('generated', [False, True])
+async def test_fork_title_marker_does_not_trigger_regeneration(fork_state, monkeypatch, generated):
     _, manager, _, child, title = fork_state
-    log = manager.get_session_log(child)
-    for index in range(2):
-        log.append({'role': 'user', 'content': f'Old fork question {index}'})
-        log.append({'role': 'assistant', 'content': f'Old fork answer {index}'})
-        log.record_turn_checkpoint(index + 2)
-        log.record_loop_end({'duration_ms': 10})
-    frames = await _fork_turn(monkeypatch, fork_state, outcome=outcome)
-    if outcome == 'completed':
-        title.assert_awaited_once_with('Old fork question 0', reply='Old fork answer 0')
-        assert frames[-1]['meta']['title'] == 'New reply topic'
-    else:
-        title.assert_not_awaited()
-        assert manager.get(child.id).name == child.name
-        assert not manager.get(child.id).forked_from.get('title_generated')
+    origin = {**child.forked_from, 'title_generated': generated}
+    manager.update(child.id, forked_from=origin)
+    await _fork_turn(monkeypatch, fork_state)
+    title.assert_not_awaited()
+    assert manager.get(child.id).name == child.name
+    assert manager.get(child.id).forked_from == origin
 
 
-@pytest.mark.parametrize('protocol', ['openai', 'anthropic'])
-@pytest.mark.parametrize('terminal', [TURN_END, DRIVER_DONE])
-async def test_fork_title_request_uses_session_model_with_keyless_default(
-        fork_state, monkeypatch, tmp_path, protocol, terminal):
-    _, manager, _, child, _ = fork_state
-    monkeypatch.delenv('MS_AGENT_SECRET_KEY_FILE', raising=False)
-    monkeypatch.setenv('MS_AGENT_SECRET_KEY', base64.urlsafe_b64encode(b'0' * 32).decode())
-    for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'MS_AGENT_LLM_MODEL'):
-        monkeypatch.delenv(key, raising=False)
-    models = ModelSettingsManager(tmp_path)
-    models.add_provider('default', api_key='', protocol='openai',
-                        base_url='https://default.invalid/v1', models=['default-model'])
-    model_link.set_active_model('default', 'default-model')
-    models.add_provider('pinned', api_key='pinned-test-key', protocol=protocol,
-                        base_url='https://pinned.invalid', models=['pinned-model'])
-    manager.update(child.id, model_provider='pinned', model='pinned-model')
-    requests = []
-
-    def handle(request):
-        requests.append(request)
-        content = '{"title":"Pinned title","category":"coding"}'
-        payload = ({'content': [{'type': 'text', 'text': content}]} if protocol == 'anthropic'
-                   else {'choices': [{'message': {'content': content}}]})
-        return httpx.Response(200, json=payload)
-
-    factory = httpx.AsyncClient
-    monkeypatch.setattr(chat.titler, 'generate_title_and_category', generate_title_and_category)
-    monkeypatch.setattr(chat.titler.httpx, 'AsyncClient',
-                        lambda *args, **kwargs: factory(*args, transport=httpx.MockTransport(handle), **kwargs))
-    before = (tmp_path / 'settings.json').read_bytes()
-    assert not chat.titler._llm_config()[1]
-    frames = await _fork_turn(monkeypatch, fork_state, terminal=terminal,
-                              model_key=('pinned', 'pinned-model'))
-    assert frames[-1]['meta']['title'] == 'Pinned title'
-    assert manager.get(child.id).forked_from['title_generated']
-    assert len(requests) == 1
-    request = requests[0]
-    endpoint = '/v1/messages' if protocol == 'anthropic' else '/chat/completions'
-    assert str(request.url) == 'https://pinned.invalid' + endpoint
-    header = 'x-api-key' if protocol == 'anthropic' else 'authorization'
-    expected_key = 'pinned-test-key' if protocol == 'anthropic' else 'Bearer pinned-test-key'
-    assert request.headers[header] == expected_key
-    payload = json.loads(request.content)
-    assert payload['model'] == 'pinned-model'
-    assert payload['messages'][-1]['content'] == 'Assistant reply:\nNew answer\n\nUser message:\nNew question'
-    await _fork_turn(monkeypatch, fork_state, text='Later question', reply='Later answer',
-                     model_key=('pinned', 'pinned-model'))
-    assert len(requests) == 1
-    assert (tmp_path / 'settings.json').read_bytes() == before
-
-
-@pytest.mark.parametrize('when', ['before', 'during_reply', 'during_title'])
-async def test_fork_auto_title_preserves_manual_rename(fork_state, monkeypatch, when):
+@pytest.mark.parametrize('when', ['before', 'during_reply'])
+async def test_fork_turn_preserves_manual_rename(fork_state, monkeypatch, when):
     _, manager, _, child, title = fork_state
     rename = lambda: manager.update(child.id, name='User title')
-    on_start = None
     if when == 'before':
         rename()
-    elif when == 'during_reply':
-        on_start = rename
-    else:
-        async def generate(text, *, reply):
-            rename()
-            return 'Generated title', 'coding'
-        title.side_effect = generate
-    frames = await _fork_turn(monkeypatch, fork_state, on_start=on_start)
+    frames = await _fork_turn(monkeypatch, fork_state,
+                              on_start=rename if when == 'during_reply' else None)
+    title.assert_not_awaited()
     assert manager.get(child.id).name == 'User title'
-    assert 'title' not in frames[-1]['meta']
-    assert not (sidecar.get('sessions', child.id) or {}).get('category')
-    assert title.await_count == (1 if when == 'during_title' else 0)
-
-
-async def test_fork_auto_title_does_not_recreate_deleted_session(fork_state, monkeypatch):
-    _, manager, _, child, title = fork_state
-
-    async def generate(text, *, reply):
-        manager.delete(child.id)
-        return 'Generated title', 'coding'
-
-    title.side_effect = generate
-    frames = await _fork_turn(monkeypatch, fork_state)
-    assert manager.get(child.id) is None
-    assert sidecar.get('sessions', child.id) is None
     assert 'title' not in frames[-1]['meta']
 
 
@@ -330,74 +231,27 @@ async def test_custom_fork_title_is_not_automatically_replaced(fork_state, monke
     assert manager.get(custom.id).name == 'Custom fork'
 
 
-async def test_fork_with_default_source_name_keeps_title_on_failure(fork_state, monkeypatch):
-    project, manager, source, child, title = fork_state
-    manager.update(source.id, name='Session original')
-    branch = manager.fork(source.id, after_seq=child.forked_from['after_seq'])
-    await _fork_turn(monkeypatch, (project, manager, source, branch, title), outcome='driver_error')
-    assert manager.get(branch.id).name == branch.name == 'Session original (3)'
-    title.assert_not_awaited()
+@pytest.mark.parametrize('outcome', ['completed', 'driver_error', 'initialization_error'])
+async def test_default_named_fork_uses_original_first_message_titler(fork_state, monkeypatch, outcome):
+    _, manager, _, child, title = fork_state
+    manager.update(child.id, name='Session original (2)')
+    frames = await _fork_turn(monkeypatch, fork_state, outcome=outcome)
+    title.assert_awaited_once_with('New question')
+    assert manager.get(child.id).name == 'New reply topic'
+    assert frames[-1]['meta']['title'] == 'New reply topic'
+    assert not manager.get(child.id).forked_from.get('title_generated')
 
 
-async def test_nested_fork_gets_its_own_first_success_title(fork_state, monkeypatch):
+async def test_nested_fork_keeps_inherited_title(fork_state, monkeypatch):
     project, manager, source, child, title = fork_state
     await _fork_turn(monkeypatch, fork_state)
     log = manager.get_session_log(child)
     nested = manager.fork(child.id, after_seq=fork_points(log.records())[-1].after_seq)
-    assert nested.name == 'New reply topic (2)'
-    assert nested.forked_from['title'] == 'New reply topic'
-    assert nested.forked_from['base_name'] == 'New reply topic'
-    assert nested.forked_from['group_id'] == child.id
-    assert not nested.forked_from.get('title_generated')
-    title.reset_mock()
+    assert nested.name == 'Source (3)'
+    assert nested.forked_from['base_name'] == 'Source'
+    assert nested.forked_from['group_id'] == source.id
     frames = await _fork_turn(monkeypatch, (project, manager, source, nested, title),
                               text='Nested question', reply='Nested answer')
-    title.assert_awaited_once_with('Nested question', reply='Nested answer')
-    assert frames[-1]['meta']['title'] == 'New reply topic'
-
-
-async def test_fork_title_uses_readable_multimodal_reply(fork_state, monkeypatch):
-    reply = [{'type': 'text', 'text': 'Readable answer'},
-             {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
-    await _fork_turn(monkeypatch, fork_state, reply=reply)
-    fork_state[-1].assert_awaited_once_with('New question', reply='Readable answer')
-
-
-async def test_fork_empty_reply_keeps_inherited_title(fork_state, monkeypatch):
-    await _fork_turn(monkeypatch, fork_state, reply='')
-    _, manager, _, child, title = fork_state
     title.assert_not_awaited()
-    assert manager.get(child.id).name == child.name
-
-
-async def test_cancelled_fork_titler_releases_completed_turn(fork_state, monkeypatch):
-    _, manager, _, child, title = fork_state
-    entered = asyncio.Event()
-    runtimes = []
-    turn_frame = chat._turn_frame
-    drain = AsyncMock()
-
-    def capture_runtime(rt):
-        runtimes.append(rt)
-        return turn_frame(rt)
-
-    async def generate(text, *, reply):
-        entered.set()
-        await asyncio.Future()
-
-    title.side_effect = generate
-    monkeypatch.setattr(chat, '_turn_frame', capture_runtime)
-    monkeypatch.setattr(chat, '_drain_abandoned_turn', drain)
-    task = asyncio.create_task(_fork_turn(monkeypatch, fork_state))
-    try:
-        await asyncio.wait_for(entered.wait(), timeout=5)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-    drain.assert_not_called()
-    assert runtimes[0].watchers == 0 and not runtimes[0].turn_lock.locked()
-    assert manager.get(child.id).name == child.name
-    assert sidecar.get('sessions', child.id) is None
+    assert manager.get(nested.id).name == nested.name
+    assert 'title' not in frames[-1]['meta']
