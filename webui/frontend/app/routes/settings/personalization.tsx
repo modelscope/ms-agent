@@ -210,6 +210,7 @@ export default function PersonalizationSettings() {
               </span>
               <Radio.Group
                 value={settings?.default_memory_backend}
+                disabled={!settings?.default_memory_enabled}
                 onChange={(e) =>
                   updateSettings({ default_memory_backend: e.target.value })
                 }
@@ -223,13 +224,10 @@ export default function PersonalizationSettings() {
             </div>
           </div>
 
-          {/* Vector defaults (extraction / embedding / recall) — gated on the
-              default backend: under defaults-only semantics these rows only
-              pre-fill projects created as vector; the modal remains the full
-              per-project surface. */}
-          {settings?.default_memory_backend === 'vector' && settings && (
+          {settings?.default_memory_backend === 'vector' && (
             <MemoryModelConfig
               value={settings as MemoryModelValue}
+              disabled={!settings.default_memory_enabled}
               onChange={(patch) => updateSettings(patch)}
             />
           )}

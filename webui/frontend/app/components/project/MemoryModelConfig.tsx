@@ -55,15 +55,17 @@ interface Props {
   onChange: (patch: Partial<MemoryModelValue>) => void
   /** Fields to flag as invalid (set by the parent on a failed submit). */
   errors?: MemoryModelErrors
+  disabled?: boolean
 }
 
 /** Keep typing local: settings auto-save only a committed model id. */
-function ModelInput({ value, onCommit, options, invalid, refresh }: {
+function ModelInput({ value, onCommit, options, invalid, refresh, disabled }: {
   value: string | null
   onCommit: (value: string | null) => void
   options: { value: string; label?: string }[]
   invalid?: boolean
   refresh: () => void
+  disabled?: boolean
 }) {
   const { t } = useT()
   const [draft, setDraft] = useState(value ?? '')
@@ -75,6 +77,7 @@ function ModelInput({ value, onCommit, options, invalid, refresh }: {
     size="small"
     className="min-w-48"
     value={draft}
+    disabled={disabled}
     options={options}
     status={invalid ? 'error' : undefined}
     placeholder={t.personalization.memoryModelPlaceholder}
@@ -83,7 +86,7 @@ function ModelInput({ value, onCommit, options, invalid, refresh }: {
     onBlur={() => {
       focused.current = false
       const next = draft.trim() || null
-      if (next !== value) onCommit(next)
+      if (!disabled && next !== value) onCommit(next)
     }}
     onSelect={(next) => { setDraft(next); onCommit(next) }}
     showSearch={{ filterOption: (input, option) =>
@@ -98,7 +101,7 @@ function ModelInput({ value, onCommit, options, invalid, refresh }: {
  * materialized copy). Renders nothing meaningful for the file backend, so
  * callers only mount it when the vector backend is selected.
  */
-export function MemoryModelConfig({ value, onChange, errors }: Props) {
+export function MemoryModelConfig({ value, onChange, errors, disabled = false }: Props) {
   const { t } = useT()
   const providerResource = useProviders()
   const modelResource = useModels()
@@ -132,6 +135,11 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
     setCheck(null)
     setCheckFailed(false)
   }, [configKey])
+  useEffect(() => {
+    if (!disabled) return
+    request.current?.abort()
+    setChecking(false)
+  }, [disabled])
   const verify = async () => {
     request.current?.abort()
     const controller = new AbortController()
@@ -159,6 +167,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
   // exists arrive pinned to it by the server; this only fills the rest.
   useEffect(() => {
     if (
+      !disabled &&
       value.memory_embed_mode !== 'local' &&
       !value.memory_embed_provider_id &&
       providers.length
@@ -166,7 +175,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
       onChange({ memory_embed_provider_id: providers[0].id })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providers, value.memory_embed_mode, value.memory_embed_provider_id])
+  }, [disabled, providers, value.memory_embed_mode, value.memory_embed_provider_id])
   const modelOptionsFor = (providerId: string | null) =>
     models
       .filter((m) => m.provider_id === providerId && m.purpose !== 'embedding')
@@ -187,7 +196,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
   const embedChoice = value.memory_embed_mode === 'local' ? 'local' : 'custom'
 
   return (
-    <div className="space-y-4">
+    <div className={`space-y-4 ${disabled ? 'opacity-50' : ''}`} inert={disabled}>
       <div className="text-xs text-msa-text-3">
         {t.personalization.memoryDirectInput}{' '}
         <Link to="/settings/models" target="_blank" rel="noreferrer">
@@ -205,6 +214,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
             {t.personalization.memoryLlmLabel}
           </span>
           <Radio.Group
+            disabled={disabled}
             value={llmChoice}
             onChange={(e) =>
               onChange(
@@ -223,6 +233,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
             <>
               <Select
                 size="small"
+                disabled={disabled}
                 className="min-w-36"
                 value={value.memory_llm_provider_id ?? undefined}
                 options={providerOptions}
@@ -235,6 +246,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
               />
               <ModelInput
                 key={`llm:${value.memory_llm_provider_id}`}
+                disabled={disabled}
                 invalid={errors?.llmModel}
                 value={value.memory_llm_model}
                 options={modelOptionsFor(value.memory_llm_provider_id)}
@@ -261,6 +273,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
             {t.personalization.memoryEmbedLabel}
           </span>
           <Radio.Group
+            disabled={disabled}
             value={embedChoice}
             onChange={(e) => {
               if (e.target.value === 'custom')
@@ -286,6 +299,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
             <>
               <Select
                 size="small"
+                disabled={disabled}
                 className="min-w-36"
                 value={value.memory_embed_provider_id ?? undefined}
                 options={providerOptions}
@@ -298,6 +312,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
               />
               <ModelInput
                 key={`embedding:${value.memory_embed_provider_id}`}
+                disabled={disabled}
                 invalid={errors?.embedModel}
                 value={value.memory_embed_model}
                 options={embeddingOptions}
@@ -321,7 +336,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
 
       {/* Recall count — how many recalled memories are injected per turn. */}
       <div className="space-y-1 text-xs text-msa-text-3">
-        <Button size="small" loading={checking} onClick={verify}>
+        <Button size="small" disabled={disabled} loading={checking} onClick={verify}>
           {t.personalization.memoryVerify}
         </Button>
         <div>{check?.verified ? t.personalization.memoryVerified : t.personalization.memoryUnverified}</div>
@@ -334,6 +349,7 @@ export function MemoryModelConfig({ value, onChange, errors }: Props) {
         </span>
         <InputNumber
           size="small"
+          disabled={disabled}
           min={1}
           max={50}
           placeholder="10"

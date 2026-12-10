@@ -85,6 +85,7 @@ export function NewProjectModal({
 
   useEffect(() => {
     if (!open) return
+    setMemoryErrors({})
     let active = true
     if (isEditing) {
       // Edit mode: load existing project data
@@ -175,10 +176,8 @@ export function NewProjectModal({
           memory_enabled: memoryEnabled,
           // Omitted once locked: the server rejects a change, and re-sending
           // the current value would be a pointless round trip.
-          ...(backendLocked ? {} : { memory_backend: memoryBackend }),
-          // The memory-model group is project-owned; send it whole so the
-          // server replaces the stored copy.
-          ...(memoryBackend === 'vector' ? memoryModels : {})
+          ...(backendLocked || !memoryEnabled ? {} : { memory_backend: memoryBackend }),
+          ...(memoryEnabled && memoryBackend === 'vector' ? memoryModels : {})
         })
         await api.putInstruction(`project:${project.id}`, v.instructions.trim())
         if (files.length > 0) {
@@ -208,8 +207,8 @@ export function NewProjectModal({
           // already creates the default location for an absent path.
           ...(hosted ? {} : { local_path: v.local_path }),
           memory_enabled: memoryEnabled,
-          memory_backend: memoryBackend,
-          ...(memoryBackend === 'vector' ? memoryModels : {})
+          memory_backend: memoryEnabled ? memoryBackend : 'file',
+          ...(memoryEnabled && memoryBackend === 'vector' ? memoryModels : {})
         })
         if (v.instructions.trim()) {
           await api.putInstruction(`project:${created.id}`, v.instructions)
@@ -420,71 +419,61 @@ export function NewProjectModal({
             <span className="text-sm text-msa-text-2">
               {t.newProject.memoryDesc}
             </span>
-            <MsaSwitch checked={memoryEnabled} onChange={setMemoryEnabled} />
+            <MsaSwitch checked={memoryEnabled} disabled={submitting} onChange={(enabled) => {
+              setMemoryEnabled(enabled)
+              setMemoryErrors({})
+            }} />
           </div>
 
-          {/* Storage backend — only meaningful with memory on, and frozen once
-              the project has ever had memory enabled (it decides the on-disk
-              layout, so switching later would orphan stored memory). */}
-          <div className="mt-3 flex items-center gap-3">
-            <span
-              className={`text-sm ${
-                memoryEnabled ? 'text-msa-text-2' : 'text-msa-text-disabled'
-              }`}
-            >
-              {t.newProject.memoryBackendLabel}
-            </span>
-            {/* Disabled while memory is off (nothing to store, so the choice is
-                meaningless) and once the backend is frozen.
-
-                Keyed on the LIVE toggle above, never on the SAVED
-                `project.memory_enabled`: the server only accepts a backend change
-                while memory has NEVER been enabled
-                (projects.py::_backend_locked), so gating on the saved value made
-                the control unreachable exactly when it was still changeable.
-                Flipping the switch here re-enables these instantly. */}
-            <Radio.Group
-              value={memoryBackend}
-              disabled={backendLocked || !memoryEnabled}
-              onChange={(e) => setMemoryBackend(e.target.value)}
-            >
-              <Radio value="file">{t.newProject.backendFile}</Radio>
-              <Radio value="vector">{t.newProject.backendVector}</Radio>
-            </Radio.Group>
-          </div>
-          <div className="mt-1.5 text-xs text-msa-text-3">
-            {backendLocked
-              ? t.newProject.memoryBackendLockedHint
-              : t.newProject.memoryBackendHint}
-          </div>
-
-          {/* Vector-only extended config, owned by THIS project (the global
-              settings only pre-filled it at open). */}
-          {memoryBackend === 'vector' && (
-            <div className="mt-4 border-t border-msa-line-1 pt-4">
-              <MemoryModelConfig
-                value={memoryModels}
-                errors={memoryErrors}
-                onChange={(patch) => {
-                  setMemoryModels((cur) => ({ ...cur, ...patch }))
-                  // Any edit invalidates the last submit's error flags.
-                  setMemoryErrors({})
-                }}
-              />
-              {isEditing &&
-                backendLocked &&
-                project?.memory_backend === 'vector' &&
-                (memoryModels.memory_embed_mode !==
-                  (project.memory_embed_mode ?? 'provider') ||
-                  memoryModels.memory_embed_provider_id !==
-                    (project.memory_embed_provider_id ?? null) ||
-                  memoryModels.memory_embed_model !==
-                    (project.memory_embed_model ?? null)) && (
-                  <div className="mt-2 text-xs text-msa-text-danger">
-                    {t.newProject.embedChangeWarn}
-                  </div>
-                )}
-            </div>
+          {memoryEnabled && (
+            <>
+              <div className="mt-3 flex items-center gap-3">
+                <span className="text-sm text-msa-text-2">
+                  {t.newProject.memoryBackendLabel}
+                </span>
+                <Radio.Group
+                  value={memoryBackend}
+                  disabled={backendLocked}
+                  onChange={(e) => {
+                    setMemoryBackend(e.target.value)
+                    setMemoryErrors({})
+                  }}
+                >
+                  <Radio value="file">{t.newProject.backendFile}</Radio>
+                  <Radio value="vector">{t.newProject.backendVector}</Radio>
+                </Radio.Group>
+              </div>
+              <div className="mt-1.5 text-xs text-msa-text-3">
+                {backendLocked
+                  ? t.newProject.memoryBackendLockedHint
+                  : t.newProject.memoryBackendHint}
+              </div>
+              {memoryBackend === 'vector' && (
+                <div className="mt-4 border-t border-msa-line-1 pt-4">
+                  <MemoryModelConfig
+                    value={memoryModels}
+                    errors={memoryErrors}
+                    onChange={(patch) => {
+                      setMemoryModels((cur) => ({ ...cur, ...patch }))
+                      setMemoryErrors({})
+                    }}
+                  />
+                  {isEditing &&
+                    backendLocked &&
+                    project?.memory_backend === 'vector' &&
+                    (memoryModels.memory_embed_mode !==
+                      (project.memory_embed_mode ?? 'provider') ||
+                      memoryModels.memory_embed_provider_id !==
+                        (project.memory_embed_provider_id ?? null) ||
+                      memoryModels.memory_embed_model !==
+                        (project.memory_embed_model ?? null)) && (
+                      <div className="mt-2 text-xs text-msa-text-danger">
+                        {t.newProject.embedChangeWarn}
+                      </div>
+                    )}
+                </div>
+              )}
+            </>
           )}
         </div>
       </Form>

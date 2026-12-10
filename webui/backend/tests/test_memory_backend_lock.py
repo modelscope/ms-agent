@@ -7,9 +7,16 @@ user turning memory back off.
 """
 import pytest
 
+from ms_agent.personalization import PersonalizationSettings
+
 from app.backends.errors import BadRequest
-from app.backends.ms_agent import projects as P
-from app.schemas.project import ProjectCreate, ProjectUpdate
+from app.backends.ms_agent import projects as P, sidecar
+from app.schemas.project import MEMORY_MODEL_FIELDS, ProjectCreate, ProjectUpdate
+
+
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
 
 
 @pytest.fixture
@@ -116,3 +123,116 @@ def test_partial_memory_model_updates_preserve_other_fields(unlocked_project):
     assert got.memory_recall_top_k == 9
     got = P.update_project(unlocked_project.id, ProjectUpdate(memory_llm_model=None))
     assert got.memory_llm_model is None and got.memory_recall_top_k == 9
+
+
+@pytest.fixture
+def vector_models():
+    return {
+        'llm_provider_id': 'zhipu',
+        'llm_model': 'glm-5',
+        'embed_mode': 'provider',
+        'embed_provider_id': 'openai',
+        'embed_model': 'text-embedding-3-small',
+        'recall_top_k': 7,
+    }
+
+
+def test_disabled_creation_ignores_requested_vector_models():
+    PersonalizationSettings().update(memory_enabled=True, memory_backend='vector')
+    proj = P.create_project(ProjectCreate(
+        name='disabled-vector', memory_enabled=False, memory_backend='vector',
+        memory_llm_provider_id='invalid-provider', memory_llm_model='bad-llm',
+        memory_embed_mode='provider', memory_embed_provider_id='modelscope',
+        memory_embed_model='unsloth/Qwen4-35B-A3B-GGUF', memory_recall_top_k=7))
+    for got in (proj, P.get_project(proj.id)):
+        assert got.memory_enabled is False
+        assert got.memory_backend == 'file'
+        assert got.memory_backend_locked is False
+        assert got.memory_embed_mode == 'provider'
+        assert all(getattr(got, key) is None for key in MEMORY_MODEL_FIELDS
+                   if key != 'memory_embed_mode')
+    assert sidecar.get('projects', proj.id)['memory_models'] == {}
+
+
+@pytest.mark.parametrize('memory_enabled', [False, None], ids=['explicit', 'omitted'])
+def test_disabled_creation_does_not_inherit_global_vector_models(memory_enabled):
+    PersonalizationSettings().update(memory_enabled=False, memory_backend='vector')
+    sidecar.put('agent_settings', 'memory_models', {
+        'llm_provider_id': 'invalid-provider', 'llm_model': 'bad-llm',
+        'embed_mode': 'local', 'embed_provider_id': 'invalid-provider',
+        'embed_model': 'unsloth/Qwen4-35B-A3B-GGUF', 'recall_top_k': 7,
+    })
+    fields = {} if memory_enabled is None else {'memory_enabled': memory_enabled}
+    proj = P.create_project(ProjectCreate(name='disabled-defaults', **fields))
+    for got in (proj, P.get_project(proj.id)):
+        assert got.memory_enabled is False
+        assert got.memory_backend == 'file'
+        assert got.memory_backend_locked is False
+        assert got.memory_embed_mode == 'provider'
+        assert all(getattr(got, key) is None for key in MEMORY_MODEL_FIELDS
+                   if key != 'memory_embed_mode')
+    assert sidecar.get('projects', proj.id)['memory_models'] == {}
+
+
+def test_enabled_vector_creation_preserves_global_model_snapshot(vector_models):
+    PersonalizationSettings().update(memory_enabled=True, memory_backend='vector')
+    sidecar.put('agent_settings', 'memory_models', vector_models)
+    proj = P.create_project(ProjectCreate(name='enabled-defaults'))
+    sidecar.put('agent_settings', 'memory_models', {'embed_model': 'bad-model'})
+    for got in (proj, P.get_project(proj.id)):
+        assert got.memory_enabled is True
+        assert got.memory_backend == 'vector'
+        assert got.memory_backend_locked is True
+        assert {key.removeprefix('memory_'): getattr(got, key)
+                for key in MEMORY_MODEL_FIELDS} == vector_models
+    assert sidecar.get('projects', proj.id)['memory_models'] == vector_models
+
+
+def test_disabling_enabled_vector_project_preserves_backend_models_and_lock(vector_models):
+    proj = P.create_project(ProjectCreate(
+        name='toggle-vector', memory_enabled=True, memory_backend='vector',
+        **{f'memory_{key}': value for key, value in vector_models.items()}))
+    disabled = P.update_project(proj.id, ProjectUpdate(
+        memory_enabled=False, memory_backend='vector'))
+    for got in (disabled, P.get_project(proj.id)):
+        assert got.memory_enabled is False
+        assert got.memory_backend == 'vector'
+        assert got.memory_backend_locked is True
+        assert {key.removeprefix('memory_'): getattr(got, key)
+                for key in MEMORY_MODEL_FIELDS} == vector_models
+    assert sidecar.get('projects', proj.id)['memory_models'] == vector_models
+    with pytest.raises(BadRequest):
+        P.update_project(proj.id, ProjectUpdate(memory_backend='file'))
+    enabled = P.update_project(proj.id, ProjectUpdate(memory_enabled=True))
+    for got in (enabled, P.get_project(proj.id)):
+        assert got.memory_enabled is True
+        assert got.memory_backend == 'vector'
+        assert got.memory_backend_locked is True
+        assert {key.removeprefix('memory_'): getattr(got, key)
+                for key in MEMORY_MODEL_FIELDS} == vector_models
+    assert sidecar.get('projects', proj.id)['memory_models'] == vector_models
+
+
+@pytest.mark.parametrize('memory_enabled', [True, False])
+def test_reopening_vector_folder_with_memory_off_preserves_configuration(
+        tmp_path, vector_models, memory_enabled):
+    folder = tmp_path / 'vector-folder'
+    folder.mkdir()
+    first = P.create_project(ProjectCreate(
+        name='original-vector', local_path=str(folder), description='keep me',
+        memory_enabled=True, memory_backend='vector',
+        **{f'memory_{key}': value for key, value in vector_models.items()}))
+    if not memory_enabled:
+        first = P.update_project(first.id, ProjectUpdate(memory_enabled=False))
+    original_side = sidecar.get('projects', first.id)
+    second = P.create_project(ProjectCreate(
+        name='reopened-vector', local_path=str(folder), description='replace me',
+        memory_enabled=False, memory_backend='file',
+        memory_embed_model='unsloth/Qwen4-35B-A3B-GGUF'))
+    assert second == first
+    assert P.get_project(first.id) == first
+    assert second.memory_enabled is memory_enabled
+    assert second.memory_backend == 'vector'
+    assert second.memory_backend_locked is True
+    assert sidecar.get('projects', first.id) == original_side
+    assert original_side['memory_models'] == vector_models

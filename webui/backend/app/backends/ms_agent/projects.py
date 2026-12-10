@@ -64,6 +64,8 @@ def create_project(body: ProjectCreate) -> Project:
     default_enabled, default_backend = _memory_defaults()
     mem_enabled = body.memory_enabled if body.memory_enabled is not None else default_enabled
     mem_backend = body.memory_backend if body.memory_backend is not None else default_backend
+    if not mem_enabled:
+        mem_backend = "file"
 
     if body.local_path:
         from ms_agent.project.paths import project_key
@@ -89,7 +91,7 @@ def create_project(body: ProjectCreate) -> Project:
         )
     side: dict = {
         "memory_models": _memory_models_from(
-            body, sidecar.get("agent_settings", "memory_models", {}) or {})
+            body, sidecar.get("agent_settings", "memory_models", {}) or {}) if mem_enabled else {}
     }
     if body.description:
         side["description"] = body.description

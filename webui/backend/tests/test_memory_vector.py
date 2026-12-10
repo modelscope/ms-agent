@@ -632,7 +632,8 @@ def test_creation_materializes_global_defaults(monkeypatch):
         "embed_mode": "local", "embed_provider_id": None,
         "embed_model": None, "recall_top_k": 7,
     })
-    proj = P.create_project(ProjectCreate(name="materialize-me"))
+    proj = P.create_project(ProjectCreate(
+        name="materialize-me", memory_enabled=True, memory_backend="vector"))
     try:
         assert proj.memory_llm_provider_id == "zhipu"
         assert proj.memory_embed_mode == "local"
@@ -656,7 +657,8 @@ def test_explicit_create_values_beat_global_defaults(monkeypatch):
 
     sidecar.put("agent_settings", "memory_models", {"embed_mode": "local"})
     proj = P.create_project(ProjectCreate(
-        name="explicit-wins", memory_embed_mode="provider",
+        name="explicit-wins", memory_enabled=True, memory_backend="vector",
+        memory_embed_mode="provider",
         memory_embed_provider_id="zhipu"))
     try:
         assert proj.memory_embed_mode == "provider"
