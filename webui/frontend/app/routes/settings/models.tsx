@@ -12,7 +12,7 @@ import { KeyStatusTag } from '~/components/common/KeyStatus'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { ScrollArea } from '~/components/common/ScrollArea'
 import { api, orThrow } from '~/lib/api'
-import { useAgentSettings, useModels, useProviders } from '~/lib/resources'
+import { loadResourceSnapshot, useAgentSettings, useModels, useProviders } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, Model, Provider } from '~/lib/types'
 import EditIcon from '~/assets/icons/edit.svg?react'
@@ -31,6 +31,10 @@ export async function loader() {
     api.listProviders(), api.listModels(), api.getAgentSettings()
   ]))
   return { providers, models, agentSettings }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader)
 }
 
 export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {

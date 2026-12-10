@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useLoaderData } from 'react-router'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { api, orThrow } from '~/lib/api'
-import { useSearchSettings } from '~/lib/resources'
+import { loadResourceSnapshot, useSearchSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import type { SearchSettings } from '~/lib/types'
 import { metaDict, pageTitle } from '~/lib/pageTitle'
@@ -20,6 +20,10 @@ export async function loader() {
     api.listSearchProviders(), api.getSearchSettings()
   ]))
   return { providers, searchSettings }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader)
 }
 
 export default function SearchSettingsPage() {

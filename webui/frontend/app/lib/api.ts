@@ -192,6 +192,58 @@ export function registerRequestCookieReader(reader: () => string): void {
   readRequestCookie = reader
 }
 
+export interface ApiChange {
+  path: string
+  scopes?: Scope[]
+}
+
+const changeListeners = new Set<(change: ApiChange) => void>()
+
+export function subscribeApiChanges(listener: (change: ApiChange) => void) {
+  changeListeners.add(listener)
+  return () => { changeListeners.delete(listener) }
+}
+
+export function notifyApiChange(change: ApiChange) {
+  if (typeof window !== 'undefined') changeListeners.forEach((listener) => listener(change))
+}
+
+function notifyMutation(input: RequestInfo, init: RequestInit | undefined, status: number, data: unknown) {
+  if (typeof window === 'undefined' || typeof input !== 'string'
+    || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(init?.method?.toUpperCase() ?? 'GET')) return
+  const [path, query] = input.split('?')
+  if (!/^\/api\/(mcps|skills|models|providers|agent-settings|instructions|profile|search-settings)(\/|$)/.test(path)
+    && !/^\/api\/projects\/[^/]+\/(workspace|memory)(\/|$)/.test(path)
+    && !/^\/api\/sessions\/[^/]+\/(model|thinking)$/.test(path)) return
+  if (path.startsWith('/api/skills/') && (status === 202 || path.startsWith('/api/skills/operations/'))) return
+  let scopes: Scope[] | undefined
+  if (/^\/api\/(mcps|skills)(\/|$)/.test(path)) {
+    const rows = Array.isArray(data) ? data : [data]
+    if (rows.length && rows.every((row) => row && typeof row.scope === 'string')) {
+      scopes = [...new Set(rows.map((row) => row.scope as Scope))]
+    } else {
+      try {
+        if (typeof init?.body === 'string') {
+          const body = JSON.parse(init.body)
+          if (typeof body.scope === 'string') scopes = [body.scope]
+        }
+        const id = decodeURIComponent(path.split('/')[3] ?? '')
+        const encoded = path.startsWith('/api/mcps/') ? id : id.startsWith('src::') ? id.slice(5) : ''
+        if (encoded) {
+          const decoded = atob(encoded.replace(/-/g, '+').replace(/_/g, '/'))
+          if (decoded.includes('\x1f')) scopes = [decoded.split('\x1f')[0] as Scope]
+        }
+      } catch {
+        // IDs without scope hints require a full resource refresh.
+      }
+    }
+    if (path.startsWith('/api/skills') && scopes?.includes('global')) scopes = undefined
+  } else if (path === '/api/instructions') {
+    scopes = [(new URLSearchParams(query).get('scope') ?? 'global') as Scope]
+  }
+  notifyApiChange({ path, scopes })
+}
+
 async function json<T>(
   input: RequestInfo,
   init?: RequestInit,
@@ -257,9 +309,9 @@ async function json<T>(
       throw err
     }
 
-    if (isEnvelope(body)) return body.data as T
-    // Fallback: bodiless success or a non-enveloped payload.
-    return (body as T) ?? (undefined as T)
+    const data = isEnvelope(body) ? body.data : body ?? undefined
+    notifyMutation(input, init, res.status, data)
+    return data as T
   })()
   if (key) {
     inflightGets.set(key, run)

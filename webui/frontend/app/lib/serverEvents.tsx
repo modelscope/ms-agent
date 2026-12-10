@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { useRevalidator } from 'react-router'
-import { api, invalidateSkillSettings } from '~/lib/api'
+import { api, invalidateSkillSettings, subscribeApiChanges, type ApiChange } from '~/lib/api'
 import { signInUrl } from '~/lib/auth'
 import { invalidateResources } from '~/lib/resources'
 import { invalidateMcpHealth } from '~/lib/mcpHealth'
@@ -73,22 +73,41 @@ export function applyServerChanges(changes: [string, Set<Scope> | null][], reval
   }
 }
 
+export function createServerChangeQueue(revalidate: () => void) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const pendingPaths = new Map<string, Set<Scope> | null>()
+  const flush = () => {
+    clearTimeout(timer)
+    const changes = [...pendingPaths]
+    pendingPaths.clear()
+    if (changes.length) applyServerChanges(changes, revalidate)
+  }
+  return {
+    enqueue({ path, scopes }: ApiChange) {
+      const previous = pendingPaths.get(path)
+      pendingPaths.set(path, !scopes || previous === null
+        ? null : new Set([...(previous ?? []), ...scopes]))
+      clearTimeout(timer)
+      timer = setTimeout(flush, COALESCE_MS)
+    },
+    flush,
+    dispose() {
+      clearTimeout(timer)
+      pendingPaths.clear()
+    }
+  }
+}
+
 export function ServerEventsBridge() {
   const revalidator = useRevalidator()
   const revalidateRef = useRef(revalidator.revalidate)
   revalidateRef.current = revalidator.revalidate
 
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
-    let timer = 0
+    if (typeof window === 'undefined') return
     let opened = false
-    const pendingPaths = new Map<string, Set<Scope> | null>()
-
-    const flush = () => {
-      const changes = [...pendingPaths]
-      pendingPaths.clear()
-      applyServerChanges(changes, revalidateRef.current)
-    }
+    const queue = createServerChangeQueue(() => { revalidateRef.current() })
+    const stopLocal = subscribeApiChanges(queue.enqueue)
 
     const onChange = (event: MessageEvent) => {
       try {
@@ -96,35 +115,32 @@ export function ServerEventsBridge() {
         if (typeof parsed.path !== 'string') return
         const scopes = Array.isArray(parsed.scopes) && parsed.scopes.every((scope) => typeof scope === 'string')
           ? parsed.scopes : undefined
-        const previous = pendingPaths.get(parsed.path)
-        pendingPaths.set(parsed.path, !scopes || previous === null
-          ? null : new Set([...(previous ?? []), ...scopes]))
+        queue.enqueue({ path: parsed.path, scopes })
       } catch {
         return
       }
-      window.clearTimeout(timer)
-      timer = window.setTimeout(flush, COALESCE_MS)
     }
     const onOpen = () => {
       if (opened) resyncResources(revalidateRef.current)
       opened = true
     }
-    const es = new EventSource('/api/events')
-    es.addEventListener('change', onChange)
-    es.addEventListener('open', onOpen)
+    const es = typeof EventSource === 'undefined' ? null : new EventSource('/api/events')
+    es?.addEventListener('change', onChange)
+    es?.addEventListener('open', onOpen)
     const onError = () => {
-      if (es.readyState !== EventSource.CLOSED) return
+      if (!es || es.readyState !== EventSource.CLOSED) return
       api.getAuthStatus({ silent: true }).then((auth) => {
         if (auth.enabled && !auth.authenticated) window.location.replace(signInUrl())
       }).catch(() => {})
     }
-    es.addEventListener('error', onError)
+    es?.addEventListener('error', onError)
     return () => {
-      window.clearTimeout(timer)
-      es.removeEventListener('change', onChange)
-      es.removeEventListener('open', onOpen)
-      es.removeEventListener('error', onError)
-      es.close()
+      stopLocal()
+      queue.dispose()
+      es?.removeEventListener('change', onChange)
+      es?.removeEventListener('open', onOpen)
+      es?.removeEventListener('error', onError)
+      es?.close()
     }
   }, [])
   return null

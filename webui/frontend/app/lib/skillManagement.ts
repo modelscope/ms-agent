@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react'
-import { api, ApiError } from './api'
+import { api, ApiError, notifyApiChange } from './api'
 import type { SkillManagementError, SkillOperation } from './types'
 import type en from './locales/en.json'
 
@@ -64,9 +64,17 @@ export async function waitSkillOperation<T>(
 ): Promise<T> {
   let operation = initial
   const deadline = Date.now() + 300_000
+  const committed = new Set<string>()
   const publish = () => {
     // A cancelled observer must not publish a response already in flight.
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError')
+    if (operation.kind === 'applying' && Array.isArray(operation.result)) {
+      const items = operation.result.filter((item) => item.status === 'succeeded' && !committed.has(item.item_id))
+      if (items.length) {
+        items.forEach((item) => committed.add(item.item_id))
+        notifyApiChange({ path: '/api/skills' })
+      }
+    }
     onProgress?.(operation)
   }
   publish()

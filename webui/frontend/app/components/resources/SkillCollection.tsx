@@ -205,9 +205,25 @@ export function SkillCollection({
               size="lg"
               description={`${t.resources.skillEmpty}${t.resources.skillEmptyHint}`}
               action={
-                <EmptyStateAction onClick={() => onImportingChange('link')}>
-                  {t.resources.addNow}
-                </EmptyStateAction>
+                <Dropdown
+                  trigger={['click']}
+                  menu={{
+                    items: [
+                      {
+                        key: 'link',
+                        label: s.fromLink,
+                        onClick: () => onImportingChange('link')
+                      },
+                      {
+                        key: 'local',
+                        label: s.fromLocal,
+                        onClick: () => onImportingChange('local')
+                      }
+                    ]
+                  }}
+                >
+                  <EmptyStateAction>{t.resources.addNow}</EmptyStateAction>
+                </Dropdown>
               }
             />
           )

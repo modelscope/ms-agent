@@ -14,6 +14,8 @@ import { api, orThrow } from '~/lib/api'
 import { recordLastAppRoute } from '~/lib/lastAppRoute'
 import { useModelChanged } from '~/lib/modelChanged'
 import { PresenceProvider } from '~/lib/presenceContext'
+import { loadResourceSnapshot } from '~/lib/resources'
+import type { Route } from './+types/app'
 import SidebarToggleIcon from '~/assets/icons/sidebar-toggle.svg?react'
 
 const MD = '(min-width: 768px)'
@@ -73,6 +75,10 @@ export async function loader() {
     // never rendered), so it costs no hydration risk.
     fetchedAt: Date.now()
   }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader)
 }
 
 // Moving between sessions re-ran this whole loader — eight backend calls, six of

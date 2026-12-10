@@ -35,8 +35,11 @@ def _changed(scope):
     for value in scopes:
         skill_change_tracker.mark_dirty(value)
         skill_index.invalidate(value)
-    event_bus.publish({'path': '/api/skills', 'method': 'PATCH',
-                       'scopes': scopes})
+    event = {'path': '/api/skills', 'method': 'PATCH'}
+    # Global disabled IDs also affect same-ID project Skills.
+    if 'global' not in scopes:
+        event['scopes'] = scopes
+    event_bus.publish(event)
 
 
 def service():

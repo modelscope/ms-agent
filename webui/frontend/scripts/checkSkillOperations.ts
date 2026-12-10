@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { waitSkillOperation, SkillOperationError } from '../app/lib/skillManagement'
-import type { McpHealth, Skill, SkillItemResult, SkillOperation } from '../app/lib/types'
-import { api, invalidateSkillSettings } from '../app/lib/api'
-import { clearResources, getResourceSnapshot, invalidateResources, refreshResource, subscribeResource, useAgentSettings, useModels, useProviders, useSearchSettings, useSkills } from '../app/lib/resources'
+import type { McpHealth, Scope, Skill, SkillItemResult, SkillOperation } from '../app/lib/types'
+import { api, invalidateSkillSettings, subscribeApiChanges, type ApiChange } from '../app/lib/api'
+import { clearResources, getResourceSnapshot, invalidateResources, loadResourceSnapshot, refreshResource, seedResource, subscribeResource, useAgentSettings, useModels, useProviders, useSearchSettings, useSkills } from '../app/lib/resources'
 import { getMcpHealthSnapshot, invalidateMcpHealth, subscribeMcpHealth, sweepMcpHealth, testMcpHealth } from '../app/lib/mcpHealth'
-import { applyServerChanges } from '../app/lib/serverEvents'
+import { applyServerChanges, createServerChangeQueue } from '../app/lib/serverEvents'
 import { dispatchMcpSkillChanged, dispatchModelsChanged, dispatchWorkspaceChanged, matchesSettingsChange } from '../app/lib/events'
 import { createElement } from 'react'
 import { renderToString } from 'react-dom/server'
@@ -155,7 +155,75 @@ try {
   assert.equal(calls, 0)
   console.log('PASS model and settings consumers reuse SSR catalog snapshots')
 
+  const ssrChanges: ApiChange[] = []
+  const stopSsrChanges = subscribeApiChanges((change) => { ssrChanges.push(change) })
+  try {
+    globalThis.fetch = async () => envelope(skill)
+    await api.updateSkill(skill.id, { enabled: false })
+    assert.deepEqual(ssrChanges, [], 'SSR writes never notify another request’s resource consumers')
+  } finally { stopSsrChanges() }
+  console.log('PASS SSR API writes do not publish browser changes')
+
   clearResources()
+  seedResource('skills', 'global', [skill])
+  getResourceSnapshot('skills', 'project:one')
+  const oldGlobalLoad = deferred<Response>()
+  const oldProjectLoad = deferred<Response>()
+  calls = 0
+  globalThis.fetch = async (url) => {
+    calls++
+    if (calls === 1) return oldGlobalLoad.promise
+    if (calls === 2) return oldProjectLoad.promise
+    assert.match(String(url), /skills\?scope=global$/)
+    return envelope([{ ...skill, content: calls === 3 ? 'shared-refresh' : 'navigation' }])
+  }
+  const oldRoute = loadResourceSnapshot(async () => {
+    const [globalSkills, skills] = await Promise.all([
+      api.listSkills('global', { fresh: true }), api.listSkills('project:one', { fresh: true })
+    ])
+    return { globalSkills, skills }
+  })
+  const stopLoaderSkills = subscribeResource('skills', 'global', () => {})
+  try {
+    // Refreshes without invalidation must also supersede earlier loaders.
+    await refreshResource('skills', 'global')
+    oldGlobalLoad.resolve(envelope([{ ...skill, content: 'old-route' }]))
+    oldProjectLoad.resolve(envelope([{ ...skill, scope: 'project:one', content: 'project-loader' }]))
+    const loaded = await oldRoute
+    assert.equal(loaded.resourceVersions['skills:global'], 1, 'versions are captured before awaiting the loader')
+    seedResource('skills', 'global', loaded.globalSkills, loaded.resourceVersions['skills:global'])
+    seedResource('skills', 'project:one', loaded.skills, loaded.resourceVersions['skills:project:one'])
+    assert.equal(getResourceSnapshot('skills', 'global').items?.[0].content, 'shared-refresh')
+    assert.equal(getResourceSnapshot('skills', 'project:one').items?.[0].content, 'project-loader')
+    assert.equal(calls, 3, 'rejecting an old loader and accepting an unaffected scope need no extra GET')
+
+    const navigation = await loadResourceSnapshot(async () => ({ globalSkills: await api.listSkills('global', { fresh: true }) }))
+    seedResource('skills', 'global', navigation.globalSkills, navigation.resourceVersions['skills:global'])
+    seedResource('skills', 'global', navigation.globalSkills, navigation.resourceVersions['skills:global'])
+    assert.equal(getResourceSnapshot('skills', 'global').items?.[0].content, 'navigation')
+    assert.equal(getResourceSnapshot('skills', 'project:one').items?.[0].content, 'project-loader')
+    assert.equal(calls, 4, 'a later navigation seeds new data without a duplicate list request')
+    console.log('PASS late route loaders cannot roll back refreshes, while later navigation and other scopes still seed')
+  } finally { stopLoaderSkills() }
+
+  clearResources()
+  calls = 0
+  const pendingList = deferred<Response>()
+  globalThis.fetch = async () => { calls++; return pendingList.promise }
+  const stopSeededSkills = subscribeResource('skills', 'global', () => {})
+  try {
+    const pendingRefresh = refreshResource('skills', 'global')
+    const seeded = [{ ...skill, content: 'loader-first' }]
+    seedResource('skills', 'global', seeded)
+    pendingList.resolve(envelope([{ ...skill, content: 'pending-old-get' }]))
+    await pendingRefresh
+    assert.deepEqual(getResourceSnapshot('skills', 'global'), { items: seeded, refreshing: false, failed: false })
+    assert.equal(calls, 1, 'a successful seed supersedes a pending GET without scheduling another GET')
+    console.log('PASS loader seeds win over older pending resource GETs without duplicate requests')
+  } finally { stopSeededSkills() }
+
+  clearResources()
+  calls = 0
   const first = deferred<Response>()
   globalThis.fetch = async () => { calls++; return first.promise }
   const a = refreshResource('skills', 'global')
@@ -433,6 +501,211 @@ try {
   } finally {
     stops.forEach((stop) => stop())
     if (eventWindow) Object.defineProperty(globalThis, 'window', eventWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+
+  clearResources()
+  const localWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
+  const watched: [Parameters<typeof subscribeResource>[0], Scope][] = [
+    ...(['providers', 'models', 'agentSettings', 'searchSettings', 'memoryProviders'] as const)
+      .map((kind): [typeof kind, Scope] => [kind, 'global']),
+    ...(['global', 'project:one', 'project:two'] as const)
+      .flatMap((scope): [Parameters<typeof subscribeResource>[0], Scope][] => [['skills', scope], ['mcps', scope]]),
+    ['workspace', 'project:one'], ['workspace', 'project:two']
+  ]
+  const stopWatched = watched.map(([kind, scope]) => subscribeResource(kind, scope, () => {}))
+  let localRevalidations = 0
+  const queue = createServerChangeQueue(() => { localRevalidations++ })
+  const localChanges: ApiChange[] = []
+  const stopLocalChanges = subscribeApiChanges((change) => { localChanges.push(change); queue.enqueue(change) })
+  try {
+    const reads: string[] = []
+    let writeData: unknown = null
+    let writeStatus = 200
+    globalThis.fetch = async (url, init) => {
+      if ((init?.method ?? 'GET') !== 'GET') {
+        return writeStatus === 204 ? new Response(null, { status: 204 })
+          : Response.json({ code: 0, message: 'success', data: writeData }, { status: writeStatus })
+      }
+      const parsed = new URL(String(url), 'http://127.0.0.1:8000')
+      reads.push(parsed.pathname + parsed.search)
+      return envelope(parsed.pathname.endsWith('settings') ? {} : [])
+    }
+    // Explicit refreshes would mask missing local notifications.
+    async function flushReads(expected: string[]) {
+      assert.deepEqual(reads, [], 'writes only enqueue until the shared queue flushes')
+      queue.flush()
+      assert.deepEqual([...reads].sort(), [...expected].sort())
+      const pending = watched.filter(([kind, scope]) => getResourceSnapshot(kind, scope).refreshing)
+        .map(([kind, scope]) => refreshResource(kind, scope))
+      assert.equal(pending.length, expected.length)
+      await Promise.all(pending)
+      assert.deepEqual([...reads].sort(), [...expected].sort(), 'settling a batch cannot schedule extra GETs')
+      reads.length = 0
+      localChanges.length = 0
+    }
+    const allSkills = ['/api/skills?scope=global', '/api/skills?scope=project%3Aone', '/api/skills?scope=project%3Atwo']
+    const projectSkill = { ...skill, scope: 'project:one' as const, enabled: false }
+    writeData = projectSkill
+    await api.updateSkill(skill.id, { enabled: false })
+    assert.deepEqual(localChanges, [{ path: '/api/skills/fixture', scopes: ['project:one'] }])
+    await flushReads(['/api/skills?scope=project%3Aone'])
+
+    writeData = skill
+    await api.createSkill({ name: skill.name, scope: 'global', kind: 'bundle', content: skill.content, enabled: true })
+    assert.deepEqual(localChanges, [{ path: '/api/skills', scopes: undefined }])
+    await flushReads(allSkills)
+
+    const sourceId = 'src::' + Buffer.from('project:one\x1ffixture').toString('base64url')
+    writeStatus = 204
+    await api.deleteSkill(sourceId)
+    assert.deepEqual(localChanges, [{ path: `/api/skills/${encodeURIComponent(sourceId)}`, scopes: ['project:one'] }])
+    await flushReads(['/api/skills?scope=project%3Aone'])
+    await api.deleteSkill('legacy-unknown-scope')
+    assert.deepEqual(localChanges, [{ path: '/api/skills/legacy-unknown-scope', scopes: undefined }])
+    await flushReads(allSkills)
+    console.log('PASS skill toggle/create/delete refresh without SSE, with safe broad global and unknown-ID fallbacks')
+
+    writeStatus = 200
+    writeData = []
+    await api.replaceMcps('project:one', [])
+    assert.deepEqual(localChanges, [{ path: '/api/mcps', scopes: ['project:one'] }])
+    await flushReads(['/api/mcps?scope=project%3Aone'])
+    const mcpId = Buffer.from('project:two\x1ffixture').toString('base64url')
+    writeStatus = 204
+    await api.deleteMcp(mcpId)
+    assert.deepEqual(localChanges, [{ path: `/api/mcps/${mcpId}`, scopes: ['project:two'] }])
+    await flushReads(['/api/mcps?scope=project%3Atwo'])
+    console.log('PASS empty MCP replacement and bodyless deletion retain precise scopes without touching skills')
+
+    writeStatus = 200
+    writeData = {}
+    await api.updateModel('fixture', { display_name: 'new-name' })
+    await flushReads(['/api/models', '/api/agent-settings', '/api/memory/providers'])
+    await api.updateProvider('fixture', { enabled: false })
+    await flushReads(['/api/providers', '/api/models', '/api/agent-settings', '/api/memory/providers'])
+    await api.putAgentSettings({})
+    await flushReads(['/api/agent-settings'])
+    await api.putSearchSettings({ enabled: false, provider: 'fixture' })
+    await flushReads(['/api/search-settings'])
+    await api.putWorkspaceFile('one', 'new.txt', 'new-content')
+    await flushReads(['/api/projects/one/workspace/files'])
+    assert.equal(localRevalidations, 0)
+    console.log('PASS local model/provider/settings/workspace writes refresh only their dependent resources')
+
+    const settingsChanges: unknown[] = []
+    const onSettings = (event: Event) => { settingsChanges.push((event as CustomEvent).detail) }
+    window.addEventListener('msa:project-settings-changed', onSettings)
+    try {
+      await api.putInstruction('project:one', 'new instructions')
+      assert.deepEqual(localChanges, [{ path: '/api/instructions', scopes: ['project:one'] }])
+      await flushReads([])
+      await api.putProfile({ description: 'new profile' })
+      await flushReads([])
+      assert.deepEqual(settingsChanges, [
+        { kind: 'instructions', scopes: ['project:one'] }, { kind: 'profile', scopes: undefined }
+      ])
+    } finally { window.removeEventListener('msa:project-settings-changed', onSettings) }
+    console.log('PASS local instruction/profile writes notify uncached widgets without fetching unrelated lists')
+
+    writeData = projectSkill
+    await api.updateSkill(skill.id, { enabled: true })
+    // API and SSE changes must union scopes instead of duplicating reads.
+    queue.enqueue({ path: '/api/skills/fixture', scopes: ['project:one', 'project:two'] })
+    queue.enqueue({ path: '/api/skills/another', scopes: ['project:one'] })
+    await flushReads(['/api/skills?scope=project%3Aone', '/api/skills?scope=project%3Atwo'])
+    await api.updateSkill(skill.id, { enabled: false })
+    queue.enqueue({ path: '/api/skills/fixture' })
+    queue.enqueue({ path: '/api/skills/fixture', scopes: ['project:two'] })
+    await flushReads(allSkills)
+    console.log('PASS local writes and same-batch SSE coalesce to one GET per scope; broad changes dominate')
+
+    const localFetch = globalThis.fetch
+    try {
+      globalThis.fetch = async () => Response.json({ code: 500, message: 'failed', data: null }, { status: 500 })
+      await assert.rejects(api.updateSkill(skill.id, { enabled: false }), { status: 500 })
+      globalThis.fetch = async () => Response.json({ code: 409, message: 'conflict', data: null })
+      await assert.rejects(api.createSkill({ name: skill.name, scope: 'global', kind: 'bundle', content: '', enabled: true }), { code: 409 })
+      globalThis.fetch = async () => { throw new Error('offline') }
+      await assert.rejects(api.deleteMcp(mcpId), { status: 0 })
+    } finally { globalThis.fetch = localFetch }
+    assert.deepEqual(localChanges, [])
+    await flushReads([])
+    writeStatus = 202
+    writeData = operation()
+    await api.applySkillPlan('plan', 'request')
+    await api.inspectSkillSource('project:one', 'source')
+    await api.prepareSkillInstall('project:one', 'snapshot', ['candidate'])
+    assert.deepEqual(localChanges, [], '202 only admits work and must not announce committed resources')
+    await flushReads([])
+    writeStatus = 200
+    await api.cancelSkillOperation('test-operation')
+    assert.deepEqual(localChanges, [], 'operation control responses are not resource commits')
+    await flushReads([])
+    console.log('PASS HTTP/envelope/network failures and asynchronous admissions do not refresh resources')
+
+    // Repeating an already committed item must not trigger another refresh.
+    const finalOperation = deferred<Response>()
+    globalThis.fetch = async (url, init) => String(url).includes('/skills/operations/')
+      ? finalOperation.promise : localFetch(url, init)
+    const applyingObserved: string[] = []
+    const applying = waitSkillOperation(operation({ status: 'running', result: [success], completed: 1, total: 1 }),
+      new AbortController().signal, (row) => { applyingObserved.push(row.status) })
+    assert.deepEqual(localChanges, [{ path: '/api/skills' }])
+    await flushReads(allSkills)
+    finalOperation.resolve(response(operation({ status: 'succeeded', result: [success], completed: 1, total: 1 })))
+    assert.deepEqual(await applying, [success])
+    assert.deepEqual(applyingObserved, ['running', 'succeeded'])
+    assert.deepEqual(localChanges, [])
+    await flushReads([])
+    await waitSkillOperation(operation({ status: 'partial', result: [success, failed] }), new AbortController().signal)
+    assert.deepEqual(localChanges, [{ path: '/api/skills' }], 'partial batches still publish their committed items')
+    await flushReads(allSkills)
+    await waitSkillOperation(operation({ status: 'succeeded', result: [success] }), new AbortController().signal)
+    assert.deepEqual(localChanges, [{ path: '/api/skills' }])
+    await flushReads(allSkills)
+    await waitSkillOperation(operation({ kind: 'checking', status: 'succeeded', result: [success] }), new AbortController().signal)
+    assert.deepEqual(localChanges, [])
+    await flushReads([])
+    console.log('PASS applying partial/immediate successes notify broadly once per item, but non-applying results do not')
+
+    const lateCommit = deferred<Response>()
+    const enteredPoll = deferred<void>()
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes('/skills/operations/')) { enteredPoll.resolve(); return lateCommit.promise }
+      return localFetch(url, init)
+    }
+    const abortObserver = new AbortController()
+    const cancelledProgress: string[] = []
+    const cancelledApplying = waitSkillOperation(operation(), abortObserver.signal,
+      (row) => { cancelledProgress.push(row.status) })
+    await enteredPoll.promise
+    abortObserver.abort()
+    lateCommit.resolve(response(operation({ status: 'succeeded', result: [success] })))
+    await assert.rejects(cancelledApplying, { name: 'AbortError' })
+    await assert.rejects(waitSkillOperation(operation({ status: 'succeeded', result: [success] }), abortObserver.signal), { name: 'AbortError' })
+    assert.deepEqual(cancelledProgress, ['queued'])
+    assert.deepEqual(localChanges, [])
+    await flushReads([])
+    console.log('PASS cancelled applying observers never publish late or already-completed commits')
+
+    queue.enqueue({ path: '/api/skills' })
+    queue.dispose()
+    await flushReads([])
+    stopLocalChanges()
+    globalThis.fetch = localFetch
+    writeData = projectSkill
+    await api.updateSkill(skill.id, { enabled: true })
+    assert.deepEqual(localChanges, [])
+    await flushReads([])
+    assert.equal(localRevalidations, 0)
+    console.log('PASS disposed queues and unsubscribed local observers leave no pending refreshes')
+  } finally {
+    stopLocalChanges()
+    queue.dispose()
+    stopWatched.forEach((stop) => stop())
+    if (localWindow) Object.defineProperty(globalThis, 'window', localWindow)
     else Reflect.deleteProperty(globalThis, 'window')
   }
 

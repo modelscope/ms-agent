@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { useSearchParams, type ShouldRevalidateFunctionArgs } from 'react-router'
 import { api, orThrow } from '~/lib/api'
 import type { Scope } from '~/lib/types'
+import { loadResourceSnapshot } from '~/lib/resources'
 import './mcp-skills.css'
 import McpIcon from '~/assets/icons/mcp.svg?react'
 import SkillIcon from '~/assets/icons/skill.svg?react'
@@ -28,6 +29,10 @@ export async function loader({ request }: Route.LoaderArgs) {
   return search.get('tab') === 'skills'
     ? { scope, skills: await orThrow(api.listSkills(scope)) }
     : { scope, mcps: await orThrow(api.listMcps(scope)) }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader)
 }
 
 export function shouldRevalidate({

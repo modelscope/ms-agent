@@ -97,7 +97,8 @@ async def _broadcast_change(request: Request, status: int,
                 pass  # Scope hints must not turn a committed write into an error.
             if isinstance(scope, str):
                 scopes = [scope]
-        if scopes:
+        # Global Skill writes also affect same-ID project Skills.
+        if scopes and not (path.startswith('/api/skills') and 'global' in scopes):
             event['scopes'] = scopes
     elif path == '/api/instructions':
         event['scopes'] = [request.query_params.get('scope', 'global')]

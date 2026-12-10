@@ -1,5 +1,6 @@
 """Public API lifecycle against real files and controlled upstream snapshots."""
 import asyncio
+import json
 import shutil
 import time
 from dataclasses import replace
@@ -311,7 +312,7 @@ def notices(monkeypatch):
 @pytest.mark.parametrize('scope_kind', [
     'api-global', 'api-project', 'sdk-global', 'sdk-project', 'sdk-unknown',
 ])
-def test_changed_announces_exact_scopes(tmp_path, monkeypatch, notices, scope_kind):
+def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scope_kind):
     from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
     from app.backends.ms_agent.skill_index import skill_index
     from ms_agent.skill.management import SkillScope
@@ -335,7 +336,8 @@ def test_changed_announces_exact_scopes(tmp_path, monkeypatch, notices, scope_ki
 
     management._changed(scope)
 
-    assert notices == [{'path': '/api/skills', 'method': 'PATCH', 'scopes': expected}]
+    hints = {} if expected == ['global'] else {'scopes': expected}
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH', **hints}]
     assert [call.args[0] for call in dirty.call_args_list] == expected
     assert [call.args[0] for call in invalidate.call_args_list] == expected
 
@@ -357,23 +359,24 @@ def test_completed_only_checks_announce_api_scope(monkeypatch, notices, scope, k
 
 
 @pytest.mark.parametrize('project_scope', [False, True])
-def test_skill_crud_keeps_generic_broadcast_and_precise_hints(api, notices, monkeypatch,
-                                                            project_scope):
+def test_skill_crud_keeps_generic_broadcast_and_dependent_hints(api, notices, monkeypatch,
+                                                              project_scope):
     from app.backends.ms_agent import skills
 
     client, source = api
     project = client.get('/api/projects').json()['data'][0]
     scope = 'project:' + project['id'] if project_scope else 'global'
-    changed = {'path': '/api/skills', 'method': 'PATCH', 'scopes': [scope]}
+    hints = {'scopes': [scope]} if project_scope else {}
+    changed = {'path': '/api/skills', 'method': 'PATCH', **hints}
     created = client.post('/api/skills', json={
         'name': 'notice-content', 'content': 'Example', 'scope': scope,
     })
     assert created.status_code == 201, created.text
-    assert notices == [changed, {'path': '/api/skills', 'method': 'POST', 'scopes': [scope]}]
+    assert notices == [changed, {'path': '/api/skills', 'method': 'POST', **hints}]
     path = '/api/skills/' + created.json()['data']['id']
     notices.clear()
     assert client.patch(path, json={'enabled': False, 'scope': 'ignored'}).status_code == 200
-    assert notices == [{'path': path, 'method': 'PATCH', 'scopes': [scope]}]
+    assert notices == [{'path': path, 'method': 'PATCH', **hints}]
     notices.clear()
     get_skill = Mock(wraps=skills.get_skill)
     monkeypatch.setattr(skills, 'get_skill', get_skill)
@@ -388,15 +391,108 @@ def test_skill_crud_keeps_generic_broadcast_and_precise_hints(api, notices, monk
     })
     assert imported.status_code == 201, imported.text
     assert notices == [changed, {
-        'path': '/api/skills/import-path', 'method': 'POST', 'scopes': [scope],
+        'path': '/api/skills/import-path', 'method': 'POST', **hints,
     }]
     path = '/api/skills/' + imported.json()['data'][0]['id']
     notices.clear()
     get_skill.reset_mock()
     assert client.delete(path).status_code == 200
     assert get_skill.call_count == 1
-    assert notices[-1] == {'path': path, 'method': 'DELETE', 'scopes': [scope]}
-    assert all(event['scopes'] == [scope] for event in notices)
+    assert notices == [changed, {'path': path, 'method': 'DELETE', **hints}]
+
+
+@pytest.mark.parametrize('project_disabled', [False, True])
+def test_global_bundle_changes_refresh_projects_with_same_runtime_id(api, notices,
+                                                                   project_disabled):
+    from app.backends.ms_agent.skills import _dec_src
+
+    client, _ = api
+    first = client.get('/api/projects').json()['data'][0]
+    response = client.post('/api/projects', json={'name': 'other', 'memory_enabled': False})
+    assert response.status_code == 201, response.text
+    other = response.json()['data']
+    project_scopes = ['project:' + p['id'] for p in (first, other)]
+    scopes = ['global', *project_scopes]
+    content = json.dumps({
+        'format': 'webui.skill.bundle.v1',
+        'files': [{
+            'path': 'shared/SKILL.md',
+            'content': '---\nname: shared\ndescription: Shared fixture\n---\nBody',
+        }],
+    })
+    paths = {}
+    for scope in scopes:
+        notices.clear()
+        response = client.post('/api/skills', json={
+            'name': 'shared', 'kind': 'bundle', 'content': content, 'scope': scope,
+        })
+        assert response.status_code == 201, response.text
+        row = response.json()['data']
+        assert row['origin'] == 'managed'
+        assert _dec_src(row['id']) == (scope, 'shared')
+        paths[scope] = '/api/skills/' + row['id']
+        hints = {} if scope == 'global' else {'scopes': [scope]}
+        assert notices == [
+            {'path': '/api/skills', 'method': 'PATCH', **hints},
+            {'path': '/api/skills', 'method': 'POST', **hints},
+        ]
+
+    def assert_enabled(expected):
+        for scope, enabled in zip(scopes, expected):
+            response = client.get(paths[scope])
+            assert response.status_code == 200, response.text
+            assert response.json()['data']['enabled'] is enabled
+            rows = client.get('/api/skills', params={'scope': scope}).json()['data']
+            row = next(s for s in rows if s['name'] == 'shared')
+            assert row['enabled'] is enabled
+
+    # Same-ID project Skills must remain isolated from other project toggles.
+    assert_enabled([True, True, True])
+    project_scope = project_scopes[0]
+    project_path = paths[project_scope]
+    for enabled in (False, True, not project_disabled):
+        notices.clear()
+        response = client.patch(project_path, json={'enabled': enabled})
+        assert response.status_code == 200, response.text
+        assert notices == [{
+            'path': project_path, 'method': 'PATCH', 'scopes': [project_scope],
+        }]
+        assert_enabled([True, enabled, True])
+
+    global_path = paths['global']
+    for enabled in (False, True, False):
+        notices.clear()
+        response = client.patch(global_path, json={'enabled': enabled})
+        assert response.status_code == 200, response.text
+        assert notices == [{'path': global_path, 'method': 'PATCH'}]
+        assert_enabled([enabled, enabled and not project_disabled, enabled])
+
+    # Deleting a global disable must preserve any project-local disable.
+    notices.clear()
+    response = client.delete(global_path)
+    assert response.status_code == 200, response.text
+    assert notices == [
+        {'path': '/api/skills', 'method': 'PATCH'},
+        {'path': global_path, 'method': 'DELETE'},
+    ]
+    assert client.get(global_path).status_code == 404
+    for scope, enabled in zip(project_scopes, [not project_disabled, True]):
+        response = client.get(paths[scope])
+        assert response.status_code == 200, response.text
+        assert response.json()['data']['enabled'] is enabled
+        rows = client.get('/api/skills', params={'scope': scope}).json()['data']
+        assert next(s for s in rows if s['name'] == 'shared')['enabled'] is enabled
+
+
+@pytest.mark.parametrize('project_scope', [False, True])
+def test_async_install_announces_dependent_scopes(api, notices, project_scope):
+    client, _ = api
+    project = client.get('/api/projects').json()['data'][0]
+    scope = 'project:' + project['id'] if project_scope else 'global'
+    row = install(client, scope)
+    assert row['scope'] == scope
+    hints = {'scopes': [scope]} if project_scope else {}
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH', **hints}]
 
 
 @pytest.mark.parametrize('project_scope', [False, True])

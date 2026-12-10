@@ -46,6 +46,25 @@ type Entry<K extends Kind> = {
   initial: ResourceItems[K] | undefined
 }
 const entries = new Map<string, Entry<Kind>>()
+type ResourceVersions = { resourceVersions?: Record<string, number> }
+
+export async function loadResourceSnapshot<T>(load: () => Promise<T>) {
+  // A loader may finish after a newer resource refresh or invalidation.
+  const resourceVersions = Object.fromEntries([...entries].map(([key, entry]) => [key, entry.generation]))
+  return { ...await load(), resourceVersions }
+}
+
+export function seedResource<K extends Kind>(
+  kind: K, scope: Scope, initial: ResourceItems[K], generation = 0
+) {
+  const entry = entryFor(kind, scope)
+  if (entry.initial === initial) return
+  entry.initial = initial
+  if (entry.generation !== generation) return
+  entry.generation++
+  entry.stale = false
+  publish(entry, { items: initial, refreshing: false, failed: false })
+}
 
 function entryFor<K extends Kind>(
   kind: K,
@@ -86,12 +105,14 @@ export function refreshResource<K extends Kind>(
   publish(entry, { ...entry.snapshot, refreshing: true })
   const pending = fetchers[kind](scope)
     .then((items) => {
-      if (generation === entry.generation)
+      if (generation === entry.generation) {
+        entry.generation++
         publish(entry, {
           items: items as ResourceItems[K],
           refreshing: false,
           failed: false
         })
+      }
       return items as ResourceItems[K]
     })
     .catch((error) => {
@@ -103,7 +124,7 @@ export function refreshResource<K extends Kind>(
     })
     .finally(() => {
       entry.pending = null
-      if (generation !== entry.generation && entry.listeners.size)
+      if (generation !== entry.generation && entry.stale && entry.listeners.size)
         void refreshResource(kind, scope).catch(() => {})
     })
   entry.pending = pending
@@ -136,15 +157,15 @@ export function subscribeResource(kind: Kind, scope: Scope, listener: () => void
 }
 
 function useResource<K extends Kind>(kind: K, scope: Scope | null) {
-  const app = useRouteLoaderData<typeof appLoader>('layouts/app')
+  const app = useRouteLoaderData<Awaited<ReturnType<typeof appLoader>> & ResourceVersions>('layouts/app')
   const settings = useRouteLoaderData<{
     scope: Scope
     skills?: Skill[]
     mcps?: Mcp[]
-  }>('routes/settings/mcp-skills')
-  const catalog = useRouteLoaderData<Pick<ResourceItems, 'providers' | 'models' | 'agentSettings'>>('routes/settings/models')
-  const search = useRouteLoaderData<Pick<ResourceItems, 'searchSettings'>>('routes/settings/search')
-  const personalization = useRouteLoaderData<Pick<ResourceItems, 'agentSettings'>>('routes/settings/personalization')
+  } & ResourceVersions>('routes/settings/mcp-skills')
+  const catalog = useRouteLoaderData<Pick<ResourceItems, 'providers' | 'models' | 'agentSettings'> & ResourceVersions>('routes/settings/models')
+  const search = useRouteLoaderData<Pick<ResourceItems, 'searchSettings'> & ResourceVersions>('routes/settings/search')
+  const personalization = useRouteLoaderData<Pick<ResourceItems, 'agentSettings'> & ResourceVersions>('routes/settings/personalization')
   const globals: Partial<ResourceItems> = {
     mcps: app?.globalMcps,
     skills: app?.globalSkills,
@@ -157,6 +178,11 @@ function useResource<K extends Kind>(kind: K, scope: Scope | null) {
     ? kind === 'mcps' ? settings.mcps : kind === 'skills' ? settings.skills : undefined
     : undefined
   const initial = scope === 'global' ? globals[kind] ?? listed : listed
+  const globalSource = kind === 'providers' || kind === 'models' ? catalog ?? app
+    : kind === 'agentSettings' ? personalization ?? catalog ?? app
+    : kind === 'searchSettings' ? search ?? app : app
+  const source = scope === 'global' && globals[kind] !== undefined ? globalSource : settings
+  const generation = scope ? source?.resourceVersions?.[`${kind}:${scope}`] ?? 0 : 0
   const serverSnapshot = useMemo<Snapshot<K>>(() => ({
     items: (initial as ResourceItems[K] | undefined) ??
       (scope ? null : [] as unknown as ResourceItems[K]),
@@ -175,14 +201,11 @@ function useResource<K extends Kind>(kind: K, scope: Scope | null) {
     : Promise.resolve([] as unknown as ResourceItems[K]), [kind, scope])
   useEffect(() => {
     if (!entry) return
-    if (initial !== undefined && initial !== entry.initial) {
-      entry.initial = initial as ResourceItems[K]
-      if (!entry.pending && !entry.stale)
-        publish(entry, { items: initial as ResourceItems[K], refreshing: false, failed: false })
-    }
+    if (initial !== undefined)
+      seedResource(kind, entry.scope, initial as ResourceItems[K], generation)
     if (entry.stale || entry.snapshot.items === null)
       void refresh().catch(() => {})
-  }, [entry, initial, refresh])
+  }, [entry, kind, initial, generation, refresh])
   return { ...snapshot, refresh }
 }
 

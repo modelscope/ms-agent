@@ -8,7 +8,7 @@ import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { MsaTextArea } from '~/components/common/MsaTextArea'
 import { api, orThrow } from '~/lib/api'
 import { useLoaderData } from 'react-router'
-import { useAgentSettings } from '~/lib/resources'
+import { loadResourceSnapshot, useAgentSettings } from '~/lib/resources'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, Profile } from '~/lib/types'
@@ -25,6 +25,10 @@ export async function loader() {
     api.getInstruction('global'), api.getProfile(), api.getAgentSettings()
   ]))
   return { instruction, profile, agentSettings }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader)
 }
 
 export default function PersonalizationSettings() {
