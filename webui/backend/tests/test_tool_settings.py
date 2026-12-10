@@ -1,5 +1,6 @@
 """Persist defaults after deployment writes, without rewriting user choices."""
 import json
+import os
 import stat
 
 import pytest
@@ -42,7 +43,8 @@ def test_missing_defaults_persist_without_session_or_credential_changes(tmp_path
     assert runtime["tools"]["web_search"]["exa_api_key"] == "search-test-key"
     assert actual["tools"]["web_search"]["engine"] == "exa"
     assert json.loads(path.read_text()) == actual
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name != "nt":  # Windows chmod does not implement POSIX owner bits.
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     before, stamp = path.read_bytes(), path.stat().st_mtime_ns
     assert tool_settings.ensure_tool_settings(tmp_path) == actual
     assert path.read_bytes() == before

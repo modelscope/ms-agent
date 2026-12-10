@@ -1072,7 +1072,7 @@ def _workspace_rel(workspace: str, abspath: str) -> str | None:
     root = os.path.normpath(workspace)
     if not abspath.startswith(root + os.sep):
         return None
-    return os.path.relpath(abspath, root)
+    return os.path.relpath(abspath, root).replace(os.sep, "/")
 
 
 _RENDERED_MD_RE = re.compile(r"^OK: rendered plan markdown to (.+)$")

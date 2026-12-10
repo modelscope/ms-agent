@@ -155,6 +155,8 @@ export interface Mcp {
   description: string
   transport: McpTransport
   endpoint: string
+  command?: string | null
+  args?: string[]
   enabled: boolean
   scope: Scope
   /** stdio env vars / remote auth headers (ms_agent backend round-trips these). */

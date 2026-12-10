@@ -1,5 +1,7 @@
 # 故障排查
 
+PowerShell 执行策略、Python Launcher、pnpm PATH 和 Windows 文件错误的处理见 [Windows 安装与使用指南](../get-started/windows.md)。优先使用 `.cmd` / `.exe`，无需修改执行策略。
+
 按“环境 → 服务 → 模型 → 工具 → 状态”逐层检查，一次只改变一个条件。优先使用小任务重现，不先删除缓存、项目或全部配置。
 
 ## 启动与环境

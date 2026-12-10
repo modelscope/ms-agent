@@ -233,6 +233,8 @@ https://github.com/user-attachments/assets/43b3c1cc-555a-4184-b1dd-66e0a21e7a12
 > [!IMPORTANT]
 > The WebUI requires **Python 3.12+**, **Node.js 22.22.0+**, and **pnpm 10.17.1**.
 
+**Windows PowerShell:** follow the complete [Windows installation and usage guide](docs/en/get-started/windows.md), including executable-based commands that do not require changing PowerShell execution policy. The commands below use macOS/Linux shell syntax.
+
 Check the versions with `python3 --version` and `node --version`; see the [Quick start](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/en/get-started/quick-start.md#prepare-python) for environment setup. With Python 3.12+, create and activate a virtual environment, or activate an existing one:
 
 ```bash

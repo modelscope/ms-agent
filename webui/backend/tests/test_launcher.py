@@ -70,9 +70,9 @@ def _record_build_manifest(cwd):
     always checked against the script `pnpm build` actually uses. It is TypeScript,
     so it goes through the frontend's own tsx; both paths are absolute because the
     manifest is recorded with `cwd` set to the frontend being described."""
-    tsx = Path(launcher.FRONTEND_DIR) / "node_modules/.bin/tsx"
+    tsx = Path(launcher.FRONTEND_DIR) / "node_modules/tsx/dist/cli.mjs"
     script = Path(launcher.FRONTEND_DIR) / "scripts/buildManifest.ts"
-    subprocess.run([str(tsx), str(script)], cwd=cwd, check=True)
+    subprocess.run(["node", str(tsx), str(script)], cwd=cwd, check=True)
 
 
 @pytest.fixture

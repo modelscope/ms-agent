@@ -85,14 +85,17 @@ def test_webui_health_stays_fast_during_live_model_list(tmp_path, monkeypatch):
     stop = threading.Event()
 
     def poll_health():
-        while not stop.is_set():
-            started = time.perf_counter()
-            try:
-                response = httpx.get(f'{base}/api/health', timeout=5)
-                samples.append((started, time.perf_counter() - started, response.status_code))
-            except httpx.HTTPError as exc:
-                samples.append((started, time.perf_counter() - started, str(exc)))
-            time.sleep(0.05)
+        # Measure server response time, excluding repeated client/SSL trust-store
+        # construction (which can itself take a second on Windows).
+        with httpx.Client(base_url=base, timeout=5, trust_env=False) as health:
+            while not stop.is_set():
+                started = time.perf_counter()
+                try:
+                    response = health.get('/api/health')
+                    samples.append((started, time.perf_counter() - started, response.status_code))
+                except httpx.HTTPError as exc:
+                    samples.append((started, time.perf_counter() - started, str(exc)))
+                time.sleep(0.05)
 
     try:
         with httpx.Client(base_url=base, timeout=60) as client:

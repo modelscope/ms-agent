@@ -58,6 +58,7 @@ MCP connections, or workflows as needed.
 
    get-started/introduction
    get-started/quick-start
+   get-started/windows
    get-started/python-sdk
 
 .. toctree::
