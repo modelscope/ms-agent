@@ -3,6 +3,8 @@ import asyncio
 import shutil
 import time
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -296,3 +298,196 @@ def test_download_does_not_block_lists_and_can_be_cancelled(api, monkeypatch):
     cancelled = client.delete('/api/skills/operations/'
                               + row['id']).json()['data']
     assert cancelled['status'] == 'cancelled'
+
+
+@pytest.fixture
+def notices(monkeypatch):
+    events = []
+    monkeypatch.setattr(management.event_bus, 'publish', events.append)
+    return events
+
+
+@pytest.mark.parametrize('scope_kind', [
+    'api-global', 'api-project', 'sdk-global', 'sdk-project', 'sdk-unknown',
+])
+def test_changed_announces_exact_scopes(tmp_path, monkeypatch, notices, scope_kind):
+    from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
+    from app.backends.ms_agent.skill_index import skill_index
+    from ms_agent.skill.management import SkillScope
+
+    projects = [
+        SimpleNamespace(id='one', path=str(tmp_path)),
+        SimpleNamespace(id='alias', path=str(tmp_path / '.')),
+        SimpleNamespace(id='other', path=str(tmp_path / 'other')),
+    ]
+    monkeypatch.setattr(management, 'pm', lambda: SimpleNamespace(list=lambda: projects))
+    dirty, invalidate = Mock(), Mock()
+    monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
+    monkeypatch.setattr(skill_index, 'invalidate', invalidate)
+    scope, expected = {
+        'api-global': ('global', ['global']),
+        'api-project': ('project:one', ['project:one']),
+        'sdk-global': (SkillScope(), ['global']),
+        'sdk-project': (SkillScope(str(tmp_path)), ['project:one', 'project:alias']),
+        'sdk-unknown': (SkillScope(str(tmp_path / 'missing')), []),
+    }[scope_kind]
+
+    management._changed(scope)
+
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH', 'scopes': expected}]
+    assert [call.args[0] for call in dirty.call_args_list] == expected
+    assert [call.args[0] for call in invalidate.call_args_list] == expected
+
+
+@pytest.mark.parametrize('scope', ['global', 'project:one'])
+@pytest.mark.parametrize('kind', ['checking', 'resolving', 'preparing', 'applying'])
+def test_completed_only_checks_announce_api_scope(monkeypatch, notices, scope, kind):
+    from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
+    from app.backends.ms_agent.skill_index import skill_index
+
+    dirty, invalidate = Mock(), Mock()
+    monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
+    monkeypatch.setattr(skill_index, 'invalidate', invalidate)
+    management._completed(scope, kind)
+    assert notices == ([{'path': '/api/skills', 'method': 'PATCH', 'scopes': [scope]}]
+                       if kind == 'checking' else [])
+    dirty.assert_not_called()
+    invalidate.assert_not_called()
+
+
+@pytest.mark.parametrize('project_scope', [False, True])
+def test_skill_crud_keeps_generic_broadcast_and_precise_hints(api, notices, monkeypatch,
+                                                            project_scope):
+    from app.backends.ms_agent import skills
+
+    client, source = api
+    project = client.get('/api/projects').json()['data'][0]
+    scope = 'project:' + project['id'] if project_scope else 'global'
+    changed = {'path': '/api/skills', 'method': 'PATCH', 'scopes': [scope]}
+    created = client.post('/api/skills', json={
+        'name': 'notice-content', 'content': 'Example', 'scope': scope,
+    })
+    assert created.status_code == 201, created.text
+    assert notices == [changed, {'path': '/api/skills', 'method': 'POST', 'scopes': [scope]}]
+    path = '/api/skills/' + created.json()['data']['id']
+    notices.clear()
+    assert client.patch(path, json={'enabled': False, 'scope': 'ignored'}).status_code == 200
+    assert notices == [{'path': path, 'method': 'PATCH', 'scopes': [scope]}]
+    notices.clear()
+    get_skill = Mock(wraps=skills.get_skill)
+    monkeypatch.setattr(skills, 'get_skill', get_skill)
+    assert client.delete(path).status_code == 200
+    # The existing mutation gate reads before deletion. The envelope must not
+    # read again afterwards or guess a scope from the opaque sidecar id.
+    assert get_skill.call_count == 1
+    assert notices == [changed, {'path': path, 'method': 'DELETE'}]
+    notices.clear()
+    imported = client.post('/api/skills/import-path', json={
+        'path': str(source.root), 'scope': scope,
+    })
+    assert imported.status_code == 201, imported.text
+    assert notices == [changed, {
+        'path': '/api/skills/import-path', 'method': 'POST', 'scopes': [scope],
+    }]
+    path = '/api/skills/' + imported.json()['data'][0]['id']
+    notices.clear()
+    get_skill.reset_mock()
+    assert client.delete(path).status_code == 200
+    assert get_skill.call_count == 1
+    assert notices[-1] == {'path': path, 'method': 'DELETE', 'scopes': [scope]}
+    assert all(event['scopes'] == [scope] for event in notices)
+
+
+@pytest.mark.parametrize('project_scope', [False, True])
+def test_mcp_writes_announce_response_body_or_decoded_id_scope(api, notices, monkeypatch,
+                                                            project_scope):
+    from app.backends.ms_agent import mcps
+
+    client, _ = api
+    project = client.get('/api/projects').json()['data'][0]
+    scope = 'project:' + project['id'] if project_scope else 'global'
+    created = client.post('/api/mcps', json={
+        'name': 'notice/工具:one', 'transport': 'sse',
+        'endpoint': 'https://example.com/sse', 'scope': scope,
+    })
+    assert created.status_code == 201, created.text
+    assert notices == [{'path': '/api/mcps', 'method': 'POST', 'scopes': [scope]}]
+    path = '/api/mcps/' + created.json()['data']['id']
+    notices.clear()
+    assert client.patch(path, json={'enabled': False, 'scope': 'ignored'}).status_code == 200
+    assert notices == [{'path': path, 'method': 'PATCH', 'scopes': [scope]}]
+
+    async def reconnect(mcp_id):
+        return {'scheduled': 1}
+
+    monkeypatch.setattr(mcps, 'reconnect', reconnect)
+    notices.clear()
+    assert client.post(path + '/reconnect').status_code == 200
+    assert notices == [{'path': path + '/reconnect', 'method': 'POST', 'scopes': [scope]}]
+    notices.clear()
+    get_mcp = Mock(wraps=mcps.get_mcp)
+    monkeypatch.setattr(mcps, 'get_mcp', get_mcp)
+    assert client.delete(path).status_code == 200
+    get_mcp.assert_not_called()
+    assert notices == [{'path': path, 'method': 'DELETE', 'scopes': [scope]}]
+    for servers in ([{
+        'name': 'replacement', 'transport': 'sse',
+        'endpoint': 'https://example.com/replaced', 'scope': scope,
+    }], []):
+        notices.clear()
+        replaced = client.put('/api/mcps', json={'scope': scope, 'servers': servers})
+        assert replaced.status_code == 200, replaced.text
+        assert notices == [{'path': '/api/mcps', 'method': 'PUT', 'scopes': [scope]}]
+
+
+@pytest.mark.parametrize('method,path,status', [
+    ('POST', '/api/skills/sources/inspect', 202),
+    ('POST', '/api/skills/plans/plan-id/apply', 202),
+    ('GET', '/api/skills/operations/operation-id', 200),
+    ('DELETE', '/api/skills/operations/operation-id', 200),
+    ('PATCH', '/api/skills/skill-id', 409),
+    ('POST', '/api/mcps', 401),
+    ('POST', '/api/mcps', 503),
+    ('GET', '/api/skills', 200),
+    ('POST', '/api/presence', 200),
+    ('POST', '/api/chat/inputs', 200),
+    ('POST', '/api/recovery/default-project', 200),
+    ('POST', '/api/events', 200),
+])
+@pytest.mark.asyncio
+async def test_envelope_keeps_broadcast_exclusions(notices, method, path, status):
+    from fastapi import Request
+    from app.core.envelope import _broadcast_change
+
+    request = Request({'type': 'http', 'method': method, 'path': path, 'headers': []})
+    await _broadcast_change(request, status, {'scope': 'global'})
+    assert notices == []
+
+
+@pytest.mark.asyncio
+async def test_nonresource_broadcast_payload_is_unchanged(notices):
+    from fastapi import Request
+    from app.core.envelope import _broadcast_change
+
+    path = '/api/projects/project-id'
+    request = Request({'type': 'http', 'method': 'PATCH', 'path': path, 'headers': []})
+    await _broadcast_change(request, 200, {'scope': 'global'})
+    assert notices == [{'path': path, 'method': 'PATCH'}]
+
+
+@pytest.mark.parametrize('query,scope', [
+    (b'', 'global'),
+    (b'scope=project%3Aproject-id', 'project:project-id'),
+])
+@pytest.mark.asyncio
+async def test_instruction_broadcast_preserves_scope(notices, query, scope):
+    from fastapi import Request
+    from app.core.envelope import _broadcast_change
+
+    path = '/api/instructions'
+    request = Request({
+        'type': 'http', 'method': 'PUT', 'path': path,
+        'headers': [], 'query_string': query,
+    })
+    await _broadcast_change(request, 200, {'content': 'updated'})
+    assert notices == [{'path': path, 'method': 'PUT', 'scopes': [scope]}]

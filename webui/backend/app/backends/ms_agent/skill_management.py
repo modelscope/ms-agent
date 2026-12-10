@@ -35,7 +35,8 @@ def _changed(scope):
     for value in scopes:
         skill_change_tracker.mark_dirty(value)
         skill_index.invalidate(value)
-    event_bus.publish({'path': '/api/skills', 'method': 'PATCH'})
+    event_bus.publish({'path': '/api/skills', 'method': 'PATCH',
+                       'scopes': scopes})
 
 
 def service():
@@ -57,7 +58,8 @@ def _completed(scope, kind):
     if kind == 'checking':
         # Checks change metadata only. Previewing a download must not force a
         # running catalog to reload its unchanged files on the next turn.
-        event_bus.publish({'path': '/api/skills', 'method': 'PATCH'})
+        event_bus.publish({'path': '/api/skills', 'method': 'PATCH',
+                           'scopes': [scope]})
 
 
 async def shutdown():

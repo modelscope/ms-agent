@@ -49,9 +49,9 @@ _CHANGE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _NO_BROADCAST_PREFIXES = ("/api/presence", "/api/chat", "/api/recovery", "/api/events")
 
 
-def _broadcast_change(request: Request, status: int) -> None:
-    """Announce a successful management write so every open page can refresh.
-    Carries the path and method; the frontend maps them to the lists to reload."""
+async def _broadcast_change(request: Request, status: int,
+                            data: Any = None) -> None:
+    """Announce successful writes, including known Skill/MCP locations."""
     if request.method not in _CHANGE_METHODS or not (200 <= status < 300):
         return
     path = request.url.path
@@ -66,7 +66,42 @@ def _broadcast_change(request: Request, status: int) -> None:
     # Imported lazily so this core module stays free of app-package import order
     # concerns; publishing never blocks or raises.
     from app.core.events import event_bus
-    event_bus.publish({"path": path, "method": request.method})
+    event = {"path": path, "method": request.method}
+    if path in ('/api/skills', '/api/mcps') or path.startswith(
+            ('/api/skills/', '/api/mcps/')):
+        rows = data if isinstance(data, list) else [data]
+        scopes = list(dict.fromkeys(row['scope'] for row in rows)) if rows and all(
+            isinstance(row, dict) and isinstance(row.get('scope'), str)
+            for row in rows) else []
+        if not scopes:
+            scope = None
+            try:
+                if (request.method, path) in (
+                        ('POST', '/api/skills'),
+                        ('POST', '/api/skills/import-path'),
+                        ('POST', '/api/mcps'), ('PUT', '/api/mcps')):
+                    # Empty replacements have no response rows; FastAPI has
+                    # already validated and cached the JSON request body.
+                    body = await request.json()
+                    scope = body.get('scope') if isinstance(body, dict) else None
+                elif skill_id := request.path_params.get('skill_id'):
+                    from app.backends.ms_agent.skills import _SRC, _dec_src
+                    if skill_id.startswith(_SRC):
+                        scope, _ = _dec_src(skill_id)
+                    # Sidecar-only IDs carry no location. Never look up a
+                    # deleted entity; omit scopes for a safe full refresh.
+                elif mcp_id := request.path_params.get('mcp_id'):
+                    from app.backends.ms_agent.mcps import _decode_id
+                    scope, _ = _decode_id(mcp_id)
+            except (StarletteHTTPException, ValueError):
+                pass  # Scope hints must not turn a committed write into an error.
+            if isinstance(scope, str):
+                scopes = [scope]
+        if scopes:
+            event['scopes'] = scopes
+    elif path == '/api/instructions':
+        event['scopes'] = [request.query_params.get('scope', 'global')]
+    event_bus.publish(event)
 
 
 class EnvelopeRoute(APIRoute):
@@ -96,7 +131,7 @@ class EnvelopeRoute(APIRoute):
             # Preserve the RESTful status code (e.g. 201 Created). A 204 becomes
             # 200 since the envelope now carries a body.
             status = 200 if response.status_code == 204 else response.status_code
-            _broadcast_change(request, status)
+            await _broadcast_change(request, status, data)
             return success_response(data, status_code=status)
 
         return custom
