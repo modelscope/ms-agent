@@ -297,65 +297,24 @@ export function ChatView({
     }
   }, [isLg, railOpen, railDrawer])
 
-  // Unified empty state (design spec): left-aligned two-line welcome pinned to
-  // the top of the column over the themed backdrop, with the composer below.
-  // Same layout for both new-chat and detail modes — the only difference
-  // between pages is the workspace button (owned by the detail-mode section).
-  const renderEmpty = (ctx: ChatComposerCtx) => (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden justify-center px-4 sm:px-[24px]">
-      <div
-        className={`mx-auto flex w-full motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)] ease-[cubic-bezier(0.4,0,0.2,1)] ${
-          railOpen
-            ? 'max-w-[900px] xl:w-[calc(100cqw-var(--chat-rail-width)-48px)]'
-            : 'xl:max-w-[900px] xl:w-[calc((100cqw-48px)*0.8)]'
-        } flex-col`}
-      >
-        <ChatBackdrop className="mb-10 w-full">
-          <h1 className="text-3xl font-bold text-msa-text-1 sm:text-4xl">
-            Hi <span className="inline-block">👋</span>
-          </h1>
-          <p className="mt-2 text-2xl font-bold text-msa-text-1 sm:text-3xl">
-            {t.home.welcome}
-          </p>
-        </ChatBackdrop>
-        <Composer
-          draftKey={activeSessionId ?? 'new-chat'}
-          focusOnMount={!!location.state?.focusComposer}
-
-          sessionId={activeSessionId}
-          onContextComplete={ctx.refreshMessages}
-          onContextActivityChange={ctx.onContextActivityChange}
-          modelSelection={modelSelection}
-          modelSelectionDisabled={isNewChat && ctx.loading}
-          project={activeProject}
-          onSubmit={ctx.submit}
-          onError={ctx.onError}
-          loading={ctx.loading}
-          onCancel={ctx.abort}
-          onType={ctx.scrollToBottom}
-          onProjectChange={isNewChat ? ctx.setProjectOverride : undefined}
-          thinking={ctx.thinking}
-          pendingInputs={ctx.pendingInputs}
-          onInputPromoted={ctx.onInputPromoted}
-          turnId={ctx.turnId}
-          onOpenFile={openWorkspaceFile}
-          autoSize={{
-            minRows: 2,
-            maxRows: 6
-          }}
-        />
-      </div>
-    </div>
+  const renderWelcome = () => (
+    <ChatBackdrop className="mb-10 w-full">
+      <h1 className="text-3xl font-bold text-msa-text-1 sm:text-4xl">
+        Hi <span className="inline-block">👋</span>
+      </h1>
+      <p className="mt-2 text-2xl font-bold text-msa-text-1 sm:text-3xl">
+        {t.home.welcome}
+      </p>
+    </ChatBackdrop>
   )
   const renderSender = (ctx: ChatComposerCtx) => (
     <div>
       <Composer
         draftKey={activeSessionId ?? 'new-chat'}
         focusOnMount={!!location.state?.focusComposer}
-
-          sessionId={activeSessionId}
-          onContextComplete={ctx.refreshMessages}
-          onContextActivityChange={ctx.onContextActivityChange}
+        sessionId={activeSessionId}
+        onContextComplete={ctx.refreshMessages}
+        onContextActivityChange={ctx.onContextActivityChange}
         modelSelection={modelSelection}
         modelSelectionDisabled={isNewChat && ctx.loading}
         project={activeProject}
@@ -370,6 +329,7 @@ export function ChatView({
         onInputPromoted={ctx.onInputPromoted}
         turnId={ctx.turnId}
         onOpenFile={openWorkspaceFile}
+        autoSize={{ minRows: ctx.isEmpty ? 2 : 1, maxRows: 6 }}
       />
     </div>
   )
@@ -394,7 +354,7 @@ export function ChatView({
       onOpenStep={openStepDetail}
       onOpenFile={openWorkspaceFile}
       onSessionStarted={handleSessionStarted}
-      renderEmpty={renderEmpty}
+      renderWelcome={renderWelcome}
       renderSender={renderSender}
     />
   )
