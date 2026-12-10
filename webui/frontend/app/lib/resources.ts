@@ -43,6 +43,7 @@ type Entry<K extends Kind> = {
   generation: number
   stale: boolean
   pending: Promise<ResourceItems[K]> | null
+  initial: ResourceItems[K] | undefined
 }
 const entries = new Map<string, Entry<Kind>>()
 
@@ -60,8 +61,9 @@ function entryFor<K extends Kind>(
       snapshot: { items: initial ?? null, refreshing: false, failed: false },
       listeners: new Set(),
       generation: 0,
-      stale: !initial,
-      pending: null
+      stale: initial === undefined,
+      pending: null,
+      initial
     }
     entries.set(key, entry)
   }
@@ -93,8 +95,10 @@ export function refreshResource<K extends Kind>(
       return items as ResourceItems[K]
     })
     .catch((error) => {
-      if (generation === entry.generation)
+      if (generation === entry.generation) {
+        entry.stale = true
         publish(entry, { ...entry.snapshot, refreshing: false, failed: true })
+      }
       throw error
     })
     .finally(() => {
@@ -170,9 +174,15 @@ function useResource<K extends Kind>(kind: K, scope: Scope | null) {
     ? refreshResource(kind, scope)
     : Promise.resolve([] as unknown as ResourceItems[K]), [kind, scope])
   useEffect(() => {
-    if (entry && (entry.stale || entry.snapshot.items === null))
+    if (!entry) return
+    if (initial !== undefined && initial !== entry.initial) {
+      entry.initial = initial as ResourceItems[K]
+      if (!entry.pending && !entry.stale)
+        publish(entry, { items: initial as ResourceItems[K], refreshing: false, failed: false })
+    }
+    if (entry.stale || entry.snapshot.items === null)
       void refresh().catch(() => {})
-  }, [entry, refresh])
+  }, [entry, initial, refresh])
   return { ...snapshot, refresh }
 }
 

@@ -15,8 +15,21 @@ import {
 
 const COALESCE_MS = 250
 
+function resyncResources(revalidate: () => void) {
+  invalidateSkillSettings()
+  invalidateResources()
+  invalidateMcpHealth()
+  window.dispatchEvent(new CustomEvent('msa:project-settings-changed', { detail: {} }))
+  window.dispatchEvent(new CustomEvent('msa:workspace-changed', { detail: {} }))
+  revalidate()
+}
+
 export function applyServerChanges(changes: [string, Set<Scope> | null][], revalidate: () => void) {
   const paths = changes.map(([path]) => path)
+  if (paths.includes('/api/events/resync')) {
+    resyncResources(revalidate)
+    return
+  }
   if (paths.includes('/api/skills/management-settings')) invalidateSkillSettings()
   if (paths.some((path) => !/^\/api\/(mcps|skills|models|providers|agent-settings|instructions|profile|search-settings)(\/|$)/.test(path)
     && path !== '/api/memory/check'
@@ -30,7 +43,8 @@ export function applyServerChanges(changes: [string, Set<Scope> | null][], reval
     dispatchMcpSkillChanged({ kind, scopes })
   }
   const providerChanged = paths.some((path) => /^\/api\/providers(\/|$)/.test(path))
-  const modelChanged = paths.some((path) => /^\/api\/models(\/|$)/.test(path))
+  const modelChanged = paths.some((path) => /^\/api\/models(\/|$)/.test(path)
+    || /^\/api\/sessions\/[^/]+\/thinking$/.test(path))
   if (providerChanged || modelChanged) dispatchModelsChanged({ kind: providerChanged ? 'providers' : 'models' })
   const projects = new Set(paths.flatMap((path) => {
     const match = /^\/api\/projects\/([^/]+)\/workspace(\/|$)/.exec(path)
@@ -42,7 +56,7 @@ export function applyServerChanges(changes: [string, Set<Scope> | null][], reval
   for (const [path, scopes] of changes) {
     const project = /^\/api\/projects\/([^/]+)(?:\/memory(?:\/|$)|$)/.exec(path)
     const kind = project ? path.includes('/memory') ? 'memory' : 'project'
-      : path === '/api/agent-settings' ? 'agentSettings'
+      : path === '/api/agent-settings' || /^\/api\/sessions\/[^/]+\/model$/.test(path) ? 'agentSettings'
       : path === '/api/instructions' ? 'instructions'
       : path === '/api/profile' ? 'profile'
       : /^\/api\/search-settings(\/|$)/.test(path) ? 'searchSettings' : null
@@ -92,14 +106,7 @@ export function ServerEventsBridge() {
       timer = window.setTimeout(flush, COALESCE_MS)
     }
     const onOpen = () => {
-      if (opened) {
-        invalidateSkillSettings()
-        invalidateResources()
-        invalidateMcpHealth()
-        window.dispatchEvent(new CustomEvent('msa:project-settings-changed', { detail: {} }))
-        window.dispatchEvent(new CustomEvent('msa:workspace-changed', { detail: {} }))
-        revalidateRef.current()
-      }
+      if (opened) resyncResources(revalidateRef.current)
       opened = true
     }
     const es = new EventSource('/api/events')

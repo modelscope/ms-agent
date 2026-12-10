@@ -353,17 +353,11 @@ export function Composer({
   const [preparing, setPreparing] = useState(false)
   const { items: globalMcpItems } = useMcps('global')
   const { items: globalSkillItems } = useSkills('global')
-  const globalMcps = globalMcpItems ?? []
-  const globalSkills = globalSkillItems ?? []
   const projectScope: Scope | null = effectiveProject
     ? `project:${effectiveProject.id}`
     : null
   const { items: projectMcpItems } = useMcps(projectScope)
   const { items: projectSkillItems } = useSkills(projectScope)
-  const projectMcps = projectScope && projectMcpItems
-    ? { scope: projectScope, items: projectMcpItems } : null
-  const projectSkills = projectScope && projectSkillItems
-    ? { scope: projectScope, items: projectSkillItems } : null
 
   // The picker seeds its project list from the loader once at mount; a project
   // added, renamed or removed elsewhere (or by an external API call) reaches it
@@ -379,17 +373,17 @@ export function Composer({
 
   const mergedMcps = useMemo(
     () => [
-      ...globalMcps,
-      ...(projectMcps?.scope === projectScope ? projectMcps.items : [])
+      ...(globalMcpItems ?? []),
+      ...(projectScope ? projectMcpItems ?? [] : [])
     ],
-    [globalMcps, projectMcps, projectScope]
+    [globalMcpItems, projectMcpItems, projectScope]
   )
   const mergedSkills = useMemo(
     () => [
-      ...globalSkills,
-      ...(projectSkills?.scope === projectScope ? projectSkills.items : [])
+      ...(globalSkillItems ?? []),
+      ...(projectScope ? projectSkillItems ?? [] : [])
     ],
-    [globalSkills, projectSkills, projectScope]
+    [globalSkillItems, projectSkillItems, projectScope]
   )
 
   // Web-search config is GLOBAL, so it is resolved once by the app layout's

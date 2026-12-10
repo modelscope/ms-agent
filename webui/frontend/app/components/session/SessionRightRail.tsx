@@ -54,8 +54,8 @@ interface Props {
   /**
    * Whether the workspace rail is currently open. The rail component stays
    * mounted (width-animated) while closed and keeps subscribing to the shared
-   * project listing. This only gates focus checks and open-file polling;
-   * reopening does not force another listing request.
+   * project listing. Opening refreshes that listing without hiding its cache;
+   * this also gates focus checks and open-file polling.
    */
   active?: boolean
   /**
@@ -429,9 +429,14 @@ export function SessionRightRail({
   }, [syncOpenFile])
   useOnWorkspaceChanged(onWorkspaceChanged, project.id)
 
+  // Opening catches disk writes without SSE and joins any pending listing read.
+  useEffect(() => {
+    if (active === false) return
+    void refresh().catch(() => {})
+  }, [active, refresh])
+
   // Regaining focus also catches writes missed while hidden or made outside
-  // the browser. Explicitly refresh the shared listing and check the open file,
-  // without making reopening the rail another source of listing requests.
+  // the browser. Refresh the shared listing and check the open file.
   useEffect(() => {
     if (active === false) return
     const check = () => {

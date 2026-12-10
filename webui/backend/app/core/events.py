@@ -15,10 +15,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, AsyncIterator
 
-# Per-subscriber buffer. Change notices are tiny and rare; this only bounds a
-# subscriber that has stopped reading (a wedged connection) so it cannot grow
-# without limit. On overflow the oldest notice is dropped for the LATEST, since
-# every notice triggers the same "refresh" and the freshest one wins.
+# Overflow must retain a full resync signal for unrelated resource scopes.
 _QUEUE_MAXSIZE = 128
 
 
@@ -30,17 +27,20 @@ class EventBus:
         self._max = max_queue
 
     def publish(self, event: dict[str, Any]) -> None:
-        """Deliver `event` to every subscriber. Never raises or blocks: a full
-        buffer drops its oldest notice so the newest still lands."""
+        """Deliver notices without blocking; overflow requests a full resync."""
         for q in list(self._subscribers):
             try:
                 q.put_nowait(event)
             except asyncio.QueueFull:
-                try:
-                    q.get_nowait()
+                # Regenerate the marker on every overflow so it cannot be evicted.
+                while True:
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                q.put_nowait({'path': '/api/events/resync', 'method': 'RESYNC'})
+                if not q.full():  # max_queue=1 can only retain the resync marker.
                     q.put_nowait(event)
-                except Exception:
-                    pass
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
         """Yield notices until the consumer stops iterating (client disconnect

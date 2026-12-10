@@ -386,6 +386,50 @@ try {
     assert.equal(matchesSettingsChange({ refresh: false }, ['memory']), false)
     assert.equal(matchesSettingsChange({}, ['memory'], 'project:one'), true)
     console.log('PASS scoped settings filters retain metadata and unknown-resource route refreshes')
+
+    reads.length = 0
+    applyServerChanges([['/api/sessions/session-id/model', null]], revalidate)
+    await refreshResource('agentSettings', 'global')
+    assert.deepEqual(reads, ['/api/agent-settings'])
+    assert.equal(revalidations, 3)
+    console.log('PASS session model changes refresh the shared new-chat default')
+
+    reads.length = 0
+    applyServerChanges([
+      ['/api/sessions/session-id/thinking', null], ['/api/models/fixture', null],
+      ['/api/sessions/session-id/model', null]
+    ], revalidate)
+    await Promise.all([refreshResource('models', 'global'), refreshResource('agentSettings', 'global'), refreshResource('memoryProviders', 'global')])
+    assert.deepEqual(reads.sort(), ['/api/agent-settings', '/api/memory/providers', '/api/models'])
+    assert.equal(revalidations, 4)
+    console.log('PASS session thinking changes refresh the shared catalog without duplicate reads')
+
+    reads.length = 0
+    const notices: string[] = []
+    const settingsNotice = () => { notices.push('settings') }
+    const workspaceNotice = () => { notices.push('workspace') }
+    window.addEventListener('msa:project-settings-changed', settingsNotice)
+    window.addEventListener('msa:workspace-changed', workspaceNotice)
+    try {
+      applyServerChanges([
+        ['/api/events/resync', null], ['/api/skills', new Set(['project:two'])]
+      ], revalidate)
+      await Promise.all([
+        ...catalogKinds.map((kind) => refreshResource(kind, 'global')),
+        refreshResource('workspace', 'project:one'), refreshResource('workspace', 'project:two')
+      ])
+      assert.deepEqual(reads.sort(), [
+        '/api/providers', '/api/models', '/api/agent-settings', '/api/search-settings',
+        '/api/memory/providers', '/api/skills', '/api/mcps',
+        '/api/projects/one/workspace/files', '/api/projects/two/workspace/files'
+      ].sort())
+      assert.deepEqual(notices, ['settings', 'workspace'])
+      assert.equal(revalidations, 5)
+      console.log('PASS queue overflow resynchronizes every subscribed scope and uncached widget')
+    } finally {
+      window.removeEventListener('msa:project-settings-changed', settingsNotice)
+      window.removeEventListener('msa:workspace-changed', workspaceNotice)
+    }
   } finally {
     stops.forEach((stop) => stop())
     if (eventWindow) Object.defineProperty(globalThis, 'window', eventWindow)

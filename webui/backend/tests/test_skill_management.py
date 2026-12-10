@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.backends.ms_agent import skill_management as management
+from app.core.events import EventBus
 from app.core.settings import settings
 from ms_agent.skill.management import ManagedSource, SkillManagementError, SkillUseLease
 from ms_agent.skill.management.models import SourceCollection
@@ -491,3 +492,81 @@ async def test_instruction_broadcast_preserves_scope(notices, query, scope):
     })
     await _broadcast_change(request, 200, {'content': 'updated'})
     assert notices == [{'path': path, 'method': 'PUT', 'scopes': [scope]}]
+
+
+@pytest.mark.parametrize('max_queue,b_event_count', [
+    (128, 128),  # Project A is lost when 128 project B notices arrive.
+    (128, 385),  # Repeated overflow must not evict the resync marker.
+    (128, 513),
+    (2, 9),
+    (1, 1),  # Only the resync marker fits, not the latest scoped notice.
+    (1, 5),
+])
+@pytest.mark.asyncio
+async def test_event_bus_overflow_resyncs_paused_scope_subscriber(max_queue,
+                                                                 b_event_count):
+    bus = EventBus() if max_queue == 128 else EventBus(max_queue=max_queue)
+    subscriber = bus.subscribe()
+    waiting = asyncio.create_task(anext(subscriber))
+    await asyncio.sleep(0)  # Start subscription before publishing, then pause it.
+    try:
+        ready = {'path': '/api/projects', 'method': 'PATCH'}
+        bus.publish(ready)
+        assert await asyncio.wait_for(waiting, 1) == ready
+        assert bus.subscriber_count == 1
+        bus.publish({
+            'path': '/api/skills', 'method': 'PATCH', 'scopes': ['project:A'],
+        })
+        for index in range(b_event_count):
+            latest = {
+                'path': f'/api/skills/skill-{index}', 'method': 'PATCH',
+                'scopes': ['project:B'],
+            }
+            bus.publish(latest)
+
+        assert await asyncio.wait_for(anext(subscriber), 1) == {
+            'path': '/api/events/resync', 'method': 'RESYNC',
+        }
+        if max_queue > 1:
+            for _ in range(max_queue - 1):
+                event = await asyncio.wait_for(anext(subscriber), 1)
+                assert event['scopes'] == ['project:B']
+                if event == latest:
+                    break
+            else:
+                pytest.fail('Latest scoped notice was not retained within capacity')
+
+        # Resuming does not require a reconnect; normal delivery continues.
+        bus.publish(ready)
+        assert await asyncio.wait_for(anext(subscriber), 1) == ready
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        await subscriber.aclose()
+    assert bus.subscriber_count == 0
+
+
+@pytest.mark.parametrize('max_queue', [1, 128])
+@pytest.mark.asyncio
+async def test_event_bus_keeps_scoped_notices_in_order_without_overflow(max_queue):
+    bus = EventBus(max_queue=max_queue)
+    subscriber = bus.subscribe()
+    waiting = asyncio.create_task(anext(subscriber))
+    await asyncio.sleep(0)
+    try:
+        events = [
+            {'path': '/api/skills', 'method': 'PATCH', 'scopes': [f'project:{index}']}
+            for index in range(max_queue)
+        ]
+        for event in events:
+            bus.publish(event)
+        assert await asyncio.wait_for(waiting, 1) == events[0]
+        for event in events[1:]:
+            assert await asyncio.wait_for(anext(subscriber), 1) == event
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        await subscriber.aclose()
+    assert bus.subscriber_count == 0
