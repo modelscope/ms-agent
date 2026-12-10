@@ -25,6 +25,7 @@ import type { FolderTreeActions } from '~/components/common/FolderTree'
 import { IconButton } from '~/components/common/IconButton'
 import { api } from '~/lib/api'
 import { dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
+import { useWorkspaceFiles } from '~/lib/resources'
 import { useSpin } from '~/lib/useSpin'
 import { collectDroppedFiles } from '~/lib/dropFiles'
 import { createWorkspaceEntry } from '~/lib/workspaceCreate'
@@ -52,9 +53,9 @@ interface Props {
   sessionId?: string
   /**
    * Whether the workspace rail is currently open. The rail component stays
-   * mounted (width-animated) while closed, so this drives a file-list refresh
-   * on every open — the agent may have written files while it was hidden.
-   * When omitted, the list loads once on mount (standalone use).
+   * mounted (width-animated) while closed and keeps subscribing to the shared
+   * project listing. This only gates focus checks and open-file polling;
+   * reopening does not force another listing request.
    */
   active?: boolean
   /**
@@ -268,7 +269,8 @@ export function SessionRightRail({
 }: Props) {
   const { t } = useT()
   const { message, modal } = App.useApp()
-  const [files, setFiles] = useState<WorkspaceFile[] | null>(null)
+  const { items, failed, refresh } = useWorkspaceFiles(project.id)
+  const files = items ?? (failed ? [] : null)
   const [refreshing, spin] = useSpin()
   const [filter, setFilter] = useState('')
   // The entry being created: an inline row in the tree, named in place the way
@@ -363,21 +365,12 @@ export function SessionRightRail({
     }
   }, [])
 
-  const loadFiles = () =>
-    api
-      .listWorkspaceFiles(project.id)
-      .then(setFiles)
-      .catch(() => setFiles([]))
-
-  // A project switch must not flash the previous project's tree (or keep its
-  // selected file) while the new list loads — reset to the loading placeholder
-  // first. Reopening the same project keeps the last list visible during the
-  // silent refresh.
+  // The shared hook switches listing scopes immediately. Editor state still
+  // belongs to the previous workspace and must be reset on a project switch.
   const prevProjectRef = useRef(project.id)
   useEffect(() => {
     if (prevProjectRef.current === project.id) return
     prevProjectRef.current = project.id
-    setFiles(null)
     putSelectedFile(null)
     setFileContent(null)
     setDraft('')
@@ -385,15 +378,6 @@ export function SessionRightRail({
     // another project's workspace.
     setStash({})
   }, [project.id])
-
-  // Load on open (and on project change while open). The rail stays mounted at
-  // width 0 when closed, so re-running here — rather than on mount — keeps the
-  // list fresh each time it's reopened. When `active` is not provided, fall back
-  // to a one-shot load on mount.
-  useEffect(() => {
-    if (active === undefined || active) loadFiles()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, project.id])
 
   // Re-read the OPEN file after someone else touched the workspace — on the
   // in-tab event below, on regaining focus, on a poll while it stays open, and
@@ -411,6 +395,7 @@ export function SessionRightRail({
     const path = selectedFileRef.current
     if (!path || previewKind !== 'text') return
     if (diskContent.current === null) return
+    const revision = selectionRevision.current
     let latest: string
     try {
       const f = await api.getWorkspaceFile(project.id, path)
@@ -421,9 +406,12 @@ export function SessionRightRail({
       // don't blame the editor for it.
       return
     }
-    // The open file changed while this was in flight (the user clicked another
-    // one, or a move landed): this text belongs to a file no longer on screen.
-    if (selectedFileRef.current !== path) return
+    // A different selection or project may now own this same relative path.
+    if (
+      selectionRevision.current !== revision ||
+      selectedFileRef.current !== path
+    )
+      return
     if (latest === diskContent.current) return
     diskContent.current = latest
     if (dirty) {
@@ -436,25 +424,19 @@ export function SessionRightRail({
     // not need to be rebuilt when the selection changes.
   }, [project.id, previewKind, dirty])
 
-  // Cross-component sync: another view (e.g. project-edit modal) uploaded files.
-  // Wrapped so the reload also re-reads the open file, and so the event's
-  // optional `created` paths payload isn't forwarded on as an argument.
-  const reloadOnChange = useCallback(() => {
-    loadFiles()
-    void syncOpenFile()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadFiles, syncOpenFile])
-  useOnWorkspaceChanged(reloadOnChange)
+  const onWorkspaceChanged = useCallback((_created?: string[], refresh = true) => {
+    if (refresh) void syncOpenFile()
+  }, [syncOpenFile])
+  useOnWorkspaceChanged(onWorkspaceChanged, project.id)
 
-  // That event bus only carries writes made in THIS tab. Regaining focus is the
-  // cheapest moment to notice all the others — a second tab, a turn that kept
-  // running while this one was hidden, an edit made outside the browser entirely.
-  // One listing fetch per focus, the same one the refresh button does.
+  // Regaining focus also catches writes missed while hidden or made outside
+  // the browser. Explicitly refresh the shared listing and check the open file,
+  // without making reopening the rail another source of listing requests.
   useEffect(() => {
     if (active === false) return
     const check = () => {
       if (document.visibilityState !== 'visible') return
-      loadFiles()
+      void refresh().catch(() => {})
       void syncOpenFile()
     }
     window.addEventListener('focus', check)
@@ -463,8 +445,7 @@ export function SessionRightRail({
       window.removeEventListener('focus', check)
       document.removeEventListener('visibilitychange', check)
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, syncOpenFile])
+  }, [active, refresh, syncOpenFile])
 
   // Focus alone still leaves one case silent: the window never lost focus, and
   // the writer is outside this tab (a turn streaming into another tab, an editor
@@ -520,7 +501,7 @@ export function SessionRightRail({
         .catch(() => {})
     )
     await Promise.all(uploads)
-    dispatchWorkspaceChanged()
+    dispatchWorkspaceChanged(undefined, project.id, false)
   }
 
   // Folder the next OS file picker should upload into. The two hidden inputs are
@@ -720,7 +701,7 @@ export function SessionRightRail({
       await api.moveWorkspaceFile(project.id, src, dest)
       remapSelected(src, dest)
       remapStash(src, dest)
-      dispatchWorkspaceChanged()
+      dispatchWorkspaceChanged(undefined, project.id, false)
     } catch {
       message.error(t.workspace.moveFailed)
     }
@@ -734,7 +715,7 @@ export function SessionRightRail({
       await api.moveWorkspaceFile(project.id, path, dest)
       remapSelected(path, dest)
       remapStash(path, dest)
-      dispatchWorkspaceChanged()
+      dispatchWorkspaceChanged(undefined, project.id, false)
     } catch {
       message.error(t.workspace.renameFailed)
     }
@@ -758,7 +739,7 @@ export function SessionRightRail({
             setFileContent(null)
             setDraft('')
           }
-          dispatchWorkspaceChanged()
+          dispatchWorkspaceChanged(undefined, project.id, false)
         } catch {
           message.error(t.workspace.saveFailed)
         }
@@ -801,7 +782,7 @@ export function SessionRightRail({
         .catch(() => {})
     )
     await Promise.all(uploads)
-    dispatchWorkspaceChanged()
+    dispatchWorkspaceChanged(undefined, project.id, false)
   }
 
   // ---- Batch actions (multi-selection) ----
@@ -830,7 +811,7 @@ export function SessionRightRail({
           )
           clearSelectedIfUnder(items.map((it) => it.path))
           for (const it of items) remapStash(it.path, null)
-          dispatchWorkspaceChanged()
+          dispatchWorkspaceChanged(undefined, project.id, false)
         } catch {
           message.error(t.workspace.saveFailed)
         }
@@ -876,7 +857,7 @@ export function SessionRightRail({
       )
       for (const m of moves) remapSelected(m.src, m.dest)
       for (const m of moves) remapStash(m.src, m.dest)
-      dispatchWorkspaceChanged()
+      dispatchWorkspaceChanged(undefined, project.id, false)
     } catch {
       message.error(t.workspace.moveFailed)
     }
@@ -901,18 +882,16 @@ export function SessionRightRail({
 
   // An external request (e.g. clicking a file card in a chat bubble) opens the
   // rail and selects that path. Keyed by nonce so re-clicking the same file
-  // after closing re-selects it. `loadFiles` refreshes the tree so a freshly
-  // written file is highlighted.
+  // after closing re-selects it. Workspace events update the shared tree;
+  // opening a file does not need another listing request.
   useEffect(() => {
     if (!openFile) return
-    loadFiles()
     selectPath(openFile.path)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openFile?.nonce])
 
-  // Same, for a create request. No `loadFiles` here: the request arrives as the
-  // rail mounts, which loads the list anyway, and the row is held in state — it
-  // appears with the tree once that list is in.
+  // Same, for a create request. The shared hook loads the list on mount; the
+  // naming row is held in state and appears with the tree once that list is in.
   useEffect(() => {
     if (!createEntry) return
     startNewEntry(createEntry.dir, createEntry.kind)
@@ -979,19 +958,8 @@ export function SessionRightRail({
     // overwrite.
     diskContent.current = draft
     setExternalChanged(false)
-    // Reflect updated size / mtime in the tree metadata.
-    setFiles((prev) =>
-      prev
-        ? prev.map((f) =>
-            f.path === res.file.path ? { ...f, ...res.file } : f
-          )
-        : prev
-    )
-    // An edit changes no path, but it does change what other views SHOW about
-    // the file — its size, its modified time, and the project page's "last
-    // edited" line. The merge above only fixes this tree; every other listener
-    // would keep the numbers it read before the save.
-    dispatchWorkspaceChanged()
+    // SSE refreshes shared size / mtime metadata for every workspace view.
+    dispatchWorkspaceChanged(undefined, project.id, false)
     return true
   }
 
@@ -1029,7 +997,7 @@ export function SessionRightRail({
           if (next[p]) next[p] = { ...next[p], disk: latest, changed: true }
         return next
       })
-    if (written.length > 0) dispatchWorkspaceChanged()
+    if (written.length > 0) dispatchWorkspaceChanged(undefined, project.id, false)
     if (selectedFile && dirty && !(await saveSelected(true)))
       rejected.push(selectedFile)
     return rejected
@@ -1158,7 +1126,7 @@ export function SessionRightRail({
               variant="ghost"
               size="sm"
               disabled={refreshing}
-              onClick={() => spin(loadFiles)}
+              onClick={() => spin(() => refresh().catch(() => {}))}
             />
           </Tooltip>
         </div>

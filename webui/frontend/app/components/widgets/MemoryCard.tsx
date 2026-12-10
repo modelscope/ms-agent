@@ -1,6 +1,6 @@
 import { LoadingOutlined } from '@ant-design/icons'
 import { App, Button, Popconfirm, Tooltip, Typography } from 'antd'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { IconButton } from '~/components/common/IconButton'
 import { EmptyState } from '~/components/common/EmptyState'
 import { api } from '~/lib/api'
@@ -45,10 +45,12 @@ export function MemoryCard({ project }: Props) {
   // matters: an unusable vector backend (no embedder, identity mismatch)
   // must read as a problem with a remedy, not as an empty store forever.
   const [error, setError] = useState('')
+  const requestRevision = useRef(0)
 
   const memoryOn = project.memory_enabled
 
   const refresh = useCallback(() => {
+    const revision = ++requestRevision.current
     if (!memoryOn) {
       setItems([])
       return
@@ -56,23 +58,31 @@ export function MemoryCard({ project }: Props) {
     api
       // silent: failures are rendered in the card, so a global toast on every
       // mount would just be a duplicate.
-      .listMemoryItems(project.id, { silent: true })
+      .listMemoryItems(project.id, { silent: true, fresh: true })
       .then((rows) => {
+        if (requestRevision.current !== revision) return
         setItems(rows)
         setError('')
       })
       .catch((e: unknown) => {
+        if (requestRevision.current !== revision) return
         setItems([])
         setError(
           (e instanceof Error && e.message) || t.widgets.memoryLoadFailed
         )
       })
-      .finally(() => setLoaded(true))
+      .finally(() => {
+        if (requestRevision.current === revision) setLoaded(true)
+      })
     // Health surface: embedder identity, config errors, last ingest outcome.
     api
-      .getMemoryStatus(project.id, { silent: true })
-      .then(setStatus)
-      .catch(() => setStatus(null))
+      .getMemoryStatus(project.id, { silent: true, fresh: true })
+      .then((nextStatus) => {
+        if (requestRevision.current === revision) setStatus(nextStatus)
+      })
+      .catch(() => {
+        if (requestRevision.current === revision) setStatus(null)
+      })
     // Re-checked whenever the EMBEDDER choice changes, not just on mount: that
     // choice decides whether the store is still readable at all, so editing it
     // has to re-run the health check — otherwise the card keeps showing a
@@ -86,11 +96,13 @@ export function MemoryCard({ project }: Props) {
     project.memory_embed_provider_id,
     project.memory_embed_model
   ])
-  useEffect(refresh, [refresh])
-  // Re-fetch when the edit modal saves (the user may have changed the embed
-  // model or toggled memory on/off — the status endpoint reflects the new
-  // config immediately).
-  useOnProjectSettingsChanged(refresh)
+  useEffect(() => {
+    refresh()
+    return () => { requestRevision.current++ }
+  }, [refresh])
+  // Memory writes refresh directly; project configuration changes are handled
+  // by the props-dependent effect above, without a second metadata-event read.
+  useOnProjectSettingsChanged(refresh, ['memory'], `project:${project.id}`)
 
   // A background ingest may be in flight right after a turn, and re-embedding
   // a store takes as long as the embedder takes — poll while the server reports
@@ -106,7 +118,7 @@ export function MemoryCard({ project }: Props) {
 
   const deleteItem = async (id: string) => {
     await api.deleteMemoryItem(project.id, id)
-    refresh()
+    setItems((rows) => rows.filter((row) => row.id !== id))
   }
 
   const rebuild = async () => {
@@ -120,7 +132,6 @@ export function MemoryCard({ project }: Props) {
           ? t.widgets.memoryRebuildReused
           : t.widgets.memoryRebuilt.replace('{n}', String(result.migrated))
       )
-      refresh()
     } catch {
       // surfaced by the global toast
     } finally {

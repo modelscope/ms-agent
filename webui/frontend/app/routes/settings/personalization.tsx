@@ -6,7 +6,9 @@ import {
 } from '~/components/project/MemoryModelConfig'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { MsaTextArea } from '~/components/common/MsaTextArea'
-import { api } from '~/lib/api'
+import { api, orThrow } from '~/lib/api'
+import { useLoaderData } from 'react-router'
+import { useAgentSettings } from '~/lib/resources'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, Profile } from '~/lib/types'
@@ -18,36 +20,35 @@ export function meta({ matches }: Route.MetaArgs) {
   return [{ title: pageTitle(t, t.settings.navPersonalization, t.settings.title) }]
 }
 
+export async function loader() {
+  const [instruction, profile, agentSettings] = await orThrow(Promise.all([
+    api.getInstruction('global'), api.getProfile(), api.getAgentSettings()
+  ]))
+  return { instruction, profile, agentSettings }
+}
+
 export default function PersonalizationSettings() {
   const { t } = useT()
-  const [content, setContent] = useState('')
-  const [loaded, setLoaded] = useState(false)
-  const [profile, setProfile] = useState<Profile | null>(null)
-  const [settings, setSettings] = useState<AgentSettings | null>(null)
+  const initial = useLoaderData<typeof loader>()
+  const settingsResource = useAgentSettings()
+  const [content, setContent] = useState(initial.instruction.content)
+  const [profile, setProfile] = useState<Profile | null>(initial.profile)
+  const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
   const settingsVersion = useRef(0)
   const pendingWrites = useRef(0)
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve())
 
-  const load = useCallback(() => {
-    api.getInstruction('global').then((r) => {
-      setContent(r.content)
-      setLoaded(true)
-    })
-    api.getProfile().then(setProfile)
-    const version = settingsVersion.current
-    api.getAgentSettings().then((next) => {
-      if (!pendingWrites.current && version === settingsVersion.current) setSettings(next)
-    })
+  const loadInstruction = useCallback(() => {
+    void api.getInstruction('global', { fresh: true }).then((r) => setContent(r.content)).catch(() => {})
   }, [])
-
-  useEffect(load, [load])
-  // These same globals are edited from the project rail (InstructionsCard,
-  // memory config) and by external API calls, all relayed as a project-settings
-  // change — re-read so this page reflects them without a manual reload.
-  useOnProjectSettingsChanged(load)
+  const loadProfile = useCallback(() => { void api.getProfile({ fresh: true }).then(setProfile).catch(() => {}) }, [])
+  useOnProjectSettingsChanged(loadInstruction, ['instructions'], 'global')
+  useOnProjectSettingsChanged(loadProfile, ['profile'], 'global')
+  useEffect(() => {
+    if (!pendingWrites.current && settingsResource.items) setSettings(settingsResource.items)
+  }, [settingsResource.items])
 
   const saveInstruction = async () => {
-    if (!loaded) return
     try {
       await api.putInstruction('global', content)
     } catch {
@@ -80,7 +81,7 @@ export default function PersonalizationSettings() {
     } catch {
       // API errors surface via the global toast (see root ApiErrorBridge).
       if (version === settingsVersion.current) {
-        const next = await api.getAgentSettings()
+        const next = await api.getAgentSettings({ fresh: true })
         if (version === settingsVersion.current) setSettings(next)
       }
     } finally {

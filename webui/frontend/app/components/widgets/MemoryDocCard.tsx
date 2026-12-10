@@ -1,5 +1,5 @@
 import { App, Button, Drawer, Segmented, Tooltip } from 'antd'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { EmptyState } from '~/components/common/EmptyState'
@@ -34,12 +34,14 @@ export function MemoryDocCard({ project }: { project: Project }) {
   const [draft, setDraft] = useState('')
   const [view, setView] = useState<DraftView>('edit')
   const [saving, setSaving] = useState(false)
+  const requestRevision = useRef(0)
   // Reset/Save stay disabled until the draft diverges from what is stored.
   const dirty = draft !== content
 
   const memoryOn = project.memory_enabled
 
   const refresh = useCallback(() => {
+    const revision = ++requestRevision.current
     // Guarded here and not only by the early return further down: that return is
     // a RENDER decision, and effects run no matter what render produced. So a
     // memory-off project still fetched, and the request came back 400 (the
@@ -48,20 +50,26 @@ export function MemoryDocCard({ project }: { project: Project }) {
     // the client had in hand.
     if (!memoryOn) return
     api
-      .getMemoryDoc(project.id, { silent: true })
-      .then((d) => setContent(d.content ?? ''))
-      .catch(() => setContent(''))
-      .finally(() => setLoaded(true))
+      .getMemoryDoc(project.id, { silent: true, fresh: true })
+      .then((d) => {
+        if (requestRevision.current === revision) setContent(d.content ?? '')
+      })
+      .catch(() => {
+        if (requestRevision.current === revision) setContent('')
+      })
+      .finally(() => {
+        if (requestRevision.current === revision) setLoaded(true)
+      })
   }, [project.id, memoryOn])
 
   useEffect(() => {
     setLoaded(false)
     refresh()
+    return () => { requestRevision.current++ }
   }, [refresh])
-  // The document is also written from the chat side and by external API calls
-  // (both relayed as a project-settings change); re-fetch so the preview here
-  // never lags what the agent now reads.
-  useOnProjectSettingsChanged(refresh)
+  // The document is also written from the chat side and by external API calls.
+  // Listen for memory writes; project configuration changes flow through props.
+  useOnProjectSettingsChanged(refresh, ['memory'], `project:${project.id}`)
 
   const openEditor = () => {
     setDraft(content)

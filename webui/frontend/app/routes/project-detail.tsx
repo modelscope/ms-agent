@@ -1,4 +1,4 @@
-import { useLoaderData, useRevalidator } from 'react-router'
+import { useLoaderData, useRevalidator, type ShouldRevalidateFunctionArgs } from 'react-router'
 import { useState } from 'react'
 import { ProjectOverviewView } from '~/components/project/ProjectOverviewView'
 import { NewProjectModal } from '~/components/project/NewProjectModal'
@@ -28,6 +28,18 @@ export async function loader({ params }: Route.LoaderArgs) {
     orThrow(api.listSessions(projectId))
   ])
   return { project, sessions }
+}
+
+export function shouldRevalidate({
+  currentUrl,
+  nextUrl,
+  formMethod,
+  defaultShouldRevalidate
+}: ShouldRevalidateFunctionArgs) {
+  if ((!formMethod || formMethod === 'GET')
+    && currentUrl.pathname === nextUrl.pathname
+    && currentUrl.search !== nextUrl.search) return false
+  return defaultShouldRevalidate
 }
 
 export default function ProjectDetailPage() {

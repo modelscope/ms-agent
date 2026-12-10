@@ -2,9 +2,9 @@ import { AutoComplete, Button, InputNumber, Radio, Select } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { api } from '~/lib/api'
-import { useOnModelsChanged } from '~/lib/events'
+import { useMemoryProviders, useModels, useProviders } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
-import type { MemoryModelCheckResult, MemoryProviderOption, Model, Provider } from '~/lib/types'
+import type { MemoryModelCheckResult } from '~/lib/types'
 
 /** The per-project (or default) memory-model group, API field names. */
 export interface MemoryModelValue {
@@ -100,43 +100,28 @@ function ModelInput({ value, onCommit, options, invalid, refresh }: {
  */
 export function MemoryModelConfig({ value, onChange, errors }: Props) {
   const { t } = useT()
-  const [providers, setProviders] = useState<Provider[]>([])
-  const [models, setModels] = useState<Model[]>([])
-  const [availability, setAvailability] = useState<MemoryProviderOption[]>([])
-  const [loadFailed, setLoadFailed] = useState(false)
+  const providerResource = useProviders()
+  const modelResource = useModels()
+  const memoryResource = useMemoryProviders()
+  const providers = useMemo(() => (providerResource.items ?? []).filter((p) => p.enabled), [providerResource.items])
+  const models = modelResource.items ?? []
+  const availability = memoryResource.items ?? []
+  const loadFailed = providerResource.failed || modelResource.failed || memoryResource.failed
   const [check, setCheck] = useState<MemoryModelCheckResult | null>(null)
   const [checkFailed, setCheckFailed] = useState(false)
   const [checking, setChecking] = useState(false)
-  const alive = useRef(false)
-  const sequence = useRef(0)
   const request = useRef<AbortController | null>(null)
   const refresh = useCallback(() => {
-    const seq = ++sequence.current
-    Promise.all([api.listProviders(), api.listModels(), api.listMemoryProviders()])
-      .then(([ps, ms, info]) => {
-        if (!alive.current || seq !== sequence.current) return
-        setProviders(ps.filter((p) => p.enabled))
-        setModels(ms)
-        setAvailability(info)
-        setLoadFailed(false)
-      })
-      .catch(() => {
-        if (alive.current && seq === sequence.current) setLoadFailed(true)
-      })
-  }, [])
-  useOnModelsChanged(refresh)
-
+    void Promise.all([providerResource.refresh(), modelResource.refresh(), memoryResource.refresh()]).catch(() => {})
+  }, [providerResource.refresh, modelResource.refresh, memoryResource.refresh])
   useEffect(() => {
-    alive.current = true
-    refresh()
-    window.addEventListener('focus', refresh)
+    const onFocus = () => { void memoryResource.refresh().catch(() => {}) }
+    window.addEventListener('focus', onFocus)
     return () => {
-      alive.current = false
-      sequence.current++
       request.current?.abort()
-      window.removeEventListener('focus', refresh)
+      window.removeEventListener('focus', onFocus)
     }
-  }, [refresh])
+  }, [memoryResource.refresh])
   const configKey = JSON.stringify([
     value.memory_llm_provider_id, value.memory_llm_model,
     value.memory_embed_mode, value.memory_embed_provider_id, value.memory_embed_model

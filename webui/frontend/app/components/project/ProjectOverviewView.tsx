@@ -25,7 +25,8 @@ import { ApiError, api, describeFailure } from '~/lib/api'
 import { conversationMessages, useSessionChat } from '~/lib/sessionChat'
 import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
 import { MessageList } from '~/components/messages/MessageList'
-import { dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
+import { dispatchWorkspaceChanged } from '~/lib/events'
+import { useWorkspaceFiles } from '~/lib/resources'
 import { useSpin } from '~/lib/useSpin'
 import type { AgentInput, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import {
@@ -479,7 +480,8 @@ function WorkspacePanel({
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const { t } = useT()
   const { message } = App.useApp()
-  const [files, setFiles] = useState<WorkspaceFile[] | null>(null)
+  const { items, failed, refresh } = useWorkspaceFiles(project.id)
+  const files = items ?? (failed ? [] : null)
   const [refreshing, spin] = useSpin()
   const [currentPath, setCurrentPath] = useState('')
   const [downloadingAll, setDownloadingAll] = useState(false)
@@ -493,19 +495,6 @@ function WorkspacePanel({
       folderInputRef.current.setAttribute('directory', '')
     }
   }, [])
-
-  const loadFiles = () =>
-    api
-      .listWorkspaceFiles(project.id)
-      .then(setFiles)
-      .catch(() => setFiles([]))
-
-  useEffect(() => {
-    loadFiles()
-  }, [project.id])
-
-  // Re-fetch when another component uploads/creates files in this workspace.
-  useOnWorkspaceChanged(loadFiles)
 
   const handleUpload = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return
@@ -522,9 +511,8 @@ function WorkspacePanel({
         .catch(() => {})
     )
     await Promise.all(uploads)
-    // Broadcast: refreshes this table (own listener), the workspace rail and
-    // any chat file cards.
-    dispatchWorkspaceChanged()
+    // SSE provides the authoritative shared-list refresh after management CRUD.
+    dispatchWorkspaceChanged(undefined, project.id, false)
   }
 
   // Zip the whole workspace and download it as `<project>.zip`.
@@ -745,7 +733,7 @@ function WorkspacePanel({
                     />
                   }
                   disabled={refreshing}
-                  onClick={() => spin(loadFiles)}
+                  onClick={() => spin(() => refresh().catch(() => {}))}
                 />
               </Tooltip>
               <Dropdown
@@ -907,7 +895,7 @@ function WorkspacePanel({
                           await api
                             .deleteWorkspaceFile(project.id, record.path)
                             .catch(() => {})
-                          dispatchWorkspaceChanged()
+                          dispatchWorkspaceChanged(undefined, project.id, false)
                         }}
                         okText={t.workspace.delete}
                         cancelText={t.workspace.cancel}
@@ -942,7 +930,7 @@ function WorkspacePanel({
                     />
                   }
                   disabled={refreshing}
-                  onClick={() => spin(loadFiles)}
+                  onClick={() => spin(() => refresh().catch(() => {}))}
                 />
               </Tooltip>
               <Dropdown

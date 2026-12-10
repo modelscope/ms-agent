@@ -1,10 +1,11 @@
 import { Input, Select } from 'antd'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { useLoaderData } from 'react-router'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
-import { api } from '~/lib/api'
-import { useOnProjectSettingsChanged } from '~/lib/events'
+import { api, orThrow } from '~/lib/api'
+import { useSearchSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
-import type { SearchProvider, SearchSettings } from '~/lib/types'
+import type { SearchSettings } from '~/lib/types'
 import { metaDict, pageTitle } from '~/lib/pageTitle'
 import type { Route } from './+types/search'
 import { KeyResetButton, KeyStatusTag } from '~/components/common/KeyStatus'
@@ -14,10 +15,18 @@ export function meta({ matches }: Route.MetaArgs) {
   return [{ title: pageTitle(t, t.settings.navSearch, t.settings.title) }]
 }
 
+export async function loader() {
+  const [providers, searchSettings] = await orThrow(Promise.all([
+    api.listSearchProviders(), api.getSearchSettings()
+  ]))
+  return { providers, searchSettings }
+}
+
 export default function SearchSettingsPage() {
   const { t } = useT()
-  const [providers, setProviders] = useState<SearchProvider[]>([])
-  const [settings, setSettings] = useState<SearchSettings | null>(null)
+  const { providers } = useLoaderData<typeof loader>()
+  const resource = useSearchSettings()
+  const [settings, setSettings] = useState<SearchSettings | null>(resource.items)
   // What the user typed, kept PER PROVIDER and only for this page visit. The
   // stored key is never sent to the client, so without this the field blanked
   // itself the moment a save landed and there was no way to re-read what you had
@@ -29,18 +38,8 @@ export default function SearchSettingsPage() {
   const savedDrafts = useRef<Record<string, string>>({})
 
   useEffect(() => {
-    api.listSearchProviders().then(setProviders)
-  }, [])
-
-  const loadSettings = useCallback(() => {
-    api.getSearchSettings().then(setSettings)
-  }, [])
-  useEffect(loadSettings, [loadSettings])
-  // Web-search config is a global singleton edited from the composer pill and by
-  // external API calls (relayed as a project-settings change) — re-read so this
-  // page stays in sync. Typed key drafts live in separate state, so a refresh
-  // here never discards what the user is entering.
-  useOnProjectSettingsChanged(loadSettings)
+    if (resource.items) setSettings(resource.items)
+  }, [resource.items])
 
   const provider = providers.find((p) => p.id === settings?.provider) ?? null
   const needsKey = provider?.requires_key ?? true

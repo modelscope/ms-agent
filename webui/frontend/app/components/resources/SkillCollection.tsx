@@ -6,19 +6,19 @@ import {
   Pagination,
   Segmented
 } from 'antd'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import MoreIcon from '~/assets/icons/more.svg?react'
 import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
 import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
 import { api } from '~/lib/api'
-import { dispatchMcpSkillChanged, useOnMcpSkillChanged } from '~/lib/events'
+import { useSkills } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import {
   isCancelled,
   skillErrorText,
   useSkillOperation
 } from '~/lib/skillManagement'
-import type { Scope, Skill } from '~/lib/types'
+import type { Scope } from '~/lib/types'
 import { SkillCard } from './SkillCard'
 import { SkillDetailDrawer } from './SkillDetailDrawer'
 import { SkillsFromLinkModal } from './SkillsFromLinkModal'
@@ -39,7 +39,7 @@ export function SkillCollection({
   const s = t.skillManagement
   const { message } = App.useApp()
   const operation = useSkillOperation()
-  const [items, setItems] = useState<Skill[] | null>(null)
+  const { items, refresh, failed: loadFailed, refreshing } = useSkills(scope)
   const [selection, setSelection] = useState<{
     id: string | null
     open: boolean
@@ -49,42 +49,14 @@ export function SkillCollection({
   const [checking, setChecking] = useState(false)
   const [autoCheck, setAutoCheck] = useState(true)
   const [error, setError] = useState('')
-  const [loadFailed, setLoadFailed] = useState(false)
-  const [refreshing, setRefreshing] = useState(false)
-  const sequence = useRef(0)
   const pageSize = 12
 
-  const refresh = useCallback(async () => {
-    const seq = ++sequence.current
-    setRefreshing(true)
-    try {
-      const rows = await api.listSkills(scope, { silent: true })
-      if (seq === sequence.current) {
-        setItems(rows)
-        setLoadFailed(false)
-      }
-    } catch {
-      // Keep the last successful snapshot. A failed request is not an empty
-      // library, and the inline retry also works before the first load.
-      if (seq === sequence.current) setLoadFailed(true)
-    } finally {
-      if (seq === sequence.current) setRefreshing(false)
-    }
-  }, [scope])
-
   useEffect(() => {
-    setItems(null)
     setPage(1)
     setSelection({ id: null, open: false })
     setFilter('all')
     setError('')
-    setLoadFailed(false)
-    refresh()
-    return () => {
-      sequence.current++
-    }
-  }, [refresh])
-  useOnMcpSkillChanged(refresh)
+  }, [scope])
 
   async function check(force: boolean) {
     if (checking) return
@@ -94,7 +66,6 @@ export function SkillCollection({
       const result = (await operation.run(() =>
         api.checkSkillUpdates(scope, force)
       )) as { remote_status: string }[]
-      await refresh()
       if (
         force &&
         result.every(
@@ -139,12 +110,10 @@ export function SkillCollection({
   if (selection.open && !detail) {
     setSelection({ ...selection, open: false })
   }
-  const changed = dispatchMcpSkillChanged
   const imported = () => {
     onImportingChange(null)
     setFilter('all')
     setPage(1)
-    changed()
   }
 
   return (
@@ -216,7 +185,11 @@ export function SkillCollection({
           className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg bg-msa-fill-2 px-4 py-3 text-sm text-msa-text-2"
         >
           <span>{s.listFailed}</span>
-          <Button size="small" loading={refreshing} onClick={refresh}>
+          <Button
+            size="small"
+            loading={refreshing}
+            onClick={() => { void refresh().catch(() => {}) }}
+          >
             {s.retry}
           </Button>
         </div>
@@ -252,13 +225,11 @@ export function SkillCollection({
                     onView={() => setSelection({ id: skill.id, open: true })}
                     onToggle={async (enabled) => {
                       await api.updateSkill(skill.id, { enabled })
-                      changed()
                     }}
                     onRemove={
                       skill.removable
                         ? async () => {
                             await api.deleteSkill(skill.id)
-                            changed()
                           }
                         : undefined
                     }

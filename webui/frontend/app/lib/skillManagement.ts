@@ -70,8 +70,10 @@ export async function waitSkillOperation<T>(
     onProgress?.(operation)
   }
   publish()
+  let firstPoll = true
   while (operation.status === 'queued' || operation.status === 'running') {
-    await pause(700, signal)
+    if (!firstPoll) await pause(700, signal)
+    firstPoll = false
     operation = await api.skillOperation<T>(operation.id)
     if (Date.now() > deadline)
       throw new SkillOperationError({

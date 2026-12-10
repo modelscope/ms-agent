@@ -182,7 +182,10 @@ export function ChatPanel({
   }, [sid])
   useEffect(refreshPlan, [refreshPlan])
   useEffect(refreshArtifacts, [refreshArtifacts])
-  useOnWorkspaceChanged(refreshArtifacts)
+  const onWorkspaceChanged = useCallback((_created?: string[], refresh = true) => {
+    if (refresh) refreshArtifacts()
+  }, [refreshArtifacts])
+  useOnWorkspaceChanged(onWorkspaceChanged, projectId ?? undefined)
 
   const latest = [...state.active].reverse().find(item => item.message.role === 'assistant')?.message
   const tasks = [...(latest?.parts ?? [])].reverse().find(part => part.kind === 'tasks')
@@ -200,10 +203,10 @@ export function ChatPanel({
   const fileSignature = filePaths.join('|')
   useEffect(() => {
     if (!fileSignature) return
-    dispatchWorkspaceChanged(fileSignature.split('|'))
+    dispatchWorkspaceChanged(fileSignature.split('|'), projectId ?? undefined)
     const timer = setTimeout(refreshArtifacts, 400)
     return () => clearTimeout(timer)
-  }, [fileSignature, refreshArtifacts])
+  }, [fileSignature, projectId, refreshArtifacts])
 
   const wasRunning = useRef(false)
   const completedHistory = useRef(initialMessages?.length ?? 0)
@@ -215,11 +218,11 @@ export function ChatPanel({
       revalidateRef.current()
       refreshPlan()
       refreshArtifacts()
-      dispatchWorkspaceChanged()
+      dispatchWorkspaceChanged(undefined, projectId ?? undefined)
     }
     wasRunning.current = state.running
     completedHistory.current = state.history.length
-  }, [sid, state.running, state.history.length, refreshPlan, refreshArtifacts])
+  }, [sid, projectId, state.running, state.history.length, refreshPlan, refreshArtifacts])
 
   const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[],
     modelId?: string, reasoningEffort?: ReasoningEffort, delivery?: 'queue' | 'steer') => {

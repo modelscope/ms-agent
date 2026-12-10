@@ -6,7 +6,7 @@ import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
 import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
 import { MsaButton } from '~/components/common/MsaButton'
 import { api } from '~/lib/api'
-import { dispatchMcpSkillChanged, useOnMcpSkillChanged } from '~/lib/events'
+import { useMcps } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import { useMcpHealth } from '~/lib/mcpHealth'
 import type { Mcp, Project, Scope } from '~/lib/types'
@@ -41,7 +41,8 @@ export function McpTabPanel({ project }: Props) {
       },
       { replace: true }
     )
-  const [items, setItems] = useState<Mcp[] | null>(null)
+  const { items: rows, failed } = useMcps(activeScope)
+  const items = rows ?? (failed ? [] : null)
   const [importing, setImporting] = useState<ImportSource>(null)
   const [editingMcp, setEditingMcp] = useState<Mcp | null>(null)
   const [viaJson, setViaJson] = useState(false)
@@ -57,7 +58,6 @@ export function McpTabPanel({ project }: Props) {
   const {
     rows: health,
     sweeping,
-    refresh: refreshHealth,
     check: checkHealth
   } = useMcpHealth()
   const [deepChecking, setDeepChecking] = useState<Set<string>>(new Set())
@@ -75,37 +75,19 @@ export function McpTabPanel({ project }: Props) {
       )
   }
 
-  // `fresh` = a mutation just changed the server set, so the cached sweep is
-  // about the wrong one; a plain mount or scope switch reuses it.
-  const refresh = (fresh = false) =>
-    api
-      .listMcps(activeScope)
-      .then((rows) => {
-        setItems(rows)
-        const known = knownIdsRef.current
-        knownIdsRef.current = new Set(rows.map((r) => r.id))
-        void refreshHealth(fresh)
-        if (known)
-          rows
-            .filter(
-              (r) => r.enabled && r.transport === 'stdio' && !known.has(r.id)
-            )
-            .forEach((r) => deepCheck(r.id))
-      })
-      .catch(() => setItems([]))
-
-  const refreshAndNotify = () => {
-    refresh(true)
-    dispatchMcpSkillChanged()
-  }
   useEffect(() => {
-    refresh()
     setPage(1)
+    knownIdsRef.current = null
   }, [activeScope])
-
-  // Refresh when the set changes elsewhere (the other tab, or an external API
-  // call relayed by the server-event bridge). `fresh` re-runs the health sweep.
-  useOnMcpSkillChanged(() => refresh(true))
+  useEffect(() => {
+    if (!items) return
+    const known = knownIdsRef.current
+    knownIdsRef.current = new Set(items.map((row) => row.id))
+    if (known)
+      items
+        .filter((row) => row.enabled && row.transport === 'stdio' && !known.has(row.id))
+        .forEach((row) => deepCheck(row.id))
+  }, [items])
 
   // Reset state when project changes (the scope itself is URL-driven; a
   // cross-project navigation carries no ?scope, which already means global).
@@ -192,7 +174,6 @@ export function McpTabPanel({ project }: Props) {
                     }
                     onToggle={async (v) => {
                       await api.updateMcp(m.id, { enabled: v })
-                      refreshAndNotify()
                     }}
                     onReconnect={async () => {
                       try {
@@ -219,7 +200,6 @@ export function McpTabPanel({ project }: Props) {
                     onEdit={() => setEditingMcp(m)}
                     onRemove={async () => {
                       await api.deleteMcp(m.id)
-                      refreshAndNotify()
                     }}
                   />
                 ))}
@@ -245,7 +225,7 @@ export function McpTabPanel({ project }: Props) {
         scope={activeScope}
         scopeBadge={scopeBadge}
         items={items ?? []}
-        onSaved={refreshAndNotify}
+        onSaved={() => setViaJson(false)}
         onClose={() => setViaJson(false)}
       />
 
@@ -261,7 +241,6 @@ export function McpTabPanel({ project }: Props) {
         onSaved={() => {
           setImporting(null)
           setEditingMcp(null)
-          refreshAndNotify()
         }}
       />
     </div>

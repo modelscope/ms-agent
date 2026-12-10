@@ -296,6 +296,32 @@ const fp = (path: string) =>
  * Stateless REST helpers. The chat stream is owned by AgentChatProvider +
  * useXChat (see app/lib/agentProvider.ts), not this module.
  */
+const pendingSkillChecks = new Map<string, Promise<SkillOperation>>()
+const recentSkillChecks = new Map<Scope, { at: number; request: Promise<SkillOperation> }>()
+let skillSettings: Promise<{ auto_check: boolean }> | null = null
+
+export function invalidateSkillSettings() { skillSettings = null }
+
+function checkSkillUpdates(scope: Scope, force = false, skill_ids?: string[]) {
+  const key = JSON.stringify([scope, force, skill_ids ? [...skill_ids].sort() : null])
+  const pending = pendingSkillChecks.get(key)
+  if (pending) return pending
+  const recent = recentSkillChecks.get(scope)
+  if (!force && !skill_ids && recent && Date.now() - recent.at < 60_000)
+    return recent.request
+  const request = json<SkillOperation>('/api/skills/update-checks', {
+    method: 'POST', body: JSON.stringify({ scope, force, skill_ids })
+  }, { silent: true })
+  pendingSkillChecks.set(key, request)
+  if (!skill_ids) recentSkillChecks.set(scope, { at: Date.now(), request })
+  const clear = () => { if (pendingSkillChecks.get(key) === request) pendingSkillChecks.delete(key) }
+  request.then(clear, () => {
+    clear()
+    if (recentSkillChecks.get(scope)?.request === request) recentSkillChecks.delete(scope)
+  })
+  return request
+}
+
 export const api = {
   getAuthStatus: (opts?: JsonOpts) => json<AuthStatus>('/api/auth/status', undefined, opts),
   login: (username: string, password: string) => json<null>('/api/auth/login', {
@@ -409,7 +435,8 @@ export const api = {
     `/api/sessions/${pid(sessionId)}/export${q({ format, detail })}`,
 
   // MCPs
-  listMcps: (scope?: Scope) => json<Mcp[]>(`/api/mcps${q({ scope })}`),
+  listMcps: (scope?: Scope, opts?: ApiCallOpts) =>
+    json<Mcp[]>(`/api/mcps${q({ scope })}`, undefined, opts),
   createMcp: (body: Omit<Mcp, 'id' | 'created_at'>) =>
     json<Mcp>('/api/mcps', { method: 'POST', body: JSON.stringify(body) }),
   /** Replace a scope's servers with exactly `servers`, in this order — one
@@ -445,17 +472,21 @@ export const api = {
   // Skills
   listSkills: (scope?: Scope, opts?: ApiCallOpts) =>
     json<Skill[]>(`/api/skills${q({ scope })}`, undefined, opts),
-  skillManagementSettings: () =>
-    json<{ auto_check: boolean }>(
-      '/api/skills/management-settings',
-      undefined,
-      { silent: true }
-    ),
-  setSkillManagementSettings: (auto_check: boolean) =>
-    json<{ auto_check: boolean }>('/api/skills/management-settings', {
-      method: 'PATCH',
-      body: JSON.stringify({ auto_check })
-    }),
+  skillManagementSettings: () => {
+    if (!skillSettings) {
+      const request = json<{ auto_check: boolean }>('/api/skills/management-settings', undefined, { silent: true, fresh: true })
+      skillSettings = request
+      request.catch(() => { if (skillSettings === request) skillSettings = null })
+    }
+    return skillSettings
+  },
+  setSkillManagementSettings: async (auto_check: boolean) => {
+    const settings = await json<{ auto_check: boolean }>('/api/skills/management-settings', {
+      method: 'PATCH', body: JSON.stringify({ auto_check })
+    })
+    skillSettings = Promise.resolve(settings)
+    return settings
+  },
   inspectSkillSource: (scope: Scope, source: string) =>
     json<SkillOperation<SkillSourcePreview>>(
       '/api/skills/sources/inspect',
@@ -475,12 +506,7 @@ export const api = {
       },
       { silent: true }
     ),
-  checkSkillUpdates: (scope: Scope, force = false, skill_ids?: string[]) =>
-    json<SkillOperation>(
-      '/api/skills/update-checks',
-      { method: 'POST', body: JSON.stringify({ scope, force, skill_ids }) },
-      { silent: true }
-    ),
+  checkSkillUpdates,
   prepareSkillUpdate: (id: string, kind: 'update' | 'restore') =>
     json<SkillOperation<SkillPlan>>(
       `/api/skills/${pid(id)}/${kind}-plans`,
@@ -583,7 +609,7 @@ export const api = {
     json<void>(`/api/skills/${pid(id)}`, { method: 'DELETE' }),
 
   // Memory — project-scoped items. 400s when the project has memory off.
-  listMemoryProviders: () => json<MemoryProviderOption[]>('/api/memory/providers'),
+  listMemoryProviders: (opts?: ApiCallOpts) => json<MemoryProviderOption[]>('/api/memory/providers', undefined, opts),
   checkMemoryModels: (body: {
     memory_llm_provider_id: string | null
     memory_llm_model: string | null
@@ -730,8 +756,8 @@ export const api = {
 
   // Instructions (single blob per scope). Used by the personalization page +
   // the project rail's InstructionsCard.
-  getInstruction: (scope: Scope) =>
-    json<Instruction>(`/api/instructions${q({ scope })}`),
+  getInstruction: (scope: Scope, opts?: ApiCallOpts) =>
+    json<Instruction>(`/api/instructions${q({ scope })}`, undefined, opts),
   putInstruction: (scope: Scope, content: string) =>
     json<Instruction>(`/api/instructions${q({ scope })}`, {
       method: 'PUT',
@@ -739,7 +765,7 @@ export const api = {
     }),
 
   // Profile (global singleton — user.md analogue)
-  getProfile: () => json<Profile>('/api/profile'),
+  getProfile: (opts?: ApiCallOpts) => json<Profile>('/api/profile', undefined, opts),
   putProfile: (
     body: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>
   ) =>
@@ -751,7 +777,7 @@ export const api = {
   // Providers + Models
   getCatalogStatus: () => json<CatalogStatus>('/api/model-catalog'),
   updateCatalog: () => json<CatalogStatus>('/api/model-catalog/update', { method: 'POST' }),
-  listProviders: () => json<Provider[]>('/api/providers'),
+  listProviders: (opts?: ApiCallOpts) => json<Provider[]>('/api/providers', undefined, opts),
   createProvider: (body: {
     id: string
     /** Optional — the server falls back to the id. */
@@ -845,7 +871,7 @@ export const api = {
   retryVision: (id: string) =>
     json<Model>(`/api/models/${pid(id)}/vision/retry`, { method: 'POST' }),
 
-  getAgentSettings: () => json<AgentSettings>('/api/agent-settings'),
+  getAgentSettings: (opts?: ApiCallOpts) => json<AgentSettings>('/api/agent-settings', undefined, opts),
   putAgentSettings: (body: Partial<AgentSettings>, opts?: ApiCallOpts) =>
     json<AgentSettings>('/api/agent-settings', {
       method: 'PUT',
@@ -854,7 +880,7 @@ export const api = {
 
   listSearchProviders: () =>
     json<SearchProvider[]>('/api/search-settings/providers'),
-  getSearchSettings: () => json<SearchSettings>('/api/search-settings'),
+  getSearchSettings: (opts?: ApiCallOpts) => json<SearchSettings>('/api/search-settings', undefined, opts),
   putSearchSettings: (body: SearchSettingsUpdate) =>
     json<SearchSettings>('/api/search-settings', {
       method: 'PUT',

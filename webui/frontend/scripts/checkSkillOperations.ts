@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { waitSkillOperation, SkillOperationError } from '../app/lib/skillManagement'
-import type { SkillItemResult, SkillOperation } from '../app/lib/types'
+import type { McpHealth, Skill, SkillItemResult, SkillOperation } from '../app/lib/types'
+import { api, invalidateSkillSettings } from '../app/lib/api'
+import { clearResources, getResourceSnapshot, invalidateResources, refreshResource, subscribeResource, useAgentSettings, useModels, useProviders, useSearchSettings, useSkills } from '../app/lib/resources'
+import { getMcpHealthSnapshot, invalidateMcpHealth, subscribeMcpHealth, sweepMcpHealth, testMcpHealth } from '../app/lib/mcpHealth'
+import { applyServerChanges } from '../app/lib/serverEvents'
+import { dispatchMcpSkillChanged, dispatchModelsChanged, dispatchWorkspaceChanged, matchesSettingsChange } from '../app/lib/events'
+import { createElement } from 'react'
+import { renderToString } from 'react-dom/server'
+import { createMemoryRouter, RouterProvider } from 'react-router'
 
 // Exercise the real API decoder and polling lifecycle with controlled HTTP
 // responses. No timing-dependent UI assertions or production test switches.
@@ -107,5 +115,305 @@ try {
   console.log('PASS cancellation and operation errors remain distinct from item failures')
 } finally {
   clearTimeout(timeout)
+  globalThis.fetch = originalFetch
+}
+
+const skill: Skill = { id: 'fixture', name: 'fixture', scope: 'global', kind: 'bundle',
+  content: 'first', enabled: true, created_at: '', origin: 'managed', removable: true }
+const envelope = (data: unknown) => Response.json({ code: 0, message: 'success', data })
+try {
+  let calls = 0
+  globalThis.fetch = async () => { calls++; return envelope([skill]) }
+  function Probe() {
+    const { items } = useSkills('global')
+    return createElement('p', null, items?.[0].content)
+  }
+  const router = createMemoryRouter([{ id: 'layouts/app', path: '/', element: createElement(Probe), loader: () => ({}) }], {
+    hydrationData: { loaderData: { 'layouts/app': { globalSkills: [skill], globalMcps: [] } } }
+  })
+  assert.match(renderToString(createElement(RouterProvider, { router })), /first/)
+  router.dispose()
+  assert.equal(calls, 0, 'SSR uses its own loader snapshot without populating a shared request cache')
+  console.log('PASS SSR resource snapshots need no additional request')
+
+  function CatalogProbe() {
+    const providers = useProviders().items
+    const models = useModels().items
+    const settings = useAgentSettings().items
+    const search = useSearchSettings().items
+    return createElement('p', null, [providers?.[0].name, models?.[0].name,
+      settings?.default_memory_backend, search?.enabled].join('|'))
+  }
+  const catalogRouter = createMemoryRouter([{ id: 'layouts/app', path: '/', element: createElement(CatalogProbe) }], {
+    hydrationData: { loaderData: { 'layouts/app': {
+      providers: [{ name: 'provider' }], models: [{ name: 'model' }],
+      agentSettings: { default_memory_backend: 'file' }, searchSettings: { enabled: true }
+    } } }
+  })
+  assert.match(renderToString(createElement(RouterProvider, { router: catalogRouter })), /provider\|model\|file\|true/)
+  catalogRouter.dispose()
+  assert.equal(calls, 0)
+  console.log('PASS model and settings consumers reuse SSR catalog snapshots')
+
+  clearResources()
+  const first = deferred<Response>()
+  globalThis.fetch = async () => { calls++; return first.promise }
+  const a = refreshResource('skills', 'global')
+  const b = refreshResource('skills', 'global')
+  assert.equal(a, b)
+  assert.equal(calls, 1)
+  first.resolve(envelope([skill]))
+  await a
+  assert.equal(getResourceSnapshot('skills', 'global').items?.[0].content, 'first')
+  console.log('PASS concurrent list consumers share one request and snapshot')
+
+  calls = 0
+  const stopSkills = subscribeResource('skills', 'global', () => {})
+  const stopProject = subscribeResource('skills', 'project:test', () => {})
+  const stopMcps = subscribeResource('mcps', 'global', () => {})
+  const refreshed = deferred<void>()
+  globalThis.fetch = async (url) => {
+    calls++
+    assert.match(String(url), /skills\?scope=global$/)
+    return envelope([{ ...skill, content: 'updated' }])
+  }
+  const stopUpdated = subscribeResource('skills', 'global', () => {
+    if (getResourceSnapshot('skills', 'global').items?.[0].content === 'updated') refreshed.resolve()
+  })
+  invalidateResources({ kind: 'skills', scopes: ['global'] })
+  await refreshed.promise
+  await refreshResource('skills', 'global')
+  assert.equal(calls, 1)
+  stopSkills(); stopProject(); stopMcps(); stopUpdated()
+  console.log('PASS skill changes do not fetch other scopes or MCPs')
+
+  clearResources()
+  const old = deferred<Response>()
+  const fresh = deferred<void>()
+  calls = 0
+  globalThis.fetch = async () => ++calls === 1 ? old.promise : envelope([{ ...skill, content: 'newest' }])
+  const stopFresh = subscribeResource('skills', 'global', () => {
+    if (getResourceSnapshot('skills', 'global').items?.[0].content === 'newest') fresh.resolve()
+  })
+  const stale = refreshResource('skills', 'global')
+  invalidateResources({ kind: 'skills', scopes: ['global'] })
+  old.resolve(envelope([{ ...skill, content: 'stale' }]))
+  await stale
+  await fresh.promise
+  await refreshResource('skills', 'global')
+  assert.equal(calls, 2)
+  assert.equal(getResourceSnapshot('skills', 'global').items?.[0].content, 'newest')
+  stopFresh()
+  console.log('PASS changes during a request cannot publish stale data')
+
+  globalThis.fetch = async () => Response.json({ code: 500, message: 'failed' }, { status: 500 })
+  await assert.rejects(refreshResource('skills', 'global'))
+  assert.equal(getResourceSnapshot('skills', 'global').failed, true)
+  assert.equal(getResourceSnapshot('skills', 'global').items?.[0].content, 'newest')
+  console.log('PASS list failures retain the last successful snapshot')
+
+  calls = 0
+  invalidateSkillSettings()
+  globalThis.fetch = async () => { calls++; return envelope({ auto_check: false }) }
+  await Promise.all([api.skillManagementSettings(), api.skillManagementSettings()])
+  await api.skillManagementSettings()
+  assert.equal(calls, 1)
+  invalidateSkillSettings()
+  await api.skillManagementSettings()
+  assert.equal(calls, 2)
+  console.log('PASS management settings are reused until invalidated')
+
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {} })
+  try {
+    calls = 0
+    invalidateSkillSettings()
+    const oldSettings = deferred<Response>()
+    globalThis.fetch = async () => ++calls === 1
+      ? oldSettings.promise : envelope({ auto_check: true })
+    const beforeChange = api.skillManagementSettings()
+    invalidateSkillSettings()
+    const afterChange = api.skillManagementSettings()
+    assert.equal(calls, 2)
+    assert.equal((await afterChange).auto_check, true)
+    oldSettings.resolve(envelope({ auto_check: false }))
+    await beforeChange
+    assert.equal((await api.skillManagementSettings()).auto_check, true)
+
+    calls = 0
+    const oldList = deferred<Response>()
+    globalThis.fetch = async () => ++calls === 1
+      ? oldList.promise : envelope([{ ...skill, content: 'after-mutation' }])
+    const directList = api.listSkills('project:direct-request')
+    const stopDirect = subscribeResource('skills', 'project:direct-request', () => {})
+    try {
+      invalidateResources({ kind: 'skills', scopes: ['project:direct-request'] })
+      await refreshResource('skills', 'project:direct-request')
+      assert.equal(calls, 2)
+      oldList.resolve(envelope([skill]))
+      await directList
+      assert.equal(getResourceSnapshot('skills', 'project:direct-request').items?.[0].content, 'after-mutation')
+    } finally {
+      stopDirect()
+    }
+    console.log('PASS resource mutations cannot join a pre-change direct GET')
+  } finally {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+  console.log('PASS invalidated settings never reuse a pre-change request')
+
+  const health: McpHealth = {
+    id: 'fixture-mcp', name: 'fixture-mcp', scope: 'global', healthy: true,
+    level: 'connection', checked_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 120
+  }
+  globalThis.fetch = async () => envelope(health)
+  await testMcpHealth(health.id)
+  const newHealth = deferred<Response>()
+  globalThis.fetch = async () => newHealth.promise
+  const forcedSweep = sweepMcpHealth(true)
+  assert.equal(getMcpHealthSnapshot().rows[health.id].healthy, true)
+  newHealth.resolve(envelope([{ ...health, level: 'command', healthy: false }]))
+  await forcedSweep
+  assert.equal(getMcpHealthSnapshot().rows[health.id].healthy, false)
+  console.log('PASS force refresh retains visible verdicts without merging old-generation results')
+
+  const stopHealth = subscribeMcpHealth(() => {})
+  calls = 0
+  const oldHealth = deferred<Response>()
+  globalThis.fetch = async () => ++calls === 1
+    ? oldHealth.promise : envelope([{ ...health, healthy: false }])
+  const beforeUnmount = sweepMcpHealth(true)
+  stopHealth()
+  invalidateMcpHealth()
+  const stopRemounted = subscribeMcpHealth(() => {})
+  try {
+    const remounted = sweepMcpHealth()
+    oldHealth.resolve(envelope([health]))
+    await Promise.all([beforeUnmount, remounted])
+    await sweepMcpHealth()
+    assert.equal(calls, 2)
+    assert.equal(getMcpHealthSnapshot().sweeping, false)
+    assert.equal(getMcpHealthSnapshot().rows[health.id].healthy, false)
+  } finally {
+    stopRemounted()
+  }
+  console.log('PASS remount during invalidation finishes with a fresh health sweep')
+
+  calls = 0
+  const accepted = deferred<Response>()
+  globalThis.fetch = async () => { calls++; return accepted.promise }
+  const autoA = api.checkSkillUpdates('project:dedup')
+  const autoB = api.checkSkillUpdates('project:dedup')
+  assert.equal(autoA, autoB)
+  accepted.resolve(envelope(operation()))
+  await autoA
+  await api.checkSkillUpdates('project:dedup')
+  assert.equal(calls, 1)
+  globalThis.fetch = async () => { calls++; return envelope(operation()) }
+  await api.checkSkillUpdates('project:dedup', true)
+  await api.checkSkillUpdates('project:dedup')
+  assert.equal(calls, 2, 'forced checks are not suppressed, and suppress redundant background work')
+  await api.checkSkillUpdates('project:another')
+  assert.equal(calls, 3)
+  console.log('PASS update admission deduplicates by scope without suppressing forced checks')
+
+  clearResources()
+  const eventWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
+  const catalogKinds = ['providers', 'models', 'agentSettings', 'searchSettings', 'memoryProviders', 'skills', 'mcps'] as const
+  const stops = catalogKinds.map((kind) => subscribeResource(kind, 'global', () => {}))
+  stops.push(subscribeResource('workspace', 'project:one', () => {}), subscribeResource('workspace', 'project:two', () => {}))
+  try {
+    const reads: string[] = []
+    globalThis.fetch = async (url) => {
+      const path = new URL(String(url), 'http://127.0.0.1:8000').pathname
+      reads.push(path)
+      return envelope(path.endsWith('settings') ? {} : [])
+    }
+    let revalidations = 0
+    const revalidate = () => { revalidations++ }
+    dispatchModelsChanged({ kind: 'models', refresh: false })
+    dispatchWorkspaceChanged(['new.txt'], 'one', false)
+    assert.deepEqual(reads, [])
+    applyServerChanges([
+      ['/api/models/fixture', null], ['/api/agent-settings', null]
+    ], revalidate)
+    await Promise.all([refreshResource('models', 'global'), refreshResource('agentSettings', 'global'), refreshResource('memoryProviders', 'global')])
+    assert.deepEqual(reads.sort(), ['/api/agent-settings', '/api/memory/providers', '/api/models'])
+    assert.equal(revalidations, 0)
+    console.log('PASS coalesced model/settings SSE refreshes each resource once without route reload')
+
+    reads.length = 0
+    applyServerChanges([['/api/providers/fixture', null], ['/api/models/fixture', null]], revalidate)
+    await Promise.all(['providers', 'models', 'agentSettings', 'memoryProviders'].map((kind) =>
+      refreshResource(kind as 'providers' | 'models' | 'agentSettings' | 'memoryProviders', 'global')))
+    assert.deepEqual(reads.sort(), ['/api/agent-settings', '/api/memory/providers', '/api/models', '/api/providers'])
+    assert.equal(revalidations, 0)
+    console.log('PASS provider changes do not refresh skills, workspace or search settings')
+
+    reads.length = 0
+    applyServerChanges([['/api/projects/one/workspace/files', null], ['/api/projects/one/workspace/file', null]], revalidate)
+    await refreshResource('workspace', 'project:one')
+    assert.deepEqual(reads, ['/api/projects/one/workspace/files'])
+    assert.equal(revalidations, 0)
+    console.log('PASS workspace SSE refreshes only its project once')
+
+    reads.length = 0
+    applyServerChanges([['/api/search-settings', null]], revalidate)
+    await refreshResource('searchSettings', 'global')
+    assert.deepEqual(reads, ['/api/search-settings'])
+    assert.equal(revalidations, 0)
+    reads.length = 0
+    dispatchMcpSkillChanged()
+    await Promise.all([refreshResource('skills', 'global'), refreshResource('mcps', 'global')])
+    assert.deepEqual(reads.sort(), ['/api/mcps', '/api/skills'])
+    console.log('PASS search and default MCP/skill notifications leave unrelated caches untouched')
+
+    reads.length = 0
+    applyServerChanges([
+      ['/api/instructions', new Set(['project:one'])],
+      ['/api/profile', null], ['/api/projects/one/memory/doc', null], ['/api/memory/check', null]
+    ], revalidate)
+    assert.equal(revalidations, 0)
+    assert.deepEqual(reads, [])
+    applyServerChanges([['/api/projects/one', null], ['/api/sessions/session-id', null]], revalidate)
+    applyServerChanges([['/api/unknown-resource', null]], revalidate)
+    assert.equal(revalidations, 2)
+    assert.equal(matchesSettingsChange({ kind: 'instructions', scopes: ['project:one'] }, ['instructions'], 'project:one'), true)
+    assert.equal(matchesSettingsChange({ kind: 'instructions', scopes: ['project:two'] }, ['instructions'], 'project:one'), false)
+    assert.equal(matchesSettingsChange({ kind: 'searchSettings' }, ['memory'], 'project:one'), false)
+    assert.equal(matchesSettingsChange({ refresh: false }, ['memory']), false)
+    assert.equal(matchesSettingsChange({}, ['memory'], 'project:one'), true)
+    console.log('PASS scoped settings filters retain metadata and unknown-resource route refreshes')
+  } finally {
+    stops.forEach((stop) => stop())
+    if (eventWindow) Object.defineProperty(globalThis, 'window', eventWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+
+  clearResources()
+  const oldWorkspace = deferred<Response>()
+  let workspaceReads = 0
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/one/') && ++workspaceReads === 1) return oldWorkspace.promise
+    return envelope([{ path: String(url).includes('/one/') ? 'new-one.txt' : 'two.txt' }])
+  }
+  const stopOne = subscribeResource('workspace', 'project:one', () => {})
+  try {
+    const oldOne = refreshResource('workspace', 'project:one')
+    await refreshResource('workspace', 'project:two')
+    invalidateResources({ kind: 'workspace', scopes: ['project:one'] })
+    oldWorkspace.resolve(envelope([{ path: 'stale-one.txt' }]))
+    await oldOne
+    await refreshResource('workspace', 'project:one')
+    assert.equal(getResourceSnapshot('workspace', 'project:one').items?.[0].path, 'new-one.txt')
+    assert.equal(getResourceSnapshot('workspace', 'project:two').items?.[0].path, 'two.txt')
+    assert.equal(workspaceReads, 2)
+    console.log('PASS stale workspace responses cannot overwrite another scope or a newer generation')
+  } finally { stopOne() }
+} finally {
+  clearResources()
+  invalidateSkillSettings()
   globalThis.fetch = originalFetch
 }

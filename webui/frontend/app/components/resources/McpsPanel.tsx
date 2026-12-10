@@ -4,7 +4,7 @@ import { useSearchParams } from 'react-router'
 import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
 import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
 import { api } from '~/lib/api'
-import { useOnMcpSkillChanged } from '~/lib/events'
+import { useMcps } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import { useMcpHealth } from '~/lib/mcpHealth'
 import type { Mcp, Scope } from '~/lib/types'
@@ -33,7 +33,8 @@ export function McpsPanel({
   // Scope lives in the URL (?scope=), so it is derived, not mirrored in state.
   const activeScope: Scope =
     (searchParams.get('scope') as Scope | null) ?? 'global'
-  const [items, setItems] = useState<Mcp[] | null>(null)
+  const { items: rows, failed } = useMcps(activeScope)
+  const items = rows ?? (failed ? [] : null)
   const [editingMcp, setEditingMcp] = useState<Mcp | null>(null)
   const [importingInternal, setImportingInternal] = useState<ImportSource>(null)
   const [page, setPage] = useState(1)
@@ -55,7 +56,6 @@ export function McpsPanel({
   const {
     rows: health,
     sweeping,
-    refresh: refreshHealth,
     check: checkHealth
   } = useMcpHealth()
 
@@ -78,38 +78,19 @@ export function McpsPanel({
       )
   }
 
-  // `[]` on failure, never left at `null`: `null` is this list's "still
-  // loading" and would hold the skeleton up forever (health already settles
-  // that way just below the list request).
-  // `fresh` = a mutation just changed which servers exist or are enabled, so
-  // the cached sweep describes the wrong set and has to be re-run. A plain
-  // mount (or a scope switch) is happy with the cached one.
-  const refresh = (fresh = false) =>
-    api
-      .listMcps(activeScope)
-      .then((rows) => {
-        setItems(rows)
-        const known = knownIdsRef.current
-        knownIdsRef.current = new Set(rows.map((r) => r.id))
-        void refreshHealth(fresh)
-        if (known)
-          rows
-            .filter(
-              (r) => r.enabled && r.transport === 'stdio' && !known.has(r.id)
-            )
-            .forEach((r) => deepCheck(r.id))
-      })
-      .catch(() => setItems([]))
   useEffect(() => {
-    setItems(null)
     setPage(1)
-    knownIdsRef.current = null // new scope = new baseline, not "all new"
-    refresh()
+    knownIdsRef.current = null
   }, [activeScope])
-
-  // Refresh when the set changes elsewhere (e.g. an external API call relayed by
-  // the server-event bridge). `fresh` re-runs the health sweep.
-  useOnMcpSkillChanged(() => refresh(true))
+  useEffect(() => {
+    if (!items) return
+    const known = knownIdsRef.current
+    knownIdsRef.current = new Set(items.map((row) => row.id))
+    if (known)
+      items
+        .filter((row) => row.enabled && row.transport === 'stdio' && !known.has(row.id))
+        .forEach((row) => deepCheck(row.id))
+  }, [items])
 
   const scopeBadge =
     activeScope === 'global'
@@ -153,7 +134,6 @@ export function McpsPanel({
                     }
                     onToggle={async (v) => {
                       await api.updateMcp(m.id, { enabled: v })
-                      refresh(true)
                     }}
                     onReconnect={async () => {
                       try {
@@ -178,7 +158,6 @@ export function McpsPanel({
                     onEdit={() => setEditingMcp(m)}
                     onRemove={async () => {
                       await api.deleteMcp(m.id)
-                      refresh(true)
                     }}
                   />
                 ))}
@@ -203,7 +182,7 @@ export function McpsPanel({
         scope={activeScope}
         scopeBadge={scopeBadge}
         items={items ?? []}
-        onSaved={() => refresh(true)}
+        onSaved={() => onViaJsonChange?.(false)}
         onClose={() => onViaJsonChange?.(false)}
       />
 
@@ -219,7 +198,6 @@ export function McpsPanel({
         onSaved={() => {
           setImporting(null)
           setEditingMcp(null)
-          refresh(true)
         }}
       />
     </div>

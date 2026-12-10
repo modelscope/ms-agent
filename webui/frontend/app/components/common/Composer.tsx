@@ -12,12 +12,9 @@ import IconTask from '~/assets/icons/task.svg?react'
 import { NewProjectModal } from '~/components/project/NewProjectModal'
 import { PillButton } from './PillButton'
 import { api } from '~/lib/api'
+import { useAgentSettings, useMcps, useModels, useProviders, useSearchSettings, useSkills } from '~/lib/resources'
 import { useSessionModel, type SessionModelSelection } from '~/lib/sessionModel'
-import { useModelChanged } from '~/lib/modelChanged'
 import {
-  useOnMcpSkillChanged,
-  useOnModelsChanged,
-  useOnProjectSettingsChanged,
   useOnProjectsChanged,
   dispatchModelsChanged,
   dispatchWorkspaceChanged
@@ -27,15 +24,11 @@ import { useT } from '~/lib/i18n'
 import { clientId } from '~/lib/clientId'
 import type {
   AgentSettings,
-  Mcp,
   Model,
   PermissionMode,
   Project,
-  Provider,
   ReasoningEffort,
-  Scope,
-  SearchSettings,
-  Skill
+  Scope
 } from '~/lib/types'
 import { FileCard, FileTypeIcon, fileToAttached } from './FileCard'
 import type { AttachedFile } from './FileCard'
@@ -283,6 +276,7 @@ export function Composer({
   }, [pillsExpanded])
 
   const [projects, setProjects] = useState<Project[]>(appData?.projects ?? [])
+  useEffect(() => { if (appData?.projects) setProjects(appData.projects) }, [appData?.projects])
   const [createOpen, setCreateOpen] = useState(false)
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
 
@@ -311,9 +305,12 @@ export function Composer({
   // real labels in the very first paint. Seeding state (rather than reading the
   // loader on every render) keeps the optimistic updates below working: a model
   // switch shows immediately without waiting for a revalidation.
-  const [models, setModels] = useState<Model[] | null>(appData?.models ?? null)
-  const modelsRevision = useRef(0)
-  const modelReadSeq = useRef(0)
+  const modelResource = useModels()
+  const providerResource = useProviders()
+  const settingsResource = useAgentSettings()
+  const searchResource = useSearchSettings()
+  const [models, setModels] = useState<Model[] | null>(modelResource.items)
+  const appliedModels = useRef(modelResource.items)
   const modelWritePending = useRef(false)
   const modelsMounted = useRef(true)
   const [modelSaving, setModelSaving] = useState(false)
@@ -321,22 +318,21 @@ export function Composer({
     modelsMounted.current = true
     return () => { modelsMounted.current = false }
   }, [])
-  const refreshModelList = useCallback(async () => {
+  useEffect(() => {
     if (modelWritePending.current) return
-    const version = modelsRevision.current
-    const request = ++modelReadSeq.current
-    const next = await api.listModels(undefined, { fresh: true })
-    if (modelsMounted.current && !modelWritePending.current &&
-      version === modelsRevision.current && request === modelReadSeq.current) {
-      setModels(next)
+    if (!modelResource.items) {
+      if (modelResource.failed) setModels([])
+      return
     }
-  }, [])
-  const [providers, setProviders] = useState<Provider[] | null>(
-    appData?.providers ?? null
-  )
-  const [globalSettings, setSettings] = useState<AgentSettings | null>(
-    appData?.agentSettings ?? null
-  )
+    if (appliedModels.current === modelResource.items) return
+    appliedModels.current = modelResource.items
+    setModels(modelResource.items)
+  }, [modelResource.items, modelResource.failed, modelSaving])
+  const providers = providerResource.items ?? (providerResource.failed ? [] : null)
+  const [globalSettings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
+  useEffect(() => {
+    if (settingsResource.items) setSettings(settingsResource.items)
+  }, [settingsResource.items])
   const draftSelection = useSessionModel(
     null,
     appData?.agentSettings.default_model_id ?? '',
@@ -355,102 +351,30 @@ export function Composer({
   const submitting = useRef(false)
   const draftRevision = useRef(0)
   const [preparing, setPreparing] = useState(false)
-  // Global lists also come from the loader; only the project-scoped halves are
-  // fetched here, since the project can be picked in this component (homepage).
-  const [globalMcps, setGlobalMcps] = useState<Mcp[]>(appData?.globalMcps ?? [])
-  const [globalSkills, setGlobalSkills] = useState<Skill[]>(
-    appData?.globalSkills ?? []
-  )
+  const { items: globalMcpItems } = useMcps('global')
+  const { items: globalSkillItems } = useSkills('global')
+  const globalMcps = globalMcpItems ?? []
+  const globalSkills = globalSkillItems ?? []
   const projectScope: Scope | null = effectiveProject
     ? `project:${effectiveProject.id}`
     : null
-  const [projectMcps, setProjectMcps] = useState<{
-    scope: Scope
-    items: Mcp[]
-  } | null>(null)
-  const [projectSkills, setProjectSkills] = useState<{
-    scope: Scope
-    items: Skill[]
-  } | null>(null)
-  const [projectResourceRevision, setProjectResourceRevision] = useState(0)
-  useEffect(() => {
-    if (!projectScope) return
-    let active = true
-    api
-      .listMcps(projectScope)
-      .then((items) => {
-        if (active) setProjectMcps({ scope: projectScope, items })
-      })
-      .catch(() => {
-        if (active) setProjectMcps({ scope: projectScope, items: [] })
-      })
-    api
-      .listSkills(projectScope)
-      .then((items) => {
-        if (active) setProjectSkills({ scope: projectScope, items })
-      })
-      .catch(() => {
-        if (active) setProjectSkills({ scope: projectScope, items: [] })
-      })
-    return () => {
-      active = false
-    }
-  }, [projectScope, projectResourceRevision])
-
-  // Re-fetch when MCP/Skill config changes on the same page (e.g. toggled in
-  // the project-detail MCPs tab while Composer is mounted above).
-  const refreshMcpSkill = useCallback(() => {
-    api
-      .listMcps('global')
-      .then(setGlobalMcps)
-      .catch(() => setGlobalMcps([]))
-    api
-      .listSkills('global')
-      .then(setGlobalSkills)
-      .catch(() => setGlobalSkills([]))
-    setProjectResourceRevision((revision) => revision + 1)
-  }, [])
-  useOnMcpSkillChanged(refreshMcpSkill)
-
-  // Re-fetch when the model catalog changes elsewhere (Settings → Models, or an
-  // external API call relayed by the server-event bridge). The picker seeds
-  // these from the loader once at mount, so without this a new model never
-  // appears until the component remounts.
-  const refreshModels = useCallback(() => {
-    api
-      .listProviders()
-      .then(setProviders)
-      .catch(() => {})
-    void refreshModelList().catch(() => {})
-    api
-      .getAgentSettings()
-      .then(setSettings)
-      .catch(() => {})
-  }, [refreshModelList])
-  useOnModelsChanged(refreshModels)
-
-  // Web-search config is edited on Settings → Search and can arrive via an
-  // external API call; both relay as a project-settings change. The pill seeds
-  // from the loader once at mount, so without this a toggle elsewhere never
-  // reflects here until the Composer remounts.
-  const refreshSearchSettings = useCallback(() => {
-    api
-      .getSearchSettings()
-      .then(setSearchSettings)
-      .catch(() => {})
-  }, [])
-  useOnProjectSettingsChanged(refreshSearchSettings)
+  const { items: projectMcpItems } = useMcps(projectScope)
+  const { items: projectSkillItems } = useSkills(projectScope)
+  const projectMcps = projectScope && projectMcpItems
+    ? { scope: projectScope, items: projectMcpItems } : null
+  const projectSkills = projectScope && projectSkillItems
+    ? { scope: projectScope, items: projectSkillItems } : null
 
   // The picker seeds its project list from the loader once at mount; a project
   // added, renamed or removed elsewhere (or by an external API call) reaches it
   // through this event. Only meaningful when the picker is shown (homepage).
   const refreshProjects = useCallback(() => {
-    if (!hasProjectPicker) return
+    if (!hasProjectPicker || hasAppData) return
     api
       .listProjects()
       .then(setProjects)
       .catch(() => {})
-  }, [hasProjectPicker])
+  }, [hasProjectPicker, hasAppData])
   useOnProjectsChanged(refreshProjects)
 
   const mergedMcps = useMemo(
@@ -473,9 +397,7 @@ export function Composer({
   // both repeated a settled question and flashed the pill in a beat after paint.
   // Seeded into state so the fallback below can fill it when this Composer is
   // mounted outside that layout.
-  const [searchSettings, setSearchSettings] = useState<SearchSettings | null>(
-    appData?.searchSettings ?? null
-  )
+  const searchSettings = searchResource.items
   // Show the "search not configured" hint ONLY when search is on and the
   // selected provider genuinely cannot run — i.e. it needs a key and has none.
   // Providers with a keyless tier (Tavily, the default; arxiv, which needs no
@@ -492,30 +414,6 @@ export function Composer({
     // path; this only covers a Composer mounted outside that layout, where
     // there is no loader data to seed from.
     if (hasAppData) return
-    Promise.all([api.listProviders(), refreshModelList(), api.getAgentSettings()])
-      .then(([ps, , s]) => {
-        setProviders(ps)
-        setSettings(s)
-      })
-      // `null` is what makes ModelSelector show a skeleton, so leaving it there
-      // on failure means a picker that never stops loading. `[]` lets it say
-      // there is nothing to pick, which is at least a resolved answer.
-      .catch(() => {
-        setProviders([])
-        setModels([])
-      })
-    api
-      .listMcps('global')
-      .then(setGlobalMcps)
-      .catch(() => setGlobalMcps([]))
-    api
-      .listSkills('global')
-      .then(setGlobalSkills)
-      .catch(() => setGlobalSkills([]))
-    api
-      .getSearchSettings()
-      .then(setSearchSettings)
-      .catch(() => setSearchSettings(null))
     if (hasProjectPicker) {
       // Already `[]`, so this only keeps the rejection from going unhandled.
       api
@@ -523,13 +421,12 @@ export function Composer({
         .then(setProjects)
         .catch(() => setProjects([]))
     }
-  }, [hasProjectPicker, hasAppData, refreshModelList])
+  }, [hasProjectPicker, hasAppData])
 
   const selectModel = async (providerId: string, modelId: string) => {
     if (modelWritePending.current) return
     try {
       setSettings(await modelSelection.select(providerId, modelId))
-      void revalidator.revalidate()
     } catch (error) {
       onError(error)
     }
@@ -816,7 +713,7 @@ export function Composer({
         // The upload landed a new file in the workspace (user_files/…) — tell
         // the workspace panel / file tree so it shows up without a manual
         // refresh. Pass the real deduped path as an optimistic "exists" hint.
-        dispatchWorkspaceChanged([res.path])
+        dispatchWorkspaceChanged([res.path], effectiveProjectId, false)
       } catch (error) {
         setFiles((prev) =>
           prev.map((f) => (f.id === att.id ? { ...f, status: 'error' } : f))
@@ -902,18 +799,12 @@ export function Composer({
    * in the middle of writing and left an orphaned upload in the workspace. The
    * setting is one boolean on one model; there is nothing here worth a round
    * trip through another page. */
-  // Refresh the catalog without replacing this conversation's selection.
-  useModelChanged(refreshModels)
-
   const changeThinking = async (modelId: string, effort: ReasoningEffort) => {
     if (modelId !== activeModel?.id || modelControlsBusy) return
     try {
       await modelSelection.setThinking(modelId, effort)
     } catch (error) {
       onError(error)
-    } finally {
-      if (modelsMounted.current) void revalidator.revalidate()
-      dispatchModelsChanged()
     }
   }
 
@@ -921,7 +812,6 @@ export function Composer({
     if (!activeModel || modelControlsBusy || modelWritePending.current) return
     const modelId = activeModel.id
     modelWritePending.current = true
-    modelsRevision.current += 1
     setModelSaving(true)
     try {
       const updated = await api.updateModel(modelId, { supports_vision: true }, { silent: true })
@@ -934,12 +824,10 @@ export function Composer({
       onError(error)
     } finally {
       modelWritePending.current = false
-      modelsRevision.current += 1
       if (modelsMounted.current) {
         setModelSaving(false)
-        void revalidator.revalidate()
       }
-      dispatchModelsChanged()
+      dispatchModelsChanged({ kind: 'models', refresh: false })
     }
   }
 

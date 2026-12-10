@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect } from 'react'
 import { useLocation } from 'react-router'
 import { api } from '~/lib/api'
 import type { Scope } from '~/lib/types'
@@ -6,7 +6,6 @@ import type { Scope } from '~/lib/types'
 /** Low-frequency checks belong to the open app, independent of the Skills page. */
 export function SkillUpdateChecks() {
   const location = useLocation()
-  const attempted = useRef(new Map<Scope, number>())
   const project = location.pathname.match(/^\/projects\/([^/]+)/)?.[1]
   const selectedScope = new URLSearchParams(location.search).get('scope')
   const scope: Scope = project
@@ -23,11 +22,6 @@ export function SkillUpdateChecks() {
         const settings = await api.skillManagementSettings()
         if (disposed || !settings.auto_check) return
         for (const target of new Set<Scope>(['global', scope])) {
-          if (Date.now() - (attempted.current.get(target) ?? 0) < 60_000)
-            continue
-          attempted.current.set(target, Date.now())
-          // The SDK owns the 24-hour TTL and source-level deduplication. SSE
-          // reports completion; this component does not start a polling loop.
           await api.checkSkillUpdates(target, false)
           if (disposed) return
         }

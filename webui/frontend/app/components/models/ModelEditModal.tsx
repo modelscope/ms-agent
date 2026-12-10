@@ -296,7 +296,7 @@ export function ModelEditModal({
       const saved = baseline
         ? Object.keys(patch).length ? await api.updateModel(baseline.id, patch) : baseline
         : await api.createModel({ provider_id: v.provider_id, name: v.name.trim(), ...patch })
-      dispatchModelsChanged()
+      dispatchModelsChanged({ kind: 'models', refresh: false })
       onSaved(saved)
     } catch {
       // API errors surface via the global toast (see root ApiErrorBridge).

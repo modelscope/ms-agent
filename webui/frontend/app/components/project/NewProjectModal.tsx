@@ -8,6 +8,7 @@ import {
 } from '~/lib/events'
 import { collectDroppedFiles } from '~/lib/dropFiles'
 import { useHosted } from '~/lib/hosted'
+import { useAgentSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import type { MemoryBackend, Project } from '~/lib/types'
 import UploadIcon from '~/assets/icons/upload.svg?react'
@@ -49,6 +50,9 @@ export function NewProjectModal({
   // Hosted: the project always lands in the server's data directory, so there is
   // no location to choose and none worth showing.
   const hosted = useHosted()
+  const { items: settings, refresh: refreshSettings } = useAgentSettings()
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
   const [form] = Form.useForm<FormValues>()
   const [memoryEnabled, setMemoryEnabled] = useState(true)
   const [memoryBackend, setMemoryBackend] = useState<MemoryBackend>('file')
@@ -81,6 +85,7 @@ export function NewProjectModal({
 
   useEffect(() => {
     if (!open) return
+    let active = true
     if (isEditing) {
       // Edit mode: load existing project data
       setMemoryEnabled(project.memory_enabled ?? true)
@@ -103,6 +108,7 @@ export function NewProjectModal({
       api
         .getInstruction(`project:${project.id}`)
         .then((ins) => {
+          if (!active) return
           form.setFieldsValue({ instructions: ins.content ?? '' })
         })
         .catch(() => {
@@ -110,7 +116,11 @@ export function NewProjectModal({
         })
     } else {
       // Create mode: reset form with default settings
-      api.getAgentSettings().then((s) => {
+      const defaults = settingsRef.current
+        ? Promise.resolve(settingsRef.current)
+        : refreshSettings()
+      defaults.then((s) => {
+        if (!active) return
         setMemoryEnabled(s.default_memory_enabled)
         setMemoryBackend(s.default_memory_backend ?? 'file')
         setMemoryModels({
@@ -123,9 +133,10 @@ export function NewProjectModal({
         })
         setFiles([])
         form.setFieldsValue({ name: '', instructions: '', local_path: '' })
-      })
+      }).catch(() => {})
     }
-  }, [open, project, form, isEditing])
+    return () => { active = false }
+  }, [open, project, form, isEditing, refreshSettings])
 
   const submit = async () => {
     const v = await form.validateFields()
@@ -183,10 +194,10 @@ export function NewProjectModal({
                 .catch(() => {})
             )
           await Promise.all(uploads)
-          dispatchWorkspaceChanged()
+          dispatchWorkspaceChanged(undefined, project.id, false)
         }
         form.resetFields()
-        dispatchProjectSettingsChanged()
+        dispatchProjectSettingsChanged({ kind: 'project', scopes: [`project:${project.id}`], refresh: false })
         onUpdated?.(updated)
       } else {
         // Create new project
@@ -216,7 +227,7 @@ export function NewProjectModal({
                 .catch(() => {})
             )
           await Promise.all(uploads)
-          dispatchWorkspaceChanged()
+          dispatchWorkspaceChanged(undefined, created.id, false)
         }
         form.resetFields()
         onCreated(created)

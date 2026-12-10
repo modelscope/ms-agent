@@ -2,7 +2,6 @@ import { App, Button, Spin } from 'antd'
 import { MsaButton } from '~/components/common/MsaButton'
 import { useEffect, useState } from 'react'
 import { api } from '~/lib/api'
-import { dispatchMcpSkillChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import {
   isCancelled,
@@ -107,7 +106,6 @@ export function SkillUpdatePanel({
       message.success(
         kind === 'link' ? s.linked : kind === 'restore' ? s.restored : s.updated
       )
-      dispatchMcpSkillChanged()
       onApplied()
     } catch (e) {
       if (!isCancelled(e)) setError(skillErrorText(e, s))

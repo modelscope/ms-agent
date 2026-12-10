@@ -1,7 +1,6 @@
 /** Shared diagnostics, scoped to the current configuration generation. */
-import { useCallback, useEffect, useSyncExternalStore } from 'react'
+import { useEffect, useSyncExternalStore } from 'react'
 import { api } from './api'
-import { useOnMcpSkillChanged } from './events'
 import type { McpHealth } from './types'
 
 export interface McpHealthState {
@@ -10,6 +9,7 @@ export interface McpHealthState {
 }
 const PENDING: McpHealthState = { rows: {}, sweeping: true }
 let state = PENDING
+let currentRows = state.rows
 let generation = 0
 let fetchedAt = 0
 let inFlight: Promise<void> | null = null
@@ -18,7 +18,7 @@ function set(next: McpHealthState) {
   state = next
   listeners.forEach((notify) => notify())
 }
-function subscribe(listener: () => void) {
+export function subscribeMcpHealth(listener: () => void) {
   listeners.add(listener)
   return () => { listeners.delete(listener) }
 }
@@ -35,10 +35,10 @@ export function sweepMcpHealth(force = false): Promise<void> {
   if (force) {
     generation++
     fetchedAt = 0
-    inFlight = null
-    set({ rows: {}, sweeping: true })
+    currentRows = {}
+    set({ ...state, sweeping: true })
   }
-  if (inFlight) return inFlight
+  if (inFlight) return force ? inFlight.then(() => sweepMcpHealth()) : inFlight
   const fresh = Object.values(state.rows).every((row) => row.expires_at * 1000 > Date.now())
   if (fetchedAt && fresh && Date.now() - fetchedAt < 60_000) return Promise.resolve()
   const current = generation
@@ -46,14 +46,13 @@ export function sweepMcpHealth(force = false): Promise<void> {
   const request = api.listMcpHealth().then((rows) => {
     if (current !== generation) return
     fetchedAt = Date.now()
-    set({
-      rows: Object.fromEntries(rows.map((row) => [row.id, prefer(state.rows[row.id], row)])),
-      sweeping: false
-    })
+    currentRows = Object.fromEntries(rows.map((row) => [row.id, prefer(currentRows[row.id], row)]))
+    set({ rows: currentRows, sweeping: false })
   }).catch(() => {
     if (current === generation) set({ ...state, sweeping: false })
   }).finally(() => {
     if (inFlight === request) inFlight = null
+    if (current !== generation && listeners.size) void sweepMcpHealth()
   })
   inFlight = request
   return request
@@ -64,14 +63,20 @@ export async function testMcpHealth(id: string): Promise<McpHealth> {
   const current = generation
   const row = await api.checkMcpHealth(id)
   if (current === generation) {
-    set({ ...state, rows: { ...state.rows, [row.id]: prefer(state.rows[row.id], row) } })
+    const next = prefer(currentRows[row.id], row)
+    currentRows = { ...currentRows, [row.id]: next }
+    set({ ...state, rows: { ...state.rows, [row.id]: next } })
   }
   return row
 }
 
+export function invalidateMcpHealth() {
+  if (listeners.size) void sweepMcpHealth(true)
+  else { generation++; fetchedAt = 0; currentRows = {} }
+}
+
 export function useMcpHealth() {
-  const shared = useSyncExternalStore(subscribe, getMcpHealthSnapshot, getServerSnapshot)
+  const shared = useSyncExternalStore(subscribeMcpHealth, getMcpHealthSnapshot, getServerSnapshot)
   useEffect(() => { void sweepMcpHealth() }, [])
-  useOnMcpSkillChanged(useCallback(() => { void sweepMcpHealth(true) }, []))
   return { ...shared, refresh: sweepMcpHealth, check: testMcpHealth }
 }
