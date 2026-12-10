@@ -68,9 +68,7 @@ def create_project(body: ProjectCreate) -> Project:
         mem_backend = "file"
 
     if body.local_path:
-        from ms_agent.project.paths import project_key
-
-        existing = manager.get(project_key(str(Path(body.local_path).expanduser().resolve())))
+        existing = manager.find_by_path(body.local_path)
         if existing is not None:
             return project_to_schema(existing)
         # "use an existing folder": path is identity, dedups on reopen.

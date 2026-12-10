@@ -213,26 +213,41 @@ def test_disabling_enabled_vector_project_preserves_backend_models_and_lock(vect
     assert sidecar.get('projects', proj.id)['memory_models'] == vector_models
 
 
-@pytest.mark.parametrize('memory_enabled', [True, False])
+@pytest.mark.parametrize('memory_enabled', [True, False], ids=['memory-on', 'memory-off'])
+@pytest.mark.parametrize('creation', ['create', 'open-folder'], ids=['random-id', 'path-id'])
 def test_reopening_vector_folder_with_memory_off_preserves_configuration(
-        tmp_path, vector_models, memory_enabled):
-    folder = tmp_path / 'vector-folder'
-    folder.mkdir()
+        tmp_path, vector_models, memory_enabled, creation):
+    from ms_agent.project.paths import project_key
+
+    fields = {}
+    if creation == 'open-folder':
+        folder = tmp_path / 'vector-folder'
+        folder.mkdir()
+        fields['local_path'] = str(folder)
     first = P.create_project(ProjectCreate(
-        name='original-vector', local_path=str(folder), description='keep me',
-        memory_enabled=True, memory_backend='vector',
+        name='original-vector', description='keep me',
+        memory_enabled=True, memory_backend='vector', **fields,
         **{f'memory_{key}': value for key, value in vector_models.items()}))
+    assert (first.id == project_key(first.local_path)) is (creation == 'open-folder')
     if not memory_enabled:
         first = P.update_project(first.id, ProjectUpdate(memory_enabled=False))
     original_side = sidecar.get('projects', first.id)
+    sidecar_path = sidecar._path()
+    original_bytes = sidecar_path.read_bytes()
+    original_mtime = sidecar_path.stat().st_mtime_ns
     second = P.create_project(ProjectCreate(
-        name='reopened-vector', local_path=str(folder), description='replace me',
+        name='reopened-vector', local_path=first.local_path + '/.', description='replace me',
         memory_enabled=False, memory_backend='file',
         memory_embed_model='unsloth/Qwen4-35B-A3B-GGUF'))
     assert second == first
     assert P.get_project(first.id) == first
+    assert second.description == 'keep me'
     assert second.memory_enabled is memory_enabled
     assert second.memory_backend == 'vector'
     assert second.memory_backend_locked is True
+    assert {key.removeprefix('memory_'): getattr(second, key)
+            for key in MEMORY_MODEL_FIELDS} == vector_models
     assert sidecar.get('projects', first.id) == original_side
     assert original_side['memory_models'] == vector_models
+    assert sidecar_path.read_bytes() == original_bytes
+    assert sidecar_path.stat().st_mtime_ns == original_mtime
