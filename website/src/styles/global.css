@@ -1304,19 +1304,6 @@ h2 {
   font-size: var(--type-ui);
   padding: 8px 12px;
 }
-.demo-caption {
-  font-size: var(--type-small);
-  line-height: 1.8;
-  text-align: center;
-  color: #596d8c;
-  margin-top: 17px;
-}
-.demo-caption span {
-  display: block;
-  color: #606d82;
-  font-size: var(--type-label);
-  margin-top: 2px;
-}
 .demo-benefits {
   display: flex;
   justify-content: center;
@@ -2702,10 +2689,6 @@ html[lang='en'] .eyebrow {
     min-height: 32px;
     width: 100%;
     padding: 8px 12px;
-  }
-  .demo-caption {
-    line-height: 1.8;
-    margin-top: 15px;
   }
   .demo-benefits {
     gap: 17px;

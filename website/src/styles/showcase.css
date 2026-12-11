@@ -372,7 +372,7 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
 }
 .is-showcase .demo-shell {
   grid-column: 2;
-  grid-row: 1 / 4;
+  grid-row: 1 / 3;
   width: 100%;
   box-shadow: 0 24px 60px -35px #234d9150;
 }
@@ -386,12 +386,6 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
 .is-showcase .demo-tabs button span,
 .is-showcase .demo-play {
   font-size: 13px;
-}
-.is-showcase .demo-caption {
-  grid-column: 1;
-  margin: 0;
-  text-align: left;
-  align-self: end;
 }
 .is-showcase .demo-benefits {
   grid-column: 1;
@@ -870,9 +864,6 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
   .is-showcase .evolution-board,
   .is-showcase .harness-board {
     padding: 22px 18px;
-  }
-  .is-showcase .demo-caption {
-    align-self: auto;
   }
   .is-showcase .demo-benefits {
     gap: 12px;
