@@ -267,6 +267,48 @@ test('fullscreen control enters and exits without losing the current chapter', a
   assert.equal(await scene(page), 'harness');
 });
 
+test('narrow screens keep branding, navigation and presentation controls separate', async (t) => {
+  for (const language of ['', 'en/']) {
+    const page = await visit(t, language, {
+      viewport: { width: 320, height: 740 },
+      reducedMotion: 'reduce',
+    });
+    assert.equal(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      true,
+      'The ordinary page has no horizontal overflow',
+    );
+    const fits = (bar, actions) =>
+      page.evaluate(
+        ({ bar, actions }) => {
+          const label = document.querySelector(`${bar} .brand span`).getBoundingClientRect();
+          const controls = document.querySelector(actions).getBoundingClientRect();
+          return label.right + 4 <= controls.left && controls.right <= innerWidth;
+        },
+        { bar, actions },
+      );
+    const diagramFits = () =>
+      page.locator('.agent-diagram').evaluate((el) => {
+        const nodes = [...el.querySelectorAll('.part-node, .core-node')];
+        const outcomes = el.querySelector('.diagram-outcomes').getBoundingClientRect();
+        return (
+          nodes.every((node) => node.scrollWidth <= node.clientWidth + 1) &&
+          Math.max(...nodes.map((node) => node.getBoundingClientRect().bottom)) + 4 <= outcomes.top
+        );
+      });
+    assert.equal(await fits('.site-header', '.nav-actions'), true);
+    assert.equal(await diagramFits(), true, 'Diagram labels and outcomes do not overlap');
+    await page.locator('.menu-toggle').click();
+    assert.equal(await page.locator('.menu-toggle').getAttribute('aria-expanded'), 'true');
+    assert.equal(await page.locator('#main-nav').isVisible(), true);
+    await page.locator('.menu-toggle').click();
+    await page.locator('.nav-showcase').click();
+    await page.locator('#showcase-speed').selectOption('12');
+    assert.equal(await fits('.showcase-topbar', '.showcase-top-actions'), true);
+    assert.equal(await diagramFits(), true, 'The presentation diagram keeps every label readable');
+  }
+});
+
 test('all chapters fit both desktop languages and retain readable mobile scrolling', async (t) => {
   for (const language of ['', 'en/']) {
     for (const viewport of [
@@ -274,6 +316,7 @@ test('all chapters fit both desktop languages and retain readable mobile scrolli
       { width: 1366, height: 768 },
       { width: 1024, height: 768 },
       { width: 390, height: 844 },
+      { width: 320, height: 740 },
     ]) {
       const page = await visit(t, `${language}?showcase=1`, { viewport, reducedMotion: 'reduce' });
       for (const id of chapters) {

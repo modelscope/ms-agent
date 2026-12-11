@@ -551,6 +551,10 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
 .is-showcase[lang='zh-CN'] #get-started h2 {
   max-width: none;
 }
+.is-showcase .install-help,
+.is-showcase .install-links {
+  color: #53637d;
+}
 
 .showcase-topbar {
   position: fixed;
@@ -945,6 +949,74 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
   .showcase-notice {
     text-align: left;
     font-size: 10px;
+  }
+}
+@media (max-width: 480px) {
+  .agent-diagram {
+    min-height: 320px;
+  }
+}
+@media (max-width: 360px) {
+  .part-node {
+    min-width: 98px;
+    font-size: 12px;
+    gap: 4px;
+    padding-inline: 4px;
+  }
+  .part-node .node-icon {
+    width: 18px;
+    height: 18px;
+  }
+  .feature-strip {
+    grid-template-columns: 1fr;
+  }
+  .feature-strip a {
+    display: flex;
+    padding-inline: 0;
+    gap: 12px;
+  }
+  .is-showcase .feature-strip a {
+    padding-block: 12px;
+  }
+  .site-header .nav-wrap {
+    gap: 8px;
+  }
+  .site-header .brand {
+    flex-shrink: 0;
+    font-size: 19px;
+    gap: 6px;
+  }
+  .site-header .brand img {
+    width: 22px;
+    flex-shrink: 0;
+  }
+  .site-header .nav-actions {
+    gap: 6px;
+  }
+  .site-header .nav-actions > * {
+    flex-shrink: 0;
+  }
+  .site-header .language-link {
+    white-space: nowrap;
+  }
+  .showcase-topbar {
+    padding-inline: 12px;
+    gap: 8px;
+  }
+  .showcase-topbar .brand {
+    font-size: 17px;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .showcase-topbar .brand img {
+    width: 20px;
+  }
+  #ecosystem .ecosystem-details {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #ecosystem .plugin-flow {
+    flex-wrap: wrap;
+    justify-content: center;
   }
 }
 @media (prefers-reduced-motion: reduce) {
