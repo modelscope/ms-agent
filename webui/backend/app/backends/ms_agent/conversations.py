@@ -195,7 +195,8 @@ class Conversation:
         from app.backends.ms_agent.runtime import RuntimeRetired, registry
         from ms_agent.config.skills_manager import SkillsConfigManager
         from ms_agent.skill.management.io import complete_io
-        from ms_agent.skill.management.usage import SkillUseLease
+        from ms_agent.skill.management.usage import (
+            SkillUseLease, close_skill_lease)
 
         lease = None
         try:
@@ -318,7 +319,7 @@ class Conversation:
                 self.publish({'type': 'failure', 'message': message})
         finally:
             if lease is not None:
-                lease.close()
+                close_skill_lease(lease)
             self.last_active = time.monotonic()
 
     def _append_frame(self, chunk):

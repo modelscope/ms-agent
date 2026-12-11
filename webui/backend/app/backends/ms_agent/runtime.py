@@ -406,9 +406,7 @@ class RuntimeTurnLock(SkillTurnLock):
             asyncio.Lock.release(self)
 
     def finish_retirement(self):
-        if self.skill_lease is not None:
-            self.skill_lease.close()
-            self.skill_lease = None
+        self.release_skill_lease()
 
 
 class SessionRuntime:

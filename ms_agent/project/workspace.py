@@ -60,16 +60,20 @@ class Workspace:
                 raise FileNotFoundError(f'Not a file: {rel_path}')
             return target.read_text(encoding='utf-8')
 
+    @contextmanager
     def write_lock(self):
         """Serialize cooperating writes with version checks on a stable resource."""
+        from ms_agent.skill.management.usage import skill_admission
         from ms_agent.utils.file_lock import file_lock
-        return file_lock(self._root, directory=True)
+        with skill_admission(), file_lock(self._root, directory=True):
+            yield
 
     @contextmanager
     def mutation_lock(self, *rel_paths: str):
         """Acquire affected managed Skill gates before the workspace lock."""
         from ms_agent.skill.management.usage import (managed_skill_state_aliases,
                                                      managed_skill_trees,
+                                                     skill_admission,
                                                      skill_mutation)
 
         state_aliases = managed_skill_state_aliases(self.root)
@@ -89,13 +93,24 @@ class Workspace:
             if target.is_dir():
                 candidates.append(target / 'skills')
         trees = managed_skill_trees(candidates)
-        trees.update(tree for tree, state in state_aliases.items()
-                     if any(state.resolve().is_relative_to(target) for target in targets))
+        alias_gates = {(tree, state) for tree, state in state_aliases
+                       if any(state.is_relative_to(target) or target.is_relative_to(tree)
+                              or tree.is_relative_to(target) for target in targets)}
+        trees.update(tree for tree, _ in alias_gates)
         with ExitStack() as stack:
+            stack.enter_context(skill_admission())
             for tree in sorted(trees):
                 stack.enter_context(skill_mutation(tree))
             stack.enter_context(self.write_lock())
-            yield state_aliases
+            latest_aliases = managed_skill_state_aliases(self.root)
+            for path in rel_paths:
+                target = self._resolve_mutation_safe(path, latest_aliases)
+                if any(state.is_relative_to(target) or target.is_relative_to(tree)
+                       or tree.is_relative_to(target)
+                       for tree, state in latest_aliases - state_aliases):
+                    from ms_agent.skill.management.models import SkillManagementError
+                    raise SkillManagementError('SKILL_BUSY', 'Task running. Try again later.')
+            yield latest_aliases
 
     def write_file(self, rel_path: str, content: str) -> None:
         with self.mutation_lock(rel_path) as state_aliases:
@@ -201,25 +216,31 @@ class Workspace:
 
     def _resolve_mutation_safe(self, rel_path: str, state_aliases=None) -> Path:
         """Keep user mutations away from OS-locked Skill bookkeeping."""
-        from ms_agent.skill.management.usage import (managed_skill_state_aliases,
-                                                     managed_skill_trees)
+        from ms_agent.project.paths import global_home
+        from ms_agent.skill.management.usage import (_admission_directory,
+                                                     managed_skill_state_aliases)
 
         # Check lexical and resolved paths so symlink aliases cannot hide reserved state.
         target = self._resolve_safe(rel_path)
+        admission = _admission_directory().resolve()
+        admission_locks = (admission / '.locks').resolve()
+        if any(target.is_relative_to(path) or path.is_relative_to(target)
+               for path in (admission, admission_locks)):
+            raise PermissionError(
+                f'Reserved Skill state cannot be modified: {rel_path}')
         for path in (self.root / rel_path, target):
             for candidate in (path, *path.parents):
                 if candidate.name.casefold() != 'skill-state':
                     continue
                 parent = candidate.parent
-                tree = parent / 'skills'
                 if (parent.name.casefold() in ('.ms_agent', '.ms-agent')
-                        or tree.resolve() in managed_skill_trees([tree])):
+                        or parent.resolve() == global_home().resolve()
+                        or (parent / 'skill-installs.json').exists()):
                     raise PermissionError(
                         f'Reserved Skill state cannot be modified: {rel_path}')
         if state_aliases is None:
             state_aliases = managed_skill_state_aliases(self.root)
-        if any(target.is_relative_to(state.resolve())
-               for state in state_aliases.values()):
+        if any(target.is_relative_to(state) for _, state in state_aliases):
             raise PermissionError(
                 f'Reserved Skill state cannot be modified: {rel_path}')
         return target

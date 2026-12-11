@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -151,8 +151,12 @@ class SkillIndex:
         from ms_agent.skill.management.usage import skill_scope_read
 
         manager = SkillsConfigManager(global_dir=home())
-        with skill_scope_read(manager, project_path, include_global=True):
-            yield self._scope_inputs(scope, project_path)
+        # Lifecycle admission must precede file_lock's directory creation.
+        lifecycle = (pm().skill_lifecycle(project_path)
+                     if project_path is not None else nullcontext())
+        with lifecycle:
+            with skill_scope_read(manager, project_path, include_global=True):
+                yield self._scope_inputs(scope, project_path)
 
     def snapshot(
         self, scope: str, project_path: str | None = None
@@ -163,9 +167,19 @@ class SkillIndex:
     def _read_snapshot(
         self, scope: str, project_path: str | None, generation: int
     ) -> ScopeSkillSnapshot:
+        from ms_agent.skill.management.models import SkillManagementError
+
         # Nested loader gates must be held before the shared index lock.
-        with self.read_scope(scope, project_path) as inputs:
-            return self._snapshot_locked(scope, inputs, generation)
+        try:
+            with self.read_scope(scope, project_path) as inputs:
+                return self._snapshot_locked(scope, inputs, generation)
+        except SkillManagementError:
+            # Deletion can now reject admission before _snapshot_locked. Keep
+            # the release error for an in-flight snapshot, but never hide a real
+            # SDK admission/configuration failure when its identity is current.
+            with self._lock:
+                self._check_lifecycle(scope, generation)
+            raise
 
     def _snapshot_locked(self, scope: str, inputs, generation: int) -> ScopeSkillSnapshot:
         from ms_agent.skill.loader import SkillLoader

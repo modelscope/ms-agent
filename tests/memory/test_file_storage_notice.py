@@ -58,6 +58,170 @@ def test_document_compare_and_replace_serializes_entry_updates(tmp_path, monkeyp
     assert agent.get_content() == 'editor\nagent note\n'
 
 
+@pytest.mark.parametrize('operation', ['full', 'add', 'replace', 'remove'])
+@pytest.mark.parametrize('mutation', ['write', 'import', 'delete'])
+@pytest.mark.parametrize('interrupted', [False, True], ids=['commit', 'interrupt'])
+def test_memory_mutations_exclude_workspace_writes(
+        tmp_path, monkeypatch, operation, mutation, interrupted):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from pathlib import Path
+    from threading import Event, get_ident
+
+    from ms_agent.project.workspace import Workspace
+    from ms_agent.skill.management import usage
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    monkeypatch.setattr(usage, '_admission_directory',
+                        lambda: tmp_path / 'admission')
+    workspace = Workspace(tmp_path / 'workspace')
+    workspace.write_file('MEMORY.md', 'original\n')
+    storage = storage_mod.FileMemoryStorage(
+        MemoryConfig(base_dir=str(workspace.root)))
+    source = tmp_path / 'incoming' / 'MEMORY.md'
+    source.parent.mkdir()
+    source.write_text('external\n', encoding='utf-8')
+    read, release, attempted, excluded, committed, aborted = (
+        Event() for _ in range(6))
+    writer_thread = []
+    original_read = storage._read
+    original_lock = usage.file_lock
+    original_write = storage_mod.atomic_write_text
+
+    def paused_read():
+        value = original_read()
+        if not read.is_set():
+            read.set()
+            assert release.wait(5)
+            if interrupted:
+                aborted.set()
+                raise InterruptedError('interrupted before CAS commit')
+        return value
+
+    def observed_write(*args, **kwargs):
+        original_write(*args, **kwargs)
+        committed.set()
+
+    @contextmanager
+    def observed_lock(resource, **kwargs):
+        is_writer = (writer_thread and get_ident() == writer_thread[0]
+                     and Path(resource).parent == usage._admission_directory())
+        if is_writer:
+            # A real nonblocking attempt proves exclusion, without a sleep or
+            # assuming a submitted worker has reached the lock yet.
+            try:
+                with original_lock(resource, timeout=0):
+                    pass
+            except TimeoutError:
+                excluded.set()
+            attempted.set()
+        with original_lock(resource, **kwargs):
+            if is_writer:
+                assert committed.is_set() or aborted.is_set()
+            yield
+
+    def mutate():
+        writer_thread.append(get_ident())
+        if mutation == 'write':
+            workspace.write_file('MEMORY.md', 'external\n')
+        elif mutation == 'import':
+            workspace.import_path(str(source))
+        else:
+            workspace.delete('MEMORY.md')
+
+    def save():
+        if operation == 'add':
+            return storage._add_entry('agent note')
+        if operation == 'replace':
+            return storage.replace_entry('original', 'agent note')
+        if operation == 'remove':
+            return storage.remove_entry('original')
+        return storage.full_replace('draft\n', expected_content='original\n')
+
+    monkeypatch.setattr(storage, '_read', paused_read)
+    monkeypatch.setattr(storage_mod, 'atomic_write_text', observed_write)
+    monkeypatch.setattr(usage, 'file_lock', observed_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saving = pool.submit(save)
+        try:
+            assert read.wait(5)
+            external = pool.submit(mutate)
+            assert attempted.wait(5)
+            assert excluded.is_set()
+            assert not external.done()
+            assert storage.memory_path.read_text() == 'original\n'
+        finally:
+            release.set()
+        if interrupted:
+            with pytest.raises(InterruptedError):
+                saving.result(timeout=5)
+            assert not committed.is_set()
+        else:
+            assert saving.result(timeout=5)
+            assert committed.is_set()
+        external.result(timeout=5)
+
+    latest = '' if mutation == 'delete' else 'external\n'
+    assert storage.get_content() == latest
+    assert storage.memory_path.exists() is (mutation != 'delete')
+    for stale in ('original\n', 'draft\n'):
+        with pytest.raises(storage_mod.MemoryContentConflict):
+            storage.full_replace('retry\n', expected_content=stale)
+        assert storage.get_content() == latest
+    assert storage.full_replace('retry\n', expected_content=latest)
+
+
+@pytest.mark.parametrize('operation', ['full', 'add', 'replace', 'remove'])
+def test_memory_admission_precedes_entry_pathname_lock(
+        tmp_path, monkeypatch, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from pathlib import Path
+    from threading import Event
+
+    from ms_agent.skill.management import usage
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    monkeypatch.setattr(usage, '_admission_directory',
+                        lambda: tmp_path / 'admission')
+    storage = storage_mod.FileMemoryStorage(MemoryConfig(base_dir=str(tmp_path)))
+    storage.full_replace('original\n')
+    attempted = Event()
+    original_lock = usage.file_lock
+
+    @contextmanager
+    def observed_lock(resource, **kwargs):
+        if Path(resource).parent == usage._admission_directory():
+            attempted.set()
+        with original_lock(resource, **kwargs):
+            yield
+
+    def save():
+        if operation == 'add':
+            return storage._add_entry('agent note')
+        if operation == 'replace':
+            return storage.replace_entry('original', 'agent note')
+        if operation == 'remove':
+            return storage.remove_entry('original')
+        return storage.full_replace('draft\n', expected_content='original\n')
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with usage.skill_admission():
+            monkeypatch.setattr(usage, 'file_lock', observed_lock)
+            saving = pool.submit(save)
+            assert attempted.wait(5)
+            assert not saving.done()
+            # Waiting for admission must not hold the inner pathname lock.
+            pool.submit(storage._write, 'external\n').result(timeout=5)
+        if operation == 'full':
+            with pytest.raises(storage_mod.MemoryContentConflict):
+                saving.result(timeout=5)
+        else:
+            assert saving.result(timeout=5) is (operation != 'replace')
+    expected = 'external\nagent note\n' if operation == 'add' else 'external\n'
+    assert storage.get_content() == expected
+
+
 @pytest.mark.asyncio
 async def test_char_limit_is_the_tool_result_and_does_not_stick(tmp_path):
     backend = FileBasedBackend(

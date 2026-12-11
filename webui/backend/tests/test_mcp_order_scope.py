@@ -363,7 +363,7 @@ def test_replace_route_forwards_cas_and_returns_409_without_invalidating(cas_sco
         assert invalidations == [True]
 
 
-@pytest.mark.parametrize('operation', ['replace', 'rename', 'transport', 'create', 'delete'])
+@pytest.mark.parametrize('operation', ['replace', 'rename', 'transport', 'toggle', 'create', 'delete'])
 @pytest.mark.parametrize('failure', ['scope-before', 'scope-after', 'settings-before',
                                      'settings-after', 'sidecar-first', 'sidecar-later',
                                      'sidecar-after', 'backup', 'replace', 'fsync'])
@@ -410,7 +410,11 @@ def test_snapshot_write_failures_preserve_configuration_and_descriptions(
             assert mm.global_mcp_path.read_bytes() == before[mm.global_mcp_path]
 
     def observed_toggle(name, enabled):
-        assert_deleted()
+        if operation == 'delete':
+            assert_deleted()
+        else:
+            updated = mcps.get_mcp(first.id)
+            assert not updated.enabled and updated.description == 'replacement description'
         events.append(('toggle', name, enabled))
         real_toggle(name, enabled)
 
@@ -473,8 +477,9 @@ def test_snapshot_write_failures_preserve_configuration_and_descriptions(
             elif operation == 'delete':
                 mcps.delete_mcp(first.id)
             else:
-                patch = {'name': 'renamed'} if operation == 'rename' else {
-                    'transport': 'http', 'endpoint': 'https://example.com/replacement'}
+                patch = {'name': 'renamed'} if operation == 'rename' else (
+                    {'enabled': False} if operation == 'toggle' else {
+                        'transport': 'http', 'endpoint': 'https://example.com/replacement'})
                 mcps.update_mcp(first.id, McpUpdate(description='replacement description', **patch))
         assert _config_bytes(scope) == before
         assert events == []
@@ -501,6 +506,12 @@ def test_snapshot_write_failures_preserve_configuration_and_descriptions(
         assert events == [('toggle', first.name, False)] + (
             [('stale',)] if sdk_scope == 'project' else [])
         assert runtime.needs_rebuild
+    elif operation == 'toggle':
+        updated = mcps.update_mcp(first.id, McpUpdate(
+            enabled=False, description='replacement description'))
+        assert not updated.enabled and updated.description == 'replacement description'
+        assert _names(scope) == ['cas-a', 'cas-b']
+        assert events == [('toggle', first.name, False)] and runtime.needs_rebuild
 
 
 def test_single_update_snapshot_preserves_metadata_masks_and_rename_description(cas_scope):
@@ -681,3 +692,56 @@ def test_workspace_mcp_edit_serializes_with_replace_and_conflicts(project, monke
             replaced.result(timeout=5)
     assert _names(scope) == ['user-edited']
     assert workspace.get_file(project.id, '.ms_agent/mcp.json').content == content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ['update', 'delete'])
+async def test_runtime_mutations_wait_for_loop_only_after_storage_locks_release(
+        cas_scope, monkeypatch, operation):
+    import asyncio
+    from contextlib import ExitStack
+
+    from app.backends.ms_agent import sidecar
+    from app.backends.ms_agent.runtime import registry
+    from ms_agent.utils.file_lock import file_lock
+
+    scope = cas_scope
+    first = mcps.list_mcps(scope)[0]
+    mm, sdk_scope = mcps._mm_for(scope)
+    loop = asyncio.get_running_loop()
+    events = []
+
+    async def observe(event):
+        # Mirror a loop-owned metadata reader without waiting the normal 10s
+        # on a regression. Every SDK and sidecar lock must already be free.
+        with ExitStack() as locks:
+            if mm.project_root is not None:
+                locks.enter_context(file_lock(mm.project_root, timeout=0.1, directory=True))
+            for path in (mm.global_settings_path, mm.global_mcp_path,
+                         *([mm.project_mcp_path] if mm.project_root else []), sidecar._path()):
+                locks.enter_context(file_lock(path, timeout=0.1))
+            if operation == 'delete':
+                assert first.name not in mm._load_scope_raw(sdk_scope)
+                assert sidecar.get('mcps', first.id) is None
+            else:
+                updated = mcps.get_mcp(first.id)
+                assert not updated.enabled and updated.description == 'committed description'
+            events.append(event)
+
+    def toggle(name, enabled):
+        assert (name, enabled) == (first.name, False)
+        asyncio.run_coroutine_threadsafe(observe('toggle'), loop).result(timeout=2)
+
+    def retire():
+        asyncio.run_coroutine_threadsafe(observe('retire'), loop).result(timeout=2)
+
+    monkeypatch.setattr(registry, 'toggle_mcp', toggle)
+    monkeypatch.setattr(registry, 'mark_all_stale', retire)
+    if operation == 'update':
+        result = await asyncio.to_thread(mcps.update_mcp, first.id, McpUpdate(
+            enabled=False, description='committed description'))
+        assert result == mcps.get_mcp(first.id)
+    else:
+        await asyncio.to_thread(mcps.delete_mcp, first.id)
+    assert events == ['toggle'] + (
+        ['retire'] if operation == 'delete' and sdk_scope == 'project' else [])

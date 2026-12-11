@@ -1520,7 +1520,8 @@ async def _start_turn(project, session, user_msg, prompt: str,
     started = False
     from ms_agent.config.skills_manager import SkillsConfigManager
     from ms_agent.skill.management.io import complete_io
-    from ms_agent.skill.management.usage import SkillUseLease
+    from ms_agent.skill.management.usage import (
+        SkillUseLease, close_skill_lease)
     from app.backends.ms_agent.common import home
 
     manager = SkillsConfigManager(home())
@@ -1528,7 +1529,7 @@ async def _start_turn(project, session, user_msg, prompt: str,
     try:
         await complete_io(lease.__enter__)
     except BaseException:
-        lease.close()
+        close_skill_lease(lease)
         raise
     # Declare the turn running from HERE rather than from the enqueue. Acquiring
     # the runtime below takes seconds on a cold session and only ends by taking
@@ -1610,7 +1611,7 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # leaves nothing behind, which is what readers should see.
         registry.clear_starting(session.id)
         if not started or not hasattr(getattr(rt, "turn_lock", None), "skill_lease"):
-            lease.close()
+            close_skill_lease(lease)
         # The lock is handed to whoever will see the turn end (the live stream's
         # finally, or the drain). Released here only when no turn was started:
         # an intro-only reply, or a failure anywhere above.

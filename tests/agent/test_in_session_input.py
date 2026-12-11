@@ -392,14 +392,20 @@ async def test_failed_prepared_steering_never_delivers_raw_prompt(tmp_path, sour
     request = {'message': {'role': 'user', 'content': '/writer inspect'}}
     prepared = {'prompt': '/writer inspect', 'initialization_error': reason,
                 'marker': {'original_text': '/writer inspect', 'skill_ids': ['writer']}}
-    await c.accept('failed', request, AsyncMock(return_value=prepared),
-                   'steer' if source == 'legacy' else 'queue', c.active_turn)
-    if source == 'promoted':
-        c.promote('failed', 1, c.active_turn)
+    await c.accept('failed', request, AsyncMock(return_value=prepared), 'queue')
+    if source == 'legacy':
+        # Model a journal admitted before preparation validation existed, not
+        # a new steering admission (which now rejects the failed preparation).
+        item = c.inputs['failed']
+        item.update(delivery='steer', target_turn_id=c.active_turn)
+        c._record(item)
     records = list(c.log.records())
     rows = [Message(role='assistant', content='previous answer')]
     with pytest.raises(ValueError) as exc:
-        await agent._consume_steering(rows)
+        if source == 'promoted':
+            c.promote('failed', 1, c.active_turn)
+        else:
+            await agent._consume_steering(rows)
     assert str(exc.value) == reason
     assert [m.content for m in rows] == ['previous answer']
     assert c.inputs['failed']['state'] == 'pending'

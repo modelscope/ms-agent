@@ -1,10 +1,15 @@
 import io
+import json
 import os
 import shutil
 import stat
+import subprocess
+import sys
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from threading import Event, get_ident
 
 import pytest
 from ms_agent.project.workspace import FileEntry, Workspace
@@ -90,13 +95,13 @@ class TestWorkspace:
         target = 'folder' if directory else 'file.txt'
         ws.write_file('folder/file.txt' if directory else target, 'original')
         attempted = Event()
-        original_lock = ws.write_lock
+        original_lock = ws.mutation_lock
 
-        def observed_lock():
+        def observed_lock(*paths):
             attempted.set()
-            return original_lock()
+            return original_lock(*paths)
 
-        monkeypatch.setattr(ws, 'write_lock', observed_lock)
+        monkeypatch.setattr(ws, 'mutation_lock', observed_lock)
         with ThreadPoolExecutor(max_workers=1) as pool:
             with Workspace(ws.root).write_lock():
                 future = pool.submit(ws.delete, target)
@@ -347,19 +352,19 @@ class TestWorkspace:
             target = 'external'
         attempted = Event()
         copied = Event()
-        original_lock = ws.write_lock
+        original_lock = ws.mutation_lock
         copy_name = 'copytree' if directory else 'copy2'
         original_copy = getattr(shutil, copy_name)
 
-        def observed_lock():
+        def observed_lock(*paths):
             attempted.set()
-            return original_lock()
+            return original_lock(*paths)
 
         def observed_copy(*args, **kwargs):
             copied.set()
             return original_copy(*args, **kwargs)
 
-        monkeypatch.setattr(ws, 'write_lock', observed_lock)
+        monkeypatch.setattr(ws, 'mutation_lock', observed_lock)
         monkeypatch.setattr(shutil, copy_name, observed_copy)
         with ThreadPoolExecutor(max_workers=1) as pool:
             # A distinct Workspace must hold the same root lock as import.
@@ -737,6 +742,453 @@ class TestWorkspace:
         workspace.write_file(relative_skill, 'released')
         assert workspace.read_file(relative_skill) == 'released'
 
+    @pytest.fixture
+    def cross_project_state_commit(self, ws, tmp_path, monkeypatch):
+        from ms_agent.skill.management import usage
+
+        tree = tmp_path / 'other-project/.ms_agent/skills'
+        (tree / 'demo').mkdir(parents=True)
+        (tree / 'demo/SKILL.md').write_text('original')
+        physical = ws.root / 'ordinary/state-data'
+        physical.mkdir(parents=True)
+        (physical / 'notes.txt').write_text('ordinary data')
+        state = tree.parent / 'skill-state'
+        state.symlink_to(physical, target_is_directory=True)
+        assert not tree.is_relative_to(ws.root)
+        assert usage.managed_skill_state_aliases(ws.root) == set()
+        assert not usage._alias_directory().exists()
+        started, proceed, committed = (Event() for _ in range(3))
+        identity = (physical.parent.stat().st_dev, physical.parent.stat().st_ino)
+        real_scandir, real_rmtree = os.scandir, shutil.rmtree
+
+        def scandir(path):
+            # An FD scan happens inside real rmtree, never during rglob preflight.
+            if isinstance(path, int):
+                metadata = os.fstat(path)
+                if (metadata.st_dev, metadata.st_ino) == identity:
+                    started.set()
+                    assert proceed.wait(5), 'Deletion was not unblocked'
+            return real_scandir(path)
+
+        def rmtree(path, *args, **kwargs):
+            result = real_rmtree(path, *args, **kwargs)
+            if Path(path) == physical.parent:
+                committed.set()  # Still inside Workspace.mutation_lock.
+            return result
+
+        monkeypatch.setattr(os, 'scandir', scandir)
+        monkeypatch.setattr(shutil, 'rmtree', rmtree)
+        return ws, tree, physical, started, proceed, committed
+
+    @pytest.mark.skipif(os.name != 'posix', reason='Real rmtree descriptor commit')
+    def test_cross_project_lease_admission_waits_for_delete_commit(
+            self, cross_project_state_commit, monkeypatch):
+        from ms_agent.skill.management import usage
+        from ms_agent.skill.management.models import SkillManagementError
+
+        workspace, tree, physical, started, proceed, committed = cross_project_state_commit
+        attempted, contended, admitted, release = (Event() for _ in range(4))
+        reader_thread, leases, admitted_after_commit = [], [], []
+        real_lock = usage.file_lock
+
+        @contextmanager
+        def observed_lock(resource, *args, **kwargs):
+            if (reader_thread and get_ident() == reader_thread[0]
+                    and not attempted.is_set()):
+                # Observe the first real admission lock without assuming its location.
+                with ExitStack() as probe:
+                    try:
+                        probe.enter_context(real_lock(resource, timeout=0))
+                    except TimeoutError:
+                        contended.set()
+                    attempted.set()
+                    if not contended.is_set():
+                        yield
+                        return
+            with real_lock(resource, *args, **kwargs):
+                yield
+
+        def use_skill():
+            reader_thread.append(get_ident())
+            with usage.SkillUseLease([tree]) as lease:
+                leases.append(lease)
+                admitted_after_commit.append(committed.is_set())
+                admitted.set()
+                assert release.wait(5), 'Lease was not released'
+
+        monkeypatch.setattr(usage, 'file_lock', observed_lock)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            delete = pool.submit(workspace.delete, 'ordinary')
+            try:
+                assert started.wait(5), 'Real rmtree did not reach its commit window'
+                reader = pool.submit(use_skill)
+                try:
+                    assert attempted.wait(5), 'Lease never attempted admission'
+                    assert contended.is_set(), 'Lease admission bypassed the in-flight delete commit'
+                    assert not admitted.is_set()
+                finally:
+                    # Admission must NOT finish before allowing the commit to finish.
+                    proceed.set()
+                delete.result(timeout=5)
+                assert admitted.wait(5)
+                assert admitted_after_commit == [True]
+                lease = leases[0]
+                path, fd = lease.files[0]
+                assert path.parent == physical / 'readers'
+                assert path.read_bytes() == b'1'
+                assert os.fstat(fd).st_ino == path.stat().st_ino
+                assert os.fstat(fd).st_nlink == 1
+                before = self.state_snapshot(physical)
+                with pytest.raises(PermissionError, match='Reserved Skill state'):
+                    workspace.delete('ordinary/state-data')
+                with pytest.raises(PermissionError, match='Reserved Skill state'):
+                    workspace.write_bytes(str(path.relative_to(workspace.root)), b'corrupt')
+                with pytest.raises(SkillManagementError) as error:
+                    workspace.delete('ordinary')
+                assert error.value.code == 'SKILL_BUSY'
+                with pytest.raises(SkillManagementError) as error:
+                    Workspace(tree.parent.parent).write_file(
+                        '.ms_agent/skills/demo/SKILL.md', 'replacement')
+                assert error.value.code == 'SKILL_BUSY'
+                assert self.state_snapshot(physical) == before
+                workspace.write_file('ordinary/unrelated.txt', 'allowed')
+                assert path.read_bytes() == b'1'
+                assert os.fstat(fd).st_ino == path.stat().st_ino
+                assert (tree.parent / 'skill-state').is_symlink()
+            finally:
+                proceed.set()
+                release.set()
+            reader.result(timeout=5)
+        assert not path.exists()
+        Workspace(tree.parent.parent).write_file('.ms_agent/skills/demo/SKILL.md', 'released')
+
+    @pytest.mark.skipif(os.name != 'posix', reason='Real rmtree descriptor commit and process locks')
+    def test_cross_process_lease_admission_waits_for_delete_commit(
+            self, cross_project_state_commit):
+        from ms_agent.skill.management.models import SkillManagementError
+
+        workspace, tree, physical, started, proceed, committed = cross_project_state_commit
+        script = '''
+import json
+import os
+import sys
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from ms_agent.skill.management import usage
+real_lock = usage.file_lock
+observed = False
+@contextmanager
+def observed_lock(resource, *args, **kwargs):
+    global observed
+    if not observed:
+        observed = True
+        blocked = False
+        with ExitStack() as probe:
+            try:
+                probe.enter_context(real_lock(resource, timeout=0))
+            except TimeoutError:
+                blocked = True
+            print('blocked' if blocked else 'unblocked', flush=True)
+            if not blocked:
+                yield
+                return
+    with real_lock(resource, *args, **kwargs):
+        yield
+usage.file_lock = observed_lock
+with usage.SkillUseLease([Path(sys.argv[1])]) as lease:
+    path, fd = lease.files[0]
+    print(json.dumps({'path': str(path), 'inode': os.fstat(fd).st_ino}), flush=True)
+    if sys.stdin.readline().strip() == 'verify':
+        assert path.read_bytes() == b'1'
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+        assert os.fstat(fd).st_nlink == 1
+        print('verified', flush=True)
+        sys.stdin.readline()
+'''
+        process = None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            delete = pool.submit(workspace.delete, 'ordinary')
+            try:
+                assert started.wait(5)
+                process = subprocess.Popen(
+                    [sys.executable, '-u', '-c', script, str(tree)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True)
+                try:
+                    observation = pool.submit(process.stdout.readline).result(timeout=5).strip()
+                    assert observation == 'blocked', 'Cross-process admission bypassed the delete commit'
+                    assert not list(physical.rglob('*.lease'))
+                finally:
+                    proceed.set()
+                delete.result(timeout=5)
+                record = json.loads(pool.submit(process.stdout.readline).result(timeout=5))
+                assert committed.is_set()
+                path = Path(record['path'])
+                assert path.parent == physical / 'readers'
+                assert path.read_bytes() == b'1'
+                assert path.stat().st_ino == record['inode']
+                before = self.state_snapshot(physical)
+                with pytest.raises(PermissionError, match='Reserved Skill state'):
+                    workspace.delete('ordinary/state-data')
+                with pytest.raises(SkillManagementError) as error:
+                    workspace.delete('ordinary')
+                assert error.value.code == 'SKILL_BUSY'
+                with pytest.raises(SkillManagementError) as error:
+                    Workspace(tree.parent.parent).delete('.ms_agent/skills/demo')
+                assert error.value.code == 'SKILL_BUSY'
+                assert self.state_snapshot(physical) == before
+                workspace.write_file('ordinary/unrelated.txt', 'allowed')
+                process.stdin.write('verify\n')
+                process.stdin.flush()
+                assert pool.submit(process.stdout.readline).result(timeout=5).strip() == 'verified'
+            finally:
+                proceed.set()
+                if process is not None:
+                    try:
+                        process.stdin.write('release\n')
+                        process.stdin.flush()
+                        process.wait(timeout=5)
+                    except (BrokenPipeError, subprocess.TimeoutExpired):
+                        process.kill()
+                        process.wait(timeout=5)
+                    finally:
+                        process.stdin.close()
+                        process.stdout.close()
+                        stderr = process.stderr.read()
+                        process.stderr.close()
+            assert process.returncode == 0, stderr
+        assert not path.exists()
+        Workspace(tree.parent.parent).write_file('.ms_agent/skills/demo/SKILL.md', 'released')
+
+    @pytest.fixture
+    def linked_skill_state_child(self, ws, container, child):
+        from ms_agent.project.paths import global_home
+
+        tree = ws.root / container / 'skills'
+        ws.write_file(str((tree / 'demo/SKILL.md').relative_to(ws.root)), 'original')
+        physical = ws.root / 'ordinary' / (
+            'reader-data' if child == 'readers' else 'alias-data')
+        physical.mkdir(parents=True)
+        state = tree.parent / 'skill-state'
+        if child == 'active-aliases':
+            # A state alias makes the real lease register a locked alias record.
+            state.rename(ws.root / 'managed-state')
+            state.symlink_to(ws.root / 'managed-state', target_is_directory=True)
+            state = global_home() / 'skill-state'
+        state.mkdir(parents=True, exist_ok=True)
+        (state / child).symlink_to(physical, target_is_directory=True)
+        return ws, tree, physical
+
+    @pytest.mark.parametrize('container', [
+        '.ms_agent', '.ms-agent', 'outer/nested/.ms_agent',
+    ])
+    @pytest.mark.parametrize('child', ['readers', 'active-aliases'])
+    @pytest.mark.parametrize('target_name,operation', [
+        ('file', 'delete'), ('file', 'write_file'), ('file', 'write_bytes'),
+        ('directory', 'delete'), ('ancestor', 'delete'),
+    ])
+    def test_linked_skill_state_child_physical_mutations_preserve_lease(
+            self, linked_skill_state_child, tmp_path, child, target_name, operation):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        workspace, tree, physical = linked_skill_state_child
+        relative_skill = str((tree / 'demo/SKILL.md').relative_to(workspace.root))
+        with SkillUseLease([tree]) as lease:
+            path, fd = lease.files[0]
+            owned = lease.files if child == 'readers' else lease.aliases
+            assert len(owned) == 1
+            record, record_fd = owned[0]
+            assert record.parent == physical
+            before = self.state_snapshot(physical)
+            lease_before = (path.stat().st_ino, path.read_bytes())
+            target = {'file': record, 'directory': physical,
+                      'ancestor': physical.parent}[target_name]
+            expected = SkillManagementError if target_name == 'ancestor' else PermissionError
+            with pytest.raises(expected) as error:
+                self.mutate(workspace, str(target.relative_to(workspace.root)),
+                            operation, tmp_path)
+            if target_name == 'ancestor':
+                assert error.value.code == 'SKILL_BUSY'
+            else:
+                assert 'Reserved Skill state' in str(error.value)
+            after = self.state_snapshot(physical)
+            if target_name == 'ancestor':
+                # Admission may add a gate sidecar, but cannot replace existing state.
+                assert {p: after[p] for p in before} == before
+            else:
+                assert after == before
+            assert (path.stat().st_ino, path.read_bytes()) == lease_before
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+            assert os.fstat(record_fd).st_ino == record.stat().st_ino
+            assert path.read_bytes() == b'1'
+            with pytest.raises(SkillManagementError) as error:
+                workspace.write_file(relative_skill, 'replacement')
+            assert error.value.code == 'SKILL_BUSY'
+            workspace.write_file('ordinary/notes.txt', 'unrelated')
+            assert workspace.read_file('ordinary/notes.txt') == 'unrelated'
+            assert workspace.read_file(relative_skill) == 'original'
+        assert not path.exists()
+        assert not record.exists()
+        workspace.write_file(relative_skill, 'released')
+        assert workspace.read_file(relative_skill) == 'released'
+
+    @pytest.mark.parametrize('child', ['readers', 'active-aliases'])
+    def test_unmapped_skill_state_child_names_remain_writable(self, ws, child):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        relative_skill = '.ms_agent/skills/demo/SKILL.md'
+        ws.write_file(relative_skill, 'original')
+        ordinary = f'ordinary/{child}'
+        with SkillUseLease([ws.root / '.ms_agent/skills']) as lease:
+            path, fd = lease.files[0]
+            ws.write_file(f'{ordinary}/notes.txt', 'text')
+            ws.write_bytes(f'{ordinary}/notes.txt', b'edited')
+            assert ws.read_file(f'{ordinary}/notes.txt') == 'edited'
+            ws.delete(ordinary)
+            assert not (ws.root / ordinary).exists()
+            assert path.read_bytes() == b'1'
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+            with pytest.raises(SkillManagementError) as error:
+                ws.write_file(relative_skill, 'replacement')
+            assert error.value.code == 'SKILL_BUSY'
+
+    @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+    @pytest.mark.parametrize('target_name', ['state', 'readers', 'lease', 'skill'])
+    def test_linked_internal_skill_state_preserves_active_lease(
+            self, ws, internal, target_name):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        container = ws.root / 'ordinary/container'
+        tree = container / 'skills'
+        (tree / 'demo').mkdir(parents=True)
+        skill = tree / 'demo/SKILL.md'
+        skill.write_text('original')
+        (ws.root / internal).symlink_to(container, target_is_directory=True)
+        physical = ws.root / 'ordinary/state-data'
+        physical.mkdir()
+        (container / 'skill-state').symlink_to(physical, target_is_directory=True)
+        with SkillUseLease([ws.root / internal / 'skills']) as lease:
+            path, fd = lease.files[0]
+            assert path.resolve().parent == physical / 'readers'
+            target = {'state': physical, 'readers': physical / 'readers',
+                      'lease': path.resolve(), 'skill': skill}[target_name]
+            before = self.state_snapshot(physical)
+            with pytest.raises((PermissionError, SkillManagementError)) as error:
+                ws.delete(str(target.relative_to(ws.root)))
+            if isinstance(error.value, SkillManagementError):
+                assert error.value.code == 'SKILL_BUSY'
+            assert self.state_snapshot(physical) == before
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+            assert path.read_bytes() == b'1'
+            with pytest.raises(SkillManagementError) as error:
+                ws.delete(str(skill.relative_to(ws.root)))
+            assert error.value.code == 'SKILL_BUSY'
+            assert skill.read_text() == 'original'
+        assert not path.exists()
+        ws.delete(str(skill.relative_to(ws.root)))
+
+    @pytest.mark.parametrize('canonical_internal', ['.ms_agent', '.ms-agent'])
+    @pytest.mark.parametrize('target_name', ['state', 'readers', 'lease'])
+    def test_shared_layout_skill_state_roots_preserve_active_lease(
+            self, ws, canonical_internal, target_name):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        tree = ws.root / canonical_internal / 'skills'
+        (tree / 'demo').mkdir(parents=True)
+        skill = tree / 'demo/SKILL.md'
+        skill.write_text('original')
+        other_internal = '.ms-agent' if canonical_internal == '.ms_agent' else '.ms_agent'
+        other = ws.root / other_internal
+        other.mkdir()
+        (other / 'skills').symlink_to(tree, target_is_directory=True)
+        states = {}
+        for internal in (canonical_internal, other_internal):
+            physical = ws.root / 'ordinary' / internal.strip('.')
+            physical.mkdir(parents=True)
+            (ws.root / internal / 'skill-state').symlink_to(
+                physical, target_is_directory=True)
+            states[internal] = physical
+        canonical_state = tree.parent / 'skill-state'
+        other_state = other / 'skill-state'
+        with SkillUseLease([tree]) as first:
+            first_path, first_fd = first.files[0]
+            first_path = first_path.resolve()
+            # Move the state alias between turns while the first real reader remains active.
+            canonical_state.unlink()
+            canonical_state.symlink_to(states[other_internal], target_is_directory=True)
+            other_state.unlink()
+            other_state.symlink_to(states[canonical_internal], target_is_directory=True)
+            try:
+                with SkillUseLease([other / 'skills']) as second:
+                    second_path, second_fd = second.files[0]
+                    second_path = second_path.resolve()
+                    readers = {canonical_internal: (first_path, first_fd),
+                               other_internal: (second_path, second_fd)}
+                    before = {internal: self.state_snapshot(state)
+                              for internal, state in states.items()}
+                    for internal, state in states.items():
+                        path, fd = readers[internal]
+                        assert path.parent == state / 'readers'
+                        assert path.read_bytes() == b'1'
+                        target = {'state': state, 'readers': state / 'readers',
+                                  'lease': path}[target_name]
+                        with pytest.raises((PermissionError, SkillManagementError)) as error:
+                            ws.delete(str(target.relative_to(ws.root)))
+                        if isinstance(error.value, SkillManagementError):
+                            assert error.value.code == 'SKILL_BUSY'
+                        assert {name: self.state_snapshot(root)
+                                for name, root in states.items()} == before
+                        assert os.fstat(fd).st_ino == path.stat().st_ino
+                        with pytest.raises(SkillManagementError) as error:
+                            ws.delete(str(skill.relative_to(ws.root)))
+                        assert error.value.code == 'SKILL_BUSY'
+                    assert skill.read_text() == 'original'
+                assert not second_path.exists()
+                assert first_path.read_bytes() == b'1'
+                assert os.fstat(first_fd).st_ino == first_path.stat().st_ino
+                with pytest.raises(SkillManagementError) as error:
+                    ws.delete(str(skill.relative_to(ws.root)))
+                assert error.value.code == 'SKILL_BUSY'
+                assert skill.read_text() == 'original'
+            finally:
+                canonical_state.unlink()
+                canonical_state.symlink_to(states[canonical_internal], target_is_directory=True)
+        assert not first_path.exists()
+        assert not second_path.exists()
+        ws.delete(str(skill.relative_to(ws.root)))
+
+    @pytest.mark.parametrize('operation', [
+        'write_file', 'write_bytes', 'upload_stream', 'upload_bytes',
+    ])
+    def test_ordinary_skill_neighbor_does_not_reserve_documents(
+            self, ws, tmp_path, operation):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        ws.write_file('.ms_agent/skills/demo/SKILL.md', 'original')
+        ws.write_file('documents/notes.txt', 'original notes')
+        ordinary = ws.root / 'ordinary'
+        ordinary.mkdir()
+        tree = ws.root / '.ms_agent/skills'
+        (ordinary / 'skills').symlink_to(tree, target_is_directory=True)
+        (ordinary / 'skill-state').symlink_to(
+            ws.root / 'documents', target_is_directory=True)
+        with SkillUseLease([ordinary / 'skills']) as lease:
+            path, fd = lease.files[0]
+            assert path.parent == tree.parent / 'skill-state/readers'
+            before = self.state_snapshot(tree.parent / 'skill-state')
+            self.mutate(ws, 'documents/notes.txt', operation, tmp_path)
+            assert ws.read_file('documents/notes.txt') == 'replacement'
+            assert self.state_snapshot(tree.parent / 'skill-state') == before
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+            with pytest.raises(SkillManagementError) as error:
+                ws.delete('.ms_agent/skills/demo')
+            assert error.value.code == 'SKILL_BUSY'
+
     @pytest.mark.parametrize('operation', ['delete', 'import'])
     def test_physical_state_ancestor_preserves_active_lease(
             self, managed_workspace, tmp_path, operation):
@@ -768,7 +1220,7 @@ class TestWorkspace:
             assert not (workspace.root / 'ordinary/new.txt').exists()
         workspace.delete('ordinary')
 
-    def test_import_discovers_state_aliases_once(self, ws, tmp_path, monkeypatch):
+    def test_import_refreshes_state_aliases_only_at_lock_boundaries(self, ws, tmp_path, monkeypatch):
         from ms_agent.skill.management import usage
 
         source = tmp_path / 'incoming'
@@ -784,7 +1236,7 @@ class TestWorkspace:
 
         monkeypatch.setattr(usage, 'managed_skill_state_aliases', discover)
         ws.import_path(str(source))
-        assert discoveries == [ws.root]
+        assert discoveries == [ws.root, ws.root]
         assert len(list((ws.root / 'incoming').iterdir())) == 12
 
     @pytest.mark.parametrize('directory', [False, True])

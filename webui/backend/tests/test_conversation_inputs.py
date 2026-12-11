@@ -1744,6 +1744,55 @@ def test_explicit_steer_delivery_uses_target_without_changing_queue_setting(clie
     assert client.get('/api/agent-settings').json()['data'] == before
 
 
+@pytest.mark.parametrize('operation', ['promote', 'edit'])
+def test_failed_preparation_rejects_pending_steer_mutations_without_harming_turn(
+        client, monkeypatch, operation):
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    c = conversation.controller
+    c.start_next()
+    c.append_message({'role': 'user', 'content': 'hello'})
+    turn = c.active_turn
+    assert send(client, 'waiting', sid).status_code == 200
+
+    async def failed(request):
+        return {'prompt': request['message']['content'],
+                'initialization_error': 'Fixture preparation failed'}
+
+    if operation == 'promote':
+        client.portal.call(c.edit, 'waiting', 1, c.inputs['waiting']['request'], failed)
+    else:
+        c.promote('waiting', 1, turn)
+    before, records = c.pending(), c.log.records()
+    monkeypatch.setattr(conversation, 'prepare', failed)
+    url = f'/api/chat/sessions/{sid}/inputs/waiting'
+    if operation == 'promote':
+        rejected = client.post(url + '/promote', json={
+            'revision': 2, 'expected_turn_id': turn})
+    else:
+        rejected = client.patch(url, json={'revision': 2, 'request': {
+            'message': {'role': 'user', 'content': 'replacement'}}})
+    assert rejected.status_code == 400
+    assert rejected.json()['message'] == 'Fixture preparation failed'
+    assert c.pending() == before and c.log.records() == records
+    assert c.active_turn == turn and not c.stopping
+
+    async def ready(request):
+        return {'prompt': request['message']['content']}
+
+    monkeypatch.setattr(conversation, 'prepare', ready)
+    assert client.patch(url, json={'revision': 2, 'request': {
+        'message': {'role': 'user', 'content': 'retry'}}}).status_code == 200
+    if operation == 'promote':
+        assert client.post(url + '/promote', json={
+            'revision': 3, 'expected_turn_id': turn}).status_code == 200
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['waiting']
+    c.append_message({'role': 'user', 'content': 'retry', 'input_id': 'waiting'})
+    assert c.finish()
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['one', 'waiting']
+
+
 @pytest.fixture
 def failed_turn_storage(client, monkeypatch):
     """Execute the real worker, seal, title and replay against temporary SDK storage."""

@@ -364,7 +364,8 @@ class LLMAgent(Agent):
     async def _acquire_skill_usage(self):
         from ms_agent.config.skills_manager import SkillsConfigManager
         from ms_agent.skill.management.io import complete_io
-        from ms_agent.skill.management.usage import SkillUseLease
+        from ms_agent.skill.management.usage import (
+            SkillUseLease, close_skill_lease)
         from ms_agent.skill.sources import SkillSourceType, parse_skill_source
         from ms_agent.utils.workspace_context import resolve_workspace_root
 
@@ -394,14 +395,16 @@ class LLMAgent(Agent):
         try:
             await complete_io(lease.__enter__)
         except BaseException:
-            lease.close()
+            close_skill_lease(lease)
             raise
         self._skill_usage = lease
 
     def _release_skill_usage(self):
+        from ms_agent.skill.management.usage import close_skill_lease
+
         lease = getattr(self, '_skill_usage', None)
         if lease is not None:
-            lease.close()
+            close_skill_lease(lease)
             self._skill_usage = None
 
     async def prepare_skills(self):

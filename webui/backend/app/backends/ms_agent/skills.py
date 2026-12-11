@@ -32,6 +32,7 @@ import uuid
 from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 from app.backends.errors import BadRequest, Conflict, NotFound
 from app.backends.ms_agent import sidecar
@@ -1003,17 +1004,21 @@ def read_skill_file(sid: str, path: str) -> SkillFileContent:
 
 
 @_content_read
-def raw_skill_file(sid: str, path: str) -> tuple[Path, str]:
-    """Resolve a skill file to (path, mime) for raw byte serving — what an
-    in-viewer preview loads its images, styles and scripts from."""
+def raw_skill_file(sid: str, path: str) -> tuple[BinaryIO, str]:
+    """Pin the inode under content gates; the caller owns the stream."""
+    from app.backends.ms_agent.workspace import _open_file
+
     rel = _safe_relpath(path)
     root = _skill_dir_for(sid)
     if root is None:
         raise NotFound("File not found.")
     f = root / rel
-    if not f.is_file():
-        raise NotFound("File not found.")
-    return f, guess_type(f.name) or "application/octet-stream"
+    ctype = guess_type(f.name) or "application/octet-stream"
+    try:
+        source = _open_file(root, f)
+    except OSError:
+        raise NotFound("File not found.") from None
+    return source, ctype
 
 
 def update_skill(sid: str, body: SkillUpdate) -> Skill:

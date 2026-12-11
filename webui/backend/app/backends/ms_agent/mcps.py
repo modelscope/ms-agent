@@ -270,9 +270,16 @@ def get_mcp(mcp_id: str) -> Mcp:
 
 
 def update_mcp(mcp_id: str, body: McpUpdate) -> Mcp:
-    scope, _ = _decode_id(mcp_id)
+    scope, name = _decode_id(mcp_id)
     with _mutation_lock(scope):
-        return _update_mcp_locked(mcp_id, body)
+        result = _update_mcp_locked(mcp_id, body)
+    # Runtime work can wait on the event loop, which may need these locks.
+    # Publish configuration and metadata successfully before any live effects.
+    if body.enabled is not None:
+        from app.backends.ms_agent.runtime import registry
+
+        registry.toggle_mcp(name, body.enabled)
+    return result
 
 
 def _update_mcp_locked(mcp_id: str, body: McpUpdate) -> Mcp:
@@ -323,10 +330,6 @@ def _update_mcp_locked(mcp_id: str, body: McpUpdate) -> Mcp:
             sidecar.merge("mcps", new_id, {"description": description})
         if new_name != name:
             sidecar.drop("mcps", mcp_id)
-    if body.enabled is not None:
-        from app.backends.ms_agent.runtime import registry
-
-        registry.toggle_mcp(name, body.enabled)  # apply to any live session
     entry = mm.get(new_name, sdk_scope) or server
     return _to_schema(scope, new_name, entry)
 
@@ -397,9 +400,15 @@ def replace_mcps(
 
 
 def delete_mcp(mcp_id: str) -> None:
-    scope, _ = _decode_id(mcp_id)
+    scope, name = _decode_id(mcp_id)
     with _mutation_lock(scope):
         _delete_mcp_locked(mcp_id)
+    from app.backends.ms_agent.runtime import registry
+
+    registry.toggle_mcp(name, False)  # disconnect from any live session
+    if scope.startswith("project:"):
+        # An inherited global server may now be visible to the next idle turn.
+        registry.mark_all_stale()
 
 
 def _delete_mcp_locked(mcp_id: str) -> None:
@@ -410,11 +419,3 @@ def _delete_mcp_locked(mcp_id: str) -> None:
     with _edit_scope(mm, sdk_scope) as raw:
         del raw[name]
         sidecar.drop("mcps", mcp_id)
-    from app.backends.ms_agent.runtime import registry
-
-    registry.toggle_mcp(name, False)  # disconnect from any live session
-    if sdk_scope == "project":
-        # A live agent froze its MCP set at build time, so an inherited global
-        # that just became visible again would not reach it. Retire the runtimes
-        # so the next idle turn resolves the name afresh.
-        registry.mark_all_stale()

@@ -206,6 +206,78 @@ def test_deleted_external_project_releases_project_and_runtime_watchers(
         index.stop()
 
 
+@pytest.mark.parametrize('entry', ['scope', 'runtime'])
+@pytest.mark.parametrize('warm', [False, True])
+@pytest.mark.parametrize('release', [False, True])
+def test_started_snapshot_cannot_recreate_deleted_project(
+        tmp_path, monkeypatch, entry, warm, release):
+    from app.backends.ms_agent import projects
+    from ms_agent.skill.management.models import SkillManagementError
+
+    home_dir = tmp_path / 'home'
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    manager = skill_index_module.pm()
+    project = manager.create('snapshot-delete', init_workspace=False)
+    project_dir = Path(project.path)
+    _make_skill(project_dir / '.ms_agent/skills', 'alpha')
+    scope = f'project:{project.id}'
+    index = SkillIndex(_StaticTracker())
+    monkeypatch.setattr(skill_index_module, 'skill_index', index)
+    started, resume = threading.Event(), threading.Event()
+    original_read = index._read_snapshot
+
+    def paused_read(value, project_path, generation):
+        if value == scope:
+            # _begin_snapshot has completed, but no project gates are held yet.
+            started.set()
+            assert resume.wait(5)
+        return original_read(value, project_path, generation)
+
+    def read():
+        if entry == 'scope':
+            return index.snapshot(scope, project.path)
+        return index.runtime_snapshot(project.id, project.path)
+
+    try:
+        if warm:
+            index.runtime_snapshot(project.id, project.path)
+        monkeypatch.setattr(index, '_read_snapshot', paused_read)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reading = pool.submit(read)
+            try:
+                assert started.wait(5)
+                acquired = index._lock.acquire(blocking=False)
+                if acquired:
+                    index._lock.release()
+                assert acquired, 'snapshot waited with the index lock held'
+                if release:
+                    projects.delete_project(project.id)
+                else:
+                    # SDK deletion alone must guard the filesystem even before
+                    # the WebUI index has received its release notification.
+                    manager.delete(project.id)
+                assert manager.get(project.id) is None
+                assert not project_dir.exists()
+            finally:
+                resume.set()
+            if release:
+                with pytest.raises(RuntimeError, match='released during snapshot'):
+                    reading.result(5)
+            else:
+                with pytest.raises(SkillManagementError) as exc:
+                    reading.result(5)
+                assert exc.value.code == 'PROJECT_NOT_FOUND'
+        assert not project_dir.exists(), 'read gates resurrected the deleted project'
+        if release:
+            assert scope not in index._snapshots
+            assert scope not in index._tracker._roots
+            assert f'runtime:{project.id}' not in index._tracker._roots
+    finally:
+        resume.set()
+        index.stop()
+
+
 @pytest.mark.parametrize('warm', [False, True])
 @pytest.mark.parametrize('release_prefix', ['project', 'runtime'])
 @pytest.mark.parametrize('phase', [
@@ -409,6 +481,8 @@ def test_runtime_tracks_local_sources_outside_managed_scope(tmp_path, monkeypatc
     project_dir = tmp_path / "project"
     source = _make_skill(tmp_path / "yaml-skills", "alpha")
     project_dir.mkdir()
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    project = skill_index_module.pm().open_folder(str(project_dir))
     monkeypatch.setattr(skill_index_module, "home", lambda: str(home_dir))
 
     from ms_agent.skill import catalog as catalog_module
@@ -449,8 +523,8 @@ def test_runtime_tracks_local_sources_outside_managed_scope(tmp_path, monkeypatc
     tracker = SkillChangeTracker()
     index = SkillIndex(tracker)
     try:
-        first = index.runtime_snapshot("p1", str(project_dir), config)
-        initial = tracker.snapshot("runtime:p1")
+        first = index.runtime_snapshot(project.id, str(project_dir), config)
+        initial = tracker.snapshot(f"runtime:{project.id}")
         assert initial.ready
         assert not first.trusted or not initial.fail_safe
         backend = (
@@ -461,10 +535,10 @@ def test_runtime_tracks_local_sources_outside_managed_scope(tmp_path, monkeypatc
         reference = source / "reference.md"
         reference.write_text("changed", encoding="utf-8")
         changed = _wait_for_scope_generation(
-            tracker, "runtime:p1", initial.generation,
+            tracker, f"runtime:{project.id}", initial.generation,
             received=lambda: str(reference.resolve()) in paths,
         )
-        second = index.runtime_snapshot("p1", str(project_dir), config)
+        second = index.runtime_snapshot(project.id, str(project_dir), config)
 
         assert not changed.fail_safe
         assert second.trusted
@@ -482,6 +556,8 @@ def test_unverified_runtime_watch_keeps_full_sync_for_unchanged_tokens(tmp_path,
     project_dir = tmp_path / "project"
     source = _make_skill(tmp_path / "yaml-skills", "alpha")
     project_dir.mkdir()
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    project = skill_index_module.pm().open_folder(str(project_dir))
     monkeypatch.setattr(skill_index_module, "home", lambda: str(home_dir))
     monkeypatch.setattr(catalog, "BUILTIN_SKILLS_DIR", tmp_path / "missing-builtins")
     monkeypatch.setattr(catalog, "USER_SKILLS_DIR", tmp_path / "missing-user-skills")
@@ -501,14 +577,13 @@ def test_unverified_runtime_watch_keeps_full_sync_for_unchanged_tokens(tmp_path,
         config=SimpleNamespace(skills=config),
         _skill_runtime=SimpleNamespace(sync_with_config=lambda _config, force:
                                        forced.append(force))))
-    project = SimpleNamespace(id="p1", path=str(project_dir))
     try:
         chat._sync_runtime_skills(runtime, project)
         first = runtime.agent._webui_skill_sync_token
         (source / "reference.md").write_text("changed", encoding="utf-8")
         chat._sync_runtime_skills(runtime, project)
         assert runtime.agent._webui_skill_sync_token == first
-        assert tracker.snapshot("runtime:p1").fail_safe
+        assert tracker.snapshot(f"runtime:{project.id}").fail_safe
         assert forced == [True, True]
     finally:
         index.stop()
@@ -518,6 +593,8 @@ def test_remote_runtime_source_keeps_legacy_full_sync_mode(tmp_path, monkeypatch
     home_dir = tmp_path / "home"
     project_dir = tmp_path / "project"
     project_dir.mkdir()
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    project = skill_index_module.pm().open_folder(str(project_dir))
     monkeypatch.setattr(skill_index_module, "home", lambda: str(home_dir))
     config = SimpleNamespace(
         sources=[
@@ -532,7 +609,7 @@ def test_remote_runtime_source_keeps_legacy_full_sync_mode(tmp_path, monkeypatch
     tracker = SkillChangeTracker()
     index = SkillIndex(tracker)
     try:
-        snapshot = index.runtime_snapshot("p1", str(project_dir), config)
+        snapshot = index.runtime_snapshot(project.id, str(project_dir), config)
         assert not snapshot.trusted
     finally:
         index.stop()
@@ -560,11 +637,15 @@ def test_resource_generation_changes_runtime_token(tmp_path, monkeypatch):
 @pytest.mark.parametrize('initially_present', [False, True])
 def test_snapshot_waits_for_content_without_holding_index(
         tmp_path, monkeypatch, layout, initially_present):
+    from ms_agent.project import manager as project_manager_module
     from ms_agent.skill.management import usage
 
     home_dir = tmp_path / 'home'
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
     project_path = None if layout == 'global' else str(tmp_path / 'project')
-    scope = 'global' if project_path is None else 'project:one'
+    project = (skill_index_module.pm().open_folder(project_path)
+               if project_path is not None else None)
+    scope = 'global' if project is None else f'project:{project.id}'
     tree = (home_dir / 'skills' if project_path is None else
             Path(project_path) / ('.ms-agent' if layout == 'project-legacy'
                                   else '.ms_agent') / 'skills')
@@ -587,12 +668,13 @@ def test_snapshot_waits_for_content_without_holding_index(
         # skill_read sorts both possible project-layout gates; the reader
         # can block on the other layout before reaching the active tree.
         if (reader_id and threading.get_ident() == reader_id[0]
-                and Path(resource).name == 'content-gate'):
+                and Path(resource).name in ('content-gate', 'project-skill-lifecycle')):
             waiting.set()
         with original_lock(resource, timeout=5):
             yield
 
     monkeypatch.setattr(usage, 'file_lock', observed_lock)
+    monkeypatch.setattr(project_manager_module, 'file_lock', observed_lock)
 
     def mutate():
         # Mirrors coordinated_mutation: all source gates precede the target
@@ -644,9 +726,12 @@ def test_install_and_index_share_real_multisource_gate_order(
     from ms_agent.skill.management import usage
 
     home_dir = tmp_path / 'm-home'
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
     project_path = None if layout == 'global' else str(tmp_path / 'm-project')
+    project = (skill_index_module.pm().open_folder(project_path)
+               if project_path is not None else None)
     scope = SkillScope(project_path)
-    scope_id = 'global' if project_path is None else 'project:one'
+    scope_id = 'global' if project is None else f'project:{project.id}'
     if layout == 'legacy':
         (Path(project_path) / '.ms-agent/skills').mkdir(parents=True)
     source_a = tmp_path / 'a/.ms_agent/skills'

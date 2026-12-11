@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ms_agent.skill.management.usage import skill_admission
 from ms_agent.utils.atomic_file import atomic_write_text
 from ms_agent.utils.file_lock import locked
 from ms_agent.utils.logger import get_logger
@@ -100,6 +101,7 @@ class FileMemoryStorage:
     # Entry-level operations (used by the ``memory`` tool)
     # ------------------------------------------------------------------
 
+    @skill_admission()
     @locked(lambda self, *args, **kwargs: self.memory_path)
     def _add_entry(self, content: str) -> bool:
         self.user_notice = None
@@ -117,6 +119,7 @@ class FileMemoryStorage:
         self._write(new_content)
         return True
 
+    @skill_admission()
     @locked(lambda self, *args, **kwargs: self.memory_path)
     def replace_entry(self, old_content: str, new_content: str) -> bool:
         self.user_notice = None
@@ -138,6 +141,7 @@ class FileMemoryStorage:
         self._write(updated)
         return True
 
+    @skill_admission()
     @locked(lambda self, *args, **kwargs: self.memory_path)
     def remove_entry(self, content: str) -> bool:
         self.user_notice = None
@@ -151,6 +155,8 @@ class FileMemoryStorage:
         self._write('\n'.join(new_lines) + '\n' if new_lines else '')
         return True
 
+    # Admission must precede the pathname lock, not be acquired inside _write.
+    @skill_admission()
     @locked(lambda self, *args, **kwargs: self.memory_path)
     def full_replace(self, content: str, *,
                      expected_content: Optional[str] = None) -> bool:

@@ -14,6 +14,7 @@ import sys
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -90,7 +91,7 @@ def test_sdk_delete_waits_for_api_versioned_save(monkeypatch):
     sdk = Workspace(root)
     staged, attempted, proceed = (threading.Event() for _ in range(3))
     original_replace = os.replace
-    original_lock = sdk.write_lock
+    original_lock = sdk.mutation_lock
 
     def delayed_replace(source, target, *args, **kwargs):
         if str(target) == 'a.txt':
@@ -98,12 +99,12 @@ def test_sdk_delete_waits_for_api_versioned_save(monkeypatch):
             assert proceed.wait(5)
         return original_replace(source, target, *args, **kwargs)
 
-    def observed_lock():
+    def observed_lock(*paths):
         attempted.set()
-        return original_lock()
+        return original_lock(*paths)
 
     monkeypatch.setattr(workspace.os, 'replace', delayed_replace)
-    monkeypatch.setattr(sdk, 'write_lock', observed_lock)
+    monkeypatch.setattr(sdk, 'mutation_lock', observed_lock)
     with ThreadPoolExecutor(max_workers=2) as pool:
         save = pool.submit(workspace.update_file, pid, 'a.txt', WorkspaceFileUpdate(
             content='replacement', expected_version=preview.version))
@@ -461,6 +462,445 @@ def test_symlinked_skill_state_physical_mutations_are_reserved(internal, prefix)
     workspace.save_upload(pid, relative_skill, b'released')
     assert (root / 'incoming.txt').read_bytes() == b'incoming'
     assert not (root / 'relocated').exists()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX descriptor-based HTTP commits')
+@pytest.mark.parametrize('operation', ['delete', 'update'])
+def test_http_cross_project_lease_admission_waits_for_commit(tmp_path, monkeypatch, operation):
+    from ms_agent.project.workspace import Workspace
+    from ms_agent.skill.management import usage
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    sdk = Workspace(tmp_path / 'workspace')
+    other = Workspace(tmp_path / 'other-project')
+    roots = {'state-owner': sdk.root, 'skill-owner': other.root}
+    monkeypatch.setattr(workspace, '_project_path', lambda pid: str(roots[pid]))
+    tree = other.root / '.ms_agent/skills'
+    (tree / 'demo').mkdir(parents=True)
+    (tree / 'demo/SKILL.md').write_text('original')
+    physical = sdk.root / 'ordinary/state-data'
+    physical.mkdir(parents=True)
+    (physical / 'notes.txt').write_text('ordinary data')
+    state = tree.parent / 'skill-state'
+    state.symlink_to(physical, target_is_directory=True)
+    assert not tree.is_relative_to(sdk.root)
+    assert usage.managed_skill_state_aliases(sdk.root) == set()
+    assert not usage._alias_directory().exists()
+    started, proceed, committed, attempted, contended, admitted, release = (
+        threading.Event() for _ in range(7))
+    reader_thread, leases, admitted_after_commit = [], [], []
+    real_lock, real_scandir = usage.file_lock, os.scandir
+    real_rmtree, real_replace = shutil.rmtree, os.replace
+    identity = (physical.parent.stat().st_dev, physical.parent.stat().st_ino)
+
+    def scandir(path):
+        if isinstance(path, int):
+            metadata = os.fstat(path)
+            if (metadata.st_dev, metadata.st_ino) == identity:
+                started.set()  # Inside real secure rmtree, after SDK preflight.
+                assert proceed.wait(5), 'HTTP deletion was not unblocked'
+        return real_scandir(path)
+
+    def rmtree(path, *args, **kwargs):
+        result = real_rmtree(path, *args, **kwargs)
+        if path == 'ordinary':
+            committed.set()
+        return result
+
+    def replace(source, target, *args, **kwargs):
+        if target == 'notes.txt':
+            started.set()  # Staged bytes are ready; the actual atomic commit is pending.
+            assert proceed.wait(5), 'HTTP replacement was not unblocked'
+        result = real_replace(source, target, *args, **kwargs)
+        if target == 'notes.txt':
+            committed.set()
+        return result
+
+    @contextmanager
+    def observed_lock(resource, *args, **kwargs):
+        if (reader_thread and threading.get_ident() == reader_thread[0]
+                and not attempted.is_set()):
+            # Observe actual contention, not a specific admission-lock pathname.
+            with ExitStack() as probe:
+                try:
+                    probe.enter_context(real_lock(resource, timeout=0))
+                except TimeoutError:
+                    contended.set()
+                attempted.set()
+                if not contended.is_set():
+                    yield
+                    return
+        with real_lock(resource, *args, **kwargs):
+            yield
+
+    def use_skill():
+        reader_thread.append(threading.get_ident())
+        with usage.SkillUseLease([tree]) as lease:
+            leases.append(lease)
+            admitted_after_commit.append(committed.is_set())
+            admitted.set()
+            assert release.wait(5), 'HTTP test did not release the lease'
+
+    monkeypatch.setattr(usage, 'file_lock', observed_lock)
+    if operation == 'delete':
+        rmtree.avoids_symlink_attacks = real_rmtree.avoids_symlink_attacks
+        monkeypatch.setattr(os, 'scandir', scandir)
+        monkeypatch.setattr(shutil, 'rmtree', rmtree)
+    else:
+        monkeypatch.setattr(os, 'replace', replace)
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with TestClient(application) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        api = '/api/projects/state-owner/workspace/files'
+        if operation == 'delete':
+            mutation = pool.submit(client.delete, f'{api}/ordinary')
+        else:
+            mutation = pool.submit(client.put, f'{api}/ordinary/state-data/notes.txt', json={
+                'content': 'committed', 'expected_version': hashlib.sha256(b'ordinary data').hexdigest(),
+            })
+        try:
+            assert started.wait(5), 'HTTP mutation never reached the filesystem commit'
+            reader = pool.submit(use_skill)
+            try:
+                assert attempted.wait(5), 'Lease never attempted admission'
+                assert contended.is_set(), 'Lease admission bypassed the in-flight HTTP commit'
+                assert not admitted.is_set()
+            finally:
+                # Do not require admission to finish while the commit is paused.
+                proceed.set()
+            response = mutation.result(timeout=5)
+            assert response.status_code == 200, response.text
+            assert admitted.wait(5)
+            assert admitted_after_commit == [True]
+            path, fd = leases[0].files[0]
+            assert path.parent == physical / 'readers'
+            assert path.read_bytes() == b'1'
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+            assert os.fstat(fd).st_nlink == 1
+            before = {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                      for p in (physical, *physical.rglob('*'))}
+            for target in ('ordinary/state-data', path.relative_to(sdk.root).as_posix()):
+                response = client.delete(f'{api}/{target}')
+                assert response.status_code == response.json()['code'] == 404
+            response = client.put(f'{api}/{path.relative_to(sdk.root).as_posix()}', json={
+                'content': 'corrupt', 'expected_version': hashlib.sha256(b'1').hexdigest(),
+            })
+            assert response.status_code == response.json()['code'] == 404
+            response = client.delete(f'{api}/ordinary')
+            assert response.status_code == response.json()['code'] == 409
+            skill_url = '/api/projects/skill-owner/workspace/files/.ms_agent/skills/demo/SKILL.md'
+            for response in (client.delete(skill_url), client.put(skill_url, json={
+                    'content': 'replacement', 'expected_version': hashlib.sha256(b'original').hexdigest()})):
+                assert response.status_code == response.json()['code'] == 409
+            assert {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                    for p in (physical, *physical.rglob('*'))} == before
+            workspace.save_upload('state-owner', 'ordinary/unrelated.txt', b'allowed')
+            assert path.read_bytes() == b'1'
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+            assert state.is_symlink()
+            assert (tree / 'demo/SKILL.md').read_text() == 'original'
+        finally:
+            proceed.set()
+            release.set()
+        reader.result(timeout=5)
+        assert not path.exists()
+        response = client.put(skill_url, json={
+            'content': 'released', 'expected_version': hashlib.sha256(b'original').hexdigest(),
+        })
+        assert response.status_code == 200
+        assert (tree / 'demo/SKILL.md').read_text() == 'released'
+
+
+@pytest.fixture
+def linked_skill_state_child(tmp_path, monkeypatch, container, child):
+    from ms_agent.project.paths import global_home
+    from ms_agent.project.workspace import Workspace
+
+    # Keep the alias registry isolated even across parametrized HTTP cases.
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    sdk = Workspace(tmp_path / 'workspace')
+    monkeypatch.setattr(workspace, '_project_path', lambda _pid: str(sdk.root))
+    tree = sdk.root / container / 'skills'
+    sdk.write_file((tree / 'demo/SKILL.md').relative_to(sdk.root).as_posix(), 'original')
+    physical = sdk.root / 'ordinary' / (
+        'reader-data' if child == 'readers' else 'alias-data')
+    physical.mkdir(parents=True)
+    state = tree.parent / 'skill-state'
+    if child == 'active-aliases':
+        # Force registration of a real, descriptor-owned alias record.
+        state.rename(sdk.root / 'managed-state')
+        state.symlink_to(sdk.root / 'managed-state', target_is_directory=True)
+        state = global_home() / 'skill-state'
+    state.mkdir(parents=True, exist_ok=True)
+    (state / child).symlink_to(physical, target_is_directory=True)
+    return sdk.root, tree, physical
+
+
+@pytest.mark.parametrize('container', [
+    '.ms_agent', '.ms-agent', 'outer/nested/.ms_agent',
+])
+@pytest.mark.parametrize('child', ['readers', 'active-aliases'])
+@pytest.mark.parametrize('target_name', ['file', 'directory', 'ancestor'])
+def test_http_linked_skill_state_child_physical_mutations_preserve_lease(
+        linked_skill_state_child, child, target_name):
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    root, tree, physical = linked_skill_state_child
+    pid = 'child-state'
+    relative_skill = (tree / 'demo/SKILL.md').relative_to(root).as_posix()
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with SkillUseLease([tree]) as lease, TestClient(application) as client:
+        path, fd = lease.files[0]
+        owned = lease.files if child == 'readers' else lease.aliases
+        assert len(owned) == 1
+        record, record_fd = owned[0]
+        assert record.parent == physical
+        before = {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                  for p in (physical, *physical.rglob('*'))}
+        lease_before = (path.stat().st_ino, path.read_bytes())
+        target = {'file': record, 'directory': physical,
+                  'ancestor': physical.parent}[target_name]
+        api = f'/api/projects/{pid}/workspace'
+        relative = target.relative_to(root).as_posix()
+        expected = 409 if target_name == 'ancestor' else 404
+        response = client.delete(f'{api}/files/{relative}')
+        assert response.status_code == response.json()['code'] == expected
+        if target_name == 'file':
+            response = client.put(f'{api}/files/{relative}', json={
+                'content': 'replacement',
+                'expected_version': hashlib.sha256(record.read_bytes()).hexdigest(),
+            })
+            assert response.status_code == response.json()['code'] == 404
+            response = client.post(f'{api}/files/upload', data={'path': relative},
+                                   files={'file': ('replacement.txt', b'replacement')})
+            assert response.status_code == response.json()['code'] == 404
+        after = {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                 for p in (physical, *physical.rglob('*'))}
+        if target_name == 'ancestor':
+            # Busy admission can create a gate sidecar without changing existing state.
+            assert {p: after[p] for p in before} == before
+        else:
+            assert after == before
+        assert (path.stat().st_ino, path.read_bytes()) == lease_before
+        assert path.read_bytes() == b'1'
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+        assert os.fstat(record_fd).st_ino == record.stat().st_ino
+        response = client.put(f'{api}/files/{relative_skill}', json={
+            'content': 'replacement', 'expected_version': hashlib.sha256(b'original').hexdigest(),
+        })
+        assert response.status_code == response.json()['code'] == 409
+        response = client.delete(f'{api}/files/{relative_skill}')
+        assert response.status_code == response.json()['code'] == 409
+        workspace.save_upload(pid, 'ordinary/notes.txt', b'unrelated')
+        assert workspace.get_file(pid, 'ordinary/notes.txt').content == 'unrelated'
+        assert (root / relative_skill).read_text() == 'original'
+    assert not path.exists()
+    assert not record.exists()
+    workspace.save_upload(pid, relative_skill, b'released')
+    assert (root / relative_skill).read_bytes() == b'released'
+
+
+@pytest.mark.parametrize('child', ['readers', 'active-aliases'])
+def test_http_unmapped_skill_state_child_names_remain_writable(tmp_path, monkeypatch, child):
+    from ms_agent.project.workspace import Workspace
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    sdk = Workspace(tmp_path / 'workspace')
+    monkeypatch.setattr(workspace, '_project_path', lambda _pid: str(sdk.root))
+    relative_skill = '.ms_agent/skills/demo/SKILL.md'
+    sdk.write_file(relative_skill, 'original')
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with SkillUseLease([sdk.root / '.ms_agent/skills']) as lease, TestClient(application) as client:
+        path, fd = lease.files[0]
+        api = '/api/projects/ordinary-child/workspace/files'
+        ordinary = f'ordinary/{child}'
+        response = client.post(f'{api}/upload', data={'path': f'{ordinary}/notes.txt'},
+                               files={'file': ('notes.txt', b'original notes')})
+        assert response.status_code == 201
+        response = client.put(f'{api}/{ordinary}/notes.txt', json={
+            'content': 'edited', 'expected_version': hashlib.sha256(b'original notes').hexdigest(),
+        })
+        assert response.status_code == 200
+        assert (sdk.root / ordinary / 'notes.txt').read_text() == 'edited'
+        response = client.delete(f'{api}/{ordinary}')
+        assert response.status_code == 200
+        assert response.json()['code'] == 0
+        assert not (sdk.root / ordinary).exists()
+        assert path.read_bytes() == b'1'
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+        response = client.delete(f'{api}/{relative_skill}')
+        assert response.status_code == response.json()['code'] == 409
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('target_name', ['state', 'readers', 'lease', 'skill'])
+def test_linked_internal_skill_state_preserves_active_lease(internal, target_name):
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-linked-internal-state')
+    root = Path(workspace._project_path(pid))
+    container = root / 'ordinary/container'
+    container.parent.mkdir()
+    if (root / internal).exists():
+        (root / internal).rename(container)
+    tree = container / 'skills'
+    (tree / 'demo').mkdir(parents=True)
+    skill = tree / 'demo/SKILL.md'
+    skill.write_text('original')
+    (root / internal).symlink_to(container, target_is_directory=True)
+    physical = root / 'ordinary/state-data'
+    physical.mkdir()
+    (container / 'skill-state').symlink_to(physical, target_is_directory=True)
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with SkillUseLease([root / internal / 'skills']) as lease, TestClient(application) as client:
+        path, fd = lease.files[0]
+        assert path.resolve().parent == physical / 'readers'
+        target = {'state': physical, 'readers': physical / 'readers',
+                  'lease': path.resolve(), 'skill': skill}[target_name]
+        before = {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                  for p in (physical, *physical.rglob('*'))}
+        api = f'/api/projects/{pid}/workspace/files'
+        response = client.delete(f'{api}/{target.relative_to(root).as_posix()}')
+        assert response.status_code == response.json()['code']
+        assert response.status_code in (404, 409)
+        assert {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                for p in (physical, *physical.rglob('*'))} == before
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+        assert path.read_bytes() == b'1'
+        response = client.delete(f'{api}/{skill.relative_to(root).as_posix()}')
+        assert response.status_code == response.json()['code'] == 409
+        assert skill.read_text() == 'original'
+    assert not path.exists()
+    workspace.delete_file(pid, skill.relative_to(root).as_posix())
+
+
+@pytest.mark.parametrize('canonical_internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('target_name', ['state', 'readers', 'lease'])
+def test_shared_layout_skill_state_roots_preserve_active_lease(canonical_internal, target_name):
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-shared-layout-state')
+    root = Path(workspace._project_path(pid))
+    tree = root / canonical_internal / 'skills'
+    (tree / 'demo').mkdir(parents=True)
+    skill = tree / 'demo/SKILL.md'
+    skill.write_text('original')
+    other_internal = '.ms-agent' if canonical_internal == '.ms_agent' else '.ms_agent'
+    other = root / other_internal
+    other.mkdir(exist_ok=True)
+    (other / 'skills').symlink_to(tree, target_is_directory=True)
+    states = {}
+    for internal in (canonical_internal, other_internal):
+        physical = root / 'ordinary' / internal.strip('.')
+        physical.mkdir(parents=True)
+        (root / internal / 'skill-state').symlink_to(physical, target_is_directory=True)
+        states[internal] = physical
+    canonical_state = tree.parent / 'skill-state'
+    other_state = other / 'skill-state'
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with SkillUseLease([tree]) as first, TestClient(application) as client:
+        first_path, first_fd = first.files[0]
+        first_path = first_path.resolve()
+        # Keep the first reader live while moving the state alias for a second real lease.
+        canonical_state.unlink()
+        canonical_state.symlink_to(states[other_internal], target_is_directory=True)
+        other_state.unlink()
+        other_state.symlink_to(states[canonical_internal], target_is_directory=True)
+        try:
+            with SkillUseLease([other / 'skills']) as second:
+                second_path, second_fd = second.files[0]
+                second_path = second_path.resolve()
+                readers = {canonical_internal: (first_path, first_fd),
+                           other_internal: (second_path, second_fd)}
+                before = {internal: {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                                     for p in (state, *state.rglob('*'))}
+                          for internal, state in states.items()}
+                api = f'/api/projects/{pid}/workspace/files'
+                for internal, state in states.items():
+                    path, fd = readers[internal]
+                    assert path.parent == state / 'readers'
+                    assert path.read_bytes() == b'1'
+                    target = {'state': state, 'readers': state / 'readers', 'lease': path}[target_name]
+                    response = client.delete(f'{api}/{target.relative_to(root).as_posix()}')
+                    assert response.status_code == response.json()['code']
+                    assert response.status_code in (404, 409)
+                    assert {name: {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                                   for p in (state_root, *state_root.rglob('*'))}
+                            for name, state_root in states.items()} == before
+                    assert os.fstat(fd).st_ino == path.stat().st_ino
+                    response = client.delete(f'{api}/{skill.relative_to(root).as_posix()}')
+                    assert response.status_code == response.json()['code'] == 409
+                assert skill.read_text() == 'original'
+            assert not second_path.exists()
+            assert first_path.read_bytes() == b'1'
+            assert os.fstat(first_fd).st_ino == first_path.stat().st_ino
+            response = client.delete(f'{api}/{skill.relative_to(root).as_posix()}')
+            assert response.status_code == response.json()['code'] == 409
+            assert skill.read_text() == 'original'
+        finally:
+            canonical_state.unlink()
+            canonical_state.symlink_to(states[canonical_internal], target_is_directory=True)
+    assert not first_path.exists()
+    assert not second_path.exists()
+    workspace.delete_file(pid, skill.relative_to(root).as_posix())
+
+
+@pytest.mark.parametrize('operation', ['update', 'upload'])
+def test_ordinary_skill_neighbor_does_not_reserve_documents(operation):
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-ordinary-skill-neighbor')
+    root = Path(workspace._project_path(pid))
+    workspace.save_upload(pid, '.ms_agent/skills/demo/SKILL.md', b'original')
+    workspace.save_upload(pid, 'documents/notes.txt', b'original notes')
+    ordinary = root / 'ordinary'
+    ordinary.mkdir()
+    tree = root / '.ms_agent/skills'
+    (ordinary / 'skills').symlink_to(tree, target_is_directory=True)
+    (ordinary / 'skill-state').symlink_to(root / 'documents', target_is_directory=True)
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with SkillUseLease([ordinary / 'skills']) as lease, TestClient(application) as client:
+        path, fd = lease.files[0]
+        assert path.parent == tree.parent / 'skill-state/readers'
+        state = tree.parent / 'skill-state'
+        before = {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                  for p in (state, *state.rglob('*'))}
+        if operation == 'update':
+            response = client.put(f'/api/projects/{pid}/workspace/files/documents/notes.txt', json={
+                'content': 'edited', 'expected_version': hashlib.sha256(b'original notes').hexdigest()})
+            assert response.status_code == 200
+        else:
+            workspace.save_upload(pid, 'documents/notes.txt', b'edited')
+        assert workspace.get_file(pid, 'documents/notes.txt').content == 'edited'
+        assert {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                for p in (state, *state.rglob('*'))} == before
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+        with pytest.raises(Conflict):
+            workspace.delete_file(pid, '.ms_agent/skills/demo')
 
 
 @pytest.mark.parametrize('operation', ['update', 'upload'])

@@ -145,6 +145,203 @@ def test_instruction_compare_and_commit_is_one_transaction(fresh_home, tmp_path,
     assert instructions.get_instruction(scope).content == "B"
 
 
+@pytest.mark.parametrize("kind", ["global", "project"])
+@pytest.mark.parametrize("transport", ["sdk", "http"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["commit", "interrupt"])
+def test_instruction_cas_excludes_workspace_write(
+        fresh_home, tmp_path, monkeypatch, kind, transport, interrupted):
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event, get_ident
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from ms_agent.project.workspace import Workspace
+    from ms_agent.prompting import workspace_files as wf
+    from ms_agent.skill.management import usage
+
+    from app.api.instructions import router as instruction_router
+    from app.api.workspace import router as workspace_router
+    from app.backends.errors import Conflict
+    from app.backends.ms_agent.common import pm
+    from app.core.envelope import register_exception_handlers
+
+    monkeypatch.setattr(usage, "_admission_directory",
+                        lambda: tmp_path / "admission")
+    root = fresh_home if kind == "global" else tmp_path / "project"
+    root.mkdir(exist_ok=True)
+    project = pm().open_folder(str(root))
+    scope = "global" if kind == "global" else f"project:{project.id}"
+    relative = "AGENTS.md" if kind == "global" else ".ms_agent/AGENTS.md"
+    sdk = Workspace(root)
+    instructions.upsert_instruction(scope, InstructionUpsert(content="original"))
+    path = root / relative
+    initial_text = path.read_text(encoding="utf-8")
+    external_text = (wf.set_free_region(initial_text, "external\n")
+                     if kind == "global" else "external\n")
+    draft_text = (wf.set_free_region(initial_text, "draft\n")
+                  if kind == "global" else "draft\n")
+    read, release, attempted, excluded, committed, aborted = (
+        Event() for _ in range(6))
+    reader_thread = []
+    read_name = "_global_read" if kind == "global" else "_project_read"
+    original_read = getattr(instructions, read_name)
+    original_lock = usage.file_lock
+    commit_owner = wf if kind == "global" else instructions
+    commit_name = "write_home_file" if kind == "global" else "atomic_write_text"
+    original_commit = getattr(commit_owner, commit_name)
+
+    def paused_read(*args):
+        value = original_read(*args)
+        if not read.is_set():
+            reader_thread.append(get_ident())
+            read.set()
+            assert release.wait(5)
+            if interrupted:
+                aborted.set()
+                raise InterruptedError("interrupted before CAS commit")
+        return value
+
+    def observed_commit(*args, **kwargs):
+        result = original_commit(*args, **kwargs)
+        committed.set()
+        return result
+
+    @contextmanager
+    def observed_lock(resource, **kwargs):
+        is_writer = (read.is_set() and not attempted.is_set()
+                     and get_ident() != reader_thread[0]
+                     and Path(resource).parent == usage._admission_directory())
+        if is_writer:
+            # Probe the actual lock, not just whether a future was submitted.
+            try:
+                with original_lock(resource, timeout=0):
+                    pass
+            except TimeoutError:
+                excluded.set()
+            attempted.set()
+        with original_lock(resource, **kwargs):
+            if is_writer:
+                assert committed.is_set() or aborted.is_set()
+            yield
+
+    monkeypatch.setattr(instructions, read_name, paused_read)
+    monkeypatch.setattr(commit_owner, commit_name, observed_commit)
+    monkeypatch.setattr(usage, "file_lock", observed_lock)
+    app = FastAPI()
+    app.include_router(instruction_router)
+    app.include_router(workspace_router)
+    register_exception_handlers(app)
+    with TestClient(app) as client:
+        def save(content, expected):
+            if transport == "sdk":
+                return instructions.upsert_instruction(scope, InstructionUpsert(
+                    content=content, expected_content=expected))
+            return client.put("/api/instructions", params={"scope": scope}, json={
+                "content": content, "expected_content": expected,
+            })
+
+        def external_write():
+            if transport == "sdk":
+                return sdk.write_file(relative, external_text)
+            # The workspace version check remains enabled. This request waits
+            # for CAS and compares against exactly the state CAS will leave.
+            expected_text = initial_text if interrupted else draft_text
+            response = client.put(
+                f"/api/projects/{project.id}/workspace/files/{relative}", json={
+                    "content": external_text,
+                    "expected_version": hashlib.sha256(
+                        expected_text.encode()).hexdigest(),
+                })
+            assert response.status_code == 200, response.text
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saving = pool.submit(save, "draft", "original")
+            try:
+                assert read.wait(5)
+                external = pool.submit(external_write)
+                assert attempted.wait(5)
+                assert excluded.is_set()
+                assert not external.done()
+                assert path.read_text(encoding="utf-8") == initial_text
+            finally:
+                release.set()
+            if interrupted:
+                with pytest.raises(InterruptedError):
+                    saving.result(timeout=5)
+                assert not committed.is_set()
+            else:
+                result = saving.result(timeout=5)
+                if transport == "http":
+                    assert result.status_code == 200, result.text
+                else:
+                    assert result.content == "draft"
+                assert committed.is_set()
+            external.result(timeout=5)
+
+        assert instructions.get_instruction(scope).content == "external"
+        assert path.read_text(encoding="utf-8") == external_text
+        for stale in ("original", "draft"):
+            if transport == "sdk":
+                with pytest.raises(Conflict):
+                    save("retry", stale)
+            else:
+                assert save("retry", stale).status_code == 409
+            assert path.read_text(encoding="utf-8") == external_text
+        result = save("retry", "external")
+        if transport == "http":
+            assert result.status_code == 200, result.text
+        assert instructions.get_instruction(scope).content == "retry"
+
+
+@pytest.mark.parametrize("kind", ["global", "project"])
+def test_instruction_admission_precedes_metadata_and_read_migration(
+        fresh_home, tmp_path, monkeypatch, kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from ms_agent.skill.management import usage
+    from app.backends.ms_agent.common import pm
+
+    scope = "global"
+    if kind == "global":
+        (fresh_home / "settings.json").write_text(json.dumps({
+            "personalization": {"global_instruction": "legacy"},
+        }), encoding="utf-8")
+    else:
+        root = tmp_path / "migration-project"
+        root.mkdir()
+        project = pm().open_folder(str(root))
+        pm().update(project.id, instruction="legacy")
+        scope = f"project:{project.id}"
+    monkeypatch.setattr(usage, "_admission_directory",
+                        lambda: tmp_path / "admission")
+    attempted = Event()
+    original_lock = usage.file_lock
+
+    @contextmanager
+    def observed_lock(resource, **kwargs):
+        if Path(resource).parent == usage._admission_directory():
+            attempted.set()
+        with original_lock(resource, **kwargs):
+            yield
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with usage.skill_admission():
+            monkeypatch.setattr(usage, "file_lock", observed_lock)
+            saving = pool.submit(instructions.upsert_instruction, scope,
+                                InstructionUpsert(content="draft", expected_content="legacy"))
+            assert attempted.wait(5)
+            # CAS cannot hold metadata while waiting for admission. Read-side
+            # migration and its inner SDK writes cannot wait for admission.
+            result = pool.submit(instructions.get_instruction, scope).result(timeout=5)
+            assert result.content == "legacy"
+        assert saving.result(timeout=5).content == "draft"
+    assert instructions.get_instruction(scope).content == "draft"
+
+
 def test_global_migration_moves_settings_field_once(fresh_home):
     (fresh_home / "settings.json").write_text(json.dumps(
         {"personalization": {"global_instruction": "你的名字是小黑"}},

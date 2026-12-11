@@ -6,6 +6,7 @@ folder in it).
 """
 
 import os
+from functools import partial
 from secrets import token_hex
 from typing import BinaryIO
 from urllib.parse import quote
@@ -184,8 +185,10 @@ async def upload_file(
         raise HTTPException(422, "A file path is required.")
     data = await file.read()
     from app.backends.ms_agent import workspace
+    from ms_agent.skill.management.io import complete_io
 
-    return workspace.save_upload(project_id, rel, data, dedup=dedup)
+    # Keep lock waits off the event loop, and join the write even on cancellation.
+    return await complete_io(partial(workspace.save_upload, project_id, rel, data, dedup=dedup))
 
 
 @router.get("/files/{file_path:path}")

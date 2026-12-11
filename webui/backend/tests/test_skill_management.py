@@ -1974,7 +1974,8 @@ def test_skill_file_gate_survives_snapshot_return(api, monkeypatch, reader):
     elif reader == 'list':
         assert 'SKILL.md' in result
     else:
-        assert result.read_text() == expected
+        with result:
+            assert result.read().decode('utf-8') == expected
 
 
 def test_metadata_notification_after_project_deletion_is_broad(api, monkeypatch, notices):
