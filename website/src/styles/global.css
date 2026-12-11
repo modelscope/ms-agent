@@ -447,14 +447,6 @@ h2 {
   width: 81%;
   aspect-ratio: 1;
 }
-.diagram-coordinate {
-  position: absolute;
-  left: 6%;
-  top: 6%;
-  font-size: var(--type-label);
-  letter-spacing: 0.16em;
-  color: #7289ac;
-}
 .connectors {
   position: absolute;
   width: 100%;

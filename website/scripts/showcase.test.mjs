@@ -51,6 +51,28 @@ test('ordinary browsing retains navigation, tab keyboard controls and image enla
   assert.equal(await page.locator('.image-dialog').evaluate((el) => el.open), true);
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('.image-dialog').evaluate((el) => el.open), false);
+  await page.locator('[data-install-target="1"]').click();
+  assert.equal(await page.locator('#get-started [role=tab][aria-selected=true]').textContent(), 'TUI');
+  assert.match(
+    await page.locator('#get-started [role=tabpanel]:visible pre').textContent(),
+    /pip install -U ms-agent\nms-agent/,
+  );
+});
+
+test('automatic timing varies with content and supports a five-second override', async (t) => {
+  const page = await visit(t);
+  await page.clock.install();
+  await page.locator('.nav-showcase').click();
+  assert.equal(await page.locator('#showcase-speed').inputValue(), 'auto');
+  await page.clock.runFor(6200);
+  assert.equal(await scene(page), 'design');
+  await page.clock.runFor(10_000);
+  assert.equal(await scene(page), 'design', 'Denser content gets longer than the opening');
+  await page.clock.runFor(2000);
+  assert.equal(await scene(page), 'harness');
+  await page.locator('#showcase-speed').selectOption('5');
+  await page.clock.runFor(5200);
+  assert.equal(await scene(page), 'autonomy');
 });
 
 test('autoplay advances chapters and tabs; pause freezes both; interaction takes priority', async (t) => {
@@ -116,7 +138,7 @@ test('reduced motion starts paused and still permits explicit playback and navig
   await page.locator('[data-showcase-next]').click();
   assert.equal(await scene(page), 'design');
   await page.locator('[data-showcase-toggle]').click();
-  await page.clock.runFor(20_200);
+  await page.clock.runFor(12_200);
   assert.equal(await scene(page), 'harness');
 });
 
@@ -151,6 +173,30 @@ test('a failed demo request falls back to its screenshot without stopping the to
     return !video.hidden && !video.paused && video.readyState >= 2;
   });
   assert.equal(await paused(page), true, 'Manual playback owns the presentation after retry');
+});
+
+test('the five-second setting still waits for the complete video', async (t) => {
+  const page = await visit(t, '?showcase=1');
+  await page.locator('#showcase-speed').selectOption('5');
+  await page.locator('[data-showcase-chapter="demo"]').click();
+  await page.evaluate(() => {
+    document.querySelector('#demo-video').addEventListener(
+      'ended',
+      () => {
+        document.documentElement.dataset.videoCompleted = 'true';
+      },
+      { once: true },
+    );
+  });
+  await page.locator('[data-showcase-toggle]').click();
+  await page.waitForFunction(() => document.querySelector('#demo-video').currentTime > 6);
+  assert.equal(await scene(page), 'demo', 'The fixed interval never cuts off the video');
+  await page.waitForFunction(
+    () => document.querySelector('#applications').classList.contains('is-current'),
+    null,
+    { timeout: 40_000 },
+  );
+  assert.equal(await page.locator('html').getAttribute('data-video-completed'), 'true');
 });
 
 test('fullscreen control enters and exits without losing the current chapter', async (t) => {

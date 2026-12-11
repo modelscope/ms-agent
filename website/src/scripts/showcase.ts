@@ -37,8 +37,21 @@ function cancelVideoAttempt() {
   videoController = undefined;
 }
 
+// A quick opening; denser diagrams and multi-tab sections get more reading time.
+const automaticSeconds: Record<string, number> = {
+  overview: 6,
+  design: 12,
+  harness: 10,
+  autonomy: 7,
+  demo: 8,
+  applications: 8,
+  evolution: 8,
+  ecosystem: 10,
+  'get-started': 10,
+};
 const duration = () => {
-  const base = Number(speed.value) * 1000;
+  const seconds = speed.value === 'auto' ? automaticSeconds[scenes[current].id] : Number(speed.value);
+  const base = (seconds || 8) * 1000;
   // Let the existing demo finish instead of cutting it off at a chapter boundary.
   return scenes[current].id === 'demo' &&
     videoOwned &&
@@ -49,9 +62,9 @@ const duration = () => {
 };
 const label = (key: 'play' | 'pause' | 'playing' | 'paused') =>
   ({
-    play: zh ? '继续轮播' : 'Resume showcase',
-    pause: zh ? '暂停轮播' : 'Pause showcase',
-    playing: zh ? '自动轮播' : 'Auto-playing',
+    play: zh ? '播放' : 'Play',
+    pause: zh ? '暂停' : 'Pause',
+    playing: zh ? '播放中' : 'Playing',
     paused: zh ? '已暂停' : 'Paused',
   })[key];
 
@@ -93,6 +106,7 @@ function reservePanelSpace(scene: HTMLElement) {
 
 function updatePlayback() {
   toggle.setAttribute('aria-label', label(playing ? 'pause' : 'play'));
+  toggle.title = `${label(playing ? 'pause' : 'play')}${zh ? '（空格）' : ' (Space)'}`;
   controls.querySelector<HTMLElement>('[data-showcase-pause-icon]')!.hidden = !playing;
   controls.querySelector<HTMLElement>('[data-showcase-play-icon]')!.hidden = playing;
   controls.querySelector<HTMLElement>('[data-showcase-state]')!.textContent = document.hidden
@@ -118,8 +132,8 @@ function videoFallback() {
   demoVideo.hidden = true;
   demoPicture.hidden = false;
   notice.textContent = zh
-    ? '视频未能自动播放，正在展示产品截图；可手动播放。'
-    : 'Showing a product screenshot. You can play the video manually.';
+    ? '视频未能播放，可点击「播放演示」重试。'
+    : 'Video unavailable. Select “Play demo” to retry.';
 }
 
 async function startVideo() {
@@ -217,7 +231,9 @@ function tick(now: number) {
   // Buffering time must not shorten the clip; stalled media must not trap an unattended display.
   if (elapsed >= duration() && !waitingForVideo) show(current + 1);
   const progress = waitingForVideo
-    ? Number.isFinite(demoVideo.duration) ? demoVideo.currentTime / demoVideo.duration : 0
+    ? Number.isFinite(demoVideo.duration)
+      ? demoVideo.currentTime / demoVideo.duration
+      : 0
     : Math.min(1, elapsed / duration());
   chapterButtons[current].style.setProperty('--chapter-progress', String(progress));
   if (!reducedMotion.matches) choreograph(progress);
@@ -300,8 +316,8 @@ function enter(trigger?: HTMLElement) {
   setPlaying(!reducedMotion.matches);
   if (reducedMotion.matches)
     notice.textContent = zh
-      ? '已根据减少动态效果设置暂停自动轮播，可手动切换或开始播放。'
-      : 'Reduced motion is on. Navigate manually or press play to start the tour.';
+      ? '已减少动态效果，点击播放可开始。'
+      : 'Reduced motion is on. Press play to start.';
 }
 
 function exit() {
@@ -360,6 +376,7 @@ document.addEventListener('fullscreenchange', () => {
     'aria-label',
     document.fullscreenElement ? (zh ? '退出全屏' : 'Exit fullscreen') : zh ? '进入全屏' : 'Enter fullscreen',
   );
+  fullscreenButton.title = `${fullscreenButton.getAttribute('aria-label')}${zh ? '（F）' : ' (F)'}`;
   fit();
 });
 speed.addEventListener('change', () => {

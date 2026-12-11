@@ -73,6 +73,14 @@ document.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((button) => 
   });
 });
 
+document.querySelectorAll<HTMLAnchorElement>('[data-install-target]').forEach((link) => {
+  link.addEventListener('click', () => {
+    document
+      .querySelector('#get-started [data-tab-group]')
+      ?.dispatchEvent(new CustomEvent('showcase:tab', { detail: Number(link.dataset.installTarget) }));
+  });
+});
+
 const video = document.querySelector<HTMLVideoElement>('#demo-video');
 const picture = document.querySelector<HTMLButtonElement>('[data-enlarge]');
 const screenshot = document.querySelector<HTMLImageElement>('#demo-image');

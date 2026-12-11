@@ -50,24 +50,31 @@ const ids = [
         >MS-Agent<span class="brand-period">.</span></span
       ></a
     >
-    <span class="showcase-mode"><span></span>{zh ? '展台模式' : 'SHOWCASE'}</span>
     <div class="showcase-top-actions">
-      <label class="showcase-speed"
-        >{zh ? '节奏' : 'Pace'}
-        <select id="showcase-speed" aria-label={zh ? '每章展示时长' : 'Chapter duration'}>
-          <option value="12">{zh ? '12 秒 / 章' : '12s / chapter'}</option>
-          <option value="20" selected>{zh ? '20 秒 / 章' : '20s / chapter'}</option>
-          <option value="30">{zh ? '30 秒 / 章' : '30s / chapter'}</option>
+      <label class="showcase-speed">
+        <span class="sr-only">{zh ? '播放节奏' : 'Playback timing'}</span>
+        <select
+          id="showcase-speed"
+          aria-label={zh ? '播放节奏' : 'Playback timing'}
+          title={zh ? '播放节奏' : 'Playback timing'}
+        >
+          <option value="auto" selected>{zh ? '自动节奏' : 'Auto timing'}</option>
+          <option value="5">{zh ? '5 秒' : '5 seconds'}</option>
+          <option value="8">{zh ? '8 秒' : '8 seconds'}</option>
+          <option value="12">{zh ? '12 秒' : '12 seconds'}</option>
         </select>
       </label>
       <button
         class="showcase-icon-button"
         data-showcase-fullscreen
         aria-label={zh ? '进入全屏' : 'Enter fullscreen'}
-        title={zh ? '全屏 / F' : 'Fullscreen / F'}><Icon name="fullscreen" size={20} /></button
+        title={zh ? '全屏（F）' : 'Fullscreen (F)'}><Icon name="fullscreen" size={20} /></button
       >
-      <button class="showcase-exit" data-showcase-exit
-        ><Icon name="close" size={18} /><span>{zh ? '退出展示' : 'Exit showcase'}</span><kbd>Esc</kbd></button
+      <button
+        class="showcase-exit"
+        data-showcase-exit
+        aria-label={zh ? '退出播放' : 'Exit presentation'}
+        title={zh ? '退出播放（Esc）' : 'Exit presentation (Esc)'}><Icon name="close" size={18} /></button
       >
     </div>
   </div>
@@ -76,28 +83,33 @@ const ids = [
       <div class="showcase-now">
         <span data-showcase-count>01 / 09</span><strong data-showcase-title>{chapters[0]}</strong>
       </div>
-      <span class="showcase-keyboard"
-        >{zh ? '方向键切换 · 空格暂停' : 'Arrow keys to navigate · Space to pause'}</span
-      >
       <div class="showcase-playback">
         <span class="showcase-state" data-showcase-state></span>
         <button
           class="showcase-icon-button"
           data-showcase-prev
-          aria-label={zh ? '上一章' : 'Previous chapter'}><Icon name="previous" size={21} /></button
+          aria-label={zh ? '上一页' : 'Previous slide'}
+          title={zh ? '上一页（←）' : 'Previous slide (←)'}><Icon name="previous" size={21} /></button
         >
-        <button class="showcase-toggle" data-showcase-toggle aria-label={zh ? '暂停轮播' : 'Pause showcase'}
+        <button
+          class="showcase-toggle"
+          data-showcase-toggle
+          aria-label={zh ? '暂停' : 'Pause'}
+          title={zh ? '暂停（空格）' : 'Pause (Space)'}
           ><span data-showcase-pause-icon><Icon name="pause" size={20} /></span><span
             data-showcase-play-icon
             hidden><Icon name="play" size={20} /></span
           ></button
         >
-        <button class="showcase-icon-button" data-showcase-next aria-label={zh ? '下一章' : 'Next chapter'}
-          ><Icon name="next" size={21} /></button
+        <button
+          class="showcase-icon-button"
+          data-showcase-next
+          aria-label={zh ? '下一页' : 'Next slide'}
+          title={zh ? '下一页（→）' : 'Next slide (→)'}><Icon name="next" size={21} /></button
         >
       </div>
     </div>
-    <nav class="showcase-chapters" aria-label={zh ? '展示章节' : 'Showcase chapters'}>
+    <nav class="showcase-chapters" aria-label={zh ? '介绍目录' : 'Presentation slides'}>
       {
         chapters.map((chapter, i) => (
           <button

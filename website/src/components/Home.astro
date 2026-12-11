@@ -15,10 +15,12 @@ interface Props {
 const { language } = Astro.props;
 const c = content[language];
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const docLink = language === 'zh'
-  ? 'https://ms-agent.readthedocs.io/zh-cn/latest/'
-  : 'https://ms-agent-en.readthedocs.io/en/latest/';
-const quickstartLink = `${repo}/blob/main/webui/${language === 'zh' ? 'README_ZH.md' : 'README.md'}`;
+const docLink =
+  language === 'zh'
+    ? 'https://ms-agent.readthedocs.io/zh-cn/latest/'
+    : 'https://ms-agent-en.readthedocs.io/en/latest/';
+const quickstartLink = `${repo}/blob/main/docs/${language}/get-started/quick-start.md`;
+const tuiLink = `${repo}/blob/main/docs/${language}/user-guide/tui.md`;
 const anchors = ['design', 'demo', 'applications', 'evolution', 'ecosystem'];
 const theme = 'github-dark';
 const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
@@ -37,16 +39,23 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
         {c.nav.map((n, i) => <a href={`#${anchors[i]}`}>{n}</a>)}
       </nav>
       <div class="nav-actions">
-        <button class="nav-showcase" data-showcase-start hidden aria-label={language === 'zh' ? '进入展台模式' : 'Start showcase'}><Icon name="screen" size={18} /><span>{language === 'zh' ? '展台模式' : 'Showcase'}</span></button>
+        <button
+          class="nav-showcase"
+          data-showcase-start
+          hidden
+          aria-label={language === 'zh' ? '播放介绍' : 'Play presentation'}
+          title={language === 'zh' ? '播放介绍' : 'Play presentation'}
+          ><Icon name="screen" size={19} /></button
+        >
         <a class="nav-docs" href={docLink}>{c.docs}<Icon name="external" size={13} /></a><a
           class="language-link"
           href={`${base}/${language === 'zh' ? 'en/' : ''}`}
           lang={language === 'zh' ? 'en' : 'zh-CN'}>{language === 'zh' ? 'EN' : '中文'}</a
-        ><a class="github-button" href={repo} aria-label="GitHub"><Icon name="git" size={17} /><span>GitHub</span></a><button
-          class="menu-toggle"
-          aria-label={c.menu}
-          aria-expanded="false"
-          aria-controls="main-nav"><span></span><span></span></button>
+        ><a class="github-button" href={repo} aria-label="GitHub"
+          ><Icon name="git" size={17} /><span>GitHub</span></a
+        ><button class="menu-toggle" aria-label={c.menu} aria-expanded="false" aria-controls="main-nav"
+          ><span></span><span></span></button
+        >
       </div>
     </div>
   </header>
@@ -62,17 +71,21 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
             <div class="hero-actions">
               <a class="button primary" href="#get-started">{c.start}<Icon name="arrow" size={18} /></a><a
                 class="button secondary"
-                href="#demo"><Icon name="play" size={17} />{c.watch}</a>
+                href="#demo"><Icon name="play" size={17} />{c.watch}</a
+              >
             </div>
             <div class="hero-access">
               <a class="license-label" href={`${repo}/blob/main/LICENSE`}>Apache 2.0</a>
-              <span class="entry-points">SDK <i></i> WebUI <i></i> CLI</span>
+              <span class="entry-points"
+                ><a href="#get-started" data-install-target="3">SDK</a><i></i><a
+                  href="#get-started"
+                  data-install-target="0">WebUI</a
+                ><i></i><a href="#get-started" data-install-target="1">TUI</a><i></i><a
+                  href="#get-started"
+                  data-install-target="2">CLI</a
+                ></span
+              >
             </div>
-            <button class="showcase-launch" data-showcase-start hidden>
-              <span class="showcase-launch-icon"><Icon name="play" size={17} /></span>
-              <span>{language === 'zh' ? '让 MS-Agent 自己讲述' : 'Let MS-Agent tell its story'}<small>{language === 'zh' ? '开启展台模式，自动轮播全站' : 'An automatic tour, chapter by chapter'}</small></span>
-              <Icon name="arrow" size={18} />
-            </button>
           </div><AgentDiagram parts={c.parts} outputs={c.outputs} caption={c.heroCaption} />
         </div>
         <div class="feature-strip">
@@ -273,8 +286,7 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
       </div>
       <div class="autonomy-grid">
         <article class="mechanism loop-mechanism">
-          <div class="mechanism-meta"><Icon name="loop" /><span>LOOP</span></div><h3
-          >
+          <div class="mechanism-meta"><Icon name="loop" /><span>LOOP</span></div><h3>
             {c.loopTitle}
           </h3><p>{c.loopText}</p><div class="loop-diagram" role="img" aria-label={c.loopNodes.join(' → ')}>
             {
@@ -301,7 +313,8 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
               ><Icon name="shield" />{c.approvalNodes[1]}</span
             ><div>
               <span><i class="allow-dot"></i>{c.approvalNodes[2]}</span><span
-                ><i class="ask-dot"></i>{c.approvalNodes[3]}</span>
+                ><i class="ask-dot"></i>{c.approvalNodes[3]}</span
+              >
             </div>
           </div><p class="mechanism-foot">{c.approvalFooter}</p>
         </article>
@@ -363,7 +376,8 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
               srclang={c.lang}
               label={language === 'zh' ? '中文' : 'English'}
               default
-            />{c.demoCaption}</video>
+            />{c.demoCaption}</video
+          >
         </div>
         <div class="demo-toolbar">
           <div
@@ -383,7 +397,8 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
             class="button primary demo-play"
             data-play
             data-play-label={c.demoPlay}
-            data-pause-label={c.demoPause}><Icon name="play" size={16} /><span>{c.demoPlay}</span></button>
+            data-pause-label={c.demoPause}><Icon name="play" size={16} /><span>{c.demoPlay}</span></button
+          >
         </div>
       </div>
       <p class="demo-caption">{c.demoCaption}</p><div class="demo-benefits">
@@ -422,9 +437,7 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
                             <span>{tag}</span>
                           ))}
                         </div>
-                        <a
-                          href={`${repo}/tree/main/${app.path}`}
-                        >
+                        <a href={`${repo}/tree/main/${app.path}`}>
                           {c.viewProject}
                           <Icon name="external" size={15} />
                         </a>
@@ -446,7 +459,8 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
       ><div class="get-started-copy">
         <p class="eyebrow">{c.getEyebrow}</p><h2>{c.getTitle}</h2><p class="section-intro">{c.getIntro}</p><a
           class="button primary"
-          href={quickstartLink}>{c.guide}<Icon name="arrow" size={17} /></a>
+          href={quickstartLink}>{c.guide}<Icon name="arrow" size={17} /></a
+        >
       </div><div class="install-block" data-tab-group>
         <div
           class="install-tabs"
@@ -477,13 +491,29 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
               data-panel={i}
             >
               <div class="install-code">
-                <button class="copy-button" data-copy data-label={c.copy} data-done={c.copied} data-error={c.copyFailed} aria-label={c.copy}>
-                  <Icon name="copy" size={16} /><span>{c.copy}</span>
+                <button
+                  class="copy-button"
+                  data-copy
+                  data-label={c.copy}
+                  data-done={c.copied}
+                  data-error={c.copyFailed}
+                  aria-label={c.copy}
+                >
+                  <>
+                    <Icon name="copy" size={16} />
+                    <span>{c.copy}</span>
+                  </>
                 </button>
-                <Code code={code} lang={i === 2 ? 'python' : 'bash'} theme={theme} />
+                <Code code={code} lang={i === 3 ? 'python' : 'bash'} theme={theme} />
               </div>
               <p class="install-help">{c.installHelp[i]}</p>
-              {i === 2 && (
+              {i === 1 && (
+                <a class="text-link" href={tuiLink}>
+                  TUI {language === 'zh' ? '指南' : 'guide'}
+                  <Icon name="external" size={14} />
+                </a>
+              )}
+              {i === 3 && (
                 <a class="text-link" href={`${repo}/blob/website/website/examples/basic_agent.py`}>
                   {c.sdkExample}
                   <Icon name="external" size={14} />

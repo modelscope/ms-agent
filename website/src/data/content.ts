@@ -178,13 +178,14 @@ export const content = {
       '兼容主流模型与社区插件，通过标准协议连接外部工具和智能体，复用不同框架中的技能、指令与记忆。',
     getEyebrow: '08 / GET STARTED',
     getTitle: '构建你的专属智能体',
-    getIntro: '通过 WebUI 快速体验，在 CLI 中执行任务，或使用 Python SDK 集成到自己的应用。',
-    getTabs: ['WebUI', 'CLI', 'Python SDK'],
+    getIntro: '通过 WebUI 或 TUI 交互，在 CLI 中执行任务，或使用 Python SDK 集成到自己的应用。',
+    getTabs: ['WebUI', 'TUI', 'CLI', 'Python SDK'],
     copy: '复制代码',
     copied: '已复制',
     copyFailed: '复制失败，请手动选择代码',
     installHelp: [
       '启动工作台，在模型设置中完成配置。',
+      '在终端中交互，输入 /help 查看命令。',
       '配置模型后，直接从终端发起任务。',
       '使用配置定义智能体，通过 SDK 调用与扩展。',
     ],
@@ -417,13 +418,14 @@ export const content = {
     getEyebrow: '08 / GET STARTED',
     getTitle: 'Build your own agent',
     getIntro:
-      'Start in the WebUI, run tasks from the CLI, or integrate agents into your application with the Python SDK.',
-    getTabs: ['WebUI', 'CLI', 'Python SDK'],
+      'Work in the WebUI or TUI, run tasks from the CLI, or integrate agents with the Python SDK.',
+    getTabs: ['WebUI', 'TUI', 'CLI', 'Python SDK'],
     copy: 'Copy code',
     copied: 'Copied',
     copyFailed: 'Could not copy. Select the code manually.',
     installHelp: [
       'Launch the workspace and configure your model.',
+      'Work in your terminal. Type /help for commands.',
       'Configure a model, then run a task from the terminal.',
       'Define your agent in configuration and extend it with the SDK.',
     ],
@@ -527,6 +529,8 @@ tools:
 export const installCode = [
   `pip install -U "ms-agent[webui]"
 ms-agent ui`,
+  `pip install -U ms-agent
+ms-agent`,
   `pip install -U ms-agent
 ms-agent run --query "Plan a research brief"`,
   `import asyncio
