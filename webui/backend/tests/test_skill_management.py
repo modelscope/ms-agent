@@ -1,13 +1,14 @@
 """Public API lifecycle against real files and controlled upstream snapshots."""
 import asyncio
 import json
+import os
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier, get_ident, local
+from threading import Barrier, Event, get_ident, local
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -75,7 +76,7 @@ def operation(client, response):
     return row
 
 
-def install(client, scope='global'):
+def install_plan(client, scope='global'):
     preview = operation(
         client,
         client.post(
@@ -93,6 +94,11 @@ def install(client, scope='global'):
                 'source_snapshot_id': preview['id'],
                 'candidate_ids': [preview['candidates'][0]['id']]
             }))['result']
+    return plan
+
+
+def install(client, scope='global'):
+    plan = install_plan(client, scope)
     result = operation(
         client,
         client.post(
@@ -103,6 +109,180 @@ def install(client, scope='global'):
         s for s in client.get('/api/skills', params={
             'scope': scope
         }).json()['data'] if s['name'] == 'fixture')
+
+
+def test_runtime_lease_rechecks_changed_sources_before_admission(tmp_path, monkeypatch):
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.management import usage
+
+    manager = SkillsConfigManager(str(tmp_path / 'home'))
+    project = tmp_path / 'reader'
+    before = tmp_path / 'before' / '.ms_agent' / 'skills'
+    after = tmp_path / 'after' / '.ms-agent' / 'skills'
+    manager.add_source(str(before), scope='project', project_path=str(project))
+    load = manager.load_merged
+    reads = []
+    locked = []
+    file_lock = usage.file_lock
+
+    @contextmanager
+    def checked_lock(path):
+        path = Path(path)
+        if path.name == 'skills.json':
+            assert any(value.name == 'content-gate' for value in locked)
+            assert [value for value in locked if value.name == 'skills.json'] == sorted(
+                value for value in locked if value.name == 'skills.json')
+        with file_lock(path):
+            locked.append(path)
+            try:
+                yield
+            finally:
+                locked.pop()
+
+    def reload(path):
+        data = load(path)
+        reads.append(data)
+        if len(reads) == 1:
+            manager.remove_source(str(before), scope='project', project_path=str(project))
+            manager.add_source(str(after), scope='project', project_path=str(project))
+        return data
+
+    monkeypatch.setattr(manager, 'load_merged', reload)
+    monkeypatch.setattr(usage, 'file_lock', checked_lock)
+    with SkillUseLease(manager=manager, project_path=str(project)) as lease:
+        assert len(reads) == 4
+        assert after.resolve() in lease.trees and before.resolve() not in lease.trees
+        with pytest.raises(SkillManagementError) as exc:
+            with usage.skill_mutation(after):
+                pass
+        assert exc.value.code == 'SKILL_BUSY'
+        with usage.skill_mutation(before):
+            pass
+    with usage.skill_mutation(after):
+        pass
+
+
+@pytest.mark.parametrize('entry', ['chat', 'conversation'])
+@pytest.mark.parametrize('source_scope', ['global', 'project'])
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('ending', ['complete', 'error', 'cancel'])
+def test_running_lease_protects_cross_project_sources(
+        api, tmp_path, monkeypatch, entry, source_scope, internal, ending):
+    from unittest.mock import AsyncMock
+    from app.backends.ms_agent import chat, common, conversations, runtime
+    from app.schemas.chat import ChatMessage
+    from ms_agent.config.skills_manager import SkillsConfigManager
+
+    client, provider = api
+    (provider.root / 'fixture/support.py').write_text('support = True')
+    p = client.post('/api/projects', json={
+        'name': 'reader', 'local_path': str(tmp_path / 'reader')}).json()['data']
+    q = client.post('/api/projects', json={
+        'name': 'owner', 'local_path': str(tmp_path / 'owner')}).json()['data']
+    q_tree = Path(q['local_path']) / internal / 'skills'
+    q_tree.mkdir(parents=True)
+    skill = install(client, f"project:{q['id']}")
+    support = q_tree / 'fixture/support.py'
+    assert support.exists()
+    manager = SkillsConfigManager(common.home())
+    project = common.resolve_project(p['id'])
+    external = tmp_path / 'readonly' / '.agents' / 'skills'
+    external.mkdir(parents=True)
+    for path in (q_tree if source_scope == 'project' else q_tree / 'fixture', external):
+        manager.add_source(str(path), scope=source_scope,
+                           project_path=project.path if source_scope == 'project' else None)
+    session = common.sm_for(project).create()
+    monkeypatch.setattr(chat, '_sync_runtime_skills', lambda *args: None)
+    monkeypatch.setattr(conversations.Conversation, '_history', lambda self: [])
+
+    async def setup():
+        entered = [asyncio.Event(), asyncio.Event()]
+        releases = [asyncio.Event(), asyncio.Event()]
+        rt = SimpleNamespace(turn_lock=runtime.RuntimeTurnLock(),
+                             sink=runtime.QueueEventSink(), run_task=Mock(done=lambda: False))
+        async def acquire(*args):
+            await rt.turn_lock.acquire()
+            return rt
+        monkeypatch.setattr(chat, '_acquire_live_runtime', acquire)
+        if entry == 'chat':
+            async def enqueue(*args, **kwargs):
+                entered[0].set()
+                await releases[0].wait()
+                if ending == 'error':
+                    raise RuntimeError('enqueue failed')
+            rt.enqueue = enqueue
+            worker = asyncio.create_task(chat._start_turn(
+                project, session, ChatMessage(role='user', content='run'), 'run', None))
+            conversation = None
+        else:
+            conversation = conversations.Conversation(project, session)
+            conversation.viewers = 1
+            monkeypatch.setitem(conversations.conversations, session.id, conversation)
+            async def prepare(request):
+                return {'prompt': request['message']['content']}
+            for index in range(2):
+                await conversation.controller.accept(str(index), {
+                    'message': {'role': 'user', 'content': str(index)}}, prepare)
+            calls = []
+            async def run_turn(req, prepared):
+                index = len(calls)
+                calls.append(index)
+                entered[index].set()
+                await releases[index].wait()
+                if ending == 'error' and index == 1:
+                    raise RuntimeError('execution failed')
+                conversation.controller.append_message({'role': 'user', 'content': str(index)})
+                conversation.controller.append_message({'role': 'assistant', 'content': 'done'})
+                yield {'data': json.dumps({'type': 'done', 'content': ''})}
+            monkeypatch.setattr(chat, 'run_turn', run_turn)
+            worker = asyncio.create_task(conversation._run())
+        return SimpleNamespace(entered=entered, releases=releases,
+                               runtime=rt, worker=worker, conversation=conversation)
+
+    state = client.portal.call(setup)
+    try:
+        client.portal.call(state.entered[0].wait)
+        assert client.delete('/api/skills/' + skill['id']).status_code == 409
+        assert support.read_text() == 'support = True'
+        assert not (external.parent / 'skill-state').exists()
+        assert not (external.parent / '.locks').exists()
+        for layout in ('.ms_agent', '.ms-agent'):
+            assert list((Path(project.path) / layout / 'skill-state/readers').glob('*.lease'))
+        if entry == 'conversation':
+            client.portal.call(state.releases[0].set)
+            client.portal.call(state.entered[1].wait)
+            assert client.delete('/api/skills/' + skill['id']).status_code == 409
+            assert support.exists()
+        async def finish():
+            if ending == 'cancel':
+                state.worker.cancel()
+            else:
+                state.releases[0 if entry == 'chat' else 1].set()
+            result = await asyncio.gather(state.worker, return_exceptions=True)
+            if entry == 'chat' and ending == 'complete':
+                assert result[0][1] is True
+                state.runtime.turn_lock.release()
+            elif ending == 'cancel':
+                assert isinstance(result[0], asyncio.CancelledError)
+            elif entry == 'chat':
+                assert isinstance(result[0], RuntimeError)
+            else:
+                assert state.conversation.controller.active_turn is None
+        client.portal.call(finish)
+        assert client.delete('/api/skills/' + skill['id']).status_code == 200
+        assert not support.exists()
+        assert not list((q_tree.parent / 'skill-state/readers').glob('*.lease'))
+        for layout in ('.ms_agent', '.ms-agent'):
+            assert not list((Path(project.path) / layout / 'skill-state/readers').glob('*.lease'))
+    finally:
+        async def cleanup():
+            for release in state.releases:
+                release.set()
+            state.worker.cancel()
+            await asyncio.gather(state.worker, return_exceptions=True)
+            if state.runtime.turn_lock.locked():
+                state.runtime.turn_lock.release()
+        client.portal.call(cleanup)
 
 
 def test_api_collection_preview_selection_and_individual_sources(api, monkeypatch):
@@ -335,6 +515,7 @@ def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scop
         get=lambda pid: next((p for p in projects if p.id == pid), None),
     )
     monkeypatch.setattr(management, 'pm', lambda: manager)
+    monkeypatch.setattr(management, 'home', lambda: str(tmp_path / 'home'))
     monkeypatch.setattr(skills, 'pm', lambda: manager)
     dirty, invalidate = Mock(), Mock()
     monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
@@ -351,21 +532,36 @@ def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scop
 
     hints = {} if expected == ['global'] else {'scopes': expected}
     assert notices == [{'path': '/api/skills', 'method': 'PATCH', **hints}]
-    assert [call.args[0] for call in dirty.call_args_list] == expected
-    assert [call.args[0] for call in invalidate.call_args_list] == expected
+    affected = (['global', *[f'project:{p.id}' for p in projects]]
+                if expected == ['global'] else expected)
+    assert [call.args[0] for call in dirty.call_args_list] == affected
+    assert [call.args[0] for call in invalidate.call_args_list] == affected
 
 
 @pytest.mark.parametrize('scope', ['global', 'project:one'])
 @pytest.mark.parametrize('kind', ['checking', 'resolving', 'preparing', 'applying'])
-def test_completed_only_checks_announce_api_scope(monkeypatch, notices, scope, kind):
+def test_completed_only_checks_announce_api_scope(tmp_path, monkeypatch, notices, scope, kind):
     from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
     from app.backends.ms_agent.skill_index import skill_index
+    from app.backends.ms_agent import skills
 
+    alias = tmp_path / 'alias'
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    projects = [SimpleNamespace(id='one', path=str(tmp_path)),
+                SimpleNamespace(id='alias', path=str(alias)),
+                SimpleNamespace(id='other', path=str(tmp_path / 'other'))]
+    manager = SimpleNamespace(list=lambda: projects,
+                              get=lambda pid: next((p for p in projects if p.id == pid), None))
+    monkeypatch.setattr(management, 'pm', lambda: manager)
+    monkeypatch.setattr(management, 'home', lambda: str(tmp_path / 'home'))
+    monkeypatch.setattr(skills, 'pm', lambda: manager)
     dirty, invalidate = Mock(), Mock()
     monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
     monkeypatch.setattr(skill_index, 'invalidate', invalidate)
     management._completed(scope, kind)
-    assert notices == ([{'path': '/api/skills', 'method': 'PATCH', 'scopes': [scope]}]
+    expected = ['global'] if scope == 'global' else ['project:one', 'project:alias']
+    hints = {} if scope == 'global' else {'scopes': expected}
+    assert notices == ([{'path': '/api/skills', 'method': 'PATCH', **hints}]
                        if kind == 'checking' else [])
     dirty.assert_not_called()
     invalidate.assert_not_called()
@@ -412,6 +608,163 @@ def test_skill_crud_keeps_generic_broadcast_and_dependent_hints(api, notices, mo
     assert client.delete(path).status_code == 200
     assert get_skill.call_count == 1
     assert notices == [changed, {'path': path, 'method': 'DELETE', **hints}]
+
+
+def _bundle_content(name):
+    return json.dumps({
+        'format': 'webui.skill.bundle.v1',
+        'files': [
+            {'path': 'uploaded/SKILL.md',
+             'content': f'---\nname: {json.dumps(name)}\ndescription: Imported\n---\nNew'},
+            {'path': 'uploaded/new.txt', 'content': 'New support'},
+        ],
+    })
+
+
+def _bundle_tree_bytes(tree):
+    return {path.relative_to(tree).as_posix(): path.read_bytes()
+            for path in tree.rglob('*') if path.is_file()}
+
+
+@pytest.mark.parametrize('directory,declared_name,incoming_name', [
+    ('foo', 'bar', 'foo'),
+    ('foo-bar', 'foo bar', 'foo/bar'),
+    ('FOO', 'bar', 'foo'),
+    ('foo bar', 'bar', 'foo-bar'),
+    ('foo', None, 'foo'),
+    ('foo', '', 'foo'),
+])
+@pytest.mark.parametrize('overwrite', [False, True])
+def test_bundle_requires_overwrite_for_actual_directory_collision(
+        api, directory, declared_name, incoming_name, overwrite):
+    from app.backends.ms_agent import skills
+
+    client, _ = api
+    tree = management.service().tree(management.sdk_scope('global'))
+    target = tree / directory
+    target.mkdir(parents=True)
+    if declared_name is not None:
+        content = (f'---\nname: {json.dumps(declared_name)}\n'
+                   'description: Original\n---\nOld' if declared_name else '# User instructions')
+        (target / 'SKILL.md').write_text(content)
+    (target / 'support.txt').write_bytes(b'Original\x00\xff\r\n')
+    before = _bundle_tree_bytes(tree)
+    response = client.post('/api/skills', json={
+        'name': incoming_name, 'kind': 'bundle',
+        'content': _bundle_content(incoming_name), 'overwrite': overwrite, 'scope': 'global',
+    })
+    if not overwrite:
+        assert response.status_code == 409, response.text
+        assert _bundle_tree_bytes(tree) == before
+    else:
+        assert response.status_code == 201, response.text
+        assert response.json()['data']['name'] == incoming_name
+        assert skills._dec_src(response.json()['data']['id']) == ('global', directory)
+        assert not (target / 'support.txt').exists()
+        assert (target / 'new.txt').read_text() == 'New support'
+    assert set(tree.iterdir()) == {target}
+
+
+def test_bundle_collision_does_not_clean_existing_staging(api):
+    client, _ = api
+    tree = management.service().tree(management.sdk_scope('global'))
+    for name in ('foo', '.foo.incoming', '.foo.backup'):
+        path = tree / name
+        path.mkdir(parents=True)
+        (path / 'support.txt').write_bytes(b'Keep\x00\xff\r\n')
+    before = _bundle_tree_bytes(tree)
+    response = client.post('/api/skills', json={
+        'name': 'foo', 'kind': 'bundle', 'content': _bundle_content('foo'), 'scope': 'global',
+        'overwrite': False,
+    })
+    assert response.status_code == 409, response.text
+    assert _bundle_tree_bytes(tree) == before
+    assert {path.name for path in tree.iterdir()} == {'foo', '.foo.incoming', '.foo.backup'}
+
+
+@pytest.mark.parametrize('phase', ['incoming', 'installed'])
+@pytest.mark.parametrize('failure', ['empty', 'exception'])
+def test_bundle_load_failure_restores_original_directory(api, monkeypatch, phase, failure):
+    from app.backends.errors import BadRequest
+    from app.backends.ms_agent import skills
+    from app.schemas.skill import SkillCreate
+    from ms_agent.skill.loader import SkillLoader
+
+    _client, _ = api
+    tree = management.service().tree(management.sdk_scope('global'))
+    target = tree / 'foo'
+    target.mkdir(parents=True)
+    (target / 'SKILL.md').write_text('---\nname: bar\ndescription: Original\n---\nOld')
+    (target / 'support.txt').write_bytes(b'Original\x00\xff\r\n')
+    before = _bundle_tree_bytes(tree)
+    load = SkillLoader.load_skills
+    failed_path = tree / '.foo.incoming' if phase == 'incoming' else target
+
+    def fail_load(self, path):
+        if Path(path) == failed_path:
+            if failure == 'empty':
+                return {}
+            raise RuntimeError('Fixture load failed')
+        return load(self, path)
+
+    monkeypatch.setattr(SkillLoader, 'load_skills', fail_load)
+    with pytest.raises(BadRequest if failure == 'empty' else RuntimeError):
+        skills.create_skill(SkillCreate(
+            name='foo', kind='bundle', content=_bundle_content('foo'),
+            scope='global', overwrite=True))
+    assert _bundle_tree_bytes(tree) == before
+    assert set(tree.iterdir()) == {target}
+
+
+@pytest.mark.parametrize('origin', ['nested', 'legacy-path', 'standard', 'external'])
+@pytest.mark.parametrize('overwrite', [False, True])
+def test_bundle_keeps_same_name_source_collision_semantics(api, tmp_path, monkeypatch,
+                                                        origin, overwrite):
+    from app.backends.ms_agent import skills
+    from ms_agent.config.skills_manager import SkillsConfigManager
+
+    client, _ = api
+    tree = management.service().tree(management.sdk_scope('global'))
+    source = tree / 'nested/original' if origin == 'nested' else tmp_path / origin / 'original'
+    source.mkdir(parents=True)
+    (source / 'SKILL.md').write_text('---\nname: foo\ndescription: Original\n---\nOld')
+    (source / 'support.txt').write_bytes(b'Original\x00\xff\r\n')
+    original = _bundle_tree_bytes(source)
+    if origin == 'legacy-path':
+        sibling = source.parent / 'sibling'
+        sibling.mkdir()
+        (sibling / 'SKILL.md').write_text('---\nname: sibling\ndescription: Sibling\n---\nOld')
+        (sibling / 'support.txt').write_bytes(b'Sibling\x00\xff')
+        SkillsConfigManager(global_dir=management.home()).add_source(str(source.parent))
+    elif origin == 'standard':
+        monkeypatch.setattr('ms_agent.config.skills_manager.global_standard_skills_tree',
+                            lambda: source.parent)
+        monkeypatch.setattr('ms_agent.skill.catalog.global_standard_skills_tree',
+                            lambda: source.parent)
+    elif origin == 'external':
+        monkeypatch.setattr(skills, '_discovered_for_scope', lambda *_: [
+            ('original', SimpleNamespace(name='foo', skill_path=str(source)), True),
+        ])
+    response = client.post('/api/skills', json={
+        'name': 'foo', 'kind': 'bundle', 'content': _bundle_content('foo'), 'scope': 'global',
+        'overwrite': overwrite,
+    })
+    if not overwrite or origin == 'external':
+        assert response.status_code == (400 if overwrite else 409), response.text
+        assert _bundle_tree_bytes(source) == original
+        assert not (tree / 'foo').exists()
+    else:
+        assert response.status_code == 201, response.text
+        destination = source if origin == 'nested' else tree / (
+            'original' if origin == 'legacy-path' else 'foo')
+        assert (destination / 'new.txt').read_text() == 'New support'
+        assert not (destination / 'support.txt').exists()
+        if origin != 'nested':
+            assert _bundle_tree_bytes(source) == original
+        if origin == 'legacy-path':
+            assert (tree / 'sibling/support.txt').read_bytes() == b'Sibling\x00\xff'
+    assert not list(tree.rglob('.*.incoming'))
+    assert not list(tree.rglob('.*.backup'))
 
 
 @pytest.mark.parametrize('project_disabled', [False, True])
@@ -1168,3 +1521,484 @@ def test_failed_legacy_import_still_propagates_without_notification(
     tree = management.service().tree(management.sdk_scope('global'))
     assert not (tree / 'fixture').exists()
     assert not list(tree.glob('.*.incoming-*'))
+
+
+@pytest.mark.parametrize('project_scope', [False, True])
+@pytest.mark.parametrize('failure', ['permission', 'io', 'incomplete'])
+def test_failed_skill_delete_preserves_records_and_backup(
+        api, monkeypatch, notices, project_scope, failure):
+    from app.backends.ms_agent import skills
+
+    client, provider = api
+    project = client.get('/api/projects').json()['data'][0]
+    scope = 'project:' + project['id'] if project_scope else 'global'
+    sdk = management.sdk_scope(scope)
+    skill = install(client, scope)
+    (provider.root / 'fixture/SKILL.md').write_text(
+        '---\nname: fixture\ndescription: Example\n---\nUpdated')
+    provider.revision = 'b' * 40
+    plan = operation(client, client.post(
+        f"/api/skills/{skill['id']}/update-plans"))['result']
+    assert operation(client, client.post(
+        f"/api/skills/plans/{plan['id']}/apply",
+        json={'request_id': 'backup'}))['status'] == 'succeeded'
+    service = management.service()
+    tree = service.tree(sdk)
+    target = tree / 'fixture'
+    row = next(iter(service.installations(sdk).values()))
+    backup = tree.parent / 'skill-state/backups' / row['backup']['id']
+    content, recovery = _bundle_tree_bytes(target), _bundle_tree_bytes(backup)
+    records = service._records_path(sdk).read_bytes()
+    remove = shutil.rmtree
+    error = PermissionError('Fixture permission denied') if failure == 'permission' else OSError('Fixture I/O failure')
+
+    def fail(path, *args, **kwargs):
+        if Path(path) == target:
+            if failure != 'incomplete':
+                raise error
+            return
+        return remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, 'rmtree', fail)
+    notices.clear()
+    with pytest.raises(OSError) as raised:
+        skills.delete_skill(skill['id'])
+    if failure != 'incomplete':
+        assert raised.value is error
+    assert _bundle_tree_bytes(target) == content
+    assert _bundle_tree_bytes(backup) == recovery
+    assert service._records_path(sdk).read_bytes() == records
+    assert notices == []
+
+
+@pytest.mark.parametrize('alias_survives', [False, True])
+def test_queued_apply_revalidates_current_project_storage(api, alias_survives):
+    from app.backends.ms_agent.common import pm
+
+    client, _ = api
+    project = client.post('/api/projects', json={'name': 'queued'}).json()['data']
+    scope = 'project:' + project['id']
+    path = Path(project['local_path'])
+    if alias_survives:
+        pm().create('alias', path=str(path), init_workspace=False)
+    plan = install_plan(client, scope)
+    manager = management.operations()
+
+    async def occupy():
+        for _ in range(4):
+            await manager.semaphore.acquire()
+
+    client.portal.call(occupy)
+    try:
+        submitted = client.post(f"/api/skills/plans/{plan['id']}/apply",
+                                json={'request_id': 'queued'})
+        assert submitted.json()['data']['status'] == 'queued'
+        assert client.delete('/api/projects/' + project['id']).status_code == 200
+        assert not path.exists()
+    finally:
+        for _ in range(4):
+            client.portal.call(manager.semaphore.release)
+    result = operation(client, submitted)
+    if alias_survives:
+        assert result['status'] == 'succeeded', result
+        assert (path / '.ms_agent/skills/fixture/SKILL.md').exists()
+    else:
+        assert result['status'] == 'failed', result
+        assert result['error']['code'] == 'PROJECT_NOT_FOUND'
+        assert not path.exists()
+
+
+def test_running_apply_checks_again_immediately_before_commit(api, monkeypatch):
+    client, _ = api
+    project = client.post('/api/projects', json={'name': 'running'}).json()['data']
+    plan = install_plan(client, 'project:' + project['id'])
+    service = management.service()
+    commit = service._commit
+    entered, release = Event(), Event()
+
+    def paused(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return commit(*args, **kwargs)
+
+    monkeypatch.setattr(service, '_commit', paused)
+    submitted = client.post(f"/api/skills/plans/{plan['id']}/apply",
+                            json={'request_id': 'running'})
+    try:
+        assert entered.wait(5)
+        assert client.delete('/api/projects/' + project['id']).status_code == 200
+    finally:
+        release.set()
+    result = operation(client, submitted)
+    assert result['result'][0]['error']['code'] == 'PROJECT_NOT_FOUND', result
+    assert not Path(project['local_path']).exists()
+
+
+def test_project_delete_waits_for_admitted_content_commit(api, monkeypatch):
+    from ms_agent.project.manager import ProjectManager
+
+    client, _ = api
+    project = client.post('/api/projects', json={'name': 'committing'}).json()['data']
+    plan = install_plan(client, 'project:' + project['id'])
+    rename, deleting = Path.rename, ProjectManager.deleting
+    entered, release, deleting_started = Event(), Event(), Event()
+
+    def paused(path, target):
+        if path.name == 'incoming':
+            entered.set()
+            assert release.wait(5)
+        return rename(path, target)
+
+    @contextmanager
+    def observed(self, pid):
+        deleting_started.set()
+        with deleting(self, pid) as project:
+            yield project
+
+    monkeypatch.setattr(Path, 'rename', paused)
+    monkeypatch.setattr(ProjectManager, 'deleting', observed)
+    submitted = client.post(f"/api/skills/plans/{plan['id']}/apply",
+                            json={'request_id': 'committing'})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert entered.wait(5)
+            deleted = pool.submit(client.delete, '/api/projects/' + project['id'])
+            assert deleting_started.wait(5)
+            assert not deleted.done()
+        finally:
+            release.set()
+        assert deleted.result(5).status_code == 200
+    assert operation(client, submitted)['status'] == 'succeeded'
+    assert not Path(project['local_path']).exists()
+
+
+@pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('reader_kind', ['owner', 'alias', 'configured'])
+def test_project_delete_respects_physical_skill_readers(
+        api, tmp_path, monkeypatch, layout, reader_kind):
+    from app.backends.ms_agent.common import pm
+    from app.backends.ms_agent import sidecar
+    from app.backends.ms_agent.skill_index import skill_index
+    from ms_agent.config.skills_manager import SkillsConfigManager
+
+    client, _ = api
+    owner = pm().create('owner', init_workspace=False)
+    tree = Path(owner.path) / layout / 'skills'
+    tree.mkdir(parents=True)
+    skill = install(client, 'project:' + owner.id)
+    reader_path = owner.path
+    if reader_kind == 'alias':
+        alias = tmp_path / 'alias'
+        alias.symlink_to(owner.path, target_is_directory=True)
+        reader_path = pm().create('alias', path=str(alias), init_workspace=False).path
+    elif reader_kind == 'configured':
+        reader_path = pm().create('reader', init_workspace=False).path
+        SkillsConfigManager(management.home()).add_source(
+            str(tree / 'fixture'), scope='project', project_path=reader_path)
+    sidecar.merge('projects', owner.id, {'description': 'Keep'})
+    sidecar.merge('memory', owner.id, {'keep': True})
+    released = Mock(wraps=skill_index.release)
+    monkeypatch.setattr(skill_index, 'release', released)
+    config = SkillsConfigManager(management.home())
+    with SkillUseLease(manager=config, project_path=reader_path):
+        response = client.delete('/api/projects/' + owner.id)
+        assert response.status_code == 409, response.text
+        assert pm().get(owner.id) is not None
+        assert (tree / 'fixture/SKILL.md').exists()
+        assert sidecar.get('projects', owner.id)['description'] == 'Keep'
+        assert sidecar.get('memory', owner.id)['keep'] is True
+        released.assert_not_called()
+    assert client.delete('/api/projects/' + owner.id).status_code == 200
+    assert not Path(owner.path).exists()
+    assert sidecar.get('projects', owner.id) is None
+    assert sidecar.get('memory', owner.id) is None
+    assert [call.args[0] for call in released.call_args_list] == [
+        'project:' + owner.id, 'runtime:' + owner.id]
+
+
+@pytest.mark.parametrize('source_scope', ['global', 'project'])
+@pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
+def test_notifications_include_configured_source_consumers_and_aliases(
+        api, tmp_path, monkeypatch, notices, source_scope, layout):
+    from app.backends.ms_agent.common import pm
+    from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
+    from app.backends.ms_agent.skill_index import skill_index
+    from ms_agent.config.skills_manager import SkillsConfigManager
+
+    client, _ = api
+    owner = pm().create('owner', init_workspace=False)
+    tree = Path(owner.path) / layout / 'skills'
+    tree.mkdir(parents=True)
+    alias_path = tmp_path / 'owner-alias'
+    alias_path.symlink_to(owner.path, target_is_directory=True)
+    alias = pm().create('alias', path=str(alias_path), init_workspace=False)
+    reader = pm().create('reader', init_workspace=False)
+    SkillsConfigManager(management.home()).add_source(
+        str(alias_path / layout / 'skills/fixture'), scope=source_scope,
+        project_path=reader.path if source_scope == 'project' else None)
+    sdk = management.SkillScope(owner.path)
+    affected = management._notification_scopes(sdk)
+    assert {'project:' + owner.id, 'project:' + alias.id} <= set(affected)
+    assert ('global' if source_scope == 'global' else 'project:' + reader.id) in affected
+    dirty, invalidate = Mock(), Mock()
+    monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
+    monkeypatch.setattr(skill_index, 'invalidate', invalidate)
+    notices.clear()
+    management._changed(sdk)
+    hints = {} if source_scope == 'global' else {'scopes': affected}
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH', **hints}]
+    expected = management._all_notification_scopes() if source_scope == 'global' else affected
+    assert [call.args[0] for call in dirty.call_args_list] == expected
+    assert [call.args[0] for call in invalidate.call_args_list] == expected
+    dirty.reset_mock()
+    invalidate.reset_mock()
+    notices.clear()
+    management._completed('project:' + owner.id, 'checking')
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH', **hints}]
+    dirty.assert_not_called()
+    invalidate.assert_not_called()
+
+
+@pytest.mark.parametrize('reader', ['read', 'list', 'raw'])
+@pytest.mark.parametrize('replacement', ['bundle', 'management'])
+@pytest.mark.parametrize('fail_replace', [False, True])
+def test_skill_file_reads_wait_through_two_rename_commit_gap(
+        api, monkeypatch, reader, replacement, fail_replace):
+    from app.backends.ms_agent import skills
+    from app.schemas.skill import SkillCreate
+    from ms_agent.skill.management import usage
+
+    client, provider = api
+    skill = install(client)
+    target = management.service().tree(management.SkillScope()) / 'fixture'
+    old = (target / 'SKILL.md').read_text()
+    new = '---\nname: fixture\ndescription: Example\n---\nUpdated body'
+    if replacement == 'management':
+        (provider.root / 'fixture/SKILL.md').write_text(new)
+        provider.revision = 'b' * 40
+        plan = operation(client, client.post(
+            f"/api/skills/{skill['id']}/update-plans"))['result']
+    gap, release, attempting = Event(), Event(), Event()
+    rename, lock = Path.rename, usage.file_lock
+    writer_thread = []
+
+    def paused(path, destination):
+        if path == target:
+            result = rename(path, destination)
+            gap.set()
+            assert release.wait(5)
+            return result
+        if fail_replace and Path(destination) == target and path.name in ('incoming', '.fixture.incoming'):
+            raise OSError('Fixture replacement failed')
+        return rename(path, destination)
+
+    @contextmanager
+    def observed(resource, *args, **kwargs):
+        if (Path(resource).name == 'content-gate' and gap.is_set()
+                and get_ident() != writer_thread[0]):
+            attempting.set()
+        with lock(resource, *args, **kwargs):
+            yield
+
+    def write():
+        writer_thread.append(get_ident())
+        if replacement == 'management':
+            return asyncio.run(management.service().apply_plan(
+                plan['id'], request_id='gap'))
+        return skills.create_skill(SkillCreate(
+            name='fixture', kind='bundle', scope='global', overwrite=True,
+            content=json.dumps({'format': 'webui.skill.bundle.v1', 'files': [
+                {'path': 'fixture/SKILL.md', 'content': new}]})))
+
+    def read():
+        if reader == 'read':
+            return skills.read_skill_file(skill['id'], 'SKILL.md').content
+        if reader == 'list':
+            return [row.path for row in skills.list_skill_files(skill['id'])]
+        return client.get('/api/skills/' + skill['id'] + '/raw/SKILL.md')
+
+    monkeypatch.setattr(Path, 'rename', paused)
+    monkeypatch.setattr(usage, 'file_lock', observed)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        written = pool.submit(write)
+        try:
+            assert gap.wait(5)
+            assert not target.exists()
+            reading = pool.submit(read)
+            assert attempting.wait(5)
+            assert not reading.done()
+        finally:
+            release.set()
+        if fail_replace and replacement == 'bundle':
+            with pytest.raises(OSError, match='Fixture replacement failed'):
+                written.result(5)
+        else:
+            result = written.result(5)
+            if replacement == 'management':
+                assert result[0].status == ('failed' if fail_replace else 'succeeded')
+        result = reading.result(5)
+    expected = old if fail_replace else new
+    assert (target / 'SKILL.md').read_text() == expected
+    if reader == 'raw':
+        assert result.status_code == 200, result.text
+        assert result.text == expected
+    elif reader == 'read':
+        assert result == expected and result != 'Example'
+    else:
+        assert 'SKILL.md' in result
+
+
+def test_missing_discovered_directory_never_falls_back_to_description(api, monkeypatch):
+    from app.backends.errors import NotFound
+    from app.backends.ms_agent import skills
+    from app.backends.ms_agent.skill_index import skill_index
+
+    client, _ = api
+    skill = install(client)
+    snapshot = skill_index.snapshot('global')
+    target = management.service().tree(management.SkillScope()) / 'fixture'
+    shutil.rmtree(target)
+    monkeypatch.setattr(skill_index, 'snapshot', lambda *args: snapshot)
+    for read in (lambda: skills.read_skill_file(skill['id'], 'SKILL.md'),
+                 lambda: skills.list_skill_files(skill['id']),
+                 lambda: skills.raw_skill_file(skill['id'], 'SKILL.md')):
+        with pytest.raises(NotFound):
+            read()
+
+
+@pytest.mark.skipif(os.name != 'posix' or os.geteuid() == 0,
+                    reason='Requires POSIX directory permissions without root bypass')
+def test_real_permission_denied_delete_keeps_recovery_files(api):
+    from app.backends.ms_agent import skills
+    from ms_agent.utils.atomic_file import atomic_write_json
+
+    client, _ = api
+    skill = install(client)
+    service = management.service()
+    sdk = management.SkillScope()
+    tree = service.tree(sdk)
+    target = tree / 'fixture'
+    records = service._read_records(sdk)
+    row = next(iter(records['installations'].values()))
+    backup_id = 'f' * 32
+    backup = tree.parent / 'skill-state/backups' / backup_id
+    shutil.copytree(target, backup / 'content')
+    row['backup'] = {'id': backup_id, 'record': dict(row)}
+    atomic_write_json(service._records_path(sdk), records)
+    before = service._records_path(sdk).read_bytes()
+    content, recovery = _bundle_tree_bytes(target), _bundle_tree_bytes(backup)
+    mode = target.stat().st_mode
+    target.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            skills.delete_skill(skill['id'])
+        assert _bundle_tree_bytes(target) == content
+        assert _bundle_tree_bytes(backup) == recovery
+        assert service._records_path(sdk).read_bytes() == before
+    finally:
+        target.chmod(mode)
+
+
+@pytest.mark.parametrize('metadata_only', [False, True])
+def test_incomplete_notification_dependencies_broadcast_without_hints(
+        api, monkeypatch, notices, metadata_only):
+    from app.backends.ms_agent.common import pm
+    from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
+    from app.backends.ms_agent.skill_index import skill_index
+    from ms_agent.config.skills_manager import SkillsConfigManager
+
+    _client, _ = api
+    owner = pm().create('owner', init_workspace=False)
+    pm().create('reader', init_workspace=False)
+    dirty, invalidate = Mock(), Mock()
+    monkeypatch.setattr(SkillsConfigManager, 'load_project',
+                        Mock(side_effect=OSError('Fixture configuration unreadable')))
+    monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
+    monkeypatch.setattr(skill_index, 'invalidate', invalidate)
+    notices.clear()
+    scope = management.SkillScope(owner.path)
+    if metadata_only:
+        management._completed(scope, 'checking')
+        dirty.assert_not_called()
+        invalidate.assert_not_called()
+    else:
+        management._changed(scope)
+        expected = management._all_notification_scopes()
+        assert [call.args[0] for call in dirty.call_args_list] == expected
+        assert [call.args[0] for call in invalidate.call_args_list] == expected
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH'}]
+
+
+@pytest.mark.parametrize('reader', ['read', 'list', 'raw'])
+def test_skill_file_gate_survives_snapshot_return(api, monkeypatch, reader):
+    from app.backends.ms_agent import skills
+    from app.backends.ms_agent.skill_index import skill_index
+    from ms_agent.skill.management import usage
+
+    client, _ = api
+    skill = install(client)
+    tree = management.service().tree(management.SkillScope())
+    marker = tree / 'fixture/SKILL.md'
+    expected = marker.read_text()
+    snapshot = skill_index.snapshot
+    resolved, release = Event(), Event()
+
+    def paused(*args, **kwargs):
+        result = snapshot(*args, **kwargs)
+        # The SDK snapshot's own content gate has now exited. The adapter's
+        # encompassing gate must still protect directory resolution/file access.
+        resolved.set()
+        assert release.wait(5)
+        return result
+
+    def read():
+        if reader == 'read':
+            return skills.read_skill_file(skill['id'], 'SKILL.md').content
+        if reader == 'list':
+            return [row.path for row in skills.list_skill_files(skill['id'])]
+        return skills.raw_skill_file(skill['id'], 'SKILL.md')[0]
+
+    monkeypatch.setattr(skill_index, 'snapshot', paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reading = pool.submit(read)
+        try:
+            assert resolved.wait(5)
+            with pytest.raises(TimeoutError):
+                with usage.file_lock(usage._gate(tree), timeout=0):
+                    pytest.fail('Replacement was admitted after snapshot but before file access')
+        finally:
+            release.set()
+        result = reading.result(5)
+    if reader == 'read':
+        assert result == expected
+    elif reader == 'list':
+        assert 'SKILL.md' in result
+    else:
+        assert result.read_text() == expected
+
+
+def test_metadata_notification_after_project_deletion_is_broad(api, monkeypatch, notices):
+    from app.backends.ms_agent.common import pm
+    from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
+    from app.backends.ms_agent.skill_index import skill_index
+
+    _client, _ = api
+    owner = pm().create('gone', init_workspace=False)
+    pm().delete(owner.id)
+    dirty, invalidate = Mock(), Mock()
+    monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
+    monkeypatch.setattr(skill_index, 'invalidate', invalidate)
+    notices.clear()
+    management._completed('project:' + owner.id, 'checking')
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH'}]
+    dirty.assert_not_called()
+    invalidate.assert_not_called()
+
+
+def test_project_storage_failure_does_not_suppress_broad_notification(
+        tmp_path, monkeypatch, notices):
+    unavailable = Mock(side_effect=OSError('Fixture project storage unavailable'))
+    monkeypatch.setattr(management, 'pm', lambda: SimpleNamespace(list=unavailable))
+    with pytest.raises(OSError, match='project storage unavailable'):
+        management._changed(management.SkillScope(str(tmp_path)))
+    assert notices == [{'path': '/api/skills', 'method': 'PATCH'}]

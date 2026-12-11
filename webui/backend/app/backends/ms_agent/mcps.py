@@ -8,12 +8,13 @@ import asyncio
 import base64
 import json
 import shlex
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from app.backends.errors import BadRequest, Conflict, NotFound
 from app.backends.ms_agent import sidecar
 from app.backends.ms_agent.common import home, pm
-from app.backends.ms_agent.settings_store import settings_lock
 from app.schemas.mcp import Mcp, McpCreate, McpHealth, McpUpdate
 
 
@@ -43,6 +44,31 @@ def _mm_for(scope: str):
             raise BadRequest("Project not found.")
         return MCPConfigManager(global_root=home(), project_root=proj.path), "project"
     raise BadRequest("Invalid MCP location.")
+
+
+@contextmanager
+def _mutation_lock(scope):
+    mm, sdk_scope = _mm_for(scope)
+    # SDK workspace -> settings -> MCP, then WebUI-only sidecar.
+    with mm.transaction_lock(), sidecar.transaction_lock():
+        yield mm, sdk_scope
+
+
+@contextmanager
+def _edit_scope(mm, sdk_scope):
+    # SDK owns rollback, including descriptions prepared before publication.
+    # The companion is locked by _mutation_lock; no second persistence layer.
+    with mm.edit_scope(sdk_scope, companion_paths=[sidecar._path()]) as raw:
+        yield raw
+
+
+def _new_entry(server, previous=None):
+    server = deepcopy(server)
+    server.setdefault("enabled", True)
+    server.setdefault("meta", (previous or {}).get("meta") or {
+        "added_at": datetime.now(timezone.utc).isoformat(),
+    })
+    return server
 
 
 def _endpoint(entry: dict) -> tuple[str, str]:
@@ -218,23 +244,18 @@ async def reconnect(mcp_id: str):
 
 
 def create_mcp(body: McpCreate) -> Mcp:
-    # Locked: every mutation here is a read-modify-write of the whole mcp file,
-    # and the SDK manager's own lock is per INSTANCE (a fresh one per request),
-    # so two threadpooled requests would otherwise load the same old file and
-    # each save its own partial view — silently resurrecting the other's changes.
-    with settings_lock():
-        mm, sdk_scope = _mm_for(body.scope)
+    with _mutation_lock(body.scope) as (mm, sdk_scope):
         if _live(mm, body.name, sdk_scope) is not None:
             raise Conflict("An MCP server with this name already exists here.")
         server = _server(body.transport, body.endpoint, body.env, body.headers)
         server["enabled"] = body.enabled
         if body.startup_timeout is not None:
             server["startup_timeout"] = body.startup_timeout
-        # `add` replaces the whole row, so re-adding over a mask clears it.
-        mm.add(body.name, server, scope=sdk_scope)
-        mid = _encode_id(body.scope, body.name)
-        if body.description:
-            sidecar.merge("mcps", mid, {"description": body.description})
+        with _edit_scope(mm, sdk_scope) as raw:
+            raw[body.name] = _new_entry(server)
+            mid = _encode_id(body.scope, body.name)
+            if body.description:
+                sidecar.merge("mcps", mid, {"description": body.description})
         entry = mm.get(body.name, sdk_scope) or server
     return _to_schema(body.scope, body.name, entry)
 
@@ -249,7 +270,8 @@ def get_mcp(mcp_id: str) -> Mcp:
 
 
 def update_mcp(mcp_id: str, body: McpUpdate) -> Mcp:
-    with settings_lock():  # see create_mcp: guards the read-modify-write
+    scope, _ = _decode_id(mcp_id)
+    with _mutation_lock(scope):
         return _update_mcp_locked(mcp_id, body)
 
 
@@ -270,39 +292,37 @@ def _update_mcp_locked(mcp_id: str, body: McpUpdate) -> Mcp:
     headers = body.headers if body.headers is not None else cur.get("headers")
     enabled = body.enabled if body.enabled is not None else cur.get("enabled", True)
 
-    if new_name == name and transport == cur_transport:
-        # In-place merge: it keeps the entry where it sits in mcp.json and keeps
-        # its original meta.added_at. The remove+add below moves the key to the
-        # END of the file and lets the SDK restamp added_at — which is why simply
-        # toggling a server used to reshuffle the list.
-        patch = _server(transport, endpoint, env, headers)
-        patch["enabled"] = enabled
-        if "startup_timeout" in body.model_fields_set:
-            patch["startup_timeout"] = body.startup_timeout
-        # A merge cannot drop keys, so clearing env/headers has to be explicit.
-        if body.env is not None and not env:
-            patch["env"] = {}
-        if body.headers is not None and not headers:
-            patch["headers"] = {}
-        mm.update(name, patch, scope=sdk_scope)
-    else:
-        # Rename or transport switch: the entry's shape changes, so it is replaced
-        # wholesale — merging would leave the previous transport's keys behind
-        # (a stale `url` after switching to stdio). `meta` is carried over so
-        # added_at still says when the server was ADDED.
-        server = _server(transport, endpoint, env, headers)
+    with _edit_scope(mm, sdk_scope) as raw:
+        in_place = new_name == name and transport == cur_transport
+        if in_place:
+            server = deepcopy(raw[name])
+            server.update(_server(transport, endpoint, env, headers))
+            if body.env is not None:
+                server["env"] = env or {}
+            if body.headers is not None:
+                server["headers"] = headers or {}
+        else:
+            # Replace transport keys together, never delete the old row first.
+            server = _new_entry(_server(transport, endpoint, env, headers), cur)
         server["enabled"] = enabled
         budget = body.startup_timeout if "startup_timeout" in body.model_fields_set else cur.get("startup_timeout")
-        if budget is not None:
+        if budget is not None or "startup_timeout" in body.model_fields_set:
             server["startup_timeout"] = budget
-        if cur.get("meta"):
-            server["meta"] = cur["meta"]
-        mm.remove(name, sdk_scope)
-        mm.add(new_name, server, scope=sdk_scope)
-
-    new_id = _encode_id(scope, new_name)
-    if body.description is not None:
-        sidecar.merge("mcps", new_id, {"description": body.description})
+        if not in_place:
+            # Preserve the SDK's project mask and existing insertion semantics,
+            # but build them in memory rather than publishing remove + add.
+            if sdk_scope == "project":
+                raw[name] = {"enabled": False, "_removed": True}
+            else:
+                del raw[name]
+        raw[new_name] = server
+        new_id = _encode_id(scope, new_name)
+        description = body.description if body.description is not None else (
+            sidecar.get("mcps", mcp_id, {}) or {}).get("description")
+        if description is not None:
+            sidecar.merge("mcps", new_id, {"description": description})
+        if new_name != name:
+            sidecar.drop("mcps", mcp_id)
     if body.enabled is not None:
         from app.backends.ms_agent.runtime import registry
 
@@ -311,11 +331,20 @@ def _update_mcp_locked(mcp_id: str, body: McpUpdate) -> Mcp:
     return _to_schema(scope, new_name, entry)
 
 
-def _hard_remove_project_entry(mm, name: str) -> None:
-    mm.remove(name, scope="project", mask_global=False)
+def _replace_baseline(body: McpCreate | Mcp) -> dict:
+    fields = McpCreate.model_fields
+    normalized = {key: getattr(body, key) for key in fields}
+    if body.transport == "streamable_http":
+        normalized["transport"] = "http"
+    if body.transport == "stdio":
+        normalized["endpoint"] = shlex.join(shlex.split(body.endpoint))
+    return normalized
 
 
-def replace_mcps(scope: str, bodies: list[McpCreate]) -> list[Mcp]:
+def replace_mcps(
+    scope: str, bodies: list[McpCreate],
+    expected_servers: list[McpCreate] | None = None,
+) -> list[Mcp]:
     """Make `scope` contain exactly `bodies`, in this order.
 
     For the raw-JSON editor the document IS the desired state, so this is one
@@ -328,9 +357,15 @@ def replace_mcps(scope: str, bodies: list[McpCreate]) -> list[Mcp]:
     write order is the caller's order, which is what makes reordering the JSON
     reorder the list.
     """
-    with settings_lock():
-        mm, sdk_scope = _mm_for(scope)
+    with _mutation_lock(scope) as (mm, sdk_scope):
         current = mm.list(sdk_scope) or {}
+        if expected_servers is not None:
+            latest = [
+                _replace_baseline(_to_schema(scope, name, entry))
+                for name, entry in current.items() if not _is_tombstone(entry)
+            ]
+            if latest != [_replace_baseline(body) for body in expected_servers]:
+                raise Conflict("MCP configuration changed elsewhere. Review the latest configuration before saving.")
 
         seen: set[str] = set()
         built: list[tuple[str, dict, str | None]] = []
@@ -347,30 +382,23 @@ def replace_mcps(scope: str, bodies: list[McpCreate]) -> list[Mcp]:
                 server["meta"] = meta
             built.append((body.name, server, body.description))
 
-        # Nothing above touched disk, so a rejected payload leaves the scope as it
-        # was. From here on the writes are inside the lock, hence atomic to any
-        # other request.
-        for name in list(current):
-            if sdk_scope == "project":
-                _hard_remove_project_entry(mm, name)
-            else:
-                mm.remove(name, sdk_scope)
-        for name, server, description in built:
-            mm.add(name, server, scope=sdk_scope)
-            mid = _encode_id(scope, name)
-            if description:
-                sidecar.merge("mcps", mid, {"description": description})
+        with _edit_scope(mm, sdk_scope) as raw:
+            desired = {name: _new_entry(server, raw.get(name))
+                       for name, server, _ in built}
+            raw.clear()
+            raw.update(desired)
+            for name, _, description in built:
+                sidecar.merge("mcps", _encode_id(scope, name), {"description": description})
+            for name in current:
+                if name not in seen:
+                    sidecar.drop("mcps", _encode_id(scope, name))
 
-        # Drop sidecar rows of servers that are gone for good.
-        for name in current:
-            if name not in seen:
-                sidecar.drop("mcps", _encode_id(scope, name))
-
-    return list_mcps(scope)
+        return list_mcps(scope)
 
 
 def delete_mcp(mcp_id: str) -> None:
-    with settings_lock():  # see create_mcp: guards the read-modify-write
+    scope, _ = _decode_id(mcp_id)
+    with _mutation_lock(scope):
         _delete_mcp_locked(mcp_id)
 
 
@@ -379,25 +407,9 @@ def _delete_mcp_locked(mcp_id: str) -> None:
     mm, sdk_scope = _mm_for(scope)
     if _live(mm, name, sdk_scope) is None:
         raise NotFound("MCP server not found.")
-    if sdk_scope == "project":
-        # Deleting a project entry removes the OVERRIDE, so a global server of
-        # the same name is inherited again. It used to leave a mask instead,
-        # which suppressed the global too: the user removed their project-level
-        # copy and silently lost the server everywhere in that project, with
-        # nothing left in either tab to explain it.
-        #
-        # "Off for this project" is a different intent and already has its own
-        # control — the card's switch writes `enabled: false`, and the project
-        # layer wins the merge, so it masks the global exactly as before
-        # (verified: the agent resolves no server for that name). Delete and
-        # disable now mean two different things instead of the same one.
-        #
-        # This also makes delete agree with `replace_mcps`, which has always
-        # hard-removed project rows absent from the submitted document.
-        _hard_remove_project_entry(mm, name)
-    else:
-        mm.remove(name, sdk_scope)  # global: a real delete
-    sidecar.drop("mcps", mcp_id)
+    with _edit_scope(mm, sdk_scope) as raw:
+        del raw[name]
+        sidecar.drop("mcps", mcp_id)
     from app.backends.ms_agent.runtime import registry
 
     registry.toggle_mcp(name, False)  # disconnect from any live session

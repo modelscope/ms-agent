@@ -205,14 +205,24 @@ def update_project(pid: str, body: ProjectUpdate) -> Project:
     return saved
 
 
-@locked(lambda *args, **kwargs: Path(home()) / "projects")
 def delete_project(pid: str) -> None:
+    from fastapi import HTTPException
+    from ms_agent.skill.management import SkillManagementError
+    from app.backends.ms_agent.skill_index import skill_index
+
     manager = pm()
-    proj = manager.get(pid)
-    if proj is None:
-        raise NotFound("Project not found.")
     if _is_default(pid):
         raise BadRequest("The default project cannot be deleted.")
-    manager.delete(pid)  # removes the project dir incl. its sessions
-    sidecar.drop("projects", pid)
-    sidecar.drop("memory", pid)
+    try:
+        # SDK admission owns lifecycle/content gates BEFORE project metadata.
+        # Keep index and sidecar cleanup in that same deletion transaction.
+        with manager.deleting(pid) as proj:
+            if proj is None:
+                raise NotFound("Project not found.")
+            manager.delete(pid)  # removes the project dir incl. its sessions
+            skill_index.release(f"project:{pid}")
+            skill_index.release(f"runtime:{pid}")
+            sidecar.drop("projects", pid)
+            sidecar.drop("memory", pid)
+    except SkillManagementError as exc:
+        raise HTTPException(409, str(exc)) from exc

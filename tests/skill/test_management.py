@@ -986,3 +986,58 @@ def test_repeated_cancel_waits_for_file_commit(tmp_path):
         assert target.read_text() == 'complete'
 
     asyncio.run(run())
+
+
+def test_project_lifecycle_is_checked_before_each_plan_item(setup, tmp_path, monkeypatch):
+    from ms_agent.project.manager import ProjectManager
+
+    service, provider, _ = setup
+    manager = ProjectManager(str(tmp_path / 'home'))
+    project = manager.create('multiple commits', init_workspace=False)
+    scope = SkillScope(project.path)
+    write_skill(provider.root, name='second')
+    service.project_manager = lambda: manager
+    committed = []
+
+    def progress(results, total):
+        committed.append(results[-1].status)
+        if len(results) == 1:
+            manager.delete(project.id)
+
+    async def run():
+        preview = await service.inspect_source(scope, 'fixture')
+        plan = await service.prepare_install(
+            scope, preview.id, [candidate.id for candidate in preview.candidates])
+        result = await service.apply_plan(plan.id, request_id='multiple',
+                                          on_progress=progress)
+        assert result[0].status == 'succeeded'
+        assert result[1].status == 'failed'
+        assert result[1].error['code'] == 'PROJECT_NOT_FOUND'
+        assert not Path(project.path).exists()
+
+    asyncio.run(run())
+    assert committed == ['succeeded', 'failed']
+
+
+def test_project_manager_resolver_is_not_a_stale_home_snapshot(setup, tmp_path):
+    from ms_agent.project.manager import ProjectManager
+
+    service, _, _ = setup
+    before = ProjectManager(str(tmp_path / 'home'))
+    project = before.create('old home', init_workspace=False)
+    current = [before]
+    service.project_manager = lambda: current[0]
+    scope = SkillScope(project.path)
+
+    async def run():
+        preview = await service.inspect_source(scope, 'fixture')
+        plan = await service.prepare_install(scope, preview.id,
+                                             [preview.candidates[0].id])
+        current[0] = ProjectManager(str(tmp_path / 'new-home'))
+        with pytest.raises(SkillManagementError) as error:
+            await service.apply_plan(plan.id, request_id='old-home')
+        assert error.value.code == 'PROJECT_NOT_FOUND'
+        assert not service.tree(scope).exists()
+        assert before.get(project.id) is not None
+
+    asyncio.run(run())

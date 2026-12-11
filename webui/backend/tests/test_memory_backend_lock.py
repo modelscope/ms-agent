@@ -419,7 +419,7 @@ async def test_memory_discard_waits_for_cold_build(
         else:
             assert registry.peek_exact(session.id) is None
             created.aclose.assert_awaited_once()
-            assert created.close_lock_states == [False]
+            assert created.close_lock_states == [True]
             registry._release_project_memory.assert_awaited_once_with(project)
         if unrelated_live:
             assert registry.peek_exact(unrelated.session.id) is unrelated

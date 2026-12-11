@@ -1192,10 +1192,12 @@ def test_a_queued_turn_does_not_run_on_a_superseded_runtime(monkeypatch):
         def peek_exact(self, sid):
             return self._runtimes.get(sid)
 
-        async def close(self, sid):
-            rt = self._runtimes.pop(sid, None)
-            if rt is not None:
-                await rt.aclose()
+        async def close(self, sid, *, expected_runtime=None):
+            rt = self._runtimes.get(sid)
+            if rt is not expected_runtime:
+                return
+            self._runtimes.pop(sid)
+            await rt.aclose()
 
     async def main():
         old = _FakeRuntime("p1", "s1")

@@ -9,12 +9,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ms_agent.utils.atomic_file import atomic_write_text
+from ms_agent.utils.file_lock import locked
 from ms_agent.utils.logger import get_logger
 from ..config import MemoryConfig
 from ..protocols import MemoryEntry
 from ..security import scan_content
 
 logger = get_logger()
+
+
+class MemoryContentConflict(ValueError):
+    pass
 
 
 class FileMemoryStorage:
@@ -95,6 +100,7 @@ class FileMemoryStorage:
     # Entry-level operations (used by the ``memory`` tool)
     # ------------------------------------------------------------------
 
+    @locked(lambda self, *args, **kwargs: self.memory_path)
     def _add_entry(self, content: str) -> bool:
         self.user_notice = None
         current = self._read()
@@ -111,6 +117,7 @@ class FileMemoryStorage:
         self._write(new_content)
         return True
 
+    @locked(lambda self, *args, **kwargs: self.memory_path)
     def replace_entry(self, old_content: str, new_content: str) -> bool:
         self.user_notice = None
         if self.security_scan:
@@ -131,6 +138,7 @@ class FileMemoryStorage:
         self._write(updated)
         return True
 
+    @locked(lambda self, *args, **kwargs: self.memory_path)
     def remove_entry(self, content: str) -> bool:
         self.user_notice = None
         current = self._read()
@@ -143,8 +151,14 @@ class FileMemoryStorage:
         self._write('\n'.join(new_lines) + '\n' if new_lines else '')
         return True
 
-    def full_replace(self, content: str) -> bool:
+    @locked(lambda self, *args, **kwargs: self.memory_path)
+    def full_replace(self, content: str, *,
+                     expected_content: Optional[str] = None) -> bool:
         """Overwrite MEMORY.md entirely (used by consolidation)."""
+        if expected_content is not None:
+            self.invalidate_cache()
+            if self._read() != expected_content:
+                raise MemoryContentConflict('Memory document changed elsewhere.')
         if self.security_scan:
             safe, reason = scan_content(content)
             if not safe:
@@ -196,6 +210,7 @@ class FileMemoryStorage:
         self._cache_stat = stat_key
         return content
 
+    @locked(lambda self, *args, **kwargs: self.memory_path)
     def _write(self, content: str) -> None:
         try:
             atomic_write_text(self.memory_path, content)

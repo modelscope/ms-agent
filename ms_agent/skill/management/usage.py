@@ -106,11 +106,50 @@ def _readers(tree: Path) -> Path:
 
 class SkillUseLease:
 
-    def __init__(self, trees):
-        self.trees = sorted({Path(p).resolve() for p in trees})
+    def __init__(self, trees=(), *, manager=None, project_path=None,
+                 input_paths=()):
+        global_dir = (manager.global_skills_tree().resolve().parent
+                      if manager is not None else None)
+        self.trees = sorted({Path(p).resolve() for p in trees}
+                            | managed_skill_trees(input_paths,
+                                                  global_dir=global_dir))
+        self.manager = manager
+        self.project_path = project_path
         self.files = []
 
     def __enter__(self):
+        if self.manager is not None:
+            return self._enter_scope()
+        return self._enter_trees()
+
+    def _enter_scope(self):
+        from ms_agent.skill.sources import SkillSourceType, parse_skill_source
+
+        manager = self.manager
+        defaults = (scope_skill_trees(manager, [])
+                    | scope_skill_trees(manager, [], self.project_path))
+        explicit_trees = set(self.trees)
+        config_paths = {tree.parent / 'skills.json' for tree in defaults}
+
+        def trees_for(data):
+            sources = [parse_skill_source(str(raw))
+                       for raw in data.get('sources', [])]
+            paths = [source.path for source in sources
+                     if source.type == SkillSourceType.LOCAL_DIR and source.path]
+            return defaults | explicit_trees | managed_skill_trees(
+                paths, global_dir=manager.global_skills_tree().resolve().parent)
+
+        while True:
+            trees = trees_for(manager.load_merged(self.project_path))
+            with skill_read(trees), ExitStack() as stack:
+                for path in sorted(config_paths):
+                    stack.enter_context(file_lock(path))
+                current = manager.load_merged(self.project_path)
+                if trees_for(current) <= trees:
+                    self.trees = sorted(trees)
+                    return self._enter_trees()
+
+    def _enter_trees(self):
         try:
             for tree in self.trees:
                 with file_lock(_gate(tree)):

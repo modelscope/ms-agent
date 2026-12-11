@@ -25,30 +25,70 @@ def sdk_scope(scope):
     return SkillScope(_project_path(scope) if scope != 'global' else None)
 
 
+def _notification_scopes(scope):
+    """Return None when dependencies need an unscoped broadcast."""
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.sources import SkillSourceType, parse_skill_source
+
+    try:
+        if not isinstance(scope, SkillScope):
+            scope = sdk_scope(scope)
+        if scope.project_path is None:
+            return ['global']
+        projects = pm().list()
+        config = SkillsConfigManager(home())
+        root = Path(scope.project_path).resolve()
+        trees = [root / name / 'skills' for name in ('.ms_agent', '.ms-agent')]
+        owners = [f'project:{p.id}' for p in projects
+                  if p.path and Path(p.path).expanduser().resolve() == root]
+        consumers = []
+        for value, path in [('global', None), *[
+                (f'project:{p.id}', p.path) for p in projects if p.path]]:
+            data = config.load_project(path) if path else config.load_global()
+            for raw in data.get('sources', []):
+                source = parse_skill_source(str(raw))
+                if source.type != SkillSourceType.LOCAL_DIR or not source.path:
+                    continue
+                dependency = Path(source.path).expanduser().resolve()
+                if any(dependency == tree or dependency in tree.parents
+                       or tree in dependency.parents for tree in trees):
+                    consumers.append(value)
+                    break
+        return list(dict.fromkeys([*owners, *consumers]))
+    except Exception:
+        logger.warning('Skill notification dependencies could not be resolved',
+                       exc_info=True)
+        return None
+
+
+def _all_notification_scopes():
+    return ['global', *[f'project:{p.id}' for p in pm().list()]]
+
+
 def _changed(scope):
     from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
     from app.backends.ms_agent.skill_index import skill_index
-    # Retain the committed directory even if its project record was deleted.
-    if not isinstance(scope, SkillScope):
-        scope = sdk_scope(scope)
-    scopes = ['global'] if scope.project_path is None else [
-        f'project:{p.id}' for p in pm().list()
-        if p.path and str(Path(p.path).resolve()) == scope.project_path
-    ]
-    for value in scopes:
-        skill_change_tracker.mark_dirty(value)
-        skill_index.invalidate(value)
+    scopes = _notification_scopes(scope)
     event = {'path': '/api/skills', 'method': 'PATCH'}
-    # Global disabled IDs also affect same-ID project Skills.
-    if 'global' not in scopes:
+    if scopes is not None and 'global' not in scopes:
         event['scopes'] = scopes
-    event_bus.publish(event)
+    try:
+        # Global disabled IDs and globally configured sources feed every runtime.
+        affected = (_all_notification_scopes()
+                    if scopes is None or 'global' in scopes else scopes)
+        for value in affected:
+            skill_change_tracker.mark_dirty(value)
+            skill_index.invalidate(value)
+    finally:
+        # Even unavailable project storage must not suppress the broad refresh.
+        event_bus.publish(event)
 
 
 def service():
     key = home()
     if key not in _services:
-        _services[key] = SkillManagementService(key, on_change=_changed)
+        _services[key] = SkillManagementService(
+            key, on_change=_changed, project_manager=lambda: pm())
     return _services[key]
 
 
@@ -64,8 +104,11 @@ def _completed(scope, kind):
     if kind == 'checking':
         # Checks change metadata only. Previewing a download must not force a
         # running catalog to reload its unchanged files on the next turn.
-        event_bus.publish({'path': '/api/skills', 'method': 'PATCH',
-                           'scopes': [scope]})
+        scopes = _notification_scopes(scope)
+        event = {'path': '/api/skills', 'method': 'PATCH'}
+        if scopes is not None and 'global' not in scopes:
+            event['scopes'] = scopes
+        event_bus.publish(event)
 
 
 async def shutdown():

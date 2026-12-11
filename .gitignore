@@ -181,6 +181,8 @@ webui/work_dir/
 
 .ms_agent_snapshots/
 .ms_agent/
+.ms-agent/
+.locks/
 
 # React Router's generated route/type artefacts.
 webui/frontend/.react-router

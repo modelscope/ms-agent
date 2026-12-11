@@ -29,6 +29,7 @@ from app.backends.ms_agent.runtime import (
     DRIVER_DONE,
     DRIVER_ERROR,
     TURN_END,
+    RuntimeRetired,
     registry,
 )
 from app.schemas.chat import ChatChunk, ChatRequest
@@ -958,7 +959,8 @@ class _TurnMapper:
 
 
 def _seal_errored_turn(rt, session_id: str, prompt: str,
-                       message: str = '', *, controller=None, attachments=None) -> None:
+                       message: str = '', *, controller=None, attachments=None,
+                       turn_identity=None) -> None:
     """Make a failed turn survive a reload.
 
     A turn can raise before the SDK has written anything — credential
@@ -993,9 +995,29 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
             logger.debug("seal errored turn: no session log", exc_info=True)
             return
     try:
-        if (controller is not None and controller.active_input
+        identity = {}
+        segment = {}
+        if controller is not None:
+            snapshot = turn_identity if turn_identity is not None else {
+                'input_id': controller.active_input, 'turn_id': controller.active_turn,
+                'segment_id': controller.segment_id,
+            }
+            identity = {key: snapshot.get(key) for key in ('input_id', 'turn_id')
+                        if snapshot.get(key) is not None}
+            if not identity.get('turn_id'):
+                return  # Never infer a completed task from an unrelated user row.
+            if snapshot.get('segment_id') is not None:
+                segment = {'segment_id': snapshot['segment_id'],
+                           'message_id': snapshot['segment_id']}
+        current_turn = (controller is not None
+                        and controller.active_turn == identity['turn_id'])
+        if (current_turn and controller.active_input == identity.get('input_id')
+                and controller.active_input
                 and controller.inputs[controller.active_input]['state'] == 'pending'):
-            controller.append_message({'role': 'user', 'content': prompt, 'attachments': attachments})
+            if controller.inputs[controller.active_input]['prepared'].get('command'):
+                controller.deliver_command(controller.active_input)
+            else:
+                controller.append_message({'role': 'user', 'content': prompt, 'attachments': attachments})
         msgs = log.get_all_messages()
         # Only a pre-agent failure can leave the turn entirely unpersisted; for
         # it, a closed tail (assistant, or an empty log) proves the prompt never
@@ -1005,31 +1027,48 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
                                              == "assistant"):
             log.append({"role": "user", "content": prompt})
             msgs = log.get_all_messages()
-        if msgs and msgs[-1].get("role") in ("user", "tool"):
-            append = controller.append_message if controller is not None else log.append
+        turn_msgs = ([m for m in msgs if m.get('turn_id') == identity['turn_id']]
+                     if controller is not None else msgs)
+        if turn_msgs and turn_msgs[-1].get("role") in ("user", "tool"):
+            # A completed turn must not inherit cleared or newer controller IDs.
+            append = controller.append_message if current_turn else log.append
             append({
                 "role": "assistant",
                 "content": _INTERRUPTED_PLACEHOLDER,
                 "content_placeholder": True,
                 "errored": True,
-                **({'message_id': controller.segment_id} if controller is not None else {}),
+                **identity,
+                **segment,
             })
-        # The SDK records the error itself, but only from run_loop's handler —
-        # a failure during agent construction never gets there, so replay would
-        # show the message and an empty bubble with no reason. Record it here
-        # when this turn has none, keyed on "no error after the last user row"
-        # so a normal in-loop failure is not duplicated.
         if message and hasattr(log, "get_errors"):
-            last_user = max(
-                (m.get("seq", -1)
-                 for m in log.get_all_messages() if m.get("role") == "user"),
-                default=-1)
-            if not any(
-                    e.get("seq", -1) > last_user for e in log.get_errors()):
+            if controller is not None:
+                starts = [r for r in log.records()
+                          if r.get('_type') == 'input_event'
+                          and r.get('task', {}).get('state') == 'started']
+                turn_start = next((r['seq'] for r in reversed(starts)
+                                   if r['task']['turn_id'] == identity['turn_id']), None)
+                next_start = next((r['seq'] for r in starts
+                                   if turn_start is not None and r['seq'] > turn_start), float('inf'))
+                recorded = any(
+                    (identity.get('input_id') is not None
+                     and e.get('input_id') == identity['input_id'])
+                    or e.get('turn_id') == identity['turn_id']
+                    # Untagged SDK errors still belong to their execution after task completion.
+                    or (not e.get('input_id') and not e.get('turn_id')
+                        and turn_start is not None
+                        and turn_start < e.get('seq', -1) < next_start)
+                    for e in log.get_errors())
+            else:
+                last_user = max(
+                    (m.get("seq", -1) for m in log.get_all_messages()
+                     if m.get("role") == "user"), default=-1)
+                recorded = any(e.get('seq', -1) > last_user for e in log.get_errors())
+            if not recorded:
                 log.record_error({
                     "message": message,
                     "error_type": message.split(":", 1)[0],
                     "recoverable": False,
+                    **identity,
                 })
     except Exception:
         logger.debug("seal errored turn skipped", exc_info=True)
@@ -1089,6 +1128,7 @@ async def _drain_abandoned_turn(rt, pos: int, session_id: str) -> None:
     POST /api/chat/interrupt. A *next* message to THIS session correctly waits
     on the turn lock.
     """
+    turn = rt.sink._events
     try:
         while True:
             payload, pos = await rt.sink.next_event(pos)
@@ -1115,7 +1155,8 @@ async def _drain_abandoned_turn(rt, pos: int, session_id: str) -> None:
         # revalidate, so the dot would never appear at all. `is_running` also
         # tracks the driver task, which can finish a beat before this coroutine
         # is scheduled, so the window is real; this keeps it to one write.
-        if session_id and rt.watchers <= 0:
+        if (session_id and rt.watchers <= 0
+                and getattr(rt, 'explicit_stop_turn', None) is not turn):
             sidecar.merge("sessions", session_id, {"unread": True})
         # No live viewer will write the loop_end marker for this turn, so do it
         # here: duration from the shared runtime turn origin, changed files
@@ -1241,8 +1282,10 @@ async def _acquire_live_runtime(project, session):
         rt = await registry.get(project, session)
         try:
             await asyncio.wait_for(rt.turn_lock.acquire(), timeout=_LOCK_ACQUIRE_TIMEOUT)
+        except RuntimeRetired:
+            continue
         except asyncio.TimeoutError:
-            await registry.close(session.id)  # drop the wedged runtime; rebuild next loop
+            await registry.close(session.id, expected_runtime=rt)
             continue
         # Re-validate AFTER the wait: this request may have queued behind a turn
         # that was still running when a config change (or a memory rebuild)
@@ -1250,20 +1293,16 @@ async def _acquire_live_runtime(project, session):
         # so a request that got here before the turn ended would otherwise run
         # on the stale agent — with the old config, or with a memory instance
         # that has since been retired.
-        # "Replaced" means ANOTHER object took this session's slot. An absent
-        # mapping is not that (a runtime handed out by something other than the
-        # registry, e.g. in tests) and must not spin this loop forever.
         mapped = registry.peek_exact(session.id)
-        replaced = mapped is not None and mapped is not rt
+        replaced = mapped is not rt
         flagged = bool(getattr(rt, "needs_rebuild", False))
         if not rt.run_task.done() and not flagged and not replaced:
             return rt
-        if flagged and not replaced:
-            # Retire it while we still hold the turn lock: releasing first would
-            # let another queued request take the lock and keep the stale
-            # runtime alive (registry.get refuses to rebuild a busy one).
-            await registry.close(session.id)
-        rt.turn_lock.release()
+        try:
+            if not replaced:
+                await registry.close(session.id, expected_runtime=rt)
+        finally:
+            rt.turn_lock.release()
 
 
 def _catalog_for(rt):
@@ -1485,8 +1524,7 @@ async def _start_turn(project, session, user_msg, prompt: str,
     from app.backends.ms_agent.common import home
 
     manager = SkillsConfigManager(home())
-    lease = SkillUseLease([manager.global_skills_tree(),
-                           manager.project_skills_tree(project.path)])
+    lease = SkillUseLease(manager=manager, project_path=project.path)
     try:
         await complete_io(lease.__enter__)
     except BaseException:
@@ -1659,6 +1697,10 @@ async def stream(req: ChatRequest) -> AsyncIterator[dict]:
 
 
 async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
+    controller = prepared.get('_input_controller') if prepared is not None else None
+    # Memory ingestion can fail after finish() clears the active execution identity.
+    turn_identity = ({'input_id': controller.active_input, 'turn_id': controller.active_turn,
+                      'segment_id': controller.segment_id} if controller is not None else None)
     from fastapi import HTTPException
     from ms_agent.config.secrets import SecretError
     try:
@@ -1719,18 +1761,18 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
         meta={"session_id": session_id, "project_id": project.id},
     ))
 
-    controller = prepared.get('_input_controller') if prepared is not None else None
-
     async def failed_start(message):
         try:
             _seal_errored_turn(None, session_id, prompt, message=message,
-                               controller=controller, attachments=attachments)
+                               controller=controller, attachments=attachments,
+                               turn_identity=turn_identity)
             duration_ms = int((time.monotonic() - prepared.get('started_at', time.monotonic())) * 1000) if prepared is not None else 0
             if controller is not None:
                 controller.log.record_loop_end({'duration_ms': duration_ms, 'changed_files': []})
-                yield _delta(ChatChunk(type='input', meta={
-                    'input_id': controller.active_input, 'turn_id': controller.active_turn,
-                    'segment_id': controller.segment_id, 'message': user_msg.model_dump(mode='json')}))
+                if not controller.inputs[controller.active_input].get('command_delivered'):
+                    yield _delta(ChatChunk(type='input', meta={
+                        'input_id': controller.active_input, 'turn_id': controller.active_turn,
+                        'segment_id': controller.segment_id, 'message': user_msg.model_dump(mode='json')}))
             yield _delta(ChatChunk(type='error', meta={'message': message, 'recoverable': False}))
             title_meta = {}
             if title_task is not None:
@@ -1961,7 +2003,7 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                 _seal_errored_turn(
                     rt, session_id, sent,
                     message=payload.get("message", ""), controller=controller,
-                    attachments=attachments)
+                    attachments=attachments, turn_identity=turn_identity)
                 _persist_loop_end()
                 done = ChatChunk(
                     type="done",

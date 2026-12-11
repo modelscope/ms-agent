@@ -382,3 +382,195 @@ async def test_complete_loop_persists_batch_once_and_seals_failures(tmp_path, ou
     restored = SessionInputController(c.log)
     assert restored.pending() == []
     assert sum(row['role'] == 'user' for row in restored.log.get_all_messages()) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['legacy', 'promoted'])
+@pytest.mark.parametrize('reason', ['', 'RuntimeError: failed initialization'])
+async def test_failed_prepared_steering_never_delivers_raw_prompt(tmp_path, source, reason):
+    agent, c, send = await agent_for(tmp_path)
+    request = {'message': {'role': 'user', 'content': '/writer inspect'}}
+    prepared = {'prompt': '/writer inspect', 'initialization_error': reason,
+                'marker': {'original_text': '/writer inspect', 'skill_ids': ['writer']}}
+    await c.accept('failed', request, AsyncMock(return_value=prepared),
+                   'steer' if source == 'legacy' else 'queue', c.active_turn)
+    if source == 'promoted':
+        c.promote('failed', 1, c.active_turn)
+    records = list(c.log.records())
+    rows = [Message(role='assistant', content='previous answer')]
+    with pytest.raises(ValueError) as exc:
+        await agent._consume_steering(rows)
+    assert str(exc.value) == reason
+    assert [m.content for m in rows] == ['previous answer']
+    assert c.inputs['failed']['state'] == 'pending'
+    assert c.log.records() == records
+    agent._attach_memory_recall.assert_not_awaited()
+    agent._event_sink.emit.assert_not_called()
+    restored = SessionInputController(SessionLog(tmp_path, session_key='boundaries'))
+    assert restored.inputs['failed']['prepared'] == prepared
+    assert restored.inputs['failed']['state'] == 'pending'
+    assert restored.inputs['failed']['held'] == 'restart'
+    assert [m['content'] for m in restored.log.get_all_messages()
+            if m['role'] == 'user'] == ['initial']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ['global', 'project', 'structured', 'path'])
+@pytest.mark.parametrize('outcome', ['success', 'error', 'cancel'])
+async def test_sdk_turn_leases_referenced_managed_sources_until_exit(
+        tmp_path, monkeypatch, source, outcome):
+    import subprocess
+    import sys
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.management.models import SkillManagementError
+    from ms_agent.skill.management.usage import skill_mutation
+
+    home = tmp_path / 'home'
+    monkeypatch.setenv('MS_AGENT_HOME', str(home))
+    project = tmp_path / 'project'
+    tree = tmp_path / 'other-project' / '.ms_agent' / 'skills'
+    external = tmp_path / 'external' / 'skills'
+    manager = SkillsConfigManager(str(home))
+    agent, c, send = await agent_for(tmp_path)
+    configure_run_loop(agent)
+    agent.config.output_dir = str(project)
+    if source in ('global', 'project'):
+        manager.add_source(str(tree), scope=source,
+                           project_path=str(project) if source == 'project' else None)
+        agent.config.skills = {'sources': [{'type': 'local', 'path': str(external)}]}
+    elif source == 'structured':
+        agent.config.skills = {'sources': [{'type': 'local', 'path': str(tree)},
+                                          {'type': 'local', 'path': str(external)}]}
+    else:
+        agent.config.skills = {'path': [str(tree), str(external)]}
+    agent._acquire_skill_usage = LLMAgent._acquire_skill_usage.__get__(agent)
+    agent._release_skill_usage = LLMAgent._release_skill_usage.__get__(agent)
+    entered, release = asyncio.Event(), asyncio.Event()
+    async def generate(messages, tools):
+        entered.set()
+        await release.wait()
+        if outcome == 'error':
+            raise RuntimeError('fixture model failed')
+        return Message(role='assistant', content='answer')
+    agent._generate_response = generate
+    async def run():
+        return [part async for part in agent.run_loop([Message(role='user', content='initial')])]
+    task = asyncio.create_task(run())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        lease = agent._skill_usage
+        assert tree.resolve() in lease.trees and lease.files
+        assert not (external.parent / 'skill-state').exists()
+        with pytest.raises(SkillManagementError) as error:
+            with skill_mutation(tree):
+                pass
+        assert error.value.code == 'SKILL_BUSY'
+        # A separate process must also see the OS lease while the SDK awaits.
+        check = subprocess.run([sys.executable, '-c',
+            'import sys; from pathlib import Path; '
+            'from ms_agent.skill.management.usage import skill_mutation; '
+            'from ms_agent.skill.management.models import SkillManagementError; '
+            '\ntry:\n with skill_mutation(Path(sys.argv[1])): pass'
+            '\nexcept SkillManagementError as exc:\n sys.exit(0 if exc.code == "SKILL_BUSY" else 2)'
+            '\nelse: sys.exit(3)', str(tree)], capture_output=True, text=True, timeout=10)
+        assert check.returncode == 0, check.stderr
+        if outcome == 'cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            release.set()
+            if outcome == 'error':
+                with pytest.raises(RuntimeError, match='fixture model failed'):
+                    await task
+            else:
+                await task
+        assert agent._skill_usage is None and not lease.files
+        assert not list(tree.parent.glob('skill-state/readers/*.lease'))
+        with skill_mutation(tree):
+            pass
+        assert not (external.parent / 'skill-state').exists()
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancellations', [1, 2])
+async def test_sdk_cancelled_skill_admission_releases_explicit_tree_lease(
+        tmp_path, monkeypatch, cancellations):
+    import threading
+    from ms_agent.skill.management import usage
+    from ms_agent.skill.management.models import SkillManagementError
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    tree = tmp_path / 'other-project' / '.ms_agent' / 'skills'
+    agent = LLMAgent.__new__(LLMAgent)
+    agent.config = OmegaConf.create({'output_dir': str(tmp_path / 'project'),
+                                    'skills': {'sources': [{'type': 'local', 'path': str(tree)}]}})
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), threading.Event()
+    original_enter = usage.SkillUseLease._enter_trees
+    leases = []
+    def enter(lease):
+        original_enter(lease)
+        leases.append(lease)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return lease
+    monkeypatch.setattr(usage.SkillUseLease, '_enter_trees', enter)
+    task = asyncio.create_task(agent._acquire_skill_usage())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        for _ in range(cancellations):
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        with pytest.raises(SkillManagementError) as error:
+            with usage.skill_mutation(tree):
+                pass
+        assert error.value.code == 'SKILL_BUSY'
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not getattr(agent, '_skill_usage', None) and not leases[0].files
+        with usage.skill_mutation(tree):
+            pass
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_manager_aware_lease_keeps_explicit_trees_inside_scope_gates(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.management import usage
+    from ms_agent.skill.management.models import SkillManagementError
+
+    manager = SkillsConfigManager(str(tmp_path / 'home'))
+    explicit = tmp_path / 'explicit' / '.ms_agent' / 'skills'
+    configured = tmp_path / 'configured' / '.ms_agent' / 'skills'
+    external = tmp_path / 'external' / 'skills'
+    manager.add_source(str(configured))
+    gated = []
+    original_read = usage.skill_read
+    @contextmanager
+    def read(trees):
+        gated.append(set(trees))
+        with original_read(trees):
+            yield
+    monkeypatch.setattr(usage, 'skill_read', read)
+    with usage.SkillUseLease(trees=[explicit], manager=manager,
+                             input_paths=[configured / 'writer', external]) as lease:
+        assert {explicit, configured} <= set(lease.trees)
+        assert gated and all({explicit, configured} <= trees for trees in gated)
+        for tree in (explicit, configured):
+            with pytest.raises(SkillManagementError) as error:
+                with usage.skill_mutation(tree):
+                    pass
+            assert error.value.code == 'SKILL_BUSY'
+        assert not (external.parent / 'skill-state').exists()
+    for tree in (explicit, configured):
+        with usage.skill_mutation(tree):
+            pass

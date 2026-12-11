@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.backends.ms_agent.common import home
+from app.backends.ms_agent.common import home, pm
 from app.backends.ms_agent.skill_change_tracker import (
     SkillChangeTracker,
     skill_change_tracker,
@@ -56,6 +56,35 @@ class SkillIndex:
         self._lock = threading.RLock()
         self._loaders: dict[tuple[str, str], object] = {}
         self._snapshots: dict[str, ScopeSkillSnapshot] = {}
+        # Project/runtime identities must invalidate together across sequential deletion releases.
+        self._lifecycles: dict[str, tuple[int, bool]] = {}
+
+    @staticmethod
+    def _lifecycle_scope(scope: str) -> str:
+        if scope.startswith("runtime:"):
+            return f"project:{scope.removeprefix('runtime:')}"
+        return scope
+
+    def _check_lifecycle(self, scope: str, generation: int) -> None:
+        current = self._lifecycles[self._lifecycle_scope(scope)][0]
+        if current != generation:
+            raise RuntimeError(f"Skill scope {scope} was released during snapshot")
+
+    def _begin_snapshot(self, scope: str, project_path: str | None) -> int:
+        owner = self._lifecycle_scope(scope)
+        with self._lock:
+            generation, released = self._lifecycles.setdefault(owner, (0, False))
+        if released and owner.startswith("project:"):
+            # Reactivation requires a live SDK project; lookup precedes index and skill locks.
+            project = pm().get(owner.removeprefix("project:"))
+            if (project is None or project_path is None
+                    or Path(project.path).expanduser().resolve()
+                    != Path(project_path).expanduser().resolve()):
+                raise RuntimeError(f"Skill scope {scope} has no matching live project")
+            with self._lock:
+                self._check_lifecycle(scope, generation)
+                self._lifecycles[owner] = (generation, False)
+        return generation
 
     @staticmethod
     def _path_marker(path: Path):
@@ -128,14 +157,21 @@ class SkillIndex:
     def snapshot(
         self, scope: str, project_path: str | None = None
     ) -> ScopeSkillSnapshot:
+        generation = self._begin_snapshot(scope, project_path)
+        return self._read_snapshot(scope, project_path, generation)
+
+    def _read_snapshot(
+        self, scope: str, project_path: str | None, generation: int
+    ) -> ScopeSkillSnapshot:
         # Nested loader gates must be held before the shared index lock.
         with self.read_scope(scope, project_path) as inputs:
-            return self._snapshot_locked(scope, inputs)
+            return self._snapshot_locked(scope, inputs, generation)
 
-    def _snapshot_locked(self, scope: str, inputs) -> ScopeSkillSnapshot:
+    def _snapshot_locked(self, scope: str, inputs, generation: int) -> ScopeSkillSnapshot:
         from ms_agent.skill.loader import SkillLoader
 
         with self._lock:
+            self._check_lifecycle(scope, generation)
             (
                 raw_sources,
                 disabled_values,
@@ -159,6 +195,7 @@ class SkillIndex:
                 # while keeping cost proportional to Skill roots, not files.
                 "skill_markers": self._skill_markers(cached.rows if cached else ()),
                 "generation": change.generation,
+                "lifecycle_generation": generation,
                 "ready": change.ready,
                 "fail_safe": change.fail_safe,
                 "has_untracked_source": has_untracked_source,
@@ -171,7 +208,9 @@ class SkillIndex:
                     separators=(",", ":"),
                 ).encode()
             ).hexdigest()
-            if cached is not None and cached.state_token == state_token:
+            if (cached is not None and cached.state_token == state_token
+                    and change.ready and not change.fail_safe
+                    and not has_untracked_source):
                 return cached
 
             disabled = set(disabled_values)
@@ -215,6 +254,7 @@ class SkillIndex:
                 "disabled": disabled_values,
                 "rows": token_rows,
                 "generation": change.generation,
+                "lifecycle_generation": generation,
             }
             token = hashlib.sha256(
                 json.dumps(
@@ -348,16 +388,29 @@ class SkillIndex:
     def runtime_snapshot(
         self, project_id: str, project_path: str, skills_config=None
     ) -> RuntimeSkillSnapshot:
-        global_snapshot = self.snapshot("global")
         project_scope = f"project:{project_id}"
-        project_snapshot = self.snapshot(project_scope, project_path)
+        # Release must invalidate even calls still awaiting their global snapshot.
+        generation = self._begin_snapshot(project_scope, project_path)
+        global_snapshot = self.snapshot("global")
+        project_snapshot = self._read_snapshot(project_scope, project_path, generation)
         tracked_roots = set(self._tracker.snapshot("global").roots)
         tracked_roots.update(self._tracker.snapshot(project_scope).roots)
         source_rows, extra_roots, sources_trusted = self._runtime_source_state(
             skills_config, tracked_roots
         )
         runtime_scope = f"runtime:{project_id}"
-        runtime_change = self._tracker.register(runtime_scope, extra_roots)
+        with self._lock:
+            self._check_lifecycle(runtime_scope, generation)
+            runtime_change = self._tracker.register(runtime_scope, extra_roots)
+            return self._runtime_snapshot_locked(
+                global_snapshot, project_snapshot, source_rows, runtime_change,
+                sources_trusted,
+            )
+
+    @staticmethod
+    def _runtime_snapshot_locked(
+        global_snapshot, project_snapshot, source_rows, runtime_change, sources_trusted
+    ) -> RuntimeSkillSnapshot:
         source_token = hashlib.sha256(
             json.dumps(
                 source_rows,
@@ -392,11 +445,30 @@ class SkillIndex:
                 if key[0] == scope:
                     self._loaders.pop(key, None)
 
+    def release(self, scope: str) -> None:
+        owner = self._lifecycle_scope(scope)
+        scopes = {owner}
+        if owner.startswith("project:"):
+            scopes.add(f"runtime:{owner.removeprefix('project:')}")
+        with self._lock:
+            generation = self._lifecycles.get(owner, (0, False))[0]
+            self._lifecycles[owner] = (generation + 1, True)
+            for value in scopes:
+                self._snapshots.pop(value, None)
+            for key in list(self._loaders):
+                if key[0] in scopes:
+                    self._loaders.pop(key)
+            for value in scopes:
+                self._tracker.stop(value)
+
     def stop(self) -> None:
         with self._lock:
+            # Retain identities to invalidate in-flight reads without banning fresh snapshots.
+            for scope, (generation, released) in self._lifecycles.items():
+                self._lifecycles[scope] = (generation + 1, released)
             self._loaders.clear()
             self._snapshots.clear()
-        self._tracker.stop_all()
+            self._tracker.stop_all()
 
 
 skill_index = SkillIndex()

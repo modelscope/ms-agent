@@ -48,6 +48,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     input_id: str | None = Field(default=None, min_length=1, max_length=128)
     expected_turn_id: str | None = None
+    expected_input_id: str | None = Field(default=None, min_length=1, max_length=128)
     delivery: Literal['queue', 'steer'] | None = None
     model_id: str | None = None
     reasoning_effort: ReasoningEffort | None = None

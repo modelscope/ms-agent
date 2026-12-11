@@ -26,6 +26,7 @@ from ..storage.facts_storage import FactsStorage
 # Private internal modules (not public API)
 from ..storage.file_storage import FileMemoryStorage
 from ..update_queue import MemoryUpdateQueue
+from ..user_notice import disk_notice
 
 logger = get_logger()
 
@@ -250,8 +251,9 @@ class FileBasedBackend(BaseMemoryBackend):
                     return f'添加失败（安全检查）: {reason}'
             try:
                 ok = self._file_storage._add_entry(content)
-            except OSError:
-                return self._file_storage.user_notice or ''
+            except OSError as exc:
+                self._file_storage.user_notice = disk_notice(exc)
+                return self._file_storage.user_notice
             notice = self._file_storage.user_notice
             result = '已记住' if ok else (notice or '添加失败')
         elif action == 'replace':
@@ -260,15 +262,17 @@ class FileBasedBackend(BaseMemoryBackend):
             else:
                 try:
                     ok = self._file_storage.replace_entry(content, new_content)
-                except OSError:
-                    return self._file_storage.user_notice or ''
+                except OSError as exc:
+                    self._file_storage.user_notice = disk_notice(exc)
+                    return self._file_storage.user_notice
                 notice = self._file_storage.user_notice
                 result = '已更新' if ok else (notice or '更新失败')
         elif action == 'remove':
             try:
                 ok = self._file_storage.remove_entry(content)
-            except OSError:
-                return self._file_storage.user_notice or ''
+            except OSError as exc:
+                self._file_storage.user_notice = disk_notice(exc)
+                return self._file_storage.user_notice
             result = '已删除' if ok else '删除失败'
         else:
             result = f'未知操作: {action}'
@@ -310,8 +314,9 @@ class FileBasedBackend(BaseMemoryBackend):
     # -- Internal helpers ----------------------------------------------
 
     async def _extract_and_apply(self, messages, is_flush=False) -> bool:
+        current_memory = self._file_storage.get_content()
         options = {
-            'current_memory': self._file_storage.get_content(),
+            'current_memory': current_memory,
             'is_flush': is_flush
         }
         if isinstance(self._extractor, LLMMergeExtractor):
@@ -326,9 +331,10 @@ class FileBasedBackend(BaseMemoryBackend):
         elif (isinstance(self._extractor, ToolBasedExtractor)
               and len(entries) == 1 and entries[0].source == 'consolidation'
               and entries[0].id == 'consolidation'):
-            if entries[0].content == options['current_memory']:
+            if entries[0].content == current_memory:
                 return False
-            if not self._file_storage.full_replace(entries[0].content):
+            if not self._file_storage.full_replace(
+                    entries[0].content, expected_content=current_memory):
                 raise ValueError(
                     'Memory storage rejected the extracted update')
         else:

@@ -190,6 +190,14 @@ class SkillChangeTracker:
                 ),
             )
 
+    def stop(self, scope: str) -> None:
+        with self._lock:
+            state = self._states.pop(scope, None)
+            if state is not None:
+                state.stop_event.set()
+        if state is not None and state.thread is not None:
+            state.thread.join()
+
     def stop_all(self) -> None:
         with self._lock:
             states = list(self._states.values())

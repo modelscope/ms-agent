@@ -4,8 +4,8 @@ The frontend renders a tree from a flat list of relative paths, so we walk the
 project dir (== output_dir) recursively. Framework internals are hidden, but
 ``.ms_agent`` itself is SHOWN so users can see and manage the project-scoped
 state it holds (e.g. finer-grained permission files) — only its pure-machinery
-subtrees (the ``snapshots`` git store, transient ``locks``) stay hidden, along
-with the top-level ``sessions`` dir (session logs)."""
+subtrees (the ``snapshots`` git store, transient ``locks``, Skill lease state)
+stay hidden, along with the top-level ``sessions`` dir (session logs)."""
 from __future__ import annotations
 
 import errno
@@ -53,10 +53,12 @@ _HIDDEN_DOT = {
 # machinery and don't belong in the raw file tree at all:
 #   - ``snapshots``: the git object store for workspace diffing (per-file
 #     browsing/deletion would corrupt the snapshot history);
-#   - ``locks``: transient file locks (deleting a live lock disrupts writes).
+#   - ``locks``: transient file locks (deleting a live lock disrupts writes);
+#   - ``skill-state``: removing reader leases bypasses live-Skill protection.
 # (``memory`` is NOT here — it's shown, but its machine-format dumps are hidden
 # by suffix; see ``_HIDDEN_MSA_MEMORY_SUFFIXES``.)
-_HIDDEN_MSA_SUBDIRS = {"snapshots", "locks"}
+_MSA_DIRS = {".ms_agent", ".ms-agent"}
+_HIDDEN_MSA_SUBDIRS = {"snapshots", "locks", "skill-state"}
 
 # ``.ms_agent/memory/`` holds BOTH the user's memory (visible, hand-editable,
 # reloaded by the SDK in-project — ``MEMORY.md``, mem0 store subdirs) AND the
@@ -168,16 +170,20 @@ class _WindowsIO:
         if self.kernel.GetFileType(handle) != 1:  # FILE_TYPE_DISK
             raise NotFound("File not found.")
 
-        def seconds(value):
-            return ((value.dwHighDateTime << 32) | value.dwLowDateTime) / 10**7 - 11644473600
+        def nanoseconds(value):
+            ticks = (value.dwHighDateTime << 32) | value.dwLowDateTime
+            return (ticks - 11644473600 * 10**7) * 100
 
+        access, write, creation = (nanoseconds(value) for value in
+                                   (info.access, info.write, info.creation))
         mode = stat.S_IFDIR if info.attributes & _WIN_DIRECTORY else stat.S_IFREG
         return os.stat_result((mode | 0o666,
                                (info.index_high << 32) | info.index_low,
                                info.volume, info.links, 0, 0,
                                (info.size_high << 32) | info.size_low,
-                               seconds(info.access), seconds(info.write),
-                               seconds(info.creation)))
+                               access / 10**9, write / 10**9, creation / 10**9),
+                              {"st_atime_ns": access, "st_mtime_ns": write,
+                               "st_ctime_ns": creation})
 
     def final_path(self, handle):
         length = self.kernel.GetFinalPathNameByHandleW(handle, None, 0, 0)
@@ -460,14 +466,23 @@ def _safe(ws, rel: str) -> Path:
 
 
 @contextmanager
-def _write_lock(ws):
-    if _WINDOWS:
-        # Pin the canonical resource before the SDK resolves its lock key.
-        with _win_directory(ws.root, ws.root), ws.write_lock():
+def _write_lock(ws, *paths):
+    from ms_agent.project.workspace import Workspace
+    from ms_agent.skill.management.models import SkillManagementError
+
+    try:
+        with ExitStack() as stack:
+            if _WINDOWS:
+                # Pin the canonical resource before the SDK resolves its lock key.
+                stack.enter_context(_win_directory(ws.root, ws.root))
+            for path in paths:
+                _safe(ws, path)
+            stack.enter_context(Workspace.mutation_lock(ws, *paths) if paths else ws.write_lock())
             yield
-    else:
-        with ws.write_lock():
-            yield
+    except SkillManagementError as error:
+        if error.code == "SKILL_BUSY":
+            raise Conflict(str(error)) from error
+        raise
 
 
 def _dir_flags() -> int:
@@ -582,11 +597,9 @@ def _hidden(rel: Path) -> bool:
     # (user-facing dirs like .github, .vscode, .env files are kept visible).
     if any(p in _HIDDEN_DOT or p.startswith(_WRITE_PREFIX) for p in parts):
         return True
-    # Under .ms_agent: hide the pure-machinery subtrees (snapshots/locks) whole,
-    # and — inside the otherwise-visible memory/ — the SDK's <tag>.yaml/.json
-    # state dumps (any tag), keeping user memory (MEMORY.md, …) in view.
+    # Keep machinery and memory state dumps private in both container layouts.
     for i in range(len(parts) - 1):
-        if parts[i] != ".ms_agent":
+        if parts[i] not in _MSA_DIRS:
             continue
         if parts[i + 1] in _HIDDEN_MSA_SUBDIRS:
             return True
@@ -654,7 +667,7 @@ def list_files(pid: str) -> list[WorkspaceFile]:
 
 def create_file(pid: str, body: WorkspaceFileCreate) -> WorkspaceFile:
     ws = _ws(pid)
-    with _write_lock(ws):
+    with _write_lock(ws, body.path):
         target = _safe(ws, body.path)
         try:
             if body.kind == "folder":
@@ -675,33 +688,37 @@ def create_file(pid: str, body: WorkspaceFileCreate) -> WorkspaceFile:
 def get_file(pid: str, path: str) -> WorkspaceFile:
     ws = _ws(pid)
     with _write_lock(ws):
-        target = _safe(ws, path)
+        return _get_file_locked(ws, pid, path)
+
+
+def _get_file_locked(ws, pid: str, path: str) -> WorkspaceFile:
+    target = _safe(ws, path)
+    try:
+        metadata = _stat(ws.root, target)
+        if stat.S_ISDIR(metadata.st_mode):
+            entry = _entry(pid, ws.root, target, metadata)
+            entry.size = _dir_size(ws.root, target)
+            return entry
+        with _open_file(ws.root, target) as src:
+            if is_binary_ext(path):
+                version = hashlib.file_digest(src, "sha256").hexdigest()
+                data = None
+            else:
+                data = src.read()
+                version = hashlib.sha256(data).hexdigest()
+            entry = _entry(pid, ws.root, target, os.fstat(src.fileno()))
+    except OSError:
+        raise NotFound("File not found.") from None
+    entry.version = version
+    # Digest and complete text come from the SAME bytes, including CRLFs.
+    if data is not None:
+        entry.size = len(data)
         try:
-            metadata = _stat(ws.root, target)
-            if stat.S_ISDIR(metadata.st_mode):
-                entry = _entry(pid, ws.root, target, metadata)
-                entry.size = _dir_size(ws.root, target)
-                return entry
-            with _open_file(ws.root, target) as src:
-                if is_binary_ext(path):
-                    version = hashlib.file_digest(src, "sha256").hexdigest()
-                    data = None
-                else:
-                    data = src.read()
-                    version = hashlib.sha256(data).hexdigest()
-                entry = _entry(pid, ws.root, target, os.fstat(src.fileno()))
-        except OSError:
-            raise NotFound("File not found.") from None
-        entry.version = version
-        # Digest and complete text come from the SAME bytes, including CRLFs.
-        if data is not None:
-            entry.size = len(data)
-            try:
-                entry.content = data.decode("utf-8")
-                entry.preview = entry.content[:200]
-            except UnicodeDecodeError:
-                pass
-        return entry
+            entry.content = data.decode("utf-8")
+            entry.preview = entry.content[:200]
+        except UnicodeDecodeError:
+            pass
+    return entry
 
 
 class _MacOSCleanup:
@@ -844,13 +861,35 @@ def _copy_file_metadata(source: int, destination: int) -> None:
             os.setxattr(destination, name, value)
 
 
+def _file_snapshot(metadata):
+    return (metadata.st_dev, metadata.st_ino, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns)
+
+
+def _check_original(root, target, original, expected_digest=None):
+    try:
+        with _open_file(root, target) as source:
+            before = os.fstat(source.fileno())
+            digest = hashlib.file_digest(source, "sha256").hexdigest()
+            after = os.fstat(source.fileno())
+    except (FileNotFoundError, NotFound):
+        raise Conflict("File changed since it was read. Reload before saving.") from None
+    if (_file_snapshot(before) != _file_snapshot(original)
+            or _file_snapshot(after) != _file_snapshot(original)
+            or expected_digest is not None and digest != expected_digest):
+        raise Conflict("File changed since it was read. Reload before saving.")
+    return digest
+
+
 def _atomic_write(root: Path, target: Path, data: bytes,
-                  original: os.stat_result | None) -> os.stat_result:
+                  original: os.stat_result | None, *,
+                  expected_digest: str | None = None) -> os.stat_result:
     temporary = target.with_name(f"{_WRITE_PREFIX}{uuid4().hex}.tmp")
     context = (_win_parent(root, target, create=original is None) if _WINDOWS
                else _parent_fd(root, target, create=original is None))
     with context as parent, ExitStack() as resources:
         if original is not None:
+            expected_digest = _check_original(root, target, original, expected_digest)
             if _WINDOWS:
                 handle = parent.open(target, directory=False, read=True, writable=True)
                 try:
@@ -903,6 +942,11 @@ def _atomic_write(root: Path, target: Path, data: bytes,
                     _copy_file_metadata(original_fd, fd)
                 os.fsync(fd)
                 metadata = os.fstat(fd)
+            if original is not None:
+                # Recheck bytes and timestamps after staging/fsync, including
+                # same-inode writes. An uncooperative writer can still race the
+                # final check and rename; this is not an OS-level CAS.
+                _check_original(root, target, original, expected_digest)
             if _WINDOWS:
                 if original is None:
                     os.rename(temporary, target)  # Win32 rename never overwrites.
@@ -943,7 +987,7 @@ def update_file(pid: str, path: str, body: WorkspaceFileUpdate) -> WorkspaceFile
     ws = _ws(pid)
     # SDK write_file/write_bytes/save_upload use this canonical workspace lock.
     # No unlock between compare and write; noncooperating writers are not covered.
-    with _write_lock(ws):
+    with _write_lock(ws, path):
         target = _safe(ws, path)
         try:
             with _open_file(ws.root, target) as source:
@@ -952,7 +996,8 @@ def update_file(pid: str, path: str, body: WorkspaceFileUpdate) -> WorkspaceFile
                     raise Conflict("File changed since it was read. Reload before saving.")
                 original = os.fstat(source.fileno())
             data = body.content.encode("utf-8")
-            metadata = _atomic_write(ws.root, target, data, original)
+            metadata = _atomic_write(ws.root, target, data, original,
+                                     expected_digest=body.expected_version)
             entry = _entry(pid, ws.root, target, metadata)
         except OSError:
             raise NotFound("File not found.") from None
@@ -962,7 +1007,9 @@ def update_file(pid: str, path: str, body: WorkspaceFileUpdate) -> WorkspaceFile
 
 def delete_file(pid: str, path: str) -> None:
     ws = _ws(pid)
-    with _write_lock(ws):
+    if _safe(ws, path) == ws.root:
+        raise BadRequest("The workspace root cannot be deleted.")
+    with _write_lock(ws, path):
         target = _safe(ws, path)
         if target == ws.root:
             raise BadRequest("The workspace root cannot be deleted.")
@@ -990,7 +1037,9 @@ def move_file(pid: str, src: str, dst: str) -> WorkspaceFile:
     and folders (children move along). Refuses to clobber an existing target or
     to move a folder into its own subtree."""
     ws = _ws(pid)
-    with _write_lock(ws):
+    if _safe(ws, src) == ws.root:
+        raise BadRequest("The workspace root cannot be moved.")
+    with _write_lock(ws, src, dst):
         s = _safe(ws, src)
         d = _safe(ws, dst)
         try:
@@ -1004,11 +1053,14 @@ def move_file(pid: str, src: str, dst: str) -> WorkspaceFile:
                 raise BadRequest("A folder cannot be moved into itself.")
             source_parts = tuple(p.casefold() for p in s.relative_to(ws.root).parts)
             destination_parts = tuple(p.casefold() for p in d.relative_to(ws.root).parts)
-            source_memory = any(source_parts[i:i + 2] == (".ms_agent", "memory")
-                                for i in range(len(source_parts) - 1))
-            destination_memory = any(destination_parts[i:i + 2] == (".ms_agent", "memory")
-                                     for i in range(len(destination_parts) - 1))
-            if s.name.casefold() == ".ms_agent" or source_memory and not destination_memory:
+            source_memory = any(
+                source_parts[i] in _MSA_DIRS and source_parts[i + 1] == "memory"
+                for i in range(len(source_parts) - 1))
+            destination_memory = any(
+                destination_parts[i] in _MSA_DIRS and destination_parts[i + 1] == "memory"
+                for i in range(len(destination_parts) - 1))
+            # Renaming a container exposes its reserved children under an ordinary path.
+            if s.name.casefold() in _MSA_DIRS or source_memory and not destination_memory:
                 raise BadRequest("Internal workspace folders must keep their protected paths.")
         if _WINDOWS:
             if s == ws.root:
@@ -1089,7 +1141,7 @@ def save_upload(pid: str, rel: str, data: bytes, dedup: bool = False) -> Workspa
     ws = _ws(pid)
     if not rel:
         raise BadRequest("A file path is required.")
-    with _write_lock(ws):
+    with _write_lock(ws, rel):
         base = _safe(ws, rel)
         if _WINDOWS:
             try:

@@ -6,6 +6,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -16,6 +17,7 @@ from ms_agent.memory.unified.extraction.llm_merge import LLMMergeExtractor
 from ms_agent.memory.unified.extraction.tool_based import ToolBasedExtractor
 from ms_agent.memory.unified.protocols import MemoryEntry
 from ms_agent.memory.unified.storage.facts_storage import FactsStorage
+from ms_agent.memory.unified.storage.file_storage import FileMemoryStorage, MemoryContentConflict
 from ms_agent.memory.unified.update_queue import MemoryUpdateQueue
 
 
@@ -676,6 +678,146 @@ def test_valid_consolidation_still_replaces_memory(tmp_path, tool_call):
         await backend.on_pre_compress(history())
         assert backend._file_storage.get_content() == '## Complete memory'
         await backend.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('method', ['_extract_and_apply', 'on_pre_compress', 'consolidate'])
+@pytest.mark.parametrize('initial', ['', '## Original\n- Preserve me\n'])
+@pytest.mark.parametrize('manual_save', [False, True])
+def test_delayed_extraction_compares_frozen_baseline(
+        tmp_path, monkeypatch, method, initial, manual_save):
+    from ms_agent.memory.unified.backends import file_based
+
+    async def run():
+        config = MemoryConfig(base_dir=str(tmp_path), max_consolidation_rounds=1,
+                              raw_archive_threshold=1)
+        backend = FileBasedBackend(config)
+        storage = backend._file_storage
+        if initial:
+            storage.full_replace(initial)
+        backend._get_or_build_snapshot()
+        assert not backend._snapshot_dirty
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        model_text = '## Model B\n- Extracted from the original baseline'
+        human_text = '## Human A\n- Keep the manual save'
+        info = Mock()
+        monkeypatch.setattr(file_based.logger, 'info', info)
+        replace = Mock(wraps=storage.full_replace)
+        monkeypatch.setattr(storage, 'full_replace', replace)
+
+        class DelayedLLM(FakeLLM):
+            def generate(self, messages, **kwargs):
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(2), 'manual save never released generation'
+                return super().generate(messages, **kwargs)
+
+        llm = DelayedLLM(saved_response(model_text))
+        backend.set_llm(llm)
+        args = {'target_remove_count': 2} if method == 'consolidate' else {}
+        task = asyncio.create_task(getattr(backend, method)(history(), **args))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert not task.done()
+            if manual_save:
+                assert FileMemoryStorage(config).full_replace(
+                    human_text, expected_content=initial)
+            release.set()
+            if manual_save and method != 'consolidate':
+                with pytest.raises(MemoryContentConflict, match='changed elsewhere'):
+                    await asyncio.wait_for(task, 2)
+                assert not backend._snapshot_dirty
+            else:
+                result = await asyncio.wait_for(task, 2)
+                if method == '_extract_and_apply':
+                    assert result is True
+                elif method == 'on_pre_compress':
+                    assert result == 'updated'
+                assert backend._snapshot_dirty
+            replace.assert_called_once_with(model_text, expected_content=initial)
+            assert len(llm.calls) == 1
+            assert (initial or '(empty)') in llm.calls[0][0][0].content
+            expected = human_text if manual_save else model_text
+            assert storage.memory_path.read_text() == expected
+            assert storage.get_content() == expected
+            snapshot = backend._get_or_build_snapshot()
+            assert expected in snapshot
+            archive = tmp_path / '.memory' / 'archive.md'
+            if manual_save:
+                assert model_text not in snapshot
+                assert not any('succeeded' in str(args) or 'Flush completed' in str(args)
+                               for args in info.call_args_list)
+                if method == 'consolidate':
+                    assert 'Remember the search result' in archive.read_text()
+                    assert model_text not in archive.read_text()
+                else:
+                    assert not archive.exists()
+            else:
+                assert not archive.exists()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await backend.close()
+
+    asyncio.run(run())
+
+
+def test_consolidation_retries_conflict_with_fresh_manual_baseline(tmp_path, monkeypatch):
+    async def run():
+        config = MemoryConfig(base_dir=str(tmp_path), max_consolidation_rounds=2,
+                              raw_archive_threshold=2)
+        backend = FileBasedBackend(config)
+        storage = backend._file_storage
+        original = '## Original\n- Existing preference\n'
+        human = '## Human A\n- Preserve the manual preference'
+        stale = '## Model B\n- Stale extraction'
+        fresh = human + '\n- Fresh extracted fact'
+        storage.full_replace(original)
+        backend._get_or_build_snapshot()
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        preserved = []
+
+        class RetryingLLM(FakeLLM):
+            def generate(self, messages, **kwargs):
+                if not self.calls:
+                    loop.call_soon_threadsafe(started.set)
+                    assert release.wait(2)
+                    self.response = saved_response(stale)
+                else:
+                    preserved.append(storage.get_content())
+                    assert not backend._snapshot_dirty
+                    self.response = saved_response(fresh)
+                return super().generate(messages, **kwargs)
+
+        llm = RetryingLLM()
+        backend.set_llm(llm)
+        replace = Mock(wraps=storage.full_replace)
+        monkeypatch.setattr(storage, 'full_replace', replace)
+        task = asyncio.create_task(backend.consolidate(history(), target_remove_count=2))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert FileMemoryStorage(config).full_replace(human, expected_content=original)
+            release.set()
+            await asyncio.wait_for(task, 2)
+            assert len(llm.calls) == 2
+            assert original in llm.calls[0][0][0].content
+            assert human in llm.calls[1][0][0].content
+            assert preserved == [human]
+            assert replace.call_args_list == [
+                call(stale, expected_content=original),
+                call(fresh, expected_content=human),
+            ]
+            assert storage.memory_path.read_text() == fresh
+            assert not (tmp_path / '.memory' / 'archive.md').exists()
+            assert stale not in backend._get_or_build_snapshot()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await backend.close()
 
     asyncio.run(run())
 

@@ -48,12 +48,14 @@ def _id():
 
 class SkillManagementService:
 
-    def __init__(self, global_dir: str, provider=None, on_change=None):
+    def __init__(self, global_dir: str, provider=None, on_change=None,
+                 project_manager=None):
         self.config = SkillsConfigManager(global_dir)
         self.root = self.config.global_skills_tree().resolve(
         ).parent / 'skill-state'
         self._provider = provider
         self.on_change = on_change
+        self.project_manager = project_manager
         self._checks = {}
         self._check_waiters = {}
 
@@ -744,6 +746,9 @@ class SkillManagementService:
             raise SkillManagementError('INVALID_REQUEST',
                                        'Invalid apply request.')
         plan = self.get_plan(plan_id)
+        # This runs after the operation semaphore admits queued work. Each
+        # individual commit also validates while owning the deletion lifecycle.
+        await complete_io(self.validate_scope, plan.scope)
         results = []
         for item in plan.items:
             await asyncio.sleep(0)  # Cancellation between independent commits.
@@ -788,18 +793,35 @@ class SkillManagementService:
                 logger.warning('Skill %s callback failed', name, exc_info=True)
 
     @contextmanager
-    def _commit_gate(self, scope, kind, tree):
-        if kind == 'install':
-            with skill_scope_read(self.config, scope.project_path) as settings:
-                if self.tree(scope) != tree:
-                    raise SkillManagementError(
-                        'PLAN_STALE', 'The installation location changed.')
-                # The target gate is already held in the complete sorted set.
-                with skill_mutation(tree):
-                    yield settings
+    def _project_lifecycle(self, scope):
+        if scope.project_path and self.project_manager is not None:
+            manager = (self.project_manager() if callable(self.project_manager)
+                       else self.project_manager)
+            with manager.skill_lifecycle(scope.project_path):
+                yield
         else:
-            with skill_mutation(tree):
-                yield None
+            yield
+
+    def validate_scope(self, scope):
+        with self._project_lifecycle(scope):
+            pass
+
+    @contextmanager
+    def _commit_gate(self, scope, kind, tree):
+        # Keep deletion excluded until all content and recovery writes finish.
+        # Crucially this precedes gates which create files under the workspace.
+        with self._project_lifecycle(scope):
+            if kind == 'install':
+                with skill_scope_read(self.config, scope.project_path) as settings:
+                    if self.tree(scope) != tree:
+                        raise SkillManagementError(
+                            'PLAN_STALE', 'The installation location changed.')
+                    # The target gate is already held in the complete sorted set.
+                    with skill_mutation(tree):
+                        yield settings
+            else:
+                with skill_mutation(tree):
+                    yield None
 
     def _commit(self, scope, plan, item, folder, policy, acknowledge_risk,
                 request_id):

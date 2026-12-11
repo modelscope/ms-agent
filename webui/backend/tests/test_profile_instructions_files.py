@@ -76,6 +76,75 @@ def test_global_instruction_writes_agents_md(fresh_home):
     assert "Always answer in French." in wf.global_instructions_block()
 
 
+@pytest.mark.parametrize("kind", ["global", "project"])
+def test_instruction_conflict_preserves_latest_content(fresh_home, tmp_path, kind):
+    from app.backends.errors import Conflict
+    from app.backends.ms_agent.common import pm
+
+    scope = "global"
+    if kind == "project":
+        folder = tmp_path / "instruction-project"
+        folder.mkdir()
+        project = pm().open_folder(str(folder))
+        scope = f"project:{project.id}"
+    instructions.upsert_instruction(scope, InstructionUpsert(content="original"))
+    baseline = instructions.get_instruction(scope).content
+    instructions.upsert_instruction(scope, InstructionUpsert(content="external"))
+    with pytest.raises(Conflict):
+        instructions.upsert_instruction(scope, InstructionUpsert(
+            content="draft", expected_content=baseline))
+    assert instructions.get_instruction(scope).content == "external"
+    saved = instructions.upsert_instruction(scope, InstructionUpsert(
+        content="draft", expected_content="external"))
+    assert saved.content == "draft"
+
+
+@pytest.mark.parametrize("kind", ["global", "project"])
+def test_instruction_compare_and_commit_is_one_transaction(fresh_home, tmp_path, monkeypatch, kind):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from app.backends.errors import Conflict
+    from app.backends.ms_agent.common import pm
+
+    scope = "global"
+    if kind == "project":
+        folder = tmp_path / "instruction-transaction"
+        folder.mkdir()
+        scope = f"project:{pm().open_folder(str(folder)).id}"
+    instructions.upsert_instruction(scope, InstructionUpsert(content="A"))
+    name = "_global_read" if kind == "global" else "_project_read"
+    original = getattr(instructions, name)
+    compared, release, attempted = Event(), Event(), Event()
+
+    def paused(*args):
+        value = original(*args)
+        if not compared.is_set():
+            compared.set()
+            assert release.wait(2)
+        return value
+
+    def update():
+        attempted.set()
+        return instructions.upsert_instruction(scope, InstructionUpsert(
+            content="C", expected_content="A"))
+
+    monkeypatch.setattr(instructions, name, paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(instructions.upsert_instruction, scope,
+                            InstructionUpsert(content="B", expected_content="A"))
+        try:
+            assert compared.wait(2)
+            second = pool.submit(update)
+            assert attempted.wait(2)
+            assert not second.done()
+        finally:
+            release.set()
+        assert first.result(timeout=2).content == "B"
+        with pytest.raises(Conflict):
+            second.result(timeout=2)
+    assert instructions.get_instruction(scope).content == "B"
+
+
 def test_global_migration_moves_settings_field_once(fresh_home):
     (fresh_home / "settings.json").write_text(json.dumps(
         {"personalization": {"global_instruction": "你的名字是小黑"}},

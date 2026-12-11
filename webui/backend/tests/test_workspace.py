@@ -52,6 +52,389 @@ def test_upload_text_roundtrips_content_and_type():
     assert got.content_type == "text/markdown"
 
 
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX directory permissions')
+@pytest.mark.parametrize('binary', [False, True])
+def test_read_only_workspace_preview_reuses_shared_lock(tmp_path, monkeypatch, binary):
+    if os.geteuid() == 0:
+        pytest.skip('root can write read-only directories')
+    root = tmp_path / 'workspace'
+    root.mkdir()
+    name, data = ('a.png', _PNG) if binary else ('a.txt', b'original\r\ntext')
+    (root / name).write_bytes(data)
+    monkeypatch.setattr(workspace, '_project_path', lambda _pid: str(root))
+    # Initialize the shared resource while writable, as cooperating writes do.
+    with workspace._ws('readonly').write_lock():
+        pass
+    lock_files = list((root / '.locks').iterdir())
+    root.chmod(0o555)
+    try:
+        preview = workspace.get_file('readonly', name)
+        assert preview.version == hashlib.sha256(data).hexdigest()
+        assert preview.size == len(data)
+        assert preview.content is None if binary else preview.content == data.decode()
+        assert list((root / '.locks').iterdir()) == lock_files
+        with workspace.raw_file('readonly', name)[0] as source:
+            assert source.read() == data
+    finally:
+        root.chmod(0o755)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX replacement commit')
+def test_sdk_delete_waits_for_api_versioned_save(monkeypatch):
+    from ms_agent.project.workspace import Workspace
+
+    pid = _new_project('ws-save-delete')
+    workspace.save_upload(pid, 'a.txt', b'original')
+    preview = workspace.get_file(pid, 'a.txt')
+    root = Path(workspace._project_path(pid))
+    sdk = Workspace(root)
+    staged, attempted, proceed = (threading.Event() for _ in range(3))
+    original_replace = os.replace
+    original_lock = sdk.write_lock
+
+    def delayed_replace(source, target, *args, **kwargs):
+        if str(target) == 'a.txt':
+            staged.set()
+            assert proceed.wait(5)
+        return original_replace(source, target, *args, **kwargs)
+
+    def observed_lock():
+        attempted.set()
+        return original_lock()
+
+    monkeypatch.setattr(workspace.os, 'replace', delayed_replace)
+    monkeypatch.setattr(sdk, 'write_lock', observed_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        save = pool.submit(workspace.update_file, pid, 'a.txt', WorkspaceFileUpdate(
+            content='replacement', expected_version=preview.version))
+        try:
+            assert staged.wait(5)
+            delete = pool.submit(sdk.delete, 'a.txt')
+            assert attempted.wait(5)
+            assert not delete.done()
+            assert (root / 'a.txt').read_bytes() == b'original'
+        finally:
+            proceed.set()
+        save.result(timeout=5)
+        delete.result(timeout=5)
+    assert not (root / 'a.txt').exists()
+
+
+@pytest.mark.parametrize('binary', [False, True])
+def test_get_waits_for_sdk_stream_upload(monkeypatch, binary):
+    from contextlib import contextmanager
+    from ms_agent.project.workspace import Workspace
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-stream-read')
+    root = Path(workspace._project_path(pid))
+    name = 'a.png' if binary else 'a.txt'
+    data = (b'\xff' if binary else b'A') * (128 * 1024) + b'\r\ncomplete tail\r\n'
+    paused, proceed, attempted = (threading.Event() for _ in range(3))
+
+    class Stream:
+        calls = 0
+
+        def read(self, _size):
+            self.calls += 1
+            if self.calls == 1:
+                return data[:-17]
+            if self.calls == 2:
+                paused.set()
+                assert proceed.wait(5)
+                return data[-17:]
+            return b''
+
+    original_lock = workspace._write_lock
+
+    @contextmanager
+    def observed_lock(ws, *paths):
+        attempted.set()
+        with original_lock(ws, *paths):
+            yield
+
+    monkeypatch.setattr(workspace, '_write_lock', observed_lock)
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with TestClient(application) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        upload = pool.submit(Workspace(root).save_upload, name, Stream())
+        assert paused.wait(5)
+        read = pool.submit(client.get, f'/api/projects/{pid}/workspace/files/{name}')
+        try:
+            assert attempted.wait(5)
+            assert not read.done()
+        finally:
+            proceed.set()
+        upload.result(timeout=5)
+        response = read.result(timeout=5)
+    assert response.status_code == 200
+    got = response.json()['data']
+    assert got['version'] == hashlib.sha256(data).hexdigest()
+    assert got['size'] == len(data)
+    assert got['content'] is None if binary else got['content'] == data.decode()
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('operation', ['update', 'upload', 'delete', 'delete-tree',
+                                      'delete-parent', 'move', 'move-in', 'create', 'mkdir'])
+def test_workspace_mutations_reject_managed_skill_lease(internal, operation):
+    from ms_agent.skill.management.usage import SkillUseLease
+
+    pid = _new_project('ws-skill-busy')
+    root = Path(workspace._project_path(pid))
+    tree = root / internal / 'skills'
+    relative = f'{internal}/skills/demo/SKILL.md'
+    workspace.save_upload(pid, relative, b'original')
+    workspace.save_upload(pid, 'incoming.txt', b'incoming')
+    version = workspace.get_file(pid, relative).version
+    with SkillUseLease([tree]):
+        with pytest.raises(Conflict) as error:
+            if operation == 'update':
+                workspace.update_file(pid, relative, WorkspaceFileUpdate(
+                    content='replacement', expected_version=version))
+            elif operation == 'upload':
+                workspace.save_upload(pid, relative, b'replacement')
+            elif operation.startswith('delete'):
+                workspace.delete_file(pid, relative if operation == 'delete' else (
+                    f'{internal}/skills' if operation == 'delete-tree' else internal))
+            elif operation == 'move':
+                workspace.move_file(pid, f'{internal}/skills', 'moved')
+            elif operation == 'move-in':
+                workspace.move_file(pid, 'incoming.txt', f'{internal}/skills/incoming.txt')
+            else:
+                workspace.create_file(pid, WorkspaceFileCreate(
+                    path=f'{internal}/skills/new', kind='folder' if operation == 'mkdir' else 'file'))
+        assert error.value.status_code == 409
+    assert (root / relative).read_bytes() == b'original'
+    assert (root / 'incoming.txt').read_bytes() == b'incoming'
+    assert not (tree / 'new').exists()
+    workspace.save_upload(pid, relative, b'released')
+
+
+def test_workspace_skill_busy_is_http_409():
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-busy-route')
+    root = Path(workspace._project_path(pid))
+    relative = '.ms_agent/skills/demo/SKILL.md'
+    workspace.save_upload(pid, relative, b'original')
+    version = workspace.get_file(pid, relative).version
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with SkillUseLease([root / '.ms_agent/skills']), TestClient(application) as client:
+        url = f'/api/projects/{pid}/workspace/files/{relative}'
+        for response in (client.put(url, json={'content': 'replacement', 'expected_version': version}),
+                         client.delete(url)):
+            assert response.status_code == response.json()['code'] == 409
+        assert (root / relative).read_bytes() == b'original'
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent', '.Ms_AgEnT', '.Ms-AgEnT'])
+@pytest.mark.parametrize('prefix', ['', 'outer/nested/'])
+def test_skill_state_is_reserved_for_all_workspace_operations(internal, prefix):
+    from ms_agent.skill.management.usage import SkillUseLease
+
+    pid = _new_project('ws-reserved-skill-state')
+    root = Path(workspace._project_path(pid))
+    container = f'{prefix}{internal}'
+    tree = root / container / 'skills'
+    workspace.save_upload(pid, f'{container}/skills/demo/SKILL.md', b'original')
+    workspace.save_upload(pid, 'incoming.txt', b'incoming')
+    with SkillUseLease([tree]) as lease:
+        path, _ = lease.files[0]
+        state = path.parent.parent
+        before = {p.relative_to(state): p.read_bytes() if p.is_file() else None
+                  for p in state.rglob('*')}
+        identity = path.stat().st_ino
+        targets = [path, path.parent, state, state / 'content-gate',
+                   path.parent / 'new.lease', state / 'new/nested.txt']
+        # Mixed casing is reserved even on case-sensitive filesystems.
+        targets += [root / container / 'SkIlL-StAtE/ReAdErS/new.lease']
+        for target in targets:
+            relative = target.relative_to(root).as_posix()
+            actions = [
+                lambda: workspace.get_file(pid, relative),
+                lambda: workspace.raw_file(pid, relative),
+                lambda: workspace.archive(pid, relative),
+                lambda: workspace.delete_file(pid, relative),
+                lambda: workspace.update_file(pid, relative, WorkspaceFileUpdate(
+                    content='replacement', expected_version=hashlib.sha256(b'1').hexdigest())),
+                lambda: workspace.save_upload(pid, relative, b'replacement'),
+                lambda: workspace.save_upload(pid, relative, b'replacement', dedup=True),
+                lambda: workspace.create_file(pid, WorkspaceFileCreate(path=relative)),
+                lambda: workspace.create_file(pid, WorkspaceFileCreate(path=relative, kind='folder')),
+                lambda: workspace.move_file(pid, relative, 'relocated'),
+                lambda: workspace.move_file(pid, 'incoming.txt', relative),
+            ]
+            for action in actions:
+                with pytest.raises(NotFound):
+                    action()
+        assert path.stat().st_ino == identity
+        assert {p.relative_to(state): p.read_bytes() if p.is_file() else None
+                for p in state.rglob('*')} == before
+        paths = {entry.path for entry in workspace.list_files(pid)}
+        assert not any(p == f'{container}/skill-state' or
+                       p.startswith(f'{container}/skill-state/') for p in paths)
+        _, members = _unzip(pid)
+        assert not any(p.startswith(f'{container}/skill-state/') for p in members)
+    assert (root / 'incoming.txt').read_bytes() == b'incoming'
+    assert not (root / 'relocated').exists()
+    workspace.save_upload(pid, f'{container}/skills/demo/SKILL.md', b'released')
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('prefix', ['', 'outer/'])
+def test_http_lease_unlink_cannot_bypass_skill_busy(internal, prefix):
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-http-lease-exploit')
+    root = Path(workspace._project_path(pid))
+    container = f'{prefix}{internal}'
+    tree = root / container / 'skills'
+    relative = f'{container}/skills/demo/SKILL.md'
+    workspace.save_upload(pid, relative, b'original')
+    workspace.save_upload(pid, 'incoming.txt', b'incoming')
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with TestClient(application) as client:
+        api = f'/api/projects/{pid}/workspace'
+        with SkillUseLease([tree]) as lease:
+            path, _ = lease.files[0]
+            for target in (path, path.parent, path.parent.parent):
+                url = f'{api}/files/{target.relative_to(root).as_posix()}'
+                response = client.delete(url)
+                assert response.status_code == response.json()['code'] == 404
+                response = client.delete(f'{api}/files/{container}/skills/demo')
+                assert response.status_code == response.json()['code'] == 409
+                assert path.read_bytes() == b'1'
+            assert (root / relative).read_bytes() == b'original'
+            # Busy containers must enter the SDK gate before any path-level rejection.
+            for source in ([container, 'outer'] if prefix else [container]):
+                response = client.delete(f'{api}/files/{source}')
+                assert response.status_code == response.json()['code'] == 409
+                response = client.post(f'{api}/files/move', json={'src': source, 'dst': 'relocated'})
+                assert response.status_code == response.json()['code'] == 409
+            # User-facing state and unrelated files remain writable while busy.
+            for name in ('notes.txt', f'{container}/instructions/guide.md',
+                         f'{container}/memory/MEMORY.md', 'idle/.ms_agent/skills/demo/SKILL.md'):
+                workspace.save_upload(pid, name, b'human content')
+                version = workspace.get_file(pid, name).version
+                workspace.update_file(pid, name, WorkspaceFileUpdate(
+                    content='edited', expected_version=version))
+                assert workspace.get_file(pid, name).content == 'edited'
+        response = client.put(f'{api}/files/{relative}', json={
+            'content': 'released', 'expected_version': hashlib.sha256(b'original').hexdigest()})
+        assert response.status_code == 200
+        response = client.delete(f'{api}/files/{container}/skills/demo')
+        assert response.status_code == 200
+    assert not (root / relative).exists()
+    assert not (root / 'relocated').exists()
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('operation', ['delete', 'move'])
+def test_ancestor_mutation_preserves_lease_before_first_skill_install(internal, operation):
+    from ms_agent.skill.management.usage import SkillUseLease
+
+    pid = _new_project('ws-empty-skill-lease')
+    root = Path(workspace._project_path(pid))
+    tree = root / 'outer/nested' / internal / 'skills'
+    with SkillUseLease([tree]) as lease:
+        path, _ = lease.files[0]
+        assert not tree.exists()
+        with pytest.raises(Conflict) as error:
+            if operation == 'delete':
+                workspace.delete_file(pid, 'outer')
+            else:
+                workspace.move_file(pid, 'outer', 'relocated')
+        assert error.value.status_code == 409
+        assert path.read_bytes() == b'1'
+    if operation == 'delete':
+        workspace.delete_file(pid, 'outer')
+    else:
+        workspace.move_file(pid, 'outer', 'relocated')
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('target_kind', ['lease', 'readers', 'state'])
+def test_live_skill_state_symlink_alias_is_reserved(internal, target_kind):
+    from ms_agent.skill.management.usage import SkillUseLease
+
+    pid = _new_project('ws-skill-state-alias')
+    root = Path(workspace._project_path(pid))
+    tree = root / 'outer' / internal / 'skills'
+    tree.mkdir(parents=True)
+    workspace.save_upload(pid, 'incoming.txt', b'incoming')
+    with SkillUseLease([tree]) as lease:
+        path, _ = lease.files[0]
+        target = {'lease': path, 'readers': path.parent, 'state': path.parent.parent}[target_kind]
+        alias = root / 'alias'
+        alias.symlink_to(target, target_is_directory=target_kind != 'lease')
+        relative = ('alias' if target_kind == 'lease' else
+                    f'alias/{path.name}' if target_kind == 'readers' else f'alias/readers/{path.name}')
+        for action in (
+            lambda: workspace.get_file(pid, relative),
+            lambda: workspace.raw_file(pid, relative),
+            lambda: workspace.archive(pid, 'alias'),
+            lambda: workspace.delete_file(pid, relative),
+            lambda: workspace.delete_file(pid, 'alias'),
+            lambda: workspace.update_file(pid, relative, WorkspaceFileUpdate(
+                content='replacement', expected_version=hashlib.sha256(b'1').hexdigest())),
+            lambda: workspace.save_upload(pid, relative, b'replacement', dedup=True),
+            lambda: workspace.create_file(pid, WorkspaceFileCreate(path=relative)),
+            lambda: workspace.move_file(pid, relative, 'relocated'),
+            lambda: workspace.move_file(pid, 'incoming.txt', relative),
+        ):
+            with pytest.raises(NotFound):
+                action()
+        assert path.read_bytes() == b'1'
+        assert 'alias' not in {entry.path for entry in workspace.list_files(pid)}
+        _, members = _unzip(pid)
+        assert not any(p == 'alias' or p.startswith('alias/') for p in members)
+    assert alias.is_symlink()
+    assert (root / 'incoming.txt').read_bytes() == b'incoming'
+
+
+@pytest.mark.parametrize('operation', ['update', 'upload'])
+@pytest.mark.parametrize('change', ['content', 'mtime', 'restored-mtime'])
+def test_atomic_commit_refuses_same_inode_changes(monkeypatch, operation, change):
+    pid = _new_project('ws-inplace-race')
+    root = Path(workspace._project_path(pid))
+    workspace.save_upload(pid, 'a.txt', b'original')
+    target = root / 'a.txt'
+    before = target.stat()
+    real_fsync = os.fsync
+
+    def edit_destination(fd):
+        real_fsync(fd)
+        if change == 'mtime':
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns + 10**9))
+        else:
+            target.write_text('external')  # same length, same inode
+            if change == 'restored-mtime':
+                os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert target.stat().st_ino == before.st_ino
+
+    monkeypatch.setattr(workspace.os, 'fsync', edit_destination)
+    with pytest.raises(Conflict) as error:
+        if operation == 'update':
+            workspace.update_file(pid, 'a.txt', WorkspaceFileUpdate(
+                content='replacement', expected_version=hashlib.sha256(b'original').hexdigest()))
+        else:
+            workspace.save_upload(pid, 'a.txt', b'replacement')
+    assert error.value.status_code == 409
+    assert target.read_bytes() == (b'original' if change == 'mtime' else b'external')
+    assert not list(root.glob(f'{workspace._WRITE_PREFIX}*'))
+
+
 def test_large_text_edit_preserves_the_tail():
     from app.schemas.workspace import WorkspaceFileUpdate
 
@@ -913,7 +1296,8 @@ def test_macos_cleanup_never_deletes_replaced_temporary(
     subprocess.run(["/usr/bin/xattr", "-w", "com.msagent.test", "victim", str(victim)], check=True)
     before, acl = victim.stat(), _macos_acl(victim)
     real_cleanup, real_rename = workspace._cleanup_macos_temporary, workspace._MacOSCleanup.rename
-    descriptors = []
+    descriptors, closed = set(), set()
+    real_close = workspace.os.close
     displaced = root / "displaced.txt"
 
     def substitute(name):
@@ -933,8 +1317,13 @@ def test_macos_cleanup_never_deletes_replaced_temporary(
         raise OSError("fsync failed")
 
     def cleanup(parent, name, fd, identity):
-        descriptors.append(fd)
+        descriptors.add((fd, identity.st_dev, identity.st_ino))
         return real_cleanup(parent, name, fd, identity)
+
+    def close(fd):
+        metadata = os.fstat(fd)
+        real_close(fd)
+        closed.add((fd, metadata.st_dev, metadata.st_ino))
 
     def capture(self, source_parent, source, destination_parent, destination):
         if destination.endswith(".cleanup"):
@@ -943,6 +1332,7 @@ def test_macos_cleanup_never_deletes_replaced_temporary(
 
     monkeypatch.setattr(workspace.os, "fsync", fsync)
     monkeypatch.setattr(workspace, "_cleanup_macos_temporary", cleanup)
+    monkeypatch.setattr(workspace.os, "close", close)
     if timing == "capture":
         monkeypatch.setattr(workspace._MacOSCleanup, "rename", capture)
     with pytest.raises(Conflict, match="Temporary file changed"):
@@ -956,9 +1346,8 @@ def test_macos_cleanup_never_deletes_replaced_temporary(
     assert target.read_bytes() == b"original"
     assert displaced.read_bytes() == b"replacement"
     assert not list(root.glob("*.cleanup"))
-    for fd in descriptors:
-        with pytest.raises(OSError):
-            os.fstat(fd)
+    # Watcher threads can reuse descriptor numbers before these assertions.
+    assert descriptors and descriptors <= closed
 
 
 @pytest.mark.parametrize("failure", ["acl", "capture", "unlink"])
@@ -1260,6 +1649,10 @@ def test_hidden_names_are_case_insensitive_on_every_platform(relative):
     (".ms_agent/memory", ".ms_agent/memory/worker.json"),
     (".ms_agent/memory/nested", ".ms_agent/memory/nested/worker.json"),
     ("outer/.ms_agent", "outer/.ms_agent/locks/secret.txt"),
+    (".ms_agent", ".ms_agent/skill-state/readers/state.txt"),
+    (".ms-agent", ".ms-agent/skill-state/readers/state.txt"),
+    ("outer/.ms-agent", "outer/.ms-agent/skill-state/readers/state.txt"),
+    ("outer/.Ms-AgEnT", "outer/.Ms-AgEnT/SkIlL-StAtE/readers/state.txt"),
 ])
 def test_moving_internal_containers_cannot_reveal_hidden_children(source, hidden):
     pid = _new_project("ws-protected-move")
@@ -1274,6 +1667,32 @@ def test_moving_internal_containers_cannot_reveal_hidden_children(source, hidden
     with zipfile.ZipFile(io.BytesIO(b"".join(workspace.archive(pid)[1]))) as archive:
         assert all(archive.read(name) != b"synthetic-hidden-state" for name in archive.namelist()
                    if not name.endswith("/"))
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent', '.Ms_AgEnT', '.Ms-AgEnT'])
+def test_ancestor_move_keeps_skill_state_reserved(internal):
+    pid = _new_project('ws-skill-state-ancestor')
+    root = Path(workspace._project_path(pid))
+    relative = f'outer/nested/{internal}/skill-state/readers/state.bin'
+    target = root / relative
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b'reserved state')
+    workspace.save_upload(pid, 'outer/notes.txt', b'visible')
+    workspace.move_file(pid, 'outer', 'relocated')
+    moved = relative.replace('outer/', 'relocated/', 1)
+    for action in (
+        lambda: workspace.get_file(pid, moved),
+        lambda: workspace.delete_file(pid, moved),
+        lambda: workspace.save_upload(pid, moved, b'replacement'),
+        lambda: workspace.move_file(pid, moved, 'exposed.lease'),
+    ):
+        with pytest.raises(NotFound):
+            action()
+    assert (root / moved).read_bytes() == b'reserved state'
+    assert workspace.get_file(pid, 'relocated/notes.txt').content == 'visible'
+    assert moved not in {entry.path for entry in workspace.list_files(pid)}
+    _, members = _unzip(pid)
+    assert moved not in members
 
 
 def test_protected_moves_preserve_hidden_ancestry_and_visible_memory():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,37 +54,83 @@ class Workspace:
         return entries
 
     def read_file(self, rel_path: str) -> str:
-        target = self._resolve_safe(rel_path)
-        if not target.is_file():
-            raise FileNotFoundError(f'Not a file: {rel_path}')
-        return target.read_text(encoding='utf-8')
+        with self.write_lock():
+            target = self._resolve_safe(rel_path)
+            if not target.is_file():
+                raise FileNotFoundError(f'Not a file: {rel_path}')
+            return target.read_text(encoding='utf-8')
 
     def write_lock(self):
         """Serialize cooperating writes with version checks on a stable resource."""
         from ms_agent.utils.file_lock import file_lock
         return file_lock(self._root, directory=True)
 
+    @contextmanager
+    def mutation_lock(self, *rel_paths: str):
+        """Acquire affected managed Skill gates before the workspace lock."""
+        from ms_agent.skill.management.usage import (managed_skill_trees,
+                                                     skill_mutation)
+
+        targets = [Workspace._resolve_safe(self, path) for path in rel_paths]
+        candidates = list(targets)
+        for target in targets:
+            if target.is_dir():
+                for descendant in target.rglob('*'):
+                    if descendant.name == 'skills':
+                        candidates.append(descendant)
+                    elif descendant.name in ('.ms_agent', '.ms-agent') and descendant.is_dir():
+                        candidates.append(descendant / 'skills')
+            # Also protect the reserved trees before the first installation.
+            if target.is_dir() and target.name in ('.ms_agent', '.ms-agent'):
+                candidates.append(target / 'skills')
+        trees = managed_skill_trees(candidates)
+        with ExitStack() as stack:
+            for tree in sorted(trees):
+                stack.enter_context(skill_mutation(tree))
+            stack.enter_context(self.write_lock())
+            yield
+
     def write_file(self, rel_path: str, content: str) -> None:
-        with self.write_lock():
+        with self.mutation_lock(rel_path):
             target = self._resolve_safe(rel_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding='utf-8')
 
     def delete(self, rel_path: str) -> None:
-        target = self._resolve_safe(rel_path)
-        if not target.exists():
-            raise FileNotFoundError(f'Path not found: {rel_path}')
-        if target.is_dir():
-            shutil.rmtree(target)
-        else:
-            target.unlink()
+        if self._resolve_safe(rel_path) == self._root:
+            raise PermissionError('Cannot delete the workspace root')
+        with self.mutation_lock(rel_path):
+            target = self._resolve_safe(rel_path)
+            if target == self._root:
+                raise PermissionError('Cannot delete the workspace root')
+            if not target.exists():
+                raise FileNotFoundError(f'Path not found: {rel_path}')
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
 
     def import_path(self, source: str) -> None:
-        with self.write_lock():
+        with self.mutation_lock(Path(source).resolve().name):
             src = Path(source).resolve()
             if not src.exists():
                 raise FileNotFoundError(f'Source not found: {source}')
-            dest = self._root / src.name
+
+            def validate_target(source: Path, relative: Path) -> Path:
+                target = self._resolve_safe(str(relative))
+                if source.is_dir():
+                    for child in source.iterdir():
+                        validate_target(child, relative / child.name)
+                elif target.is_dir():
+                    # copy2 appends the source name to directory targets, including copytree leaves.
+                    relative = relative / source.name
+                    target = self._resolve_safe(str(relative))
+                    if target.is_dir():
+                        raise IsADirectoryError(
+                            f'Import target is a directory: {relative}')
+                return target
+
+            dest = validate_target(src, Path(src.name))
             if src.is_dir():
                 shutil.copytree(src, dest, dirs_exist_ok=True)
             else:
@@ -92,13 +139,14 @@ class Workspace:
     # -- binary / HTTP transfer (WebUI upload & packaged download) --
 
     def read_bytes(self, rel_path: str) -> bytes:
-        target = self._resolve_safe(rel_path)
-        if not target.is_file():
-            raise FileNotFoundError(f'Not a file: {rel_path}')
-        return target.read_bytes()
+        with self.write_lock():
+            target = self._resolve_safe(rel_path)
+            if not target.is_file():
+                raise FileNotFoundError(f'Not a file: {rel_path}')
+            return target.read_bytes()
 
     def write_bytes(self, rel_path: str, data: bytes) -> None:
-        with self.write_lock():
+        with self.mutation_lock(rel_path):
             target = self._resolve_safe(rel_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
@@ -108,7 +156,7 @@ class Workspace:
         workspace. ``filename`` is basename-only (dir components stripped);
         returns the stored path relative to the workspace root."""
         rel = str(Path(subdir) / Path(filename).name)
-        with self.write_lock():
+        with self.mutation_lock(rel):
             target = self._resolve_safe(rel)
             target.parent.mkdir(parents=True, exist_ok=True)
             if hasattr(stream, 'read'):
@@ -145,12 +193,12 @@ class Workspace:
         return buf.getvalue()
 
     def _resolve_safe(self, rel_path: str) -> Path:
-        target = (self._root / rel_path).resolve()
+        target = (self.root / rel_path).resolve()
         # Use relative_to() rather than str.startswith(): the latter would
         # wrongly accept sibling dirs sharing a name prefix (e.g. root
         # `/foo/bar` accepting `/foo/bar_baz`).
         try:
-            target.relative_to(self._root)
+            target.relative_to(self.root)
         except ValueError:
             raise PermissionError(f'Path traversal blocked: {rel_path}')
         return target

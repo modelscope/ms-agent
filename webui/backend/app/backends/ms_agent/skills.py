@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import uuid
+from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -758,7 +759,21 @@ def _materialize_bundle(body: SkillCreate) -> Skill:
     # necessarily `<root>/<slug>`), so its source registration keeps pointing at
     # live files instead of being orphaned next to a new copy.
     skill_dir = existing_dir if existing_dir is not None else default_dir
-    existed = skill_dir.exists()
+    if existing_dir is None:
+        # Directory aliases can collide even when declared names differ.
+        collisions = [
+            path for path in root.iterdir()
+            if not path.name.startswith(".") and _slug(path.name) == default_dir.name
+        ]
+        if len(collisions) > 1:
+            raise Conflict(f"Multiple skill folders occupy the name {skill_name!r}.")
+        if collisions:
+            skill_dir = collisions[0]
+    existed = skill_dir.exists() or skill_dir.is_symlink()
+    if existed and not body.overwrite:
+        raise Conflict(f"Skill folder {skill_dir.name!r} already exists here.")
+    if existed and (skill_dir.is_symlink() or not skill_dir.is_dir()):
+        raise BadRequest("The skill folder to replace must be a regular directory.")
 
     # Replace via a side directory so a failed overwrite cannot destroy the
     # skill that was already there: the old one stays untouched until the new
@@ -769,6 +784,7 @@ def _materialize_bundle(body: SkillCreate) -> Skill:
     if backup_dir is not None:
         shutil.rmtree(backup_dir, ignore_errors=True)
     write_dir.mkdir(parents=True, exist_ok=False)
+    installed = False
     try:
         for entry in files:
             if not isinstance(entry, dict):
@@ -803,21 +819,23 @@ def _materialize_bundle(body: SkillCreate) -> Skill:
             except Exception:
                 backup_dir.rename(skill_dir)  # put the original back
                 raise
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            installed = True
 
-        # Materialized inside the live tree — presence IS registration, no
-        # skills.json entry. Surface the discovered skill directly.
+        # Keep the backup until loading under the final runtime identity succeeds.
         for loaded_key, skill in (SkillLoader().load_skills(str(skill_dir)) or {}).items():
             runtime_id = getattr(skill, "skill_id", None) or str(loaded_key).split("@", 1)[0]
-            return _discovered_to_schema(body.scope, runtime_id, skill, True)
+            result = _discovered_to_schema(body.scope, runtime_id, skill, True)
+            if backup_dir is not None:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            return result
         raise BadRequest("This skill could not be loaded. Check its contents and try again.")
     except Exception:
         # Leave no half-imported skill behind, and never lose the original.
         shutil.rmtree(write_dir, ignore_errors=True)
-        if backup_dir is not None and backup_dir.exists() and not skill_dir.exists():
+        if backup_dir is not None and backup_dir.exists():
+            if installed:
+                shutil.rmtree(skill_dir)
             backup_dir.rename(skill_dir)
-        if backup_dir is not None:
-            shutil.rmtree(backup_dir, ignore_errors=True)
         raise
 
 
@@ -887,6 +905,26 @@ def get_skill(sid: str) -> Skill:
     return Skill.model_validate(row)
 
 
+def _content_read(function):
+    """Keep configured content gates held through resolution AND file access."""
+    @wraps(function)
+    def wrapped(sid, *args, **kwargs):
+        path = args[0] if args else kwargs.get('path')
+        if path is not None:
+            _safe_relpath(path)
+        if not sid.startswith(_SRC):
+            return function(sid, *args, **kwargs)
+        scope, _ = _dec_src(sid)
+        pp = None if scope == 'global' else _project_path(scope)
+        from app.backends.ms_agent.skill_index import skill_index
+
+        # Same sorted SDK gates -> config -> index order as replacement.
+        with skill_index.read_scope(scope, pp):
+            return function(sid, *args, **kwargs)
+    return wrapped
+
+
+@_content_read
 def _skill_dir_for(sid: str) -> Path | None:
     """Resolve the on-disk directory of a discovered (``src::``) skill; None
     for sidecar-only skills (single markdown body, no directory)."""
@@ -899,13 +937,20 @@ def _skill_dir_for(sid: str) -> Path | None:
     found = skill_index.snapshot(scope, pp).find(skill_id)
     if found is not None:
         skill, _enabled = found
-        path = Path(str(getattr(skill, "skill_path", "") or ""))
+        raw = str(getattr(skill, "skill_path", "") or "")
+        if not raw:
+            raise NotFound("Skill directory not found.")
+        path = Path(raw)
         if path.is_file():  # some loaders point at SKILL.md itself
             path = path.parent
-        return path if path.is_dir() else None
+        if not path.is_dir():
+            # A missing disk source is NOT a sidecar markdown skill.
+            raise NotFound("Skill directory not found.")
+        return path
     raise NotFound("Skill not found.")
 
 
+@_content_read
 def list_skill_files(sid: str) -> list[SkillFile]:
     """REAL relative file listing of the skill's directory (SKILL.md first).
     Sidecar-only skills expose just their markdown body as SKILL.md."""
@@ -936,6 +981,7 @@ def list_skill_files(sid: str) -> list[SkillFile]:
     return out
 
 
+@_content_read
 def read_skill_file(sid: str, path: str) -> SkillFileContent:
     """UTF-8 content of one file inside the skill directory (path-traversal
     safe). ``content=None`` flags a binary file."""
@@ -956,6 +1002,7 @@ def read_skill_file(sid: str, path: str) -> SkillFileContent:
         return SkillFileContent(path=rel.as_posix(), content=None)
 
 
+@_content_read
 def raw_skill_file(sid: str, path: str) -> tuple[Path, str]:
     """Resolve a skill file to (path, mime) for raw byte serving — what an
     in-viewer preview loads its images, styles and scripts from."""
@@ -1012,7 +1059,9 @@ def delete_skill(sid: str) -> None:
         if origin == "managed":
             # Tree-resident: presence is registration, so deletion is
             # removing the directory (filesystem = existence truth).
-            shutil.rmtree(skill_path, ignore_errors=True)
+            shutil.rmtree(skill_path)
+            if skill_path.exists() or skill_path.is_symlink():
+                raise OSError("The skill directory was not completely deleted.")
             forget_path = skill_path
             from app.backends.ms_agent.skill_management import service, sdk_scope
             try:

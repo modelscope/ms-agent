@@ -75,6 +75,36 @@ class TestWorkspace:
     def test_delete_nonexistent_raises(self, ws):
         with pytest.raises(FileNotFoundError):
             ws.delete('ghost.txt')
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(ws.write_file, 'after.txt', 'released').result(timeout=5)
+
+    @pytest.mark.parametrize('relative', ['.', '..' + '/workspace'])
+    def test_delete_workspace_root_is_rejected(self, ws, relative):
+        ws.write_file('retained.txt', 'original')
+        with pytest.raises(PermissionError, match='workspace root'):
+            ws.delete(relative)
+        assert ws.read_file('retained.txt') == 'original'
+
+    @pytest.mark.parametrize('directory', [False, True])
+    def test_delete_waits_for_workspace_write_lock(self, ws, monkeypatch, directory):
+        target = 'folder' if directory else 'file.txt'
+        ws.write_file('folder/file.txt' if directory else target, 'original')
+        attempted = Event()
+        original_lock = ws.write_lock
+
+        def observed_lock():
+            attempted.set()
+            return original_lock()
+
+        monkeypatch.setattr(ws, 'write_lock', observed_lock)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with Workspace(ws.root).write_lock():
+                future = pool.submit(ws.delete, target)
+                assert attempted.wait(5)
+                assert not future.done()
+                assert (ws.root / target).exists()
+            future.result(timeout=5)
+        assert not (ws.root / target).exists()
 
     def test_path_traversal_blocked(self, ws):
         with pytest.raises(PermissionError, match='traversal'):
@@ -98,6 +128,208 @@ class TestWorkspace:
         ws.import_path(str(source_dir))
         assert ws.read_file('source_pkg/a.txt') == 'aaa'
         assert ws.read_file('source_pkg/b.txt') == 'bbb'
+
+    @pytest.mark.parametrize('directory', [False, True])
+    def test_import_rejects_external_destination_symlink(
+            self, ws, tmp_path, directory):
+        source = tmp_path / 'source'
+        outside = tmp_path / 'outside'
+        if directory:
+            source.mkdir()
+            (source / 'file.txt').write_text('imported')
+            outside.mkdir()
+            (outside / 'file.txt').write_text('original')
+        else:
+            source.write_text('imported')
+            outside.write_text('original')
+        (ws.root / source.name).symlink_to(outside, target_is_directory=directory)
+        with pytest.raises(PermissionError, match='traversal'):
+            ws.import_path(str(source))
+        assert (outside / 'file.txt' if directory else outside).read_text() == 'original'
+        assert (ws.root / source.name).is_symlink()
+
+    @pytest.mark.parametrize('directory', [False, True])
+    @pytest.mark.parametrize('source_link', [False, True])
+    def test_import_rejects_nested_external_destination_before_copy(
+            self, ws, tmp_path, directory, source_link):
+        source = tmp_path / 'source'
+        source.mkdir()
+        (source / 'safe.txt').write_text('imported')
+        branch = tmp_path / 'branch' if source_link else source / 'branch'
+        branch.mkdir()
+        if source_link:
+            (source / 'branch').symlink_to(branch, target_is_directory=True)
+        if directory:
+            (branch / 'escape').mkdir()
+            (branch / 'escape' / 'file.txt').write_text('imported')
+        else:
+            (branch / 'escape').write_text('imported')
+        outside = tmp_path / 'outside'
+        if directory:
+            outside.mkdir()
+            (outside / 'file.txt').write_text('original')
+        else:
+            outside.write_text('original')
+        ws.write_file('source/safe.txt', 'original')
+        (ws.root / 'source/branch').mkdir()
+        (ws.root / 'source/branch/escape').symlink_to(
+            outside, target_is_directory=directory)
+        with pytest.raises(PermissionError, match='traversal'):
+            ws.import_path(str(source))
+        assert ws.read_file('source/safe.txt') == 'original'
+        assert (outside / 'file.txt' if directory else outside).read_text() == 'original'
+
+    @pytest.mark.parametrize('directory_alias', [False, True])
+    @pytest.mark.parametrize('outside_exists', [False, True])
+    def test_import_file_rejects_external_symlink_inside_same_name_directory(
+            self, ws, tmp_path, directory_alias, outside_exists):
+        source = tmp_path / 'file.txt'
+        source.write_text('imported')
+        destination = ws.root / ('target' if directory_alias else source.name)
+        destination.mkdir()
+        if directory_alias:
+            (ws.root / source.name).symlink_to(
+                destination, target_is_directory=True)
+        outside = tmp_path / 'outside.txt'
+        if outside_exists:
+            outside.write_text('original')
+        nested = destination / source.name
+        nested.symlink_to(outside)
+
+        with pytest.raises(PermissionError, match='traversal'):
+            ws.import_path(str(source))
+        assert nested.is_symlink()
+        if outside_exists:
+            assert outside.read_text() == 'original'
+        else:
+            assert not outside.exists()
+
+    @pytest.mark.parametrize('directory_alias', [False, True])
+    @pytest.mark.parametrize('source_link', [False, True])
+    def test_import_directory_checks_leaf_directory_collision_before_copy(
+            self, ws, tmp_path, monkeypatch, directory_alias, source_link):
+        source = tmp_path / 'source'
+        source.mkdir()
+        (source / 'safe.txt').write_text('imported')
+        (source / 'new.txt').write_text('new')
+        branch = tmp_path / 'branch' if source_link else source / 'branch'
+        branch.mkdir()
+        (branch / 'file.txt').write_text('imported')
+        if source_link:
+            (source / 'branch').symlink_to(branch, target_is_directory=True)
+        ws.write_file('source/safe.txt', 'original')
+        (ws.root / 'source/branch').mkdir()
+        destination = ws.root / (
+            'target' if directory_alias else 'source/branch/file.txt')
+        destination.mkdir()
+        if directory_alias:
+            (ws.root / 'source/branch/file.txt').symlink_to(
+                destination, target_is_directory=True)
+        outside = tmp_path / 'outside.txt'
+        outside.write_text('original')
+        nested = destination / 'file.txt'
+        nested.symlink_to(outside)
+        copies = []
+        original_copytree = shutil.copytree
+
+        def observed_copytree(*args, **kwargs):
+            copies.append(True)
+            return original_copytree(*args, **kwargs)
+
+        monkeypatch.setattr(shutil, 'copytree', observed_copytree)
+        with pytest.raises(PermissionError, match='traversal'):
+            ws.import_path(str(source))
+        assert copies == []
+        assert ws.read_file('source/safe.txt') == 'original'
+        assert not (ws.root / 'source/new.txt').exists()
+        assert outside.read_text() == 'original'
+        assert nested.is_symlink()
+
+    @pytest.mark.parametrize('directory', [False, True])
+    @pytest.mark.parametrize('nested_alias', [False, True])
+    def test_import_rejects_nested_target_that_is_still_directory(
+            self, ws, tmp_path, monkeypatch, directory, nested_alias):
+        source = tmp_path / ('source' if directory else 'file.txt')
+        if directory:
+            source.mkdir()
+            (source / 'safe.txt').write_text('imported')
+            leaf = source / 'file.txt'
+            ws.write_file('source/safe.txt', 'original')
+        else:
+            leaf = source
+        leaf.write_text('imported')
+        destination = ws.root / (
+            'source/file.txt' if directory else 'file.txt')
+        destination.mkdir()
+        nested = destination / leaf.name
+        if nested_alias:
+            target = ws.root / 'target'
+            target.mkdir()
+            nested.symlink_to(target, target_is_directory=True)
+        else:
+            nested.mkdir()
+        copies = []
+        copy_name = 'copytree' if directory else 'copy2'
+        original_copy = getattr(shutil, copy_name)
+
+        def observed_copy(*args, **kwargs):
+            copies.append(True)
+            return original_copy(*args, **kwargs)
+
+        monkeypatch.setattr(shutil, copy_name, observed_copy)
+        with pytest.raises(IsADirectoryError, match='Import target'):
+            ws.import_path(str(source))
+        assert copies == []
+        assert list(nested.iterdir()) == []
+        if directory:
+            assert ws.read_file('source/safe.txt') == 'original'
+
+    @pytest.mark.parametrize('directory', [False, True])
+    @pytest.mark.parametrize('file_alias', [False, True])
+    def test_import_into_same_name_directory_preserves_metadata(
+            self, ws, tmp_path, directory, file_alias):
+        source = tmp_path / ('source' if directory else 'file.txt')
+        if directory:
+            source.mkdir()
+            leaf = source / 'file.txt'
+        else:
+            leaf = source
+        leaf.write_text('imported')
+        leaf.chmod(0o640)
+        timestamp = 1_600_000_000_123_456_789
+        os.utime(leaf, ns=(timestamp, timestamp))
+        if directory:
+            source.chmod(0o750)
+            os.utime(source, ns=(timestamp, timestamp))
+        destination = ws.root / (
+            'source/file.txt' if directory else 'file.txt')
+        destination.mkdir(parents=True)
+        nested = destination / leaf.name
+        if file_alias:
+            target = ws.root / 'target.txt'
+            target.write_text('original')
+            nested.symlink_to(target)
+
+        ws.import_path(str(source))
+        assert nested.read_text() == 'imported'
+        assert stat.S_IMODE(nested.stat().st_mode) == 0o640
+        assert nested.stat().st_mtime_ns == leaf.stat().st_mtime_ns
+        if file_alias:
+            assert nested.is_symlink()
+            assert target.read_text() == 'imported'
+        if directory:
+            imported = ws.root / source.name
+            assert stat.S_IMODE(imported.stat().st_mode) == 0o750
+            assert imported.stat().st_mtime_ns == source.stat().st_mtime_ns
+
+    def test_import_allows_destination_alias_inside_workspace(self, ws, tmp_path):
+        source = tmp_path / 'source'
+        source.mkdir()
+        (source / 'file.txt').write_text('imported')
+        (ws.root / 'target').mkdir()
+        (ws.root / 'source').symlink_to(ws.root / 'target', target_is_directory=True)
+        ws.import_path(str(source))
+        assert ws.read_file('target/file.txt') == 'imported'
 
     @pytest.mark.parametrize('directory', [False, True])
     def test_import_waits_for_workspace_write_lock(
@@ -250,3 +482,119 @@ class TestWorkspace:
     def test_list_nonexistent_dir_raises(self, ws):
         with pytest.raises(FileNotFoundError):
             ws.list_dir('no_such_dir')
+
+    @pytest.mark.parametrize('reader', ['read_file', 'read_bytes'])
+    def test_reads_wait_for_complete_stream_upload(self, ws, monkeypatch, reader):
+        paused, proceed, attempted = (Event() for _ in range(3))
+        payload = b'A' * (128 * 1024) + b'complete tail'
+
+        class Stream:
+            calls = 0
+
+            def read(self, _size):
+                self.calls += 1
+                if self.calls == 1:
+                    return payload[:-13]
+                if self.calls == 2:
+                    paused.set()
+                    assert proceed.wait(5)
+                    return payload[-13:]
+                return b''
+
+        other = Workspace(ws.root)
+        original_lock = other.write_lock
+
+        def observed_lock():
+            attempted.set()
+            return original_lock()
+
+        monkeypatch.setattr(other, 'write_lock', observed_lock)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            upload = pool.submit(ws.save_upload, 'a.txt', Stream())
+            assert paused.wait(5)
+            read = pool.submit(getattr(other, reader), 'a.txt')
+            try:
+                assert attempted.wait(5)
+                assert not read.done()
+            finally:
+                proceed.set()
+            assert upload.result(timeout=5) == 'a.txt'
+            result = read.result(timeout=5)
+        assert result == (payload.decode() if reader == 'read_file' else payload)
+
+    @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+    @pytest.mark.parametrize('operation', ['write_file', 'write_bytes', 'upload',
+                                           'delete_file', 'delete_tree', 'delete_parent'])
+    def test_managed_skill_mutations_reject_active_lease(self, ws, internal, operation):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        tree = ws.root / internal / 'skills'
+        relative = f'{internal}/skills/demo/SKILL.md'
+        ws.write_file(relative, 'original')
+        with SkillUseLease([tree]):
+            with pytest.raises(SkillManagementError) as error:
+                if operation == 'write_file':
+                    ws.write_file(relative, 'replacement')
+                elif operation == 'write_bytes':
+                    ws.write_bytes(relative, b'replacement')
+                elif operation == 'upload':
+                    ws.save_upload('SKILL.md', b'replacement', f'{internal}/skills/demo')
+                else:
+                    ws.delete(relative if operation == 'delete_file' else (
+                        f'{internal}/skills' if operation == 'delete_tree' else internal))
+            assert error.value.code == 'SKILL_BUSY'
+        assert ws.read_file(relative) == 'original'
+        ws.write_file(relative, 'released')
+        assert ws.read_file(relative) == 'released'
+
+    @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+    def test_ancestor_delete_preserves_lease_before_first_skill_install(self, ws, internal):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        tree = ws.root / 'outer/nested' / internal / 'skills'
+        with SkillUseLease([tree]) as lease:
+            path, _ = lease.files[0]
+            assert not tree.exists()
+            with pytest.raises(SkillManagementError) as error:
+                ws.delete('outer')
+            assert error.value.code == 'SKILL_BUSY'
+            assert path.read_bytes() == b'1'
+        ws.delete('outer')
+        assert not (ws.root / 'outer').exists()
+
+    def test_skill_gate_precedes_workspace_lock(self, ws, monkeypatch):
+        from contextlib import contextmanager
+        from ms_agent.skill.management import usage
+
+        original_gate = usage.skill_mutation
+        observed = []
+
+        def probe():
+            with file_lock(ws.root, timeout=0, directory=True):
+                observed.append(True)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            @contextmanager
+            def gate(tree):
+                with original_gate(tree):
+                    pool.submit(probe).result(timeout=5)
+                    yield
+
+            monkeypatch.setattr(usage, 'skill_mutation', gate)
+            ws.write_file('.ms_agent/skills/demo/SKILL.md', 'original')
+        assert observed == [True]
+
+    @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+    def test_delete_missing_internal_parent_does_not_create_skill_state(self, ws, internal):
+        with pytest.raises(FileNotFoundError):
+            ws.delete(internal)
+        assert not (ws.root / internal).exists()
+
+    def test_ordinary_mutations_do_not_create_skill_state(self, ws):
+        ws.write_file('ordinary/file.txt', 'original')
+        ws.save_upload('file.txt', b'replacement', 'ordinary')
+        ws.delete('ordinary')
+        assert not list(ws.root.rglob('skill-state'))
+        assert not (ws.root / '.ms_agent').exists()

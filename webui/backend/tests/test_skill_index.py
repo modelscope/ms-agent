@@ -59,6 +59,9 @@ class _StaticTracker:
     def mark_dirty(self, _scope):
         return 0
 
+    def stop(self, scope):
+        self._roots.pop(scope, None)
+
     def stop_all(self):
         return None
 
@@ -115,6 +118,261 @@ def test_skill_marker_sees_edit_and_delete_without_watcher_event(tmp_path, monke
         index.stop()
 
 
+@pytest.mark.parametrize('failed', [False, True])
+def test_untrusted_scope_rediscovers_nested_additions_and_removals(
+        tmp_path, monkeypatch, failed):
+    home_dir = tmp_path / 'home'
+    tree = home_dir / 'skills'
+    alpha = _make_skill(tree / 'group', 'alpha')
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    monkeypatch.setattr('ms_agent.config.skills_manager.global_standard_skills_tree',
+                        lambda: tmp_path / 'missing-standard')
+
+    def unavailable_watch(*_args, **kwargs):
+        if failed:
+            raise OSError('watch unavailable')
+        yield set()
+        kwargs['stop_event'].wait()
+
+    tracker = SkillChangeTracker(watch_fn=unavailable_watch)
+    index = SkillIndex(tracker)
+    try:
+        first = index.snapshot('global')
+        assert [row[0] for row in first.rows] == ['alpha']
+        assert not first.trusted
+        root_marker = index._path_marker(tree)
+        beta = _make_skill(tree / 'group', 'beta')
+        second = index.snapshot('global')
+        assert index._path_marker(tree) == root_marker
+        assert [row[0] for row in second.rows] == ['alpha', 'beta']
+        assert second.token != first.token
+        (beta / 'SKILL.md').unlink()
+        third = index.snapshot('global')
+        assert [row[0] for row in third.rows] == ['alpha']
+        assert third.token != second.token
+        assert alpha.exists()
+    finally:
+        index.stop()
+
+
+@pytest.mark.parametrize('native', [False, True])
+def test_deleted_external_project_releases_project_and_runtime_watchers(
+        tmp_path, monkeypatch, native):
+    from app.backends.ms_agent import projects
+    from app.backends.ms_agent.bootstrap import bootstrap
+    from app.schemas.project import ProjectCreate
+
+    home_dir = tmp_path / 'home'
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    monkeypatch.setattr('ms_agent.config.skills_manager.global_standard_skills_tree',
+                        lambda: tmp_path / 'missing-standard')
+    monkeypatch.setattr('ms_agent.skill.catalog.BUILTIN_SKILLS_DIR', tmp_path / 'missing-builtins')
+    monkeypatch.setattr('ms_agent.skill.catalog.USER_SKILLS_DIR', tmp_path / 'missing-user')
+    bootstrap()
+
+    def idle_watch(*_args, **kwargs):
+        yield set()
+        kwargs['stop_event'].wait()
+
+    tracker = SkillChangeTracker() if native else SkillChangeTracker(watch_fn=idle_watch)
+    index = SkillIndex(tracker)
+    monkeypatch.setattr(skill_index_module, 'skill_index', index)
+    try:
+        for number in range(3):
+            external = tmp_path / f'external-{number}'
+            _make_skill(external / '.ms_agent/skills', 'alpha')
+            project = projects.create_project(ProjectCreate(
+                name='external', local_path=str(external), memory_enabled=False))
+            source = _make_skill(tmp_path / f'source-{number}', 'beta')
+            config = SimpleNamespace(sources=[SimpleNamespace(
+                type='local', path=str(source.parent), enabled=True)], auto_discover=False)
+            index.runtime_snapshot(project.id, str(external), config)
+            scope = f'project:{project.id}'
+            runtime_scope = f'runtime:{project.id}'
+            states = [tracker._states[scope], tracker._states[runtime_scope]]
+            global_state = tracker._states['global']
+            assert all(state.thread.is_alive() for state in states)
+            projects.delete_project(project.id)
+            assert external.is_dir()
+            assert all(not state.thread.is_alive() for state in states)
+            assert scope not in tracker._states and runtime_scope not in tracker._states
+            assert scope not in index._snapshots
+            assert not any(key[0] == scope for key in index._loaders)
+            assert tracker._states['global'] is global_state
+        assert set(tracker._states) == {'global'}
+    finally:
+        index.stop()
+
+
+@pytest.mark.parametrize('warm', [False, True])
+@pytest.mark.parametrize('release_prefix', ['project', 'runtime'])
+@pytest.mark.parametrize('phase', [
+    'scope-read', 'runtime-global-read', 'runtime-project-read', 'runtime-source',
+])
+def test_release_rejects_inflight_project_and_runtime_snapshots(
+        tmp_path, monkeypatch, phase, release_prefix, warm):
+    from ms_agent.project import ProjectManager
+
+    home_dir = tmp_path / 'home'
+    _make_skill(home_dir / 'skills', 'global-skill')
+    external = tmp_path / 'external'
+    _make_skill(external / '.ms_agent/skills', 'alpha')
+    other_dir = tmp_path / 'other'
+    _make_skill(other_dir / '.ms_agent/skills', 'other-skill')
+    source = _make_skill(tmp_path / 'yaml-skills', 'beta')
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    monkeypatch.setattr('ms_agent.skill.catalog.BUILTIN_SKILLS_DIR',
+                        tmp_path / 'missing-builtins')
+    monkeypatch.setattr('ms_agent.skill.catalog.USER_SKILLS_DIR',
+                        tmp_path / 'missing-user')
+    manager = ProjectManager(str(home_dir), auto_initialize=False)
+    project = manager.open_folder(str(external))
+    other = manager.open_folder(str(other_dir))
+    config = SimpleNamespace(sources=[SimpleNamespace(
+        type='local', path=str(source.parent), enabled=True)], auto_discover=False)
+
+    def idle_watch(*_args, **kwargs):
+        yield set()
+        kwargs['stop_event'].wait()
+
+    tracker = SkillChangeTracker(watch_fn=idle_watch)
+    index = SkillIndex(tracker)
+    scope, runtime_scope = f'project:{project.id}', f'runtime:{project.id}'
+    waiting, proceed, released = (threading.Event() for _ in range(3))
+    worker_id = []
+    late_registrations = []
+    original_read = index.read_scope
+    original_sources = index._runtime_source_state
+    original_register = tracker.register
+
+    @contextmanager
+    def paused_read(value, project_path=None):
+        pause_scope = 'global' if phase == 'runtime-global-read' else scope
+        if (phase != 'runtime-source' and value == pause_scope and worker_id
+                and threading.get_ident() == worker_id[0]):
+            waiting.set()
+            assert proceed.wait(5)
+        with original_read(value, project_path) as inputs:
+            yield inputs
+
+    def paused_sources(*args):
+        if phase == 'runtime-source' and worker_id:
+            waiting.set()
+            assert proceed.wait(5)
+        return original_sources(*args)
+
+    def observed_register(value, roots):
+        if released.is_set():
+            late_registrations.append(value)
+        return original_register(value, roots)
+
+    def read():
+        worker_id.append(threading.get_ident())
+        if phase == 'scope-read':
+            return index.snapshot(scope, str(external))
+        return index.runtime_snapshot(project.id, str(external), config)
+
+    try:
+        index.runtime_snapshot(other.id, str(other_dir), config)
+        other_snapshot = index._snapshots[f'project:{other.id}']
+        preserved = dict(tracker._states)
+        old_states = []
+        if warm:
+            index.runtime_snapshot(project.id, str(external), config)
+            old_states = [tracker._states[scope], tracker._states[runtime_scope]]
+        monkeypatch.setattr(index, 'read_scope', paused_read)
+        monkeypatch.setattr(index, '_runtime_source_state', paused_sources)
+        monkeypatch.setattr(tracker, 'register', observed_register)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(read)
+            try:
+                assert waiting.wait(2)
+                acquired = index._lock.acquire(blocking=False)
+                if acquired:
+                    index._lock.release()
+                assert acquired, 'snapshot held index while waiting outside SDK gates'
+                manager.delete(project.id)
+                # Resume before the second delete release: either scope alone
+                # must invalidate the shared identity and clean both watchers.
+                index.release(f'{release_prefix}:{project.id}')
+                released.set()
+                assert external.is_dir(), 'deletion must leave external skills intact'
+                assert scope not in tracker._states and runtime_scope not in tracker._states
+                assert scope not in index._snapshots
+                assert not any(key[0] in {scope, runtime_scope} for key in index._loaders)
+                assert all(not state.thread.is_alive() for state in old_states)
+                # Calls beginning after release cannot treat a surviving
+                # external directory as a live project, for either entry point.
+                with pytest.raises(RuntimeError, match='no matching live project'):
+                    index.snapshot(scope, str(external))
+                with pytest.raises(RuntimeError, match='no matching live project'):
+                    index.runtime_snapshot(project.id, str(external), config)
+            finally:
+                proceed.set()
+            with pytest.raises(RuntimeError, match='released during snapshot'):
+                future.result(timeout=4)
+
+        assert not set(late_registrations) & {scope, runtime_scope}
+        assert scope not in tracker._states and runtime_scope not in tracker._states
+        assert scope not in index._snapshots
+        assert not any(key[0] in {scope, runtime_scope} for key in index._loaders)
+        assert all(tracker._states[value] is state for value, state in preserved.items())
+        assert index._snapshots[f'project:{other.id}'] is other_snapshot
+        assert [row[0] for row in index.snapshot('global').rows] == ['global-skill']
+        assert index.runtime_snapshot(other.id, str(other_dir), config).token
+        index.release(f'{"runtime" if release_prefix == "project" else "project"}:{project.id}')
+    finally:
+        proceed.set()
+        index.stop()
+
+
+@pytest.mark.parametrize('release_prefix', ['project', 'runtime'])
+@pytest.mark.parametrize('reopen', [False, True])
+def test_released_scope_can_reactivate_only_a_matching_live_project(
+        tmp_path, monkeypatch, release_prefix, reopen):
+    from ms_agent.project import ProjectManager
+
+    home_dir = tmp_path / 'home'
+    _make_skill(home_dir / 'skills', 'global-skill')
+    external = tmp_path / 'external'
+    _make_skill(external / '.ms_agent/skills', 'alpha')
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    manager = ProjectManager(str(home_dir), auto_initialize=False)
+    project = manager.open_folder(str(external))
+    tracker = _StaticTracker()
+    index = SkillIndex(tracker)
+    scope, runtime_scope = f'project:{project.id}', f'runtime:{project.id}'
+    try:
+        before = index.runtime_snapshot(project.id, str(external))
+        cached = index._snapshots[scope]
+        global_snapshot = index.snapshot('global')
+        if reopen:
+            manager.delete(project.id)
+        index.release(f'{release_prefix}:{project.id}')
+        assert scope not in tracker._roots and runtime_scope not in tracker._roots
+        assert index.snapshot('global') is global_snapshot
+        if reopen:
+            with pytest.raises(RuntimeError, match='no matching live project'):
+                index.runtime_snapshot(project.id, str(external))
+            assert manager.open_folder(str(external)).id == project.id
+        with pytest.raises(RuntimeError, match='no matching live project'):
+            index.snapshot(scope, str(tmp_path / 'wrong-project'))
+        after = index.runtime_snapshot(project.id, str(external))
+        fresh = index.snapshot(scope, str(external))
+        assert fresh.trusted and after.trusted
+        assert fresh is not cached and fresh.token != cached.token
+        assert after.token != before.token
+        assert fresh.find('alpha') is not None
+        assert scope in tracker._roots and runtime_scope in tracker._roots
+        assert index.snapshot('global') is global_snapshot
+    finally:
+        index.stop()
+
+
 def test_unchanged_scope_has_one_builder_for_concurrent_reads(tmp_path, monkeypatch):
     home_dir = tmp_path / "home"
     _make_skill(home_dir / "skills", "alpha")
@@ -134,8 +392,7 @@ def test_unchanged_scope_has_one_builder_for_concurrent_reads(tmp_path, monkeypa
         return original(self, paths)
 
     monkeypatch.setattr(SkillLoader, "discover_skills", _counted)
-    tracker = SkillChangeTracker()
-    index = SkillIndex(tracker)
+    index = SkillIndex(_StaticTracker())
     try:
         with ThreadPoolExecutor(max_workers=20) as pool:
             snapshots = list(pool.map(lambda _: index.snapshot("global"), range(20)))

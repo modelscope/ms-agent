@@ -145,6 +145,30 @@ def test_source_root_reconfiguration_restarts_scope(tmp_path):
         tracker.stop_all()
 
 
+def test_stopping_one_scope_joins_only_its_watcher(tmp_path):
+    def idle_watch(*_args, **kwargs):
+        yield set()
+        kwargs['stop_event'].wait()
+
+    tracker = SkillChangeTracker(watch_fn=idle_watch)
+    try:
+        tracker.register('project:deleted', [tmp_path])
+        other = tracker.register('global', [tmp_path])
+        state = tracker._states['project:deleted']
+        global_state = tracker._states['global']
+        tracker.stop('project:deleted')
+        tracker.stop('project:deleted')
+        assert state.stop_event.is_set()
+        assert not state.thread.is_alive()
+        assert 'project:deleted' not in tracker._states
+        assert tracker.snapshot('global') == other
+        assert global_state.thread.is_alive()
+        tracker.register('project:deleted', [tmp_path])
+        assert tracker._states['project:deleted'] is not state
+    finally:
+        tracker.stop_all()
+
+
 def test_webui_mutation_marks_scope_dirty_without_a_watcher():
     tracker = SkillChangeTracker()
     try:

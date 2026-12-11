@@ -365,15 +365,32 @@ class LLMAgent(Agent):
         from ms_agent.config.skills_manager import SkillsConfigManager
         from ms_agent.skill.management.io import complete_io
         from ms_agent.skill.management.usage import SkillUseLease
+        from ms_agent.skill.sources import SkillSourceType, parse_skill_source
         from ms_agent.utils.workspace_context import resolve_workspace_root
 
         if getattr(self, '_skill_usage', None) is not None:
             return
         manager = SkillsConfigManager(str(global_home()))
-        lease = SkillUseLease([
-            manager.global_skills_tree(),
-            manager.project_skills_tree(str(resolve_workspace_root(self.config))),
-        ])
+        skills = getattr(self.config, 'skills', None)
+        paths = []
+        sources = getattr(skills, 'sources', None)
+        if sources:
+            paths.extend(source.path for source in sources
+                         if source.type in (SkillSourceType.LOCAL_DIR.value,
+                                            SkillSourceType.LOCAL_DIR)
+                         and getattr(source, 'path', None))
+        else:
+            raw_paths = getattr(skills, 'path', None) or []
+            if isinstance(raw_paths, str):
+                raw_paths = [raw_paths]
+            for raw in raw_paths:
+                source = parse_skill_source(str(raw))
+                if source.type == SkillSourceType.LOCAL_DIR and source.path:
+                    paths.append(source.path)
+        lease = SkillUseLease(
+            manager=manager,
+            project_path=str(resolve_workspace_root(self.config)),
+            input_paths=paths)
         try:
             await complete_io(lease.__enter__)
         except BaseException:
@@ -938,6 +955,10 @@ class LLMAgent(Agent):
             items = controller.take_steering()
             if not items:
                 break
+            for item in items:
+                if 'initialization_error' in item['prepared']:
+                    raise ValueError(
+                        str(item['prepared']['initialization_error']))
             for item in items:
                 prepared = item['prepared']
                 message = Message(

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import contextmanager, ExitStack
@@ -47,14 +49,33 @@ class MCPConfigManager:
         return project_internal_file(self.project_root, 'mcp.json')
 
     @contextmanager
-    def _transaction_lock(self):
-        # Global settings always precedes the compatibility MCP file.
+    def transaction_lock(self):
+        # Workspace content precedes settings and project config, for reads as
+        # well as writes. Raw Workspace edits must serialize with SDK snapshots.
         with ExitStack() as stack:
+            if self.project_root is not None:
+                stack.enter_context(
+                    file_lock(self.project_root, directory=True))
             stack.enter_context(file_lock(self.global_settings_path))
             stack.enter_context(file_lock(self.global_mcp_path))
             if self.project_root is not None:
                 stack.enter_context(file_lock(self.project_mcp_path))
             yield
+
+    @contextmanager
+    def edit_scope(self, scope: Literal['global', 'project'], *,
+                   companion_paths=()):
+        """Publish one ordered snapshot and restore companion files on failure."""
+        if scope not in ('global', 'project'):
+            raise ValueError(f'Invalid MCP scope: {scope}')
+        companion_paths = sorted({Path(path) for path in companion_paths})
+        with self.transaction_lock(), ExitStack() as stack:
+            for path in companion_paths:
+                stack.enter_context(file_lock(path))
+            with self._rollback_files(companion_paths):
+                raw = copy.deepcopy(self._load_scope_raw(scope))
+                yield raw
+                self._save_scope_raw(scope, raw)
 
     def _read_json(self, path: Path) -> Dict[str, Any]:
         return read_json(path)
@@ -93,16 +114,61 @@ class MCPConfigManager:
         servers: Dict[str, Dict[str, Any]],
     ) -> None:
         if scope == 'global':
-            # Keep settings.json mcp_servers in sync for WebUI compatibility.
+            # Keep the compatibility mirror and unrelated settings together.
             settings = self._read_json(self.global_settings_path)
-            if not settings:
-                settings = {}
             settings['mcp_servers'] = copy.deepcopy(servers)
-            self._write_json(self.global_settings_path, settings)
-            self._write_json(self.global_mcp_path, {'mcpServers': servers})
-            return
+            writes = [(self.global_settings_path, settings),
+                      (self.global_mcp_path, {'mcpServers': servers})]
+        else:
+            writes = [(self.project_mcp_path, {'mcpServers': servers})]
 
-        self._write_json(self.project_mcp_path, {'mcpServers': servers})
+        with self._rollback_files(path for path, _ in writes):
+            for path, data in writes:
+                self._write_json(path, data)
+
+    @contextmanager
+    def _rollback_files(self, paths):
+        # Preallocate rollback bytes so ENOSPC after publication remains reversible.
+        with ExitStack() as cleanup:
+            backups = {}
+            retained = set()
+
+            def remove_backup(backup):
+                if backup not in retained:
+                    backup.unlink(missing_ok=True)
+
+            for value in dict.fromkeys(paths):
+                path = Path(value)
+                if not path.exists():
+                    backups[path] = None
+                    continue
+                fd, name = tempfile.mkstemp(dir=path.parent,
+                                           prefix=f'.{path.name}.rollback-')
+                backup = Path(name)
+                cleanup.callback(remove_backup, backup)
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(path.read_bytes())
+                backup.chmod(path.stat().st_mode & 0o777)
+                backups[path] = backup
+            try:
+                yield
+            except BaseException as error:
+                failures = []
+                for path, backup in reversed(list(backups.items())):
+                    try:
+                        if backup is None:
+                            path.unlink(missing_ok=True)
+                        elif (not path.exists()
+                              or path.read_bytes() != backup.read_bytes()):
+                            os.replace(backup, path)
+                    except OSError as rollback_error:
+                        if backup is not None:
+                            retained.add(backup)
+                        failures.append(rollback_error)
+                if failures:
+                    raise RuntimeError('MCP commit and rollback failed; '
+                                       'configuration recovery is required') from error
+                raise
 
     def _normalize_scope(
         self,
@@ -120,7 +186,7 @@ class MCPConfigManager:
     # ── CRUD ───────────────────────────────────────────────────────────
 
     def list(self, scope: MCPScope = 'merged') -> Dict[str, Dict[str, Any]]:
-        with self._transaction_lock():
+        with self.transaction_lock():
             if scope == 'global':
                 return self._normalize_scope(
                     self._load_scope_raw('global'), source='global')
@@ -149,7 +215,7 @@ class MCPConfigManager:
         server: Dict[str, Any],
         scope: Literal['global', 'project'] = 'project',
     ) -> None:
-        with self._transaction_lock():
+        with self.transaction_lock():
             raw = self._load_scope_raw(scope)
             entry = copy.deepcopy(server)
             entry.setdefault('enabled', True)
@@ -168,7 +234,7 @@ class MCPConfigManager:
         patch: Dict[str, Any],
         scope: Literal['global', 'project'] = 'project',
     ) -> None:
-        with self._transaction_lock():
+        with self.transaction_lock():
             raw = self._load_scope_raw(scope)
             if name not in raw:
                 raise KeyError(
@@ -188,7 +254,7 @@ class MCPConfigManager:
         deleting the global definition. Set ``mask_global=False`` to remove
         only a project override. Global scope deletes the entry.
         """
-        with self._transaction_lock():
+        with self.transaction_lock():
             raw = self._load_scope_raw(scope)
             if scope == 'project' and mask_global:
                 raw[name] = {'enabled': False, '_removed': True}
@@ -204,7 +270,7 @@ class MCPConfigManager:
         enabled: bool,
         scope: Literal['global', 'project'] = 'project',
     ) -> None:
-        with self._transaction_lock():
+        with self.transaction_lock():
             raw = self._load_scope_raw(scope)
             if name not in raw:
                 if scope == 'project':
@@ -227,7 +293,7 @@ class MCPConfigManager:
         incoming = data.get('mcpServers', data)
         if not isinstance(incoming, dict):
             return 0
-        with self._transaction_lock():
+        with self.transaction_lock():
             raw = self._load_scope_raw('global') if merge else {}
             count = 0
             for name, entry in incoming.items():
