@@ -278,9 +278,8 @@ function show(index: number, manual = false) {
   });
   controls.querySelector('[data-showcase-count]')!.textContent =
     `${String(current + 1).padStart(2, '0')} / 09`;
-  controls.querySelector('[data-showcase-title]')!.textContent = chapterButtons[current]
-    .querySelector('.chapter-label')!
-    .textContent!.slice(2);
+  controls.querySelector('[data-showcase-title]')!.textContent =
+    chapterButtons[current].dataset.chapterTitle!;
   reservePanelSpace(scene);
   fit();
   entryAnimation = scene.animate(

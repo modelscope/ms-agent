@@ -114,6 +114,7 @@ const ids = [
         chapters.map((chapter, i) => (
           <button
             data-showcase-chapter={ids[i]}
+            data-chapter-title={chapter}
             aria-current={i === 0 ? 'step' : undefined}
             aria-label={`${i + 1}. ${chapter}`}
           >

@@ -194,11 +194,9 @@ test('the five-second setting waits for the complete 1.5× video without an extr
   await page.waitForFunction(() => document.querySelector('#demo-video').currentTime > 9);
   assert.equal(await scene(page), 'demo', 'The fixed interval never cuts off the video');
   assert.equal(await page.locator('#demo-video').evaluate((v) => v.playbackRate), 1.5);
-  await page.waitForFunction(
-    () => document.documentElement.dataset.videoCompleted === 'true',
-    null,
-    { timeout: 30_000 },
-  );
+  await page.waitForFunction(() => document.documentElement.dataset.videoCompleted === 'true', null, {
+    timeout: 30_000,
+  });
   await page.waitForFunction(
     () => document.querySelector('#applications').classList.contains('is-current'),
     null,
@@ -223,6 +221,7 @@ test('all chapters fit both desktop languages and retain readable mobile scrolli
     for (const viewport of [
       { width: 1920, height: 1080 },
       { width: 1366, height: 768 },
+      { width: 1024, height: 768 },
       { width: 390, height: 844 },
     ]) {
       const page = await visit(t, `${language}?showcase=1`, { viewport, reducedMotion: 'reduce' });
@@ -247,6 +246,12 @@ test('all chapters fit both desktop languages and retain readable mobile scrolli
           `${language}${id}: horizontal bounds`,
         );
         assert.ok(bounds.overflow <= 1, `${language}${id}: no horizontal content overflow`);
+        if (id === 'harness')
+          assert.equal(
+            await page.locator('#harness .step-detail:not([hidden]) pre').isVisible(),
+            true,
+            `${language}${id}: execution code remains visible at ${viewport.width}px`,
+          );
         if (viewport.width > 760)
           assert.ok(
             bounds.top >= bounds.stageTop - 1 && bounds.bottom <= bounds.stageBottom + 1,

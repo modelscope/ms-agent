@@ -52,6 +52,16 @@ html[lang='en'] .hero h1 {
 html[lang='en'] h2 {
   letter-spacing: -0.035em;
 }
+h2 {
+  font-weight: 700;
+}
+.section-intro,
+.hero-intro {
+  color: #4b5b74;
+}
+.hero-glow {
+  opacity: 0.55;
+}
 .entry-points a {
   text-underline-offset: 5px;
 }
@@ -60,11 +70,59 @@ html[lang='en'] h2 {
   text-decoration: underline;
 }
 .part-node {
-  box-shadow: 0 8px 22px -14px #34558b45;
+  background: #fff;
+  border-color: #b4c5e2;
+  box-shadow: none;
 }
 .core-node {
-  background: #f0f5ff;
+  background: #edf3ff;
+  border-color: #9bb4e9;
   box-shadow: 0 18px 42px -22px #315eed70;
+}
+.connectors path {
+  stroke: #829dcc;
+  stroke-width: 1.7;
+}
+.diagram-outcomes > div {
+  border-color: #becce2;
+  color: #455e87;
+}
+.diagram-caption {
+  color: #5a7298;
+}
+.feature-strip {
+  border-color: #bfcde3;
+}
+.feature-strip strong {
+  font-weight: 600;
+}
+.composer,
+.harness-board,
+.mechanism,
+.application,
+#ecosystem .protocol-card,
+#ecosystem .integration-card,
+#evolution .evolution-board {
+  border-color: #c5d4ea;
+  box-shadow: none;
+}
+html:not(.is-showcase) .harness-section,
+html:not(.is-showcase) .skill-evolution-section {
+  background: #eef3fc;
+}
+.harness-board .board-topline {
+  padding-bottom: 18px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid #d7e1f0;
+}
+.role-tabs {
+  background: #eef3fc;
+}
+.role-tabs small {
+  color: #53637d;
+}
+.demo-shell {
+  border-color: #9cb2d5;
 }
 .signal-paths path {
   stroke: #315eed;
@@ -139,13 +197,13 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
   50%,
   95%,
   100% {
-    border-color: #b7c9f2;
-    background-color: #f0f5ff;
+    border-color: #9bb4e9;
+    background-color: #edf3ff;
   }
   65%,
   80% {
     border-color: #315eed;
-    background-color: #e1ebff;
+    background-color: #dde8ff;
   }
 }
 
@@ -154,7 +212,7 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
 .is-showcase body {
   overflow: hidden;
   height: 100%;
-  background: #f7f9ff;
+  background: #eef3fb;
 }
 .is-showcase .site-header,
 .is-showcase body > footer,
@@ -503,8 +561,8 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
   align-items: center;
   gap: 26px;
   padding-inline: 48px;
-  background: #f7f9ff;
-  border-bottom: 1px solid #e1e7f3;
+  background: #fff;
+  border-bottom: 1px solid #d2ddef;
 }
 .showcase-top-actions {
   margin-left: auto;
@@ -559,8 +617,8 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
   z-index: 50;
   inset: auto 0 0;
   padding: 13px 48px 20px;
-  background: #f7f9ff;
-  border-top: 1px solid #e1e7f3;
+  background: #fff;
+  border-top: 1px solid #d2ddef;
 }
 .showcase-transport {
   display: flex;
@@ -625,8 +683,8 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
 }
 .chapter-track {
   display: block;
-  height: 3px;
-  background: #dce4f2;
+  height: 4px;
+  background: #d2ddef;
   overflow: hidden;
   border-radius: 2px;
 }
@@ -692,6 +750,12 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
 }
 
 @media (min-width: 761px) {
+  .is-showcase .step-detail {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .is-showcase .step-detail pre {
+    display: block;
+  }
   .is-showcase[lang='en'] .applications-section .application-copy > p {
     font-size: 14px;
   }
