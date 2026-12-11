@@ -57,7 +57,7 @@ const duration = () => {
     videoOwned &&
     !demoVideo.hidden &&
     Number.isFinite(demoVideo.duration)
-    ? Math.max(base, demoVideo.duration * 1000 + 1000)
+    ? Math.max(base, (demoVideo.duration / Math.max(0.1, demoVideo.playbackRate)) * 1000 + 1000)
     : base;
 };
 const label = (key: 'play' | 'pause' | 'playing' | 'paused') =>

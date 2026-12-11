@@ -43,6 +43,7 @@ test('ordinary browsing retains navigation, tab keyboard controls and image enla
   const page = await visit(t);
   assert.equal(await page.locator('html').evaluate((el) => el.classList.contains('is-showcase')), false);
   assert.equal(await page.locator('#main > section:visible').count(), 9);
+  assert.equal(await page.locator('#demo-video').evaluate((v) => v.defaultPlaybackRate), 1.5);
   await page.locator('#role-tab-1').click();
   await page.keyboard.press('ArrowRight');
   assert.equal(await page.locator('#role-tab-2').getAttribute('aria-selected'), 'true');
@@ -151,6 +152,7 @@ test('demo plays muted, pauses with the tour, and stops when leaving its chapter
     return !v.hidden && !v.paused && v.readyState >= 2;
   });
   assert.equal(await page.locator('#demo-video').evaluate((v) => v.muted), true);
+  assert.equal(await page.locator('#demo-video').evaluate((v) => v.playbackRate), 1.5);
   await page.locator('[data-showcase-toggle]').click();
   assert.equal(await page.locator('#demo-video').evaluate((v) => v.paused), true);
   await page.locator('[data-showcase-next]').click();
@@ -175,7 +177,7 @@ test('a failed demo request falls back to its screenshot without stopping the to
   assert.equal(await paused(page), true, 'Manual playback owns the presentation after retry');
 });
 
-test('the five-second setting still waits for the complete video', async (t) => {
+test('the five-second setting waits for the complete 1.5× video without an extra delay', async (t) => {
   const page = await visit(t, '?showcase=1');
   await page.locator('#showcase-speed').selectOption('5');
   await page.locator('[data-showcase-chapter="demo"]').click();
@@ -189,12 +191,18 @@ test('the five-second setting still waits for the complete video', async (t) => 
     );
   });
   await page.locator('[data-showcase-toggle]').click();
-  await page.waitForFunction(() => document.querySelector('#demo-video').currentTime > 6);
+  await page.waitForFunction(() => document.querySelector('#demo-video').currentTime > 9);
   assert.equal(await scene(page), 'demo', 'The fixed interval never cuts off the video');
+  assert.equal(await page.locator('#demo-video').evaluate((v) => v.playbackRate), 1.5);
+  await page.waitForFunction(
+    () => document.documentElement.dataset.videoCompleted === 'true',
+    null,
+    { timeout: 30_000 },
+  );
   await page.waitForFunction(
     () => document.querySelector('#applications').classList.contains('is-current'),
     null,
-    { timeout: 40_000 },
+    { timeout: 3000 },
   );
   assert.equal(await page.locator('html').getAttribute('data-video-completed'), 'true');
 });

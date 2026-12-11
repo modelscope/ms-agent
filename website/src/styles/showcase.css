@@ -59,113 +59,15 @@ html[lang='en'] h2 {
   color: #315eed;
   text-decoration: underline;
 }
-/* Dark diagram canvases give the light page a focal point without changing its content. */
-.agent-diagram {
-  background: #111d35;
-  border-radius: 16px;
-  box-shadow: 0 28px 56px -32px #193e7b80;
-}
-.diagram-grid {
-  background-image: radial-gradient(#9cbbeb40 1px, transparent 1px);
-}
-.orbit {
-  border-color: #8caeeb24;
-}
-.connectors path {
-  stroke: #6b8bb8;
-}
 .part-node {
-  color: #e5eeff;
-  background: #1d2d48;
-  border-color: #455c80;
-  box-shadow: none;
-}
-.part-node .node-icon {
-  background: #293e62;
-  color: #abc6ff;
-}
-.part-1 .node-icon {
-  color: #97dcd8;
-}
-.part-2 .node-icon {
-  color: #c9b4f4;
-}
-.part-3 .node-icon {
-  color: #f1b9a9;
+  box-shadow: 0 8px 22px -14px #34558b45;
 }
 .core-node {
-  background: #315eed;
-  color: #fff;
-  border-color: #6893ff;
-  box-shadow: 0 16px 32px -12px #0008;
-}
-.agent-diagram .core-node strong {
-  color: #fff;
-}
-.diagram-outcomes {
-  bottom: 9%;
-  left: 5.5%;
-  width: 89%;
-}
-.diagram-outcomes > div {
-  background: #1d2d48;
-  border-color: #455c80;
-  color: #d0e0f7;
-}
-.diagram-caption {
-  bottom: 2%;
-  color: #b7c8e5;
-}
-.harness-board {
-  color: #f0f5ff;
-  background: #111d35;
-  border: 0;
-  box-shadow: 0 28px 56px -32px #193e7b80;
-}
-.harness-board .board-topline,
-.harness-board .board-marker,
-.harness-board .diagram-note,
-.harness-board .execution-steps small,
-.harness-board .step-detail p {
-  color: #b7c8e5;
-}
-.harness-board .execution-steps:before {
-  border-color: #455c80;
-}
-.harness-board .step-symbol {
-  background: #1d2d48;
-  border-color: #455c80;
-  color: #b7c8e5;
-}
-.harness-board .execution-steps strong {
-  color: #d0e0f7;
-}
-.harness-board .execution-steps [aria-selected='true'] strong {
-  color: #a8caff;
-}
-.harness-board .execution-steps [aria-selected='true'] .step-symbol {
-  background: #315eed;
-  border-color: #6893ff;
-  color: #fff;
-  box-shadow: none;
-}
-.harness-board .feedback-path {
-  color: #b7c8e5;
-  border-color: #6685b3;
-}
-.harness-board .step-detail {
-  border-color: #344765;
-}
-.harness-board .chips span {
-  background: #233654;
-  border-color: #455c80;
-  color: #d0e0f7;
-}
-.harness-board :focus-visible {
-  outline-color: #a8caff;
+  background: #f0f5ff;
+  box-shadow: 0 18px 42px -22px #315eed70;
 }
 .signal-paths path {
-  stroke: #b6eaff;
+  stroke: #315eed;
   stroke-width: 2.6;
   stroke-linecap: round;
   stroke-dasharray: 6 94;
@@ -185,7 +87,7 @@ html[lang='en'] h2 {
 }
 .signal-paths path:nth-child(n + 5) {
   animation-delay: 4.9s;
-  stroke: #b6eaff;
+  stroke: #527dbe;
 }
 .agent-diagram .core-node {
   animation: harness-receive 8s ease-in-out infinite paused;
@@ -237,13 +139,13 @@ html:not(.is-showcase) .signal-paths path:nth-child(n + 5) {
   50%,
   95%,
   100% {
-    border-color: #6893ff;
-    background-color: #315eed;
+    border-color: #b7c9f2;
+    background-color: #f0f5ff;
   }
   65%,
   80% {
-    border-color: #b6eaff;
-    background-color: #3865e8;
+    border-color: #315eed;
+    background-color: #e1ebff;
   }
 }
 
