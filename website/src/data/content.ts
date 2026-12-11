@@ -417,8 +417,7 @@ export const content = {
       'Use your preferred models and community plugins. Connect tools and agents through standard protocols, and carry skills, instructions, and memory across frameworks.',
     getEyebrow: '08 / GET STARTED',
     getTitle: 'Build your own agent',
-    getIntro:
-      'Work in the WebUI or TUI, run tasks from the CLI, or integrate agents with the Python SDK.',
+    getIntro: 'Work in the WebUI or TUI, run tasks from the CLI, or integrate agents with the Python SDK.',
     getTabs: ['WebUI', 'TUI', 'CLI', 'Python SDK'],
     copy: 'Copy code',
     copied: 'Copied',
