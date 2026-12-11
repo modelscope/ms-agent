@@ -60,6 +60,57 @@ test('ordinary browsing retains navigation, tab keyboard controls and image enla
   );
 });
 
+test('installation tabs preserve page geometry, scrolling and keyboard access after resizing', async (t) => {
+  for (const language of ['', 'en/']) {
+    const page = await visit(t, language, { reducedMotion: 'reduce' });
+    const geometry = () =>
+      page.evaluate(() => {
+        const top = (selector) => document.querySelector(selector).getBoundingClientRect().top;
+        return {
+          scroll: window.scrollY,
+          height: document.documentElement.scrollHeight,
+          tabs: top('.install-tabs'),
+          copy: top('.get-started-copy'),
+          links: top('.install-links'),
+          footer: top('footer'),
+        };
+      });
+    for (const viewport of [
+      { width: 1440, height: 900 },
+      { width: 390, height: 844 },
+      { width: 1024, height: 768 },
+      { width: 1920, height: 1080 },
+    ]) {
+      await page.setViewportSize(viewport);
+      await page.locator('#install-tab-3').click();
+      await page.locator('.install-tabs').evaluate((el) => {
+        window.scrollTo({ top: window.scrollY + el.getBoundingClientRect().top - 120, behavior: 'instant' });
+      });
+      const initial = await geometry();
+      for (const index of [0, 1, 2, 3, 0]) {
+        await page.locator(`#install-tab-${index}`).click();
+        const current = await geometry();
+        for (const key of Object.keys(initial))
+          assert.ok(
+            Math.abs(current[key] - initial[key]) <= 1,
+            `${language} ${viewport.width}px tab ${index}: ${key} stays stable`,
+          );
+        assert.equal(await page.locator('#get-started').getByRole('tabpanel').count(), 1);
+        await page.keyboard.press('Tab');
+        assert.equal(
+          await page.evaluate(() => document.activeElement.closest('[role=tabpanel]')?.id),
+          `install-panel-${index}`,
+          'Only the selected panel receives keyboard focus',
+        );
+      }
+      await page.locator('#install-tab-0').focus();
+      await page.keyboard.press('End');
+      assert.equal(await page.locator('#install-tab-3').getAttribute('aria-selected'), 'true');
+      assert.deepEqual(await geometry(), initial, 'Keyboard switching also preserves the layout');
+    }
+  }
+});
+
 test('automatic timing varies with content and supports a five-second override', async (t) => {
   const page = await visit(t);
   await page.clock.install();

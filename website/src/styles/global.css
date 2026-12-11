@@ -1755,9 +1755,25 @@ h2 {
   margin-top: 29px;
 }
 .install-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
+.install-block > [role='tabpanel'] {
+  grid-area: 2 / 1;
+  min-width: 0;
+  align-self: start;
+}
+/* Keep inactive panels in the sizing grid, but out of view and keyboard navigation. */
+@layer base {
+  /* Match the layer of Tailwind's important [hidden] rule. */
+  .install-block > [role='tabpanel'][hidden] {
+    display: block !important;
+    visibility: hidden;
+  }
+}
 .install-tabs {
+  grid-row: 1;
   display: flex;
   border-bottom: 1px solid #dfe6f2;
   gap: 25px;
@@ -1818,6 +1834,7 @@ h2 {
   min-height: 0;
 }
 .install-block > .install-links {
+  grid-row: 3;
   display: flex;
   gap: 28px;
   border-top: 1px solid #e4eaf4;
