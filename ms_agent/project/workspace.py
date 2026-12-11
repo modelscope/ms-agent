@@ -68,10 +68,13 @@ class Workspace:
     @contextmanager
     def mutation_lock(self, *rel_paths: str):
         """Acquire affected managed Skill gates before the workspace lock."""
-        from ms_agent.skill.management.usage import (managed_skill_trees,
+        from ms_agent.skill.management.usage import (managed_skill_state_aliases,
+                                                     managed_skill_trees,
                                                      skill_mutation)
 
-        targets = [self._resolve_mutation_safe(path) for path in rel_paths]
+        state_aliases = managed_skill_state_aliases(self.root)
+        targets = [self._resolve_mutation_safe(path, state_aliases)
+                   for path in rel_paths]
         candidates = list(targets)
         for target in targets:
             if target.is_dir():
@@ -86,23 +89,25 @@ class Workspace:
             if target.is_dir():
                 candidates.append(target / 'skills')
         trees = managed_skill_trees(candidates)
+        trees.update(tree for tree, state in state_aliases.items()
+                     if any(state.resolve().is_relative_to(target) for target in targets))
         with ExitStack() as stack:
             for tree in sorted(trees):
                 stack.enter_context(skill_mutation(tree))
             stack.enter_context(self.write_lock())
-            yield
+            yield state_aliases
 
     def write_file(self, rel_path: str, content: str) -> None:
-        with self.mutation_lock(rel_path):
-            target = self._resolve_mutation_safe(rel_path)
+        with self.mutation_lock(rel_path) as state_aliases:
+            target = self._resolve_mutation_safe(rel_path, state_aliases)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding='utf-8')
 
     def delete(self, rel_path: str) -> None:
-        if self._resolve_mutation_safe(rel_path) == self._root:
+        if self._resolve_safe(rel_path) == self._root:
             raise PermissionError('Cannot delete the workspace root')
-        with self.mutation_lock(rel_path):
-            target = self._resolve_mutation_safe(rel_path)
+        with self.mutation_lock(rel_path) as state_aliases:
+            target = self._resolve_mutation_safe(rel_path, state_aliases)
             if target == self._root:
                 raise PermissionError('Cannot delete the workspace root')
             if not target.exists():
@@ -113,20 +118,20 @@ class Workspace:
                 target.unlink()
 
     def import_path(self, source: str) -> None:
-        with self.mutation_lock(Path(source).resolve().name):
+        with self.mutation_lock(Path(source).resolve().name) as state_aliases:
             src = Path(source).resolve()
             if not src.exists():
                 raise FileNotFoundError(f'Source not found: {source}')
 
             def validate_target(source: Path, relative: Path) -> Path:
-                target = self._resolve_mutation_safe(str(relative))
+                target = self._resolve_mutation_safe(str(relative), state_aliases)
                 if source.is_dir():
                     for child in source.iterdir():
                         validate_target(child, relative / child.name)
                 elif target.is_dir():
                     # copy2 appends the source name to directory targets, including copytree leaves.
                     relative = relative / source.name
-                    target = self._resolve_mutation_safe(str(relative))
+                    target = self._resolve_mutation_safe(str(relative), state_aliases)
                     if target.is_dir():
                         raise IsADirectoryError(
                             f'Import target is a directory: {relative}')
@@ -148,8 +153,8 @@ class Workspace:
             return target.read_bytes()
 
     def write_bytes(self, rel_path: str, data: bytes) -> None:
-        with self.mutation_lock(rel_path):
-            target = self._resolve_mutation_safe(rel_path)
+        with self.mutation_lock(rel_path) as state_aliases:
+            target = self._resolve_mutation_safe(rel_path, state_aliases)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
 
@@ -158,8 +163,8 @@ class Workspace:
         workspace. ``filename`` is basename-only (dir components stripped);
         returns the stored path relative to the workspace root."""
         rel = str(Path(subdir) / Path(filename).name)
-        with self.mutation_lock(rel):
-            target = self._resolve_mutation_safe(rel)
+        with self.mutation_lock(rel) as state_aliases:
+            target = self._resolve_mutation_safe(rel, state_aliases)
             target.parent.mkdir(parents=True, exist_ok=True)
             if hasattr(stream, 'read'):
                 with open(target, 'wb') as f:
@@ -194,9 +199,10 @@ class Workspace:
                         zf.write(p, p.relative_to(target))
         return buf.getvalue()
 
-    def _resolve_mutation_safe(self, rel_path: str) -> Path:
+    def _resolve_mutation_safe(self, rel_path: str, state_aliases=None) -> Path:
         """Keep user mutations away from OS-locked Skill bookkeeping."""
-        from ms_agent.skill.management.usage import managed_skill_trees
+        from ms_agent.skill.management.usage import (managed_skill_state_aliases,
+                                                     managed_skill_trees)
 
         # Check lexical and resolved paths so symlink aliases cannot hide reserved state.
         target = self._resolve_safe(rel_path)
@@ -210,6 +216,12 @@ class Workspace:
                         or tree.resolve() in managed_skill_trees([tree])):
                     raise PermissionError(
                         f'Reserved Skill state cannot be modified: {rel_path}')
+        if state_aliases is None:
+            state_aliases = managed_skill_state_aliases(self.root)
+        if any(target.is_relative_to(state.resolve())
+               for state in state_aliases.values()):
+            raise PermissionError(
+                f'Reserved Skill state cannot be modified: {rel_path}')
         return target
 
     def _resolve_safe(self, rel_path: str) -> Path:

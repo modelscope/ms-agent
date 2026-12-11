@@ -477,7 +477,10 @@ def _write_lock(ws, *paths):
                 stack.enter_context(_win_directory(ws.root, ws.root))
             for path in paths:
                 _safe(ws, path)
-            stack.enter_context(Workspace.mutation_lock(ws, *paths) if paths else ws.write_lock())
+            try:
+                stack.enter_context(Workspace.mutation_lock(ws, *paths) if paths else ws.write_lock())
+            except PermissionError as error:
+                raise NotFound("File not found.") from error
             yield
     except SkillManagementError as error:
         if error.code == "SKILL_BUSY":

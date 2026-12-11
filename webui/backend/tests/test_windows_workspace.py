@@ -8,12 +8,12 @@ import subprocess
 import sys
 import types
 import zipfile
-from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from ms_agent.project.workspace import Workspace
 
 from app.api.workspace import _RawFileResponse
 from app.backends.errors import BadRequest, Conflict, NotFound
@@ -129,7 +129,7 @@ def mock_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(workspace, "_WINDOWS", True)
     monkeypatch.setattr(workspace, "_SECURE_DIR_FD", False)
     monkeypatch.setattr(workspace, "_windows_io", lambda: api)
-    ws = types.SimpleNamespace(root=root, write_lock=nullcontext)
+    ws = Workspace(root)
     monkeypatch.setattr(workspace, "_ws", lambda _pid: ws)
     yield root, api
     assert not api.handles, "failure paths must release all mock handles"

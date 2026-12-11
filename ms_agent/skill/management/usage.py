@@ -39,6 +39,24 @@ def managed_skill_trees(paths, *, global_dir=None):
     return trees
 
 
+def managed_skill_state_aliases(root: Path):
+    from ms_agent.project.paths import global_home
+
+    states = {root / 'skill-state', global_home() / 'skill-state'}
+    for parent, directories, _ in os.walk(root):
+        states.update(Path(parent) / name for name in directories
+                      if name.casefold() == 'skill-state')
+    aliases = {}
+    for state in states:
+        if not state.is_symlink():
+            continue
+        tree = state.parent / 'skills'
+        if (state.parent.name.casefold() in ('.ms_agent', '.ms-agent')
+                or tree.resolve() in managed_skill_trees([tree])):
+            aliases[tree.resolve()] = state
+    return aliases
+
+
 def scope_skill_trees(manager, paths, project_path=None):
     """Include both possible managed layouts before the first installation."""
     global_tree = manager.global_skills_tree().resolve()

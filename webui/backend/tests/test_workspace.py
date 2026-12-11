@@ -403,6 +403,66 @@ def test_live_skill_state_symlink_alias_is_reserved(internal, target_kind):
     assert (root / 'incoming.txt').read_bytes() == b'incoming'
 
 
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('prefix', ['', 'outer/nested/'])
+def test_symlinked_skill_state_physical_mutations_are_reserved(internal, prefix):
+    from ms_agent.skill.management.usage import SkillUseLease
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-physical-skill-state')
+    root = Path(workspace._project_path(pid))
+    tree = root / f'{prefix}{internal}/skills'
+    relative_skill = f'{prefix}{internal}/skills/demo/SKILL.md'
+    workspace.save_upload(pid, relative_skill, b'original')
+    workspace.save_upload(pid, 'incoming.txt', b'incoming')
+    physical = root / 'ordinary/state-data'
+    physical.parent.mkdir()
+    state = tree.parent / 'skill-state'
+    if state.exists():
+        state.rename(physical)
+    else:
+        physical.mkdir()
+    state.symlink_to(physical, target_is_directory=True)
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    with SkillUseLease([tree]) as lease, TestClient(application) as client:
+        path, fd = lease.files[0]
+        before = {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                  for p in (physical, *physical.rglob('*'))}
+        for target in (physical, physical / 'readers', path.resolve(),
+                       next((physical / '.locks').glob('*.lock'))):
+            relative = target.relative_to(root).as_posix()
+            for action in (
+                lambda: workspace.delete_file(pid, relative),
+                lambda: workspace.update_file(pid, relative, WorkspaceFileUpdate(
+                    content='replacement', expected_version=hashlib.sha256(b'1').hexdigest())),
+                lambda: workspace.save_upload(pid, relative, b'replacement'),
+                lambda: workspace.create_file(pid, WorkspaceFileCreate(path=relative)),
+                lambda: workspace.move_file(pid, relative, 'relocated'),
+                lambda: workspace.move_file(pid, 'incoming.txt', relative),
+            ):
+                with pytest.raises(NotFound):
+                    action()
+            response = client.delete(f'/api/projects/{pid}/workspace/files/{relative}')
+            assert response.status_code == response.json()['code'] == 404
+            response = client.delete(f'/api/projects/{pid}/workspace/files/{relative_skill}')
+            assert response.status_code == response.json()['code'] == 409
+        for action in (lambda: workspace.delete_file(pid, 'ordinary'),
+                       lambda: workspace.move_file(pid, 'ordinary', 'relocated')):
+            with pytest.raises(Conflict):
+                action()
+        assert {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
+                for p in (physical, *physical.rglob('*'))} == before
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+        workspace.save_upload(pid, 'ordinary/notes.txt', b'unrelated')
+    assert not path.exists()
+    workspace.save_upload(pid, relative_skill, b'released')
+    assert (root / 'incoming.txt').read_bytes() == b'incoming'
+    assert not (root / 'relocated').exists()
+
+
 @pytest.mark.parametrize('operation', ['update', 'upload'])
 @pytest.mark.parametrize('change', ['content', 'mtime', 'restored-mtime'])
 def test_atomic_commit_refuses_same_inode_changes(monkeypatch, operation, change):

@@ -695,6 +695,98 @@ class TestWorkspace:
         workspace.write_file(relative_skill, 'released')
         assert workspace.read_file(relative_skill) == 'released'
 
+    @pytest.mark.parametrize('target_name', ['state', 'readers', 'lease', 'gate-lock'])
+    @pytest.mark.parametrize('operation', [
+        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes', 'import',
+    ])
+    def test_symlinked_skill_state_physical_paths_are_reserved(
+            self, managed_workspace, tmp_path, target_name, operation):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        workspace, tree = managed_workspace
+        relative_skill = str((tree / 'demo/SKILL.md').relative_to(workspace.root))
+        workspace.write_file(relative_skill, 'original')
+        physical = workspace.root / 'ordinary/state-data'
+        physical.parent.mkdir()
+        state = tree.parent / 'skill-state'
+        if state.exists():
+            state.rename(physical)
+        else:
+            physical.mkdir()
+        state.symlink_to(physical, target_is_directory=True)
+        with SkillUseLease([tree]) as lease:
+            path, fd = lease.files[0]
+            target = {
+                'state': physical,
+                'readers': physical / 'readers',
+                'lease': path.resolve(),
+                'gate-lock': next((physical / '.locks').glob('*.lock')),
+            }[target_name]
+            before = self.state_snapshot(physical)
+            with pytest.raises(PermissionError, match='Reserved Skill state'):
+                self.mutate(workspace, str(target.relative_to(workspace.root)),
+                            operation, tmp_path)
+            assert self.state_snapshot(physical) == before
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+            with pytest.raises(SkillManagementError) as error:
+                workspace.delete(str(tree.relative_to(workspace.root)))
+            assert error.value.code == 'SKILL_BUSY'
+            workspace.write_file('ordinary/notes.txt', 'unrelated')
+        assert not path.exists()
+        workspace.write_file(relative_skill, 'released')
+        assert workspace.read_file(relative_skill) == 'released'
+
+    @pytest.mark.parametrize('operation', ['delete', 'import'])
+    def test_physical_state_ancestor_preserves_active_lease(
+            self, managed_workspace, tmp_path, operation):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        workspace, tree = managed_workspace
+        tree.parent.mkdir(parents=True, exist_ok=True)
+        physical = workspace.root / 'ordinary/state-data'
+        physical.parent.mkdir()
+        state = tree.parent / 'skill-state'
+        if state.exists():
+            state.rename(physical)
+        else:
+            physical.mkdir()
+        state.symlink_to(physical, target_is_directory=True)
+        source = tmp_path / 'ordinary'
+        source.mkdir()
+        (source / 'new.txt').write_text('new')
+        with SkillUseLease([tree]) as lease:
+            path, _ = lease.files[0]
+            with pytest.raises(SkillManagementError) as error:
+                if operation == 'delete':
+                    workspace.delete('ordinary')
+                else:
+                    workspace.import_path(str(source))
+            assert error.value.code == 'SKILL_BUSY'
+            assert path.read_bytes() == b'1'
+            assert not (workspace.root / 'ordinary/new.txt').exists()
+        workspace.delete('ordinary')
+
+    def test_import_discovers_state_aliases_once(self, ws, tmp_path, monkeypatch):
+        from ms_agent.skill.management import usage
+
+        source = tmp_path / 'incoming'
+        source.mkdir()
+        for index in range(12):
+            (source / f'{index}.txt').write_text('imported')
+        original = usage.managed_skill_state_aliases
+        discoveries = []
+
+        def discover(root):
+            discoveries.append(root)
+            return original(root)
+
+        monkeypatch.setattr(usage, 'managed_skill_state_aliases', discover)
+        ws.import_path(str(source))
+        assert discoveries == [ws.root]
+        assert len(list((ws.root / 'incoming').iterdir())) == 12
+
     @pytest.mark.parametrize('directory', [False, True])
     def test_import_cannot_create_reserved_state_before_first_install(
             self, managed_workspace, tmp_path, directory):
