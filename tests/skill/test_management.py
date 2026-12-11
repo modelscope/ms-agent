@@ -191,6 +191,145 @@ def test_install_multi_select_and_partial_conflict_retry(setup):
     asyncio.run(run())
 
 
+def test_apply_notifies_once_per_commit_before_progress_outside_content_locks(
+        setup):
+    from concurrent.futures import ThreadPoolExecutor
+    from ms_agent.utils.file_lock import file_lock
+
+    async def run():
+        service, provider, scope = setup
+        write_skill(provider.root, 'second')
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_install(
+            scope, preview.id, [x.id for x in preview.candidates])
+        notifications = []
+        progress = []
+
+        def changed(changed_scope):
+            assert changed_scope == scope
+
+            def read_committed():
+                gate = service.tree(scope).parent / 'skill-state/content-gate'
+                # A different thread cannot hide held locks through reentrancy.
+                with file_lock(gate, timeout=0), file_lock(
+                        service._records_path(scope), timeout=0):
+                    records = service.installations(scope)
+                    for row in records.values():
+                        assert manifest(service.tree(scope)
+                                        / row['runtime_skill_id'])[0] == (
+                                            row['installed']['content_digest'])
+                    return len(records)
+
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                notifications.append(executor.submit(read_committed).result(5))
+
+        def save_progress(results, total):
+            assert notifications == list(range(1, len(results) + 1))
+            assert total == 2
+            progress.append(len(results))
+
+        service.on_change = changed
+        results = await service.apply_plan(
+            plan.id, request_id='batch', on_progress=save_progress)
+        assert all(x.status == 'succeeded' for x in results)
+        assert notifications == [1, 2]
+        assert progress == [1, 2]
+        assert await service.apply_plan(plan.id, request_id='replay') == results
+        assert notifications == [1, 2]
+
+    asyncio.run(run())
+
+
+def test_progress_failure_does_not_interrupt_commits_or_receipts(
+        setup, monkeypatch):
+
+    async def run():
+        from ms_agent.skill.management import service as module
+        service, provider, scope = setup
+        write_skill(provider.root, 'second')
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_install(scope, preview.id,
+                                             [x.id for x in preview.candidates])
+        notifications, warnings = [], []
+        service.on_change = notifications.append
+        monkeypatch.setattr(module.logger, 'warning',
+                            lambda *args, **kwargs: warnings.append(args))
+
+        def fail_progress(results, total):
+            assert total == 2 and results[-1].status == 'succeeded'
+            raise OSError('Progress persistence failed')
+
+        results = await service.apply_plan(
+            plan.id, request_id='first', on_progress=fail_progress)
+        assert [x.status for x in results] == ['succeeded', 'succeeded']
+        assert notifications == [scope, scope]
+        assert len(warnings) == 2
+        assert all(args[1] == 'on_progress' for args in warnings)
+        assert len(service.installations(scope)) == 2
+        receipt = service._directory('plans', plan.id) / 'record.json'
+        assert all(x['status'] == 'succeeded' for x in
+                   service._read_json(receipt)['results'].values())
+        assert await service.apply_plan(plan.id, request_id='retry') == results
+        assert notifications == [scope, scope]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('lose_receipt', [False, True])
+def test_change_callback_failure_preserves_success_and_idempotent_retry(
+        setup, monkeypatch, lose_receipt):
+
+    async def run():
+        from ms_agent.skill.management import service as module
+        service, provider, scope = setup
+        write_skill(provider.root, 'second')
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_install(scope, preview.id,
+                                             [x.id for x in preview.candidates])
+        receipt = service._directory('plans', plan.id) / 'record.json'
+        write = module.atomic_write_json
+        notifications, warnings = [], []
+
+        def changed(changed_scope):
+            notifications.append(changed_scope)
+            raise RuntimeError('Observer failed')
+
+        def fail_receipt(path, data):
+            if lose_receipt and Path(path) == receipt and 'results' in data:
+                raise OSError('Lost receipt')
+            return write(path, data)
+
+        service.on_change = changed
+        monkeypatch.setattr(module, 'atomic_write_json', fail_receipt)
+        monkeypatch.setattr(module.logger, 'warning',
+                            lambda *args, **kwargs: warnings.append(args))
+        if lose_receipt:
+            with pytest.raises(OSError, match='Lost receipt'):
+                await service.apply_plan(plan.id, request_id='first')
+            assert notifications == [scope]
+            assert 'results' not in service._read_json(receipt)
+        else:
+            results = await service.apply_plan(plan.id, request_id='first')
+            assert all(x.status == 'succeeded' for x in results)
+            assert notifications == [scope, scope]
+            assert all(x['status'] == 'succeeded' for x in
+                       service._read_json(receipt)['results'].values())
+        assert all(args[1] == 'on_change' for args in warnings)
+        assert len(warnings) == len(notifications)
+        before = service.installations(scope)
+        monkeypatch.setattr(module, 'atomic_write_json', write)
+        retry = await service.apply_plan(plan.id, request_id='retry')
+        assert all(x.status == 'succeeded' for x in retry)
+        for identity, row in before.items():
+            assert service.installation(scope, identity) == row
+        assert len(service.installations(scope)) == 2
+        notices = len(notifications)
+        assert await service.apply_plan(plan.id, request_id='replay') == retry
+        assert len(notifications) == notices
+
+    asyncio.run(run())
+
+
 def test_preview_pins_download_and_local_edit_invalidates_confirmation(setup):
 
     async def run():
@@ -378,6 +517,8 @@ def test_failed_commit_restores_files_and_records_then_can_retry(
         identity = (await install(service, scope))[0].installation_id
         original = service.installation(scope, identity)
         original_hash = manifest(service.tree(scope) / 'sample')[0]
+        notifications = []
+        service.on_change = notifications.append
         write_skill(provider.root, text='Second version')
         plan = await service.prepare_update(scope, identity)
         from ms_agent.skill.management import service as module
@@ -408,8 +549,10 @@ def test_failed_commit_restores_files_and_records_then_can_retry(
                                    request_id='failure'))[0].status == 'failed'
         assert service.installation(scope, identity) == original
         assert manifest(service.tree(scope) / 'sample')[0] == original_hash
+        assert notifications == []
         assert (await service.apply_plan(
             plan.id, request_id='retry'))[0].status == 'succeeded'
+        assert notifications == [scope]
 
     asyncio.run(run())
 
@@ -425,6 +568,8 @@ def test_install_retry_after_lost_receipt_does_not_duplicate(
         from ms_agent.skill.management import service as module
         write = module.atomic_write_json
         receipt = service._directory('plans', plan.id) / 'record.json'
+        notifications = []
+        service.on_change = notifications.append
 
         def fail_receipt(path, data, *args, **kwargs):
             if Path(path) == receipt and 'results' in data:
@@ -432,12 +577,61 @@ def test_install_retry_after_lost_receipt_does_not_duplicate(
             return write(path, data, *args, **kwargs)
 
         monkeypatch.setattr(module, 'atomic_write_json', fail_receipt)
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match='Lost acknowledgement'):
             await service.apply_plan(plan.id, request_id='first')
+        assert notifications == [scope]
+        records = service.installations(scope)
+        assert len(records) == 1
+        assert manifest(service.tree(scope) / 'sample')[0] == (
+            plan.items[0].candidate_digest)
+        assert 'results' not in service._read_json(receipt)
         monkeypatch.setattr(module, 'atomic_write_json', write)
         assert (await service.apply_plan(
             plan.id, request_id='retry'))[0].status == 'succeeded'
         assert len(service.installations(scope)) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('succeeded', [True, False])
+def test_cancel_apply_waits_for_commit_and_only_notifies_success(
+        setup, monkeypatch, succeeded):
+    import threading
+
+    async def run():
+        service, _, scope = setup
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_install(scope, preview.id,
+                                             [preview.candidates[0].id])
+        notifications = []
+        service.on_change = notifications.append
+        entered, release = threading.Event(), threading.Event()
+        commit = service._commit
+
+        def waiting_commit(*args):
+            entered.set()
+            assert release.wait(5)
+            if not succeeded:
+                raise OSError('Commit failed')
+            return commit(*args)
+
+        monkeypatch.setattr(service, '_commit', waiting_commit)
+        task = asyncio.create_task(service.apply_plan(
+            plan.id, request_id='cancel'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+        assert isinstance(result, asyncio.CancelledError)
+        assert notifications == ([scope] if succeeded else [])
+        assert len(service.installations(scope)) == int(succeeded)
+        assert (service.tree(scope) / 'sample/SKILL.md').exists() == succeeded
 
     asyncio.run(run())
 
@@ -617,6 +811,150 @@ def test_corrupt_runtime_identity_cannot_target_the_entire_tree(setup):
         assert (service.tree(scope) / 'sample/SKILL.md').is_file()
 
     asyncio.run(run())
+
+
+def test_install_rechecks_sources_changed_while_waiting_and_retries_unlocked(
+        setup, tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from ms_agent.skill.management import usage
+
+    service, _, scope = setup
+    source = tmp_path / 'a/.ms_agent/skills'
+    write_skill(source, 'existing')
+    service.config.add_source(str(source))
+
+    async def prepare():
+        preview = await service.inspect_source(scope, 'source')
+        return await service.prepare_install(scope, preview.id,
+                                             [preview.candidates[0].id])
+
+    plan = asyncio.run(prepare())
+    new_source = tmp_path / '0/.ms-agent/skills'
+    write_skill(new_source)
+    waiting = threading.Event()
+    writer_id = []
+    original_lock, original_read = usage.file_lock, usage.skill_read
+    attempts = []
+
+    @contextmanager
+    def observed_lock(resource):
+        if (writer_id and threading.get_ident() == writer_id[0]
+                and Path(resource) == usage._gate(source)):
+            waiting.set()
+        with original_lock(resource, timeout=3):
+            yield
+
+    def probe_target():
+        with original_lock(usage._gate(service.tree(scope)), timeout=0):
+            return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        @contextmanager
+        def observed_read(trees):
+            if writer_id and threading.get_ident() == writer_id[0]:
+                attempts.append(set(trees))
+                if len(attempts) == 2 and new_source in trees:
+                    # A retry must release the previous destination gate first.
+                    assert pool.submit(probe_target).result(2)
+            with original_read(trees):
+                yield
+
+        def apply():
+            writer_id.append(threading.get_ident())
+            return service._apply_item(plan.id, plan.items[0].id, 'abort',
+                                       'install', False)
+
+        monkeypatch.setattr(usage, 'file_lock', observed_lock)
+        monkeypatch.setattr(usage, 'skill_read', observed_read)
+        with original_lock(usage._gate(source)):
+            future = pool.submit(apply)
+            assert waiting.wait(2)
+            service.config.add_source(str(new_source))
+        result = future.result(5)
+    assert result.status == 'failed'
+    assert result.error['code'] == 'NAME_CONFLICT'
+    assert new_source not in attempts[0]
+    assert new_source in attempts[1]
+    assert not (service.tree(scope) / 'sample').exists()
+    assert not service.installations(scope)
+
+
+@pytest.mark.parametrize('project', [False, True])
+def test_install_keeps_all_source_and_config_locks_through_commit(
+        setup, tmp_path, monkeypatch, project):
+    from concurrent.futures import ThreadPoolExecutor
+    from ms_agent.skill.management import usage
+
+    service, _, _ = setup
+    scope = SkillScope(str(tmp_path / 'project') if project else None)
+    sources = [tmp_path / 'a/.ms_agent/skills',
+               tmp_path / 'z/.ms-agent/skills']
+    for i, source in enumerate(sources):
+        write_skill(source, 'existing' + str(i))
+        service.config.add_source(str(source),
+                                  scope='project' if project else 'global',
+                                  project_path=scope.project_path)
+    rename = Path.rename
+    checked = []
+    resources = [usage._gate(source) for source in sources]
+    resources.append(usage._gate(service.tree(scope)))
+    resources.append(service.config._resolve_path(
+        'project' if project else 'global', scope.project_path))
+
+    def probe(resource):
+        with pytest.raises(TimeoutError):
+            with usage.file_lock(resource, timeout=0):
+                pass
+
+    def guarded_rename(path, target):
+        if path.name == 'incoming':
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                for resource in resources:
+                    pool.submit(probe, resource).result(2)
+            checked.append(True)
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, 'rename', guarded_rename)
+    result = asyncio.run(install(service, scope))
+    assert checked == [True]
+    assert result[0].status == 'succeeded'
+
+
+@pytest.mark.parametrize('layout', ['modern', 'legacy', 'global', 'record'])
+def test_loader_uses_shared_managed_tree_rule(tmp_path, monkeypatch, layout):
+    from ms_agent.skill.loader import SkillLoader
+    from ms_agent.skill.management import usage
+
+    home = tmp_path / 'custom-home'
+    monkeypatch.setenv('MS_AGENT_HOME', str(home))
+    parent = {'modern': tmp_path / '.ms_agent',
+              'legacy': tmp_path / '.ms-agent',
+              'global': home, 'record': tmp_path / 'recorded'}[layout]
+    tree = parent / 'skills'
+    skill = write_skill(tree)
+    if layout == 'record':
+        (parent / 'skill-installs.json').write_text('{}')
+    assert usage.managed_skill_trees([str(skill)]) == {tree}
+    assert SkillLoader().discover_skills(str(skill))
+    assert (parent / 'skill-state/.locks').is_dir()
+
+
+@pytest.mark.parametrize('parent_name', ['.agents', 'ordinary'])
+def test_loader_does_not_create_state_in_ordinary_sources(
+        tmp_path, parent_name):
+    from ms_agent.skill.loader import SkillLoader
+    from ms_agent.skill.management import usage
+
+    parent = tmp_path / parent_name
+    tree = parent / 'skills'
+    skill = write_skill(tree)
+    before = set(parent.rglob('*'))
+    assert usage.managed_skill_trees([str(tree), str(skill)]) == set()
+    assert SkillLoader().discover_skills(str(tree))
+    assert SkillLoader().load_skills(str(skill))
+    assert set(parent.rglob('*')) == before
 
 
 def test_repeated_cancel_waits_for_file_commit(tmp_path):

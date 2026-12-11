@@ -31,14 +31,19 @@ if hasattr(os, 'register_at_fork'):
 
 
 @contextmanager
-def file_lock(resource: str | Path, timeout: float = 10):
-    """Lock a stable sidecar, not the inode replaced by an atomic write.
-
-    Callers locking multiple resources must use a consistent order. Lock files
-    stay in place on release; deleting them would split cooperating writers.
-    """
+def file_lock(resource: str | Path, timeout: float = 10, *,
+              directory: bool = False):
+    """Lock stable roots by identity or replaceable resources by pathname."""
     path = Path(resource).expanduser().resolve()
-    key = os.path.normcase(str(path))
+    if directory:
+        if not path.is_dir():
+            raise NotADirectoryError(f'Not a directory: {path}')
+        info = path.stat()
+        key = f'directory:{info.st_dev}:{info.st_ino}'
+        lock_dir = path / '.locks'
+    else:
+        key = os.path.normcase(str(path))
+        lock_dir = path.parent / '.locks'
     with _guard:
         lock = _locks.setdefault(key, threading.RLock())
     deadline = time.monotonic() + timeout
@@ -51,7 +56,6 @@ def file_lock(resource: str | Path, timeout: float = 10):
         if key in held:
             yield
             return
-        lock_dir = path.parent / '.locks'
         lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock_path = lock_dir / (hashlib.sha256(key.encode()).hexdigest() + '.lock')
         with _guard:

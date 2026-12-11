@@ -3,7 +3,11 @@ import asyncio
 import json
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
+from threading import Barrier, get_ident, local
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -317,18 +321,27 @@ def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scop
     from app.backends.ms_agent.skill_index import skill_index
     from ms_agent.skill.management import SkillScope
 
+    alias = tmp_path / 'alias'
+    alias.symlink_to(tmp_path, target_is_directory=True)
     projects = [
         SimpleNamespace(id='one', path=str(tmp_path)),
-        SimpleNamespace(id='alias', path=str(tmp_path / '.')),
+        SimpleNamespace(id='alias', path=str(alias)),
         SimpleNamespace(id='other', path=str(tmp_path / 'other')),
     ]
-    monkeypatch.setattr(management, 'pm', lambda: SimpleNamespace(list=lambda: projects))
+    from app.backends.ms_agent import skills
+
+    manager = SimpleNamespace(
+        list=lambda: projects,
+        get=lambda pid: next((p for p in projects if p.id == pid), None),
+    )
+    monkeypatch.setattr(management, 'pm', lambda: manager)
+    monkeypatch.setattr(skills, 'pm', lambda: manager)
     dirty, invalidate = Mock(), Mock()
     monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
     monkeypatch.setattr(skill_index, 'invalidate', invalidate)
     scope, expected = {
         'api-global': ('global', ['global']),
-        'api-project': ('project:one', ['project:one']),
+        'api-project': ('project:one', ['project:one', 'project:alias']),
         'sdk-global': (SkillScope(), ['global']),
         'sdk-project': (SkillScope(str(tmp_path)), ['project:one', 'project:alias']),
         'sdk-unknown': (SkillScope(str(tmp_path / 'missing')), []),
@@ -666,3 +679,492 @@ async def test_event_bus_keeps_scoped_notices_in_order_without_overflow(max_queu
             await asyncio.gather(waiting, return_exceptions=True)
         await subscriber.aclose()
     assert bus.subscriber_count == 0
+
+
+@pytest.mark.parametrize('max_queue', [1, 2, 128])
+@pytest.mark.asyncio
+async def test_event_bus_threaded_overflow_runs_on_subscriber_loop(monkeypatch, max_queue):
+    bus = EventBus(max_queue=max_queue)
+    subscriber = bus.subscribe()
+    waiting = asyncio.create_task(anext(subscriber))
+    await asyncio.sleep(0)
+    owner_thread = get_ident()
+    queue = next(iter(bus._subscribers))
+    queue_threads = []
+    for name in ('put_nowait', 'get_nowait'):
+        original = getattr(queue, name)
+
+        def checked(*args, original=original):
+            queue_threads.append(get_ident())
+            return original(*args)
+
+        monkeypatch.setattr(queue, name, checked)
+    try:
+        ready = {'path': '/api/projects', 'method': 'PATCH'}
+        bus.publish(ready)
+        assert await asyncio.wait_for(waiting, 1) == ready
+        barrier = Barrier(4)
+
+        def publish_many(worker):
+            barrier.wait(timeout=5)
+            for index in range(max_queue * 3):
+                bus.publish({
+                    'path': f'/api/skills/{worker}-{index}', 'method': 'PATCH',
+                    'scopes': [f'project:{worker}'],
+                })
+
+        await asyncio.wait_for(asyncio.gather(*(
+            asyncio.to_thread(publish_many, worker) for worker in range(4)
+        )), 10)
+        # Flush every cross-thread delivery before inspecting the paused queue.
+        flushed = asyncio.get_running_loop().create_future()
+        asyncio.get_running_loop().call_soon(flushed.set_result, None)
+        await flushed
+        assert set(queue_threads) == {owner_thread}
+        assert queue.qsize() <= max_queue
+        assert await asyncio.wait_for(anext(subscriber), 1) == {
+            'path': '/api/events/resync', 'method': 'RESYNC',
+        }
+        while not queue.empty():
+            assert (await anext(subscriber))['method'] == 'PATCH'
+        await asyncio.to_thread(bus.publish, ready)
+        assert await asyncio.wait_for(anext(subscriber), 1) == ready
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        await subscriber.aclose()
+    assert bus.subscriber_count == 0
+
+
+@pytest.mark.asyncio
+async def test_event_bus_threaded_publish_wakes_waiter_in_debug_mode():
+    bus = EventBus(max_queue=1)
+    subscriber = bus.subscribe()
+    loop = asyncio.get_running_loop()
+    was_debug = loop.get_debug()
+    loop.set_debug(True)
+    waiting = asyncio.create_task(anext(subscriber))
+    await asyncio.sleep(0)
+    try:
+        event = {'path': '/api/skills', 'method': 'PATCH'}
+        await asyncio.to_thread(bus.publish, event)
+        assert await asyncio.wait_for(waiting, 1) == event
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        await subscriber.aclose()
+        loop.set_debug(was_debug)
+    assert bus.subscriber_count == 0
+
+
+@pytest.mark.asyncio
+async def test_event_stream_registers_before_ready_and_closes_without_change(monkeypatch):
+    from app.api import events as events_api
+
+    bus = EventBus(max_queue=1)
+    monkeypatch.setattr(events_api, 'event_bus', bus)
+    response = await events_api.events()
+    assert bus.subscriber_count == 0  # An unconsumed response owns no subscription.
+    await response.body_iterator.aclose()
+    assert bus.subscriber_count == 0
+    response = await events_api.events()
+    try:
+        assert await anext(response.body_iterator) == {'event': 'ready', 'data': '{}'}
+        assert bus.subscriber_count == 1
+        event = {'path': '/api/skills', 'method': 'PATCH', 'scopes': ['project:A']}
+        await asyncio.to_thread(bus.publish, event)
+        assert await asyncio.wait_for(anext(response.body_iterator), 1) == {
+            'event': 'change', 'data': json.dumps(event),
+        }
+    finally:
+        await response.body_iterator.aclose()
+    assert bus.subscriber_count == 0
+    # Closing while paused at ready must not depend on consuming a change.
+    response = await events_api.events()
+    assert await anext(response.body_iterator) == {'event': 'ready', 'data': '{}'}
+    await response.body_iterator.aclose()
+    await response.body_iterator.aclose()
+    assert bus.subscriber_count == 0
+
+
+@pytest.mark.parametrize('stage,exit_kind', [
+    ('headers', 'disconnect'), ('headers', 'cancel'), ('headers', 'send-error'),
+    ('ready', 'disconnect'), ('ready', 'cancel'), ('ready', 'send-error'),
+    ('ready', 'timeout'), ('change', 'disconnect'), ('change', 'cancel'),
+    ('change', 'send-error'), ('waiting', 'disconnect'), ('waiting', 'cancel'),
+])
+@pytest.mark.asyncio
+async def test_event_stream_releases_subscription_on_transport_exit(monkeypatch, stage,
+                                                                   exit_kind):
+    from app.api import events as events_api
+    from sse_starlette.sse import SendTimeoutError
+
+    bus = EventBus()
+    monkeypatch.setattr(events_api, 'event_bus', bus)
+    response = await events_api.events()
+    if exit_kind == 'timeout':
+        response.send_timeout = .01
+    entered, disconnected, blocked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    event = {'path': '/api/skills', 'method': 'PATCH'}
+
+    async def send(message):
+        is_header = message['type'] == 'http.response.start'
+        body = message.get('body', b'')
+        is_ready = b'event: ready\n' in body
+        is_change = b'event: change\n' in body
+        if is_ready:
+            assert bus.subscriber_count == 1
+            if stage == 'change':
+                # Publish while the generator is paused at ready, as an external
+                # caller can do before the browser starts consuming changes.
+                await asyncio.to_thread(bus.publish, event)
+        if is_change:
+            assert body == f'event: change\ndata: {json.dumps(event)}\n\n'.encode()
+        if ((stage == 'headers' and is_header)
+                or (stage in ('ready', 'waiting') and is_ready)
+                or (stage == 'change' and is_change)):
+            assert bus.subscriber_count == (0 if stage == 'headers' else 1)
+            entered.set()
+            if exit_kind == 'send-error':
+                raise OSError('Fixture connection closed')
+            if stage != 'waiting':
+                await blocked.wait()
+
+    async def receive():
+        await disconnected.wait()
+        return {'type': 'http.disconnect'}
+
+    task = asyncio.create_task(response({'type': 'http'}, receive, send))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if exit_kind == 'cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        elif exit_kind in ('send-error', 'timeout'):
+            error = OSError if exit_kind == 'send-error' else SendTimeoutError
+            with pytest.raises(error):
+                await asyncio.wait_for(task, 1)
+        else:
+            disconnected.set()
+            await asyncio.wait_for(task, 1)
+        assert bus.subscriber_count == 0
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await response.body_iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_skill_thread_pool_import_delete_preserves_resync(api, monkeypatch):
+    from app.core import events as core_events
+
+    client, source = api
+    bus = EventBus(max_queue=1)
+    monkeypatch.setattr(management, 'event_bus', bus)
+    monkeypatch.setattr(core_events, 'event_bus', bus)
+    with bus.subscription() as queue:
+        imported = await asyncio.to_thread(client.post, '/api/skills/import-path', json={
+            'path': str(source.root), 'scope': 'global',
+        })
+        assert imported.status_code == 201, imported.text
+        assert await asyncio.wait_for(queue.get(), 1) == {
+            'path': '/api/events/resync', 'method': 'RESYNC',
+        }
+        path = '/api/skills/' + imported.json()['data'][0]['id']
+        assert (await asyncio.to_thread(client.get, path)).status_code == 200
+        deleted = await asyncio.to_thread(client.delete, path)
+        assert deleted.status_code == 200, deleted.text
+        assert await asyncio.wait_for(queue.get(), 1) == {
+            'path': '/api/events/resync', 'method': 'RESYNC',
+        }
+        assert (await asyncio.to_thread(client.get, path)).status_code == 404
+    assert bus.subscriber_count == 0
+
+
+@pytest.mark.asyncio
+async def test_event_bus_drops_scheduled_delivery_after_unregistration():
+    bus = EventBus(max_queue=1)
+    with bus.subscription() as queue:
+        # Block this loop only until publish returns, so its callback is pending
+        # when the subscription exits (no sleeps or timing-dependent races).
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            executor.submit(bus.publish, {'method': 'PATCH'}).result(timeout=1)
+    assert bus.subscriber_count == 0
+    flushed = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(flushed.set_result, None)
+    await flushed
+    assert queue.empty()
+
+
+@pytest.mark.parametrize('vanished_after_validation', [False, True])
+def test_missing_project_never_becomes_global_scope(tmp_path, monkeypatch,
+                                                  vanished_after_validation):
+    from app.backends.errors import BadRequest
+    from app.backends.ms_agent import skills
+
+    project = SimpleNamespace(id='gone', path=str(tmp_path))
+    get = Mock(side_effect=[project, None] if vanished_after_validation else [None])
+    monkeypatch.setattr(skills, 'pm', lambda: SimpleNamespace(get=get))
+    scope_type = Mock(wraps=management.SkillScope)
+    monkeypatch.setattr(management, 'SkillScope', scope_type)
+    with pytest.raises(BadRequest, match='Project not found'):
+        management.sdk_scope('project:gone')
+    scope_type.assert_not_called()
+
+
+@pytest.mark.parametrize('action', ['import', 'delete'])
+@pytest.mark.parametrize('scope_kind', ['global', 'project'])
+def test_committed_legacy_mutation_survives_corrupt_install_metadata(
+        api, notices, monkeypatch, action, scope_kind):
+    from app.backends.ms_agent import skills
+
+    warning = Mock()
+    monkeypatch.setattr(management.logger, 'warning', warning)
+    monkeypatch.setattr(skills.logger, 'warning', warning)
+    client, source = api
+    project = client.get('/api/projects').json()['data'][0]
+    scope = 'global' if scope_kind == 'global' else 'project:' + project['id']
+    sdk = management.sdk_scope(scope)
+    tree = management.service().tree(sdk)
+    if action == 'delete':
+        imported = client.post('/api/skills/import-path', json={
+            'path': str(source.root), 'scope': scope,
+        })
+        assert imported.status_code == 201, imported.text
+        sid = imported.json()['data'][0]['id']
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    metadata = tree.parent / 'skill-installs.json'
+    metadata.write_text('{corrupt')
+    notices.clear()
+    if action == 'import':
+        response = client.post('/api/skills/import-path', json={
+            'path': str(source.root), 'scope': scope,
+        })
+        assert response.status_code == 201, response.text
+        assert (tree / 'fixture/SKILL.md').exists()
+    else:
+        response = client.delete('/api/skills/' + sid)
+        assert response.status_code == 200, response.text
+        assert not (tree / 'fixture').exists()
+    hints = {} if scope == 'global' else {'scopes': [scope]}
+    assert notices[0] == {'path': '/api/skills', 'method': 'PATCH', **hints}
+    assert metadata.read_text() == '{corrupt'
+    assert any('committed but installation metadata' in call.args[0]
+               for call in warning.call_args_list)
+
+
+@pytest.mark.parametrize('path_content', [False, True])
+def test_final_legacy_notification_releases_gate_and_keeps_resolved_scope(
+        api, monkeypatch, path_content):
+    from ms_agent.skill.management.usage import skill_mutation
+
+    client, source = api
+    project = client.get('/api/projects').json()['data'][0]
+    scope = 'project:' + project['id']
+    sdk = management.sdk_scope(scope)
+    tree = management.service().tree(sdk)
+    seen = []
+
+    def changed(value):
+        assert value == sdk
+        # A separate thread must be able to acquire the gate at notification.
+        def acquire():
+            with skill_mutation(tree):
+                return True
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            assert executor.submit(acquire).result(timeout=2)
+        seen.append(value)
+
+    monkeypatch.setattr(management, '_changed', changed)
+    response = client.post('/api/skills', json={
+        'name': 'released', 'content': str(source.root) if path_content else 'Body',
+        'scope': scope,
+    })
+    assert response.status_code == 201, response.text
+    assert seen == [sdk]
+
+
+@pytest.mark.asyncio
+async def test_event_bus_cancelled_waiter_unregisters():
+    bus = EventBus()
+    subscriber = bus.subscribe()
+    waiting = asyncio.create_task(anext(subscriber))
+    await asyncio.sleep(0)
+    assert bus.subscriber_count == 1
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert bus.subscriber_count == 0
+    await subscriber.aclose()
+
+
+def test_skill_scope_read_retries_configuration_with_input_ancestors(tmp_path, monkeypatch):
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.management import usage
+
+    home_dir = tmp_path / 'm-home'
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    manager = SkillsConfigManager(str(home_dir))
+    input_tree = tmp_path / 'a-input/.ms_agent/skills'
+    configured_tree = tmp_path / 'z-config/.ms-agent/skills'
+    ordinary_tree = tmp_path / 'ordinary/skills'
+    for tree in (input_tree, configured_tree, ordinary_tree):
+        tree.mkdir(parents=True)
+    calls = []
+    original_read = usage.skill_read
+
+    @contextmanager
+    def changed_configuration(trees):
+        calls.append(set(trees))
+        with original_read(trees):
+            if len(calls) == 1:
+                manager.add_source(str(configured_tree))
+            yield
+
+    monkeypatch.setattr(usage, 'skill_read', changed_configuration)
+    # A one-shot iterable must survive the retry; ordinary sources stay ungated.
+    with usage.skill_scope_read(manager, input_paths=iter([
+            input_tree / 'nested/fixture', ordinary_tree])) as current:
+        assert str(configured_tree) in current['sources']
+    expected = {home_dir / 'skills', input_tree}
+    assert calls == [expected, expected | {configured_tree}]
+    assert not (ordinary_tree.parent / 'skill-state').exists()
+    assert not (ordinary_tree.parent / '.locks').exists()
+
+
+@pytest.mark.parametrize('project_scope', [False, True])
+@pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
+@pytest.mark.parametrize('path_content', [False, True])
+def test_legacy_path_import_gates_input_before_config_and_index(
+        api, tmp_path, monkeypatch, project_scope, layout, path_content):
+    import ms_agent.config.skills_manager as config_module
+    from ms_agent.skill.management import usage
+
+    client, source = api
+    project = client.get('/api/projects').json()['data'][0]
+    scope = 'project:' + project['id'] if project_scope else 'global'
+    sdk = management.sdk_scope(scope)
+    manager = config_module.SkillsConfigManager(global_dir=management.home())
+    input_tree = tmp_path / 'a-input' / layout / 'skills'
+    shutil.copytree(source.root, input_tree)
+    configured_tree = tmp_path / 'z-config/.ms_agent/skills'
+    configured_tree.mkdir(parents=True)
+    manager.add_source(str(configured_tree),
+                       scope='project' if project_scope else 'global',
+                       project_path=sdk.project_path)
+    candidate = input_tree / 'fixture'
+    if layout == '.ms-agent':
+        alias = tmp_path / 'input-alias'
+        alias.symlink_to(candidate, target_is_directory=True)
+        candidate = alias
+    expected_trees = usage.scope_skill_trees(manager, [], sdk.project_path)
+    expected_gates = {usage._gate(tree.resolve()) for tree in
+                      expected_trees | {input_tree, configured_tree}}
+    held = local()
+    admissions = []
+    original_lock = usage.file_lock
+
+    @contextmanager
+    def ordered_lock(resource, *args, **kwargs):
+        path = Path(resource).resolve()
+        if not hasattr(held, 'paths'):
+            held.paths, held.gates = {}, []
+        if path.name == 'content-gate' and path not in held.paths:
+            assert not any(p.name == 'skills.json' for p in held.paths), (
+                'A new managed gate was acquired after a configuration lock')
+            held.gates.append(path)
+        if path.name == 'skills.json' and not any(
+                p.name == 'skills.json' for p in held.paths):
+            assert held.gates == sorted(held.gates)
+            assert expected_gates <= set(held.gates)
+            admissions.append(tuple(held.gates))
+        with original_lock(resource, *args, **kwargs):
+            held.paths[path] = held.paths.get(path, 0) + 1
+            try:
+                yield
+            finally:
+                held.paths[path] -= 1
+                if not held.paths[path]:
+                    del held.paths[path]
+                if not held.paths:
+                    held.gates.clear()
+
+    monkeypatch.setattr(usage, 'file_lock', ordered_lock)
+    monkeypatch.setattr(config_module, 'file_lock', ordered_lock)
+    # No source registration points at the input: it must be admitted explicitly.
+    value = '  ' + str(candidate) + '  '
+    response = client.post('/api/skills' if path_content else '/api/skills/import-path',
+                           json=({'name': 'fixture', 'content': value, 'scope': scope}
+                                 if path_content else {'path': value, 'scope': scope}))
+    assert response.status_code == 201, response.text
+    assert admissions and admissions[0] == tuple(sorted(expected_gates))
+    tree = management.service().tree(sdk)
+    assert (tree / 'fixture/SKILL.md').read_text() == (
+        input_tree / 'fixture/SKILL.md').read_text()
+    row = response.json()['data'] if path_content else response.json()['data'][0]
+    assert row['scope'] == scope and row['origin'] == 'managed'
+
+
+@pytest.mark.parametrize('path_content', [False, True])
+@pytest.mark.parametrize('cleanup_error', [False, True])
+def test_committed_legacy_import_survives_notification_failure(
+        api, monkeypatch, path_content, cleanup_error):
+    client, source = api
+    sdk = management.sdk_scope('global')
+    changed = Mock(side_effect=RuntimeError('Fixture notification failed'))
+    warning = Mock()
+    monkeypatch.setattr(management, '_changed', changed)
+    monkeypatch.setattr(management.logger, 'warning', warning)
+    if cleanup_error:
+        monkeypatch.setattr(management.service(), 'invalidate_local',
+                            Mock(side_effect=RuntimeError('Fixture metadata failed')))
+    response = client.post('/api/skills' if path_content else '/api/skills/import-path',
+                           json=({'name': 'fixture', 'content': str(source.root),
+                                  'scope': 'global'} if path_content else {
+                                      'path': str(source.root), 'scope': 'global'}))
+    assert response.status_code == 201, response.text
+    changed.assert_called_once_with(sdk)
+    assert any('committed but change notification' in call.args[0]
+               and call.kwargs.get('exc_info') is True
+               for call in warning.call_args_list)
+    assert (management.service().tree(sdk) / 'fixture/SKILL.md').exists()
+    row = response.json()['data'] if path_content else response.json()['data'][0]
+    assert client.get('/api/skills/' + row['id']).status_code == 200
+
+
+@pytest.mark.parametrize('path_content', [False, True])
+@pytest.mark.parametrize('sdk_error', [False, True])
+def test_failed_legacy_import_still_propagates_without_notification(
+        api, monkeypatch, path_content, sdk_error):
+    from fastapi import HTTPException
+    from app.backends.ms_agent import skills
+    from app.schemas.skill import SkillCreate, SkillPathImport
+
+    _client, source = api
+    error = (SkillManagementError('SOURCE_UNAVAILABLE', 'Fixture copy failed')
+             if sdk_error else RuntimeError('Fixture copy failed'))
+    changed, cleanup = Mock(), Mock()
+    monkeypatch.setattr(management, '_changed', changed)
+    monkeypatch.setattr(management.service(), 'invalidate_local', cleanup)
+    monkeypatch.setattr(skills, '_copy_skill_tree', Mock(side_effect=error))
+    with pytest.raises(HTTPException if sdk_error else RuntimeError) as raised:
+        if path_content:
+            skills.create_skill(SkillCreate(name='fixture', content=str(source.root),
+                                            scope='global'))
+        else:
+            skills.import_skills_from_path(SkillPathImport(path=str(source.root),
+                                                          scope='global'))
+    if sdk_error:
+        assert raised.value.status_code == 409
+        assert 'Fixture copy failed' in raised.value.detail
+    else:
+        assert raised.value is error
+    changed.assert_not_called()
+    cleanup.assert_not_called()
+    tree = management.service().tree(management.sdk_scope('global'))
+    assert not (tree / 'fixture').exists()
+    assert not list(tree.glob('.*.incoming-*'))

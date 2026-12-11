@@ -11,8 +11,10 @@ class WorkspaceFile(BaseModel):
     updated_at: datetime
     preview: str | None = None
     # Full text content, only populated on single-file GET (never in listings).
-    # None for folders, binary/undecodable files, or when omitted for size.
+    # None for folders or binary/undecodable files.
     content: str | None = None
+    # SHA-256 of the exact bytes read, not of a truncated/normalized preview.
+    version: str | None = None
     # Best-effort MIME type guessed from the extension. Drives the frontend
     # preview: text -> Monaco, image/video/audio -> media element, else -> a
     # "preview unavailable" placeholder. Raw bytes are served from .../raw.
@@ -28,6 +30,7 @@ class WorkspaceFileCreate(BaseModel):
 
 class WorkspaceFileUpdate(BaseModel):
     content: str = ""
+    expected_version: str = Field(min_length=1)
 
 
 class WorkspaceFileMove(BaseModel):

@@ -12,6 +12,7 @@ from ms_agent.config.model_settings import ModelSettingsManager
 from ms_agent.config.mcp_manager import MCPConfigManager
 from ms_agent.personalization import PersonalizationSettings
 from ms_agent.project import ProjectManager
+from ms_agent.project.workspace import Workspace
 from ms_agent.utils.file_lock import file_lock
 from ms_agent.utils.json_store import json_transaction, read_json
 
@@ -46,6 +47,12 @@ def _write_models(home, start, count, barrier):
 
 def _hold_lock(resource, ready, finish):
     with file_lock(resource):
+        ready.set()
+        finish.wait()
+
+
+def _hold_workspace_lock(resource, ready, finish):
+    with Workspace(resource).write_lock():
         ready.set()
         finish.wait()
 
@@ -110,6 +117,137 @@ def test_lock_reentry_timeout_and_process_exit(tmp_path, spawn):
     assert not child.is_alive()
     with file_lock(resource, timeout=1):
         pass
+
+
+@pytest.mark.parametrize('exists', [False, True])
+def test_directory_lock_requires_an_existing_directory(tmp_path, exists):
+    resource = tmp_path / 'resource'
+    if exists:
+        resource.write_text('file')
+    with pytest.raises(NotADirectoryError):
+        with file_lock(resource, timeout=0, directory=True):
+            pass
+    assert not (tmp_path / '.locks').exists()
+    if exists:
+        assert resource.read_text() == 'file'
+    else:
+        assert not resource.exists()
+
+
+@pytest.mark.parametrize('alias_kind', ['symlink', 'case'])
+def test_workspace_root_aliases_exclude_other_processes(
+        tmp_path, spawn, alias_kind):
+    root = tmp_path / 'Workspace'
+    root.mkdir()
+    if alias_kind == 'symlink':
+        alias = tmp_path / 'workspace-link'
+        try:
+            alias.symlink_to(root, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip('Directory symlinks are not supported')
+    else:
+        alias = tmp_path / 'wORKSPACE'
+        if not alias.exists() or not alias.samefile(root):
+            pytest.skip('Requires a case-insensitive filesystem')
+    ctx = multiprocessing.get_context('spawn')
+    ready, finish = ctx.Event(), ctx.Event()
+    child = spawn(_hold_workspace_lock, str(root), ready, finish)
+    try:
+        assert ready.wait(10)
+        with pytest.raises(TimeoutError):
+            with file_lock(alias, timeout=0.05, directory=True):
+                pass
+        # Replacing a child file must not change the held root lock identity.
+        replacement = alias / 'replacement'
+        replacement.write_text('new')
+        replacement.replace(root / 'file.txt')
+        with pytest.raises(TimeoutError):
+            with file_lock(alias, timeout=0.05, directory=True):
+                pass
+    finally:
+        finish.set()
+        child.join(5)
+    assert child.exitcode == 0
+    with Workspace(alias).write_lock():
+        # Reentry through an alias must also use the same thread lock identity.
+        with file_lock(root, timeout=0, directory=True):
+            pass
+    assert len(list((root / '.locks').glob('*.lock'))) == 1
+    assert not (root.parent / '.locks').exists()
+    assert Workspace(root).list_dir()[0].name == 'file.txt'
+
+
+def test_case_sensitive_workspace_roots_remain_independent(tmp_path, spawn):
+    root = tmp_path / 'Workspace'
+    other = tmp_path / 'workspace'
+    root.mkdir()
+    if other.exists():
+        pytest.skip('Requires a case-sensitive filesystem')
+    other.mkdir()
+    assert not root.samefile(other)
+    ctx = multiprocessing.get_context('spawn')
+    ready, finish = ctx.Event(), ctx.Event()
+    child = spawn(_hold_workspace_lock, str(root), ready, finish)
+    try:
+        assert ready.wait(10)
+        with file_lock(other, timeout=0, directory=True):
+            Workspace(other).write_file('file.txt', 'independent')
+    finally:
+        finish.set()
+        child.join(5)
+    assert child.exitcode == 0
+    assert Workspace(other).read_file('file.txt') == 'independent'
+
+
+def test_file_lock_survives_atomic_file_replacement(tmp_path, spawn):
+    resource = tmp_path / 'settings.json'
+    resource.write_text('old')
+    ctx = multiprocessing.get_context('spawn')
+    ready, finish = ctx.Event(), ctx.Event()
+    child = spawn(_hold_lock, str(resource), ready, finish)
+    try:
+        assert ready.wait(10)
+        replacement = tmp_path / 'replacement.json'
+        replacement.write_text('new')
+        replacement.replace(resource)
+        with pytest.raises(TimeoutError):
+            with file_lock(resource, timeout=0.05):
+                pass
+    finally:
+        finish.set()
+        child.join(5)
+    assert child.exitcode == 0
+    with file_lock(resource, timeout=0):
+        assert resource.read_text() == 'new'
+    assert len(list((tmp_path / '.locks').glob('*.lock'))) == 1
+
+
+def test_default_directory_lock_survives_creation_and_deletion(tmp_path, spawn):
+    # Project initialization creates directories inside a pathname lock;
+    # Skill preview cleanup deletes them. Neither may change that lock identity.
+    resource = tmp_path / 'storage'
+    ctx = multiprocessing.get_context('spawn')
+    ready, finish = ctx.Event(), ctx.Event()
+    child = spawn(_hold_lock, str(resource), ready, finish)
+    try:
+        assert ready.wait(10)
+        resource.mkdir()
+        with pytest.raises(TimeoutError):
+            with file_lock(resource, timeout=0.05):
+                pass
+        resource.rmdir()
+        with pytest.raises(TimeoutError):
+            with file_lock(resource, timeout=0.05):
+                pass
+    finally:
+        finish.set()
+        child.join(5)
+    assert child.exitcode == 0
+    with file_lock(resource, timeout=0):
+        resource.mkdir()
+        with file_lock(resource, timeout=0):
+            resource.rmdir()
+    assert len(list((tmp_path / '.locks').glob('*.lock'))) == 1
 
 
 @pytest.mark.parametrize('content', ['not json', '[]', 'null', '"secret text"'])

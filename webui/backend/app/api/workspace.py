@@ -5,10 +5,16 @@ binary-safe upload, raw byte serving, and a streamed zip of the tree (or of one
 folder in it).
 """
 
+import os
+from secrets import token_hex
+from typing import BinaryIO
 from urllib.parse import quote
 
+import anyio
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import Receive, Scope, Send
 
 from app.core.envelope import EnvelopeRoute
 from app.core.filetypes import raw_headers
@@ -48,23 +54,88 @@ def move_file(project_id: str, body: WorkspaceFileMove) -> WorkspaceFile:
     return workspace.move_file(project_id, body.src, body.dst)
 
 
+class _RawFileResponse(FileResponse):
+    """Keep the secured inode while reusing FileResponse's range parsing."""
+
+    def __init__(self, source: BinaryIO, ctype: str) -> None:
+        self.source = source
+        self._file = anyio.wrap_file(source)
+        super().__init__("", media_type=ctype, stat_result=os.fstat(source.fileno()),
+                         headers=raw_headers(ctype))
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.source.close()
+
+    async def _send_bytes(self, send: Send, start: int, end: int, *, multipart: bool = False) -> None:
+        if start == end:
+            await send({"type": "http.response.body", "body": b"", "more_body": multipart})
+            return
+        await self._file.seek(start)
+        while start < end:
+            chunk = await self._file.read(min(self.chunk_size, end - start))
+            start += len(chunk)
+            more = bool(chunk) and start < end
+            await send({"type": "http.response.body", "body": chunk,
+                        "more_body": multipart or more})
+            if not chunk:
+                return
+
+    async def _handle_simple(self, send: Send, send_header_only: bool, send_pathsend: bool) -> None:
+        await send({"type": "http.response.start", "status": self.status_code,
+                    "headers": self.raw_headers})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        else:
+            await self._send_bytes(send, 0, self.stat_result.st_size)
+
+    async def _handle_single_range(self, send: Send, start: int, end: int,
+                                   file_size: int, send_header_only: bool) -> None:
+        headers = MutableHeaders(raw=list(self.raw_headers))
+        headers["content-range"] = f"bytes {start}-{end - 1}/{file_size}"
+        headers["content-length"] = str(end - start)
+        await send({"type": "http.response.start", "status": 206, "headers": headers.raw})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+        else:
+            await self._send_bytes(send, start, end)
+
+    async def _handle_multiple_ranges(self, send: Send, ranges: list[tuple[int, int]],
+                                      file_size: int, send_header_only: bool) -> None:
+        boundary = token_hex(13)
+        length, header = self.generate_multipart(ranges, boundary, file_size, self.headers["content-type"])
+        headers = MutableHeaders(raw=list(self.raw_headers))
+        headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+        headers["content-length"] = str(length)
+        await send({"type": "http.response.start", "status": 206, "headers": headers.raw})
+        if send_header_only:
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
+        for start, end in ranges:
+            await send({"type": "http.response.body", "body": header(start, end), "more_body": True})
+            await self._send_bytes(send, start, end, multipart=True)
+            await send({"type": "http.response.body", "body": b"\r\n", "more_body": True})
+        await send({"type": "http.response.body", "body": f"--{boundary}--".encode("latin-1"),
+                    "more_body": False})
+
+
 @router.get("/raw/{file_path:path}")
 def raw_file(project_id: str, file_path: str) -> Response:
     """Serve raw file bytes (for media preview / download). Not enveloped: the
     EnvelopeRoute only wraps JSON responses, so binary passes through as-is.
 
-    FileResponse rather than reading the bytes ourselves: it streams from disk in
-    chunks, so serving a large file costs a buffer instead of its full size in
-    resident memory -- which, multiplied by concurrent downloads, was the real
-    cost here.
+    Stream a securely opened descriptor in chunks. FileResponse would reopen a
+    validated path later, permitting a symbolic-link swap across the boundary.
 
     The path is the URL TAIL (not `/files/<path>/raw`) so that a previewed HTML
     document resolves its own `./style.css` back into this route.
     """
     from app.backends.ms_agent import workspace
 
-    target, ctype = workspace.raw_file(project_id, file_path)
-    return FileResponse(target, media_type=ctype, headers=raw_headers(ctype))
+    source, ctype = workspace.raw_file(project_id, file_path)
+    return _RawFileResponse(source, ctype)
 
 
 # Before the `/files/{file_path:path}` catch-all in URL space but deliberately

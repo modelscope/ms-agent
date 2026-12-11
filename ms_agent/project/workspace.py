@@ -58,10 +58,16 @@ class Workspace:
             raise FileNotFoundError(f'Not a file: {rel_path}')
         return target.read_text(encoding='utf-8')
 
+    def write_lock(self):
+        """Serialize cooperating writes with version checks on a stable resource."""
+        from ms_agent.utils.file_lock import file_lock
+        return file_lock(self._root, directory=True)
+
     def write_file(self, rel_path: str, content: str) -> None:
-        target = self._resolve_safe(rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding='utf-8')
+        with self.write_lock():
+            target = self._resolve_safe(rel_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding='utf-8')
 
     def delete(self, rel_path: str) -> None:
         target = self._resolve_safe(rel_path)
@@ -73,14 +79,15 @@ class Workspace:
             target.unlink()
 
     def import_path(self, source: str) -> None:
-        src = Path(source).resolve()
-        if not src.exists():
-            raise FileNotFoundError(f'Source not found: {source}')
-        dest = self._root / src.name
-        if src.is_dir():
-            shutil.copytree(src, dest, dirs_exist_ok=True)
-        else:
-            shutil.copy2(src, dest)
+        with self.write_lock():
+            src = Path(source).resolve()
+            if not src.exists():
+                raise FileNotFoundError(f'Source not found: {source}')
+            dest = self._root / src.name
+            if src.is_dir():
+                shutil.copytree(src, dest, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dest)
 
     # -- binary / HTTP transfer (WebUI upload & packaged download) --
 
@@ -91,23 +98,25 @@ class Workspace:
         return target.read_bytes()
 
     def write_bytes(self, rel_path: str, data: bytes) -> None:
-        target = self._resolve_safe(rel_path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        with self.write_lock():
+            target = self._resolve_safe(rel_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
 
     def save_upload(self, filename: str, stream, subdir: str = '.') -> str:
         """HTTP upload: write a binary stream (file-like or bytes) into the
         workspace. ``filename`` is basename-only (dir components stripped);
         returns the stored path relative to the workspace root."""
         rel = str(Path(subdir) / Path(filename).name)
-        target = self._resolve_safe(rel)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if hasattr(stream, 'read'):
-            with open(target, 'wb') as f:
-                shutil.copyfileobj(stream, f)
-        else:
-            target.write_bytes(bytes(stream))
-        return str(target.relative_to(self._root))
+        with self.write_lock():
+            target = self._resolve_safe(rel)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if hasattr(stream, 'read'):
+                with open(target, 'wb') as f:
+                    shutil.copyfileobj(stream, f)
+            else:
+                target.write_bytes(bytes(stream))
+            return str(target.relative_to(self._root))
 
     def zip_download(self, rel_path: str = '.') -> bytes:
         """Package a workspace file/dir into a zip and return the bytes."""
@@ -122,6 +131,8 @@ class Workspace:
                 zf.write(target, target.name)
             else:
                 for p in sorted(target.rglob('*')):
+                    if p.is_relative_to(self._root / '.locks'):
+                        continue
                     if p.is_file():
                         # Skip entries that resolve outside the workspace: a
                         # planted symlink (e.g. -> /etc/passwd) would otherwise

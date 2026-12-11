@@ -4,6 +4,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from app.backends.ms_agent.skill_change_tracker import SkillChangeTracker
 
 
@@ -17,17 +19,30 @@ def _wait_for_generation(tracker, scope: str, previous: int, timeout: float = 3.
     raise AssertionError("skill watcher did not publish the filesystem change")
 
 
+def test_visible_filter_ignores_only_hidden_paths_inside_the_root(tmp_path):
+    root = (tmp_path / ".agents" / "skills").resolve()
+    visible = SkillChangeTracker._visible_filter((root,))
+    assert visible(1, str(root / "alpha" / "reference.md"))
+    assert visible(3, str(root / "alpha" / "deleted.md"))
+    assert not visible(1, str(root / "alpha" / ".cache" / "reference.md"))
+    assert not visible(1, str(root / ".draft" / "reference.md"))
+    assert not visible(1, str(root.parent / "elsewhere" / "reference.md"))
+
+
 def test_visible_file_change_advances_scope_generation(tmp_path):
     tracker = SkillChangeTracker()
     try:
         initial = tracker.register("global", [tmp_path])
-        assert initial.ready and not initial.fail_safe
+        assert initial.ready
+        assert initial.fail_safe == (initial.events == 0)
 
         (tmp_path / "reference.md").write_text("changed", encoding="utf-8")
         changed = _wait_for_generation(tracker, "global", initial.generation)
 
         assert changed.events >= 1
         assert changed.batches >= 1
+        assert not changed.fail_safe
+        assert changed.error is None
     finally:
         tracker.stop_all()
 
@@ -74,6 +89,44 @@ def test_watcher_failure_enters_explicit_fail_safe(tmp_path):
         tracker.stop_all()
 
 
+def test_timeout_yield_does_not_verify_event_delivery(tmp_path):
+    def _idle_watch(*args, **kwargs):
+        yield set()
+        kwargs["stop_event"].wait()
+
+    tracker = SkillChangeTracker(watch_fn=_idle_watch)
+    try:
+        snapshot = tracker.register("global", [tmp_path])
+        assert snapshot.ready
+        assert snapshot.fail_safe
+        assert snapshot.events == 0
+        assert "unverified" in (snapshot.error or "")
+        other = tracker.register("project:p", [tmp_path])
+        tracker.mark_dirty("global")
+        assert tracker.snapshot("global").fail_safe
+        assert tracker.snapshot("project:p") == other
+    finally:
+        tracker.stop_all()
+
+
+@pytest.mark.parametrize("has_event", [False, True])
+def test_unexpected_watch_exit_enters_fail_safe(tmp_path, has_event):
+    def _ended_watch(*args, **kwargs):
+        yield {(1, str(tmp_path / "reference.md"))} if has_event else set()
+
+    tracker = SkillChangeTracker(watch_fn=_ended_watch)
+    try:
+        tracker.register("global", [tmp_path])
+        tracker._states["global"].thread.join(timeout=1)
+        snapshot = tracker.snapshot("global")
+        assert snapshot.ready and snapshot.fail_safe
+        assert "stopped unexpectedly" in (snapshot.error or "")
+        assert snapshot.generation == 1 + int(has_event)
+        assert tracker.register("global", [tmp_path]) == snapshot
+    finally:
+        tracker.stop_all()
+
+
 def test_source_root_reconfiguration_restarts_scope(tmp_path):
     first_root = tmp_path / "first"
     second_root = tmp_path / "second"
@@ -84,7 +137,8 @@ def test_source_root_reconfiguration_restarts_scope(tmp_path):
         first = tracker.register("global", [first_root])
         second = tracker.register("global", [second_root])
 
-        assert second.ready and not second.fail_safe
+        assert second.ready
+        assert second.fail_safe == (second.events == 0)
         assert second.generation > first.generation
         assert second.roots == (str(second_root.resolve()),)
     finally:
@@ -115,7 +169,8 @@ atexit.register(lambda: print(json.dumps([
 ])))
 from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
 snapshot = skill_change_tracker.register("exit-check", [Path(sys.argv[1])])
-assert snapshot.ready and not snapshot.fail_safe
+assert snapshot.ready
+assert snapshot.fail_safe == (snapshot.events == 0)
 '''
     result = subprocess.run(
         [sys.executable, "-X", "faulthandler", "-c", code, str(tmp_path)],

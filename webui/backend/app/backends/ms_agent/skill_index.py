@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -114,9 +115,24 @@ class SkillIndex:
             has_untracked_source,
         )
 
+    @contextmanager
+    def read_scope(self, scope: str, project_path: str | None = None):
+        """Use the SDK's complete gate order before config and index locks."""
+        from ms_agent.config.skills_manager import SkillsConfigManager
+        from ms_agent.skill.management.usage import skill_scope_read
+
+        manager = SkillsConfigManager(global_dir=home())
+        with skill_scope_read(manager, project_path, include_global=True):
+            yield self._scope_inputs(scope, project_path)
+
     def snapshot(
         self, scope: str, project_path: str | None = None
     ) -> ScopeSkillSnapshot:
+        # Nested loader gates must be held before the shared index lock.
+        with self.read_scope(scope, project_path) as inputs:
+            return self._snapshot_locked(scope, inputs)
+
+    def _snapshot_locked(self, scope: str, inputs) -> ScopeSkillSnapshot:
         from ms_agent.skill.loader import SkillLoader
 
         with self._lock:
@@ -126,7 +142,7 @@ class SkillIndex:
                 local_sources,
                 roots,
                 has_untracked_source,
-            ) = self._scope_inputs(scope, project_path)
+            ) = inputs
             change = self._tracker.register(scope, roots)
             cached = self._snapshots.get(scope)
             state_payload = {

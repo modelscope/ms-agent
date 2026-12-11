@@ -17,6 +17,75 @@ from ms_agent.utils.file_lock import file_lock
 from .models import SkillManagementError
 
 
+def managed_skill_trees(paths, *, global_dir=None):
+    """Identify managed ancestors without writing state in ordinary sources."""
+    from ms_agent.project.paths import global_home
+
+    homes = {global_home().resolve()}
+    if global_dir is not None:
+        homes.add(Path(global_dir).expanduser().resolve())
+    trees = set()
+    for value in paths:
+        if not isinstance(value, (str, Path)):
+            continue
+        path = Path(value).expanduser().resolve()
+        for candidate in (path, *path.parents):
+            if candidate.name == 'skills' and (
+                    candidate.parent.name in ('.ms_agent', '.ms-agent')
+                    or candidate.parent in homes
+                    or (candidate.parent / 'skill-installs.json').exists()):
+                trees.add(candidate)
+                break
+    return trees
+
+
+def scope_skill_trees(manager, paths, project_path=None):
+    """Include both possible managed layouts before the first installation."""
+    global_tree = manager.global_skills_tree().resolve()
+    if project_path is None:
+        defaults = {global_tree}
+    else:
+        root = Path(project_path).expanduser().resolve()
+        defaults = {root / internal / 'skills'
+                    for internal in ('.ms_agent', '.ms-agent')}
+    return defaults | managed_skill_trees(paths, global_dir=global_tree.parent)
+
+
+@contextmanager
+def skill_scope_read(manager, project_path=None, *, include_global=False,
+                     input_paths=()):
+    """Gate configured and input managed trees before locking configuration."""
+    from ms_agent.skill.sources import SkillSourceType, parse_skill_source
+
+    input_paths = tuple(input_paths)
+
+    def settings():
+        return (manager.load_project(project_path) if project_path else
+                manager.load_global())
+
+    def trees_for(data):
+        sources = [parse_skill_source(str(raw))
+                   for raw in data.get('sources', [])]
+        paths = [source.path for source in sources
+                 if source.type == SkillSourceType.LOCAL_DIR and source.path]
+        return scope_skill_trees(manager, [*paths, *input_paths], project_path)
+
+    defaults = scope_skill_trees(manager, [], project_path)
+    config_paths = {tree.parent / 'skills.json' for tree in defaults}
+    if include_global:
+        config_paths.add(manager.global_skills_tree().resolve().parent
+                         / 'skills.json')
+    while True:
+        trees = trees_for(settings())
+        with skill_read(trees), ExitStack() as stack:
+            for path in sorted(config_paths):
+                stack.enter_context(file_lock(path))
+            current = settings()
+            if trees_for(current) <= trees:
+                yield current
+                return
+
+
 def _lock(fd):
     if os.name == 'nt':
         import msvcrt

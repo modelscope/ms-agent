@@ -49,8 +49,8 @@ class SearchSettings(BaseModel):
 
 
 class SearchSettingsUpdate(BaseModel):
-    enabled: bool
-    provider: str
+    enabled: bool | None = None
+    provider: str | None = None
     # Tri-state, because the field starts blank on every page load and a blank
     # submit must not wipe a working key:
     #   None -> leave the stored key untouched

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from ms_agent.utils.file_lock import locked
+from ms_agent.utils.file_lock import file_lock, locked
 
 from app.backends.errors import BadRequest, NotFound
 from app.backends.ms_agent import sidecar
@@ -193,11 +193,13 @@ def _save_project_update(pid: str, body: ProjectUpdate) -> tuple[Project, bool]:
 
 
 def update_project(pid: str, body: ProjectUpdate) -> Project:
-    saved, memory_changed = _save_project_update(pid, body)
     from app.backends.ms_agent.runtime import registry
 
-    if body.permission_mode is not None:
-        registry.set_project_permission_mode(pid, body.permission_mode)
+    with file_lock(Path(home()) / "projects"):
+        saved, memory_changed = _save_project_update(pid, body)
+        if body.permission_mode is not None:
+            registry.set_project_permission_mode(pid, body.permission_mode)
+    # Runtime creation reads project storage while holding its own async lock.
     if memory_changed:
         registry.discard_project(pid)
     return saved

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import shutil
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,7 +25,9 @@ from .models import (FileChange, ItemResult, ManagedSource, PlanItem,
                      management_error)
 from .providers import SkillSourceProvider
 from .io import complete_io
-from .usage import skill_mutation, skill_read
+from .usage import skill_mutation, skill_read, skill_scope_read
+
+logger = logging.getLogger(__name__)
 
 PLAN_TTL = 1800
 CHECK_TTL = 24 * 3600
@@ -343,6 +347,11 @@ class SkillManagementService:
         return SourcePreview(identity, scope, source, candidates, _expires())
 
     def _conflict(self, scope, runtime_id, name, source=None):
+        with skill_scope_read(self.config, scope.project_path) as settings:
+            return self._conflict_locked(scope, runtime_id, name, settings,
+                                         source)
+
+    def _conflict_locked(self, scope, runtime_id, name, settings, source=None):
         tree = self.tree(scope)
         if (tree / runtime_id).exists():
             for row in self.installations(scope).values():
@@ -351,9 +360,6 @@ class SkillManagementService:
                         == source.identity):
                     return 'ALREADY_INSTALLED'
             return 'NAME_CONFLICT'
-        settings = (
-            self.config.load_project(scope.project_path)
-            if scope.project_path else self.config.load_global())
         from ms_agent.skill.sources import SkillSourceType, parse_skill_source
         for raw in settings.get('sources', []):
             parsed = parse_skill_source(str(raw))
@@ -741,19 +747,11 @@ class SkillManagementService:
         results = []
         for item in plan.items:
             await asyncio.sleep(0)  # Cancellation between independent commits.
-            try:
-                result = await complete_io(self._apply_item, plan_id, item.id,
-                                           local_changes_policy, request_id,
-                                           acknowledge_risk)
-            except asyncio.CancelledError:
-                if self.on_change:
-                    self.on_change(plan.scope)
-                raise
+            result = await complete_io(self._apply_item, plan_id, item.id,
+                                       local_changes_policy, request_id,
+                                       acknowledge_risk)
             results.append(result)
-            if on_progress:
-                on_progress(results, len(plan.items))
-            if result.status == 'succeeded' and self.on_change:
-                self.on_change(plan.scope)
+            self._notify('on_progress', on_progress, results, len(plan.items))
         return results
 
     def _apply_item(self, plan_id, item_id, policy, request_id,
@@ -773,8 +771,35 @@ class SkillManagementService:
                 result = ItemResult(
                     item_id, 'failed', error=management_error(exc))
             plan.setdefault('results', {})[item_id] = asdict(result)
-            atomic_write_json(folder / 'record.json', plan)
+            try:
+                atomic_write_json(folder / 'record.json', plan)
+            finally:
+                # Receipt failure cannot undo content or suppress its notice.
+                if result.status == 'succeeded':
+                    self._notify('on_change', self.on_change, scope)
             return result
+
+    @staticmethod
+    def _notify(name, callback, *args):
+        if callback:
+            try:
+                callback(*args)
+            except Exception:
+                logger.warning('Skill %s callback failed', name, exc_info=True)
+
+    @contextmanager
+    def _commit_gate(self, scope, kind, tree):
+        if kind == 'install':
+            with skill_scope_read(self.config, scope.project_path) as settings:
+                if self.tree(scope) != tree:
+                    raise SkillManagementError(
+                        'PLAN_STALE', 'The installation location changed.')
+                # The target gate is already held in the complete sorted set.
+                with skill_mutation(tree):
+                    yield settings
+        else:
+            with skill_mutation(tree):
+                yield None
 
     def _commit(self, scope, plan, item, folder, policy, acknowledge_risk,
                 request_id):
@@ -793,7 +818,8 @@ class SkillManagementService:
                 'SAFETY_REVIEW_REQUIRED',
                 'Review the Skill safety findings before installing.')
         target = tree / item['runtime_skill_id']
-        with skill_mutation(tree), file_lock(records_path):
+        with self._commit_gate(scope, plan['kind'], tree) as settings, file_lock(
+                records_path):
             self._recover_locked(scope)
             data = self._read_records(scope)
             for saved_id, saved in data['installations'].items():
@@ -804,8 +830,8 @@ class SkillManagementService:
             old = data['installations'].get(identity)
             prior_record = old
             if plan['kind'] == 'install':
-                conflict = self._conflict(scope, item['runtime_skill_id'],
-                                          item['name'])
+                conflict = self._conflict_locked(
+                    scope, item['runtime_skill_id'], item['name'], settings)
                 if conflict:
                     raise SkillManagementError(
                         conflict, 'A Skill already uses this name.')

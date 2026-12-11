@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import shutil
@@ -44,6 +45,8 @@ from app.schemas.skill import (
     SkillPathImport,
     SkillUpdate,
 )
+
+logger = logging.getLogger(__name__)
 
 _SRC = "src::"
 _WEBUI_BUNDLE = "webui.skill.bundle.v1"
@@ -603,7 +606,8 @@ def _migrate_legacy_source(
     _invalidate_scope(scope)
 
 
-@coordinated_mutation(lambda body: body.scope)
+@coordinated_mutation(lambda body: body.scope,
+                      input_paths_for=lambda body: [body.path.strip()])
 def import_skills_from_path(body: SkillPathImport) -> list[Skill]:
     """Copy all Skills below a server-readable directory into this scope."""
     _valid_scope(body.scope)
@@ -817,7 +821,15 @@ def _materialize_bundle(body: SkillCreate) -> Skill:
         raise
 
 
-@coordinated_mutation(lambda body: body.scope)
+def _create_input_paths(body: SkillCreate) -> tuple[str, ...]:
+    candidate = os.path.expanduser((body.content or "").strip())
+    if body.kind != "bundle" and candidate and os.path.isdir(candidate):
+        return (candidate,)
+    return ()
+
+
+@coordinated_mutation(lambda body: body.scope,
+                      input_paths_for=_create_input_paths)
 def create_skill(body: SkillCreate) -> Skill:
     _valid_scope(body.scope)
     if body.kind == "bundle":
@@ -831,7 +843,9 @@ def create_skill(body: SkillCreate) -> Skill:
     # callers that need the complete batch use import_skills_from_path().
     candidate = os.path.expanduser((body.content or "").strip())
     if candidate and os.path.isdir(candidate):
-        imported = import_skills_from_path(
+        # The outer create mutation already owns this scope's gates and final
+        # notification; a nested decorator would notify before releasing them.
+        imported = import_skills_from_path.__wrapped__(
             SkillPathImport(
                 path=candidate,
                 scope=body.scope,
@@ -1001,7 +1015,12 @@ def delete_skill(sid: str) -> None:
             shutil.rmtree(skill_path, ignore_errors=True)
             forget_path = skill_path
             from app.backends.ms_agent.skill_management import service, sdk_scope
-            service().forget(sdk_scope(scope), skill_id)
+            try:
+                service().forget(sdk_scope(scope), skill_id)
+            except Exception:
+                logger.warning(
+                    "Skill deletion committed but installation metadata "
+                    "cleanup failed for %s", scope, exc_info=True)
         elif origin == "legacy-path":
             # A legacy path may contribute several Skill cards.  The source
             # is the actual registration unit, so remove that one reference
@@ -1129,6 +1148,8 @@ def _in_live_tree(scope: str, path: Path) -> bool:
         return False
 
 
-def _project_path(scope: str) -> str | None:
+def _project_path(scope: str) -> str:
     proj = pm().get(scope.split(":", 1)[1])
-    return proj.path if proj is not None else None
+    if proj is None or not proj.path:
+        raise BadRequest("Project not found.")
+    return proj.path

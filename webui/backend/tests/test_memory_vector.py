@@ -1076,6 +1076,8 @@ def test_a_flagged_runtime_is_rebuilt_on_the_next_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(reg, "_ensure_sweeper", lambda: None)
     stale = _FakeRuntime("p1", "s1")
     stale.project.path = str(tmp_path / "workspace")
+    monkeypatch.setattr("app.backends.ms_agent.common.resolve_project",
+                        lambda _pid: stale.project)
     stale.model_key = snapshot.key
     stale.settings_fingerprint = R._settings_fingerprint(stale.project, snapshot)
     stale.mcp_fingerprint = R._mcp_fingerprint(stale.project)

@@ -4,7 +4,24 @@ Guards the upload regression where files were persisted empty and binary
 content was corrupted by UTF-8 coercion. Uses the real on-disk SDK workspace
 (conftest isolates MS_AGENT_HOME), no LLM/network needed.
 """
+import hashlib
+import io
+import os
 import re
+import shutil
+import subprocess
+import sys
+import threading
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.backends.errors import BadRequest, Conflict, NotFound
+from app.schemas.workspace import WorkspaceFileCreate, WorkspaceFileUpdate
 
 from app.backends.ms_agent import workspace
 from app.backends.ms_agent.bootstrap import bootstrap
@@ -35,6 +52,23 @@ def test_upload_text_roundtrips_content_and_type():
     assert got.content_type == "text/markdown"
 
 
+def test_large_text_edit_preserves_the_tail():
+    from app.schemas.workspace import WorkspaceFileUpdate
+
+    pid = _new_project("ws-large-text")
+    original = "a" * (512 * 1024) + "\n保留尾部\n"
+    workspace.save_upload(pid, "large.txt", original.encode("utf-8"))
+    got = workspace.get_file(pid, "large.txt")
+    assert got.content == original
+    assert got.preview == original[:200]
+    edited = "B" + got.content[1:]
+    workspace.update_file(pid, "large.txt", WorkspaceFileUpdate(
+        content=edited, expected_version=got.version))
+    assert workspace.get_file(pid, "large.txt").content == edited
+    with workspace.raw_file(pid, "large.txt")[0] as raw:
+        assert raw.read().decode("utf-8") == edited
+
+
 def test_upload_binary_is_not_corrupted_and_has_no_text_content():
     pid = _new_project("ws-binary")
     workspace.save_upload(pid, "logo.png", _PNG)
@@ -45,9 +79,32 @@ def test_upload_binary_is_not_corrupted_and_has_no_text_content():
     assert got.content_type == "image/png"
 
     # Raw bytes survive the round-trip verbatim (no UTF-8 mangling).
-    target, mime = workspace.raw_file(pid, "logo.png")
+    source, mime = workspace.raw_file(pid, "logo.png")
     assert mime == "image/png"
-    assert target.read_bytes() == _PNG
+    with source:
+        assert source.read() == _PNG
+
+
+def test_binary_version_is_streamed_without_buffering_whole_file(monkeypatch):
+    pid = _new_project("ws-binary-version")
+    data = b"binary" * (128 * 1024)
+    workspace.save_upload(pid, "large.mp4", data)
+    original_open = workspace._open_file
+
+    def open_without_read(*args, **kwargs):
+        source = original_open(*args, **kwargs)
+
+        def fail_read(*_args, **_kwargs):
+            raise AssertionError("Binary metadata must not buffer the whole file")
+
+        monkeypatch.setattr(source, "read", fail_read)
+        return source
+
+    monkeypatch.setattr(workspace, "_open_file", open_without_read)
+    got = workspace.get_file(pid, "large.mp4")
+    assert got.version == hashlib.sha256(data).hexdigest()
+    assert got.size == len(data)
+    assert got.content is None
 
 
 def test_upload_overwrites_same_path():
@@ -73,9 +130,14 @@ def test_dedup_upload_keeps_first_name_timestamps_rest():
 def test_dedup_upload_reuses_identical_bytes():
     pid = _new_project("ws-dedup-same")
     first = workspace.save_upload(pid, "user_files/a.txt", b"same", dedup=True)
+    target = Path(workspace._project_path(pid)) / first.path
+    before = target.stat()
     second = workspace.save_upload(pid, "user_files/a.txt", b"same", dedup=True)
-    # Re-uploading the exact same file reuses the first path (no new file).
+    # Re-uploading the exact same file reuses the inode and timestamps, not just its path.
     assert first.path == second.path == "user_files/a.txt"
+    after = target.stat()
+    assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (
+        before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
 
 
 def test_listing_carries_content_type():
@@ -351,3 +413,1288 @@ def test_archive_rejects_a_missing_hidden_or_file_target():
         workspace.archive(pid, "a.txt")
     with pytest.raises(BadRequest):
         workspace.archive(pid, "../escape")
+
+
+def _client() -> TestClient:
+    from app.api.workspace import router
+
+    app = FastAPI()
+    app.include_router(router)
+    return TestClient(app)
+
+
+def test_version_matches_complete_original_bytes():
+    pid = _new_project("ws-version-bytes")
+    data = ("a\r\n" * 200_000 + "保留尾部\r\n").encode("utf-8")
+    workspace.save_upload(pid, "full.txt", data)
+    got = workspace.get_file(pid, "full.txt")
+    assert got.content.encode("utf-8") == data
+    assert got.version == hashlib.sha256(data).hexdigest()
+    assert got.size == len(data)
+    assert got.preview == got.content[:200]
+    assert all(f.version is None for f in workspace.list_files(pid))
+
+
+def test_http_update_requires_version_and_conflicts_without_changing_file():
+    pid = _new_project("ws-version-http")
+    workspace.save_upload(pid, "a.txt", b"original")
+    url = f"/api/projects/{pid}/workspace/files/a.txt"
+    with _client() as client:
+        got = client.get(url).json()["data"]
+        assert client.put(url, json={"content": "missing version"}).status_code == 422
+        assert client.put(url, json={"content": "wrong type", "expected_version": 1}).status_code == 422
+        saved = client.put(url, json={"content": "edited", "expected_version": got["version"]})
+        assert saved.status_code == 200
+        assert saved.json()["data"]["version"] == hashlib.sha256(b"edited").hexdigest()
+        stale = client.put(url, json={"content": "lost update", "expected_version": got["version"]})
+        assert stale.status_code == 409
+    assert workspace.get_file(pid, "a.txt").content == "edited"
+
+
+@pytest.mark.parametrize("failure", ["partial", "short", "flush", "close", "fsync", "replace", "cancel"])
+def test_failed_atomic_save_preserves_original_and_can_retry(monkeypatch, failure):
+    pid = _new_project(f"ws-atomic-{failure}")
+    workspace.save_upload(pid, "folder/a.txt", b"original")
+    root = Path(workspace._project_path(pid))
+    target = root / "folder/a.txt"
+    target.chmod(0o640)
+    version = workspace.get_file(pid, "folder/a.txt").version
+    real_fdopen = os.fdopen
+
+    class FailingWrite:
+        def __init__(self, source):
+            self.source = source
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.source.close()
+            if failure == "close":
+                raise OSError("close failed")
+
+        def write(self, data):
+            if failure in ("partial", "short", "cancel"):
+                self.source.write(data[:3])
+                if failure == "short":
+                    return 3
+                if failure == "cancel":
+                    raise KeyboardInterrupt()
+                raise OSError("disk full after partial write")
+            return self.source.write(data)
+
+        def flush(self):
+            if failure == "flush":
+                raise OSError("disk full during flush")
+            return self.source.flush()
+
+    with monkeypatch.context() as patch:
+        if failure in ("partial", "short", "flush", "close", "cancel"):
+            patch.setattr(workspace.os, "fdopen", lambda fd, mode:
+                          FailingWrite(real_fdopen(fd, mode)) if mode == "wb" else real_fdopen(fd, mode))
+        elif failure == "fsync":
+            patch.setattr(workspace.os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("fsync failed")))
+        else:
+            patch.setattr(workspace.os, "replace", lambda *_args, **_kwargs:
+                          (_ for _ in ()).throw(OSError("replace failed")))
+        with pytest.raises(KeyboardInterrupt if failure == "cancel" else NotFound):
+            workspace.update_file(pid, "folder/a.txt", WorkspaceFileUpdate(
+                content="replacement", expected_version=version))
+    assert target.read_bytes() == b"original"
+    assert workspace.get_file(pid, "folder/a.txt").version == version
+    assert not list(root.rglob(f"{workspace._WRITE_PREFIX}*"))
+    saved = workspace.update_file(pid, "folder/a.txt", WorkspaceFileUpdate(
+        content="replacement", expected_version=version))
+    assert target.read_bytes() == b"replacement"
+    assert saved.version == hashlib.sha256(b"replacement").hexdigest()
+    assert target.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("relative", ["", ".", "././"])
+def test_delete_workspace_root_is_rejected_without_touching_tree(relative):
+    pid = _new_project("ws-no-root-delete")
+    workspace.save_upload(pid, "nested/keep.txt", b"keep")
+    root = Path(workspace._project_path(pid))
+    hidden = root / ".ms_agent/memory/worker.json"
+    hidden.parent.mkdir(parents=True, exist_ok=True)
+    hidden.write_bytes(b"internal-state")
+
+    def snapshot():
+        return {path.relative_to(root).as_posix():
+                path.read_bytes() if path.is_file() else None
+                for path in root.rglob("*")}
+
+    before = snapshot()
+    inode = root.stat().st_ino
+    with pytest.raises(BadRequest, match="workspace root"):
+        workspace.delete_file(pid, relative)
+    assert root.is_dir() and root.stat().st_ino == inode
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failure", ["partial", "short", "flush", "close", "fsync", "replace", "fdopen", "cancel"])
+def test_failed_atomic_upload_leaves_no_partial_file(monkeypatch, existing, failure):
+    pid = _new_project(f"ws-upload-failure-{existing}-{failure}")
+    root = Path(workspace._project_path(pid))
+    target = root / "new/folder/a.bin"
+    if existing:
+        workspace.save_upload(pid, "new/folder/a.bin", b"original")
+    before = target.stat() if existing else None
+    real_fdopen = os.fdopen
+
+    class FailingWrite:
+        def __init__(self, source):
+            self.source = source
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.source.close()
+            if failure == "close":
+                raise OSError("close failed")
+
+        def write(self, data):
+            if failure in ("partial", "short", "cancel"):
+                self.source.write(data[:3])
+                if failure == "short":
+                    return 3
+                if failure == "cancel":
+                    raise KeyboardInterrupt()
+                raise OSError("partial upload")
+            return self.source.write(data)
+
+        def flush(self):
+            if failure == "flush":
+                raise OSError("flush failed")
+            self.source.flush()
+
+    with monkeypatch.context() as patch:
+        if failure in ("partial", "short", "flush", "close", "cancel", "fdopen"):
+            def fdopen(fd, mode):
+                if mode != "wb":
+                    return real_fdopen(fd, mode)
+                if failure == "fdopen":
+                    raise OSError("fdopen failed")
+                return FailingWrite(real_fdopen(fd, mode))
+
+            patch.setattr(workspace.os, "fdopen", fdopen)
+        else:
+            def fail(*_args, **_kwargs):
+                raise OSError(f"{failure} failed")
+
+            patch.setattr(workspace.os, "fsync" if failure == "fsync" else
+                          "rename" if workspace._WINDOWS and not existing else "replace", fail)
+            if workspace._WINDOWS and existing and failure == "replace":
+                patch.setattr(workspace._windows_io(), "replace", fail)
+        with pytest.raises(KeyboardInterrupt if failure == "cancel" else BadRequest):
+            workspace.save_upload(pid, "new/folder/a.bin", b"replacement")
+    if existing:
+        assert target.read_bytes() == b"original"
+        after = target.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    else:
+        assert not target.exists()
+    assert not list(root.rglob(f"{workspace._WRITE_PREFIX}*"))
+    saved = workspace.save_upload(pid, "new/folder/a.bin", b"replacement")
+    assert saved.size == len(b"replacement")
+    assert target.read_bytes() == b"replacement"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes and descriptor metadata")
+@pytest.mark.parametrize("operation", ["update", "upload"])
+def test_atomic_write_refuses_read_only_target(operation):
+    if os.geteuid() == 0:
+        pytest.skip("root can write mode-readonly files")
+    pid = _new_project("ws-read-only")
+    workspace.save_upload(pid, "a.txt", b"original")
+    version = workspace.get_file(pid, "a.txt").version
+    target = Path(workspace._project_path(pid)) / "a.txt"
+    target.chmod(0o444)
+    before = target.stat()
+    try:
+        with pytest.raises(NotFound if operation == "update" else BadRequest):
+            if operation == "update":
+                workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                    content="replacement", expected_version=version))
+            else:
+                workspace.save_upload(pid, "a.txt", b"replacement")
+        assert target.read_bytes() == b"original"
+        after = target.stat()
+        assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (
+            before.st_ino, before.st_mode, before.st_mtime_ns)
+        assert not list(target.parent.glob(f"{workspace._WRITE_PREFIX}*"))
+    finally:
+        target.chmod(0o644)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX writable descriptor check")
+@pytest.mark.parametrize("operation", ["update", "upload"])
+def test_atomic_write_checks_actual_write_access_without_truncation(monkeypatch, operation):
+    pid = _new_project("ws-denied-write")
+    workspace.save_upload(pid, "a.txt", b"original")
+    version = workspace.get_file(pid, "a.txt").version
+    root = Path(workspace._project_path(pid))
+    real_open = os.open
+    checked = False
+
+    def denied_open(path, flags, *args, **kwargs):
+        nonlocal checked
+        if path == "a.txt" and flags & os.O_RDWR:
+            checked = True
+            assert flags & os.O_NOFOLLOW
+            assert not flags & (os.O_TRUNC | os.O_CREAT)
+            raise PermissionError("ACL denies writing despite mode 0644")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(workspace.os, "open", denied_open)
+    with pytest.raises(NotFound if operation == "update" else BadRequest):
+        if operation == "update":
+            workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                content="replacement", expected_version=version))
+        else:
+            workspace.save_upload(pid, "a.txt", b"replacement")
+    assert checked
+    assert (root / "a.txt").read_bytes() == b"original"
+    assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native macOS deny-write ACL")
+@pytest.mark.parametrize("operation", ["update", "upload"])
+def test_atomic_write_honors_native_deny_write_acl(operation):
+    if os.geteuid() == 0:
+        pytest.skip("root can bypass file permissions")
+    pid = _new_project("ws-deny-acl")
+    workspace.save_upload(pid, "a.txt", b"original")
+    root = Path(workspace._project_path(pid))
+    target = root / "a.txt"
+    target.chmod(0o644)
+    subprocess.run(["/bin/chmod", "+a", "everyone deny write", str(target)], check=True)
+    try:
+        with pytest.raises(NotFound if operation == "update" else BadRequest):
+            if operation == "update":
+                workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                    content="replacement", expected_version=hashlib.sha256(b"original").hexdigest()))
+            else:
+                workspace.save_upload(pid, "a.txt", b"replacement")
+        assert target.read_bytes() == b"original"
+        assert target.stat().st_mode & 0o777 == 0o644
+        assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(target)], check=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX metadata preservation")
+@pytest.mark.parametrize("operation", ["update", "upload"])
+def test_atomic_write_preserves_real_acl_xattr_and_ownership(operation):
+    pid = _new_project("ws-metadata")
+    workspace.save_upload(pid, "a.txt", b"original")
+    target = Path(workspace._project_path(pid)) / "a.txt"
+    target.chmod(0o640)
+    if sys.platform == "darwin":
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(target)], check=True)
+        subprocess.run(["/usr/bin/xattr", "-w", "com.msagent.test", "keep-metadata", str(target)], check=True)
+
+        def metadata():
+            acl = subprocess.check_output(["/bin/ls", "-le", str(target)], text=True).splitlines()[1:]
+            xattr = subprocess.check_output(["/usr/bin/xattr", "-p", "com.msagent.test", str(target)])
+            return acl, xattr
+    else:
+        if not shutil.which("setfacl") or not shutil.which("getfacl"):
+            pytest.skip("real POSIX ACL test requires setfacl/getfacl")
+        subprocess.run(["setfacl", "-m", "u:65534:r--", str(target)], check=True)
+        os.setxattr(target, "user.msagent.test", b"keep-metadata")
+
+        def metadata():
+            return (subprocess.check_output(["getfacl", "-cp", str(target)]),
+                    os.getxattr(target, "user.msagent.test"))
+
+    before = target.stat()
+    access_metadata = metadata()
+    if operation == "update":
+        workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+            content="replacement", expected_version=hashlib.sha256(b"original").hexdigest()))
+    else:
+        workspace.save_upload(pid, "a.txt", b"replacement")
+    after = target.stat()
+    assert target.read_bytes() == b"replacement"
+    assert after.st_ino != before.st_ino
+    assert (after.st_uid, after.st_gid, after.st_mode) == (before.st_uid, before.st_gid, before.st_mode)
+    assert metadata() == access_metadata
+
+
+def _macos_acl(path):
+    return subprocess.check_output(["/bin/ls", "-lde", str(path)], text=True).splitlines()[1:]
+
+
+@pytest.fixture
+def macos_delete_workspace(tmp_path, monkeypatch):
+    if sys.platform != "darwin" or os.geteuid() == 0:
+        pytest.skip("requires unprivileged native macOS ACL enforcement")
+    root = tmp_path.resolve()
+    target = root / "a.txt"
+    target.write_bytes(b"original")
+    target.chmod(0o640)
+    subprocess.run(["/bin/chmod", "+a", "everyone deny delete", str(target)], check=True)
+    subprocess.run(["/usr/bin/xattr", "-w", "com.msagent.test", "keep", str(target)], check=True)
+    monkeypatch.setattr(workspace, "_project_path", lambda _pid: str(root))
+    yield root, target
+    for path in root.rglob("*"):
+        if not path.is_symlink():
+            subprocess.run(["/bin/chmod", "-N", str(path)], check=True)
+    subprocess.run(["/bin/chmod", "-N", str(root)], check=True)
+
+
+@pytest.mark.parametrize("operation", ["update", "upload"])
+@pytest.mark.parametrize("failure", ["fsync", "replace", "conflict", "metadata", "close"])
+@pytest.mark.parametrize("deny_child", [False, True])
+@pytest.mark.parametrize("parent_access", ["normal", "no-subdirs", "unreadable-subdirs"])
+def test_macos_failed_save_removes_copied_deny_delete_acl(
+        macos_delete_workspace, monkeypatch, operation, failure, deny_child, parent_access):
+    root, target = macos_delete_workspace
+    (root / ".locks").mkdir(exist_ok=True)
+    if deny_child:
+        subprocess.run(["/bin/chmod", "+a", "everyone deny delete_child", str(root)], check=True)
+    if parent_access == "no-subdirs":
+        subprocess.run(["/bin/chmod", "+a", "everyone deny add_subdirectory", str(root)], check=True)
+        with pytest.raises(PermissionError):
+            (root / "blocked-dir").mkdir()
+    elif parent_access == "unreadable-subdirs":
+        subprocess.run(["/bin/chmod", "+a", "everyone deny list,directory_inherit,only_inherit",
+                        str(root)], check=True)
+        probe_dir = root / "unreadable-dir"
+        probe_dir.mkdir()
+        with pytest.raises(PermissionError):
+            os.open(probe_dir, os.O_RDONLY | os.O_DIRECTORY)
+    probe = root / "delete-probe"
+    with target.open("rb") as original, probe.open("wb") as staged:
+        workspace._copy_file_metadata(original.fileno(), staged.fileno())
+        workspace._MacOSCleanup().allow_delete(staged.fileno())
+        probe.unlink()
+    before = target.stat()
+    acl, directory_acl = _macos_acl(target), _macos_acl(root)
+    version = hashlib.sha256(b"original").hexdigest()
+    real_copy, real_fsync, real_fdopen = workspace._copy_file_metadata, os.fsync, os.fdopen
+    real_stat, real_replace = os.stat, os.replace
+    conflict = False
+    calls = 0
+
+    def copy(source, destination):
+        nonlocal calls
+        calls += 1
+        real_copy(source, destination)
+        staged, = root.glob(f"{workspace._WRITE_PREFIX}*.tmp")
+        assert staged.read_bytes() == b"replacement"
+        assert _macos_acl(staged) == acl
+        with pytest.raises(PermissionError):
+            os.unlink(staged)
+        if failure == "metadata":
+            raise OSError("partial metadata failure")
+
+    def fsync(fd):
+        nonlocal conflict
+        if failure == "fsync":
+            raise OSError("fsync failed")
+        real_fsync(fd)
+        conflict = failure == "conflict"
+
+    def changed_stat(path, *args, **kwargs):
+        metadata = real_stat(path, *args, **kwargs)
+        if conflict and path == "a.txt" and kwargs.get("dir_fd") is not None:
+            values = list(metadata)
+            values[1] += 1
+            return os.stat_result(values)
+        return metadata
+
+    def replace(*args, **kwargs):
+        with pytest.raises(PermissionError):
+            real_replace(*args, **kwargs)
+        raise PermissionError("native replace denied by original ACL")
+
+    class ClosingWrite:
+        def __init__(self, source):
+            self.source = source
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.source.close()
+            raise OSError("close failed")
+
+        def write(self, data):
+            return self.source.write(data)
+
+        def flush(self):
+            return self.source.flush()
+
+    monkeypatch.setattr(workspace, "_copy_file_metadata", copy)
+    monkeypatch.setattr(workspace.os, "fsync", fsync)
+    monkeypatch.setattr(workspace.os, "stat", changed_stat)
+    if failure == "replace":
+        monkeypatch.setattr(workspace.os, "replace", replace)
+    if failure == "close":
+        monkeypatch.setattr(workspace.os, "fdopen", lambda fd, mode:
+                            ClosingWrite(real_fdopen(fd, mode)) if mode == "wb" else real_fdopen(fd, mode))
+    for _ in range(3):
+        if failure == "conflict" and operation == "update":
+            with _client() as client:
+                response = client.put("/api/projects/p/workspace/files/a.txt", json={
+                    "content": "replacement", "expected_version": version})
+            assert response.status_code == 409
+        else:
+            with pytest.raises(Conflict if failure == "conflict" else
+                               NotFound if operation == "update" else BadRequest):
+                if operation == "update":
+                    workspace.update_file("p", "a.txt", WorkspaceFileUpdate(
+                        content="replacement", expected_version=version))
+                else:
+                    workspace.save_upload("p", "a.txt", b"replacement")
+        conflict = False
+        after = target.stat()
+        assert target.read_bytes() == b"original"
+        assert (after.st_ino, after.st_mode, after.st_uid, after.st_gid, after.st_mtime_ns) == (
+            before.st_ino, before.st_mode, before.st_uid, before.st_gid, before.st_mtime_ns)
+        assert _macos_acl(target) == acl
+        assert _macos_acl(root) == directory_acl
+        assert subprocess.check_output(["/usr/bin/xattr", "-p", "com.msagent.test", str(target)]) == b"keep\n"
+        assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+    assert calls == 3
+
+
+def test_macos_clearing_file_acl_does_not_bypass_directory_deny(macos_delete_workspace):
+    root, target = macos_delete_workspace
+    staged = root / "staged.txt"
+    staged.write_bytes(b"replacement")
+    subprocess.run(["/bin/chmod", "+a", "everyone deny delete_child", str(root)], check=True)
+    subprocess.run(["/bin/chmod", "-N", str(staged)], check=True)
+    with pytest.raises(PermissionError):
+        staged.unlink()
+    fd = os.open(staged, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        workspace._MacOSCleanup().allow_delete(fd)
+        staged.unlink()
+    finally:
+        os.close(fd)
+    assert target.read_bytes() == b"original"
+    assert "deny delete_child" in " ".join(_macos_acl(root))
+
+
+def test_macos_cleanup_delete_grant_preserves_other_acl_denials(macos_delete_workspace):
+    root, _ = macos_delete_workspace
+    staged = root / "staged.txt"
+    staged.write_bytes(b"replacement")
+    staged.chmod(0o700)
+    subprocess.run(["/bin/chmod", "+a", "everyone deny delete,execute", str(staged)], check=True)
+    assert not os.access(staged, os.X_OK)
+    original = {line.split(": ", 1)[1] for line in _macos_acl(staged)}
+    fd = os.open(staged, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        workspace._MacOSCleanup().allow_delete(fd)
+        assert not os.access(staged, os.X_OK)
+        updated = _macos_acl(staged)
+        assert updated[0].endswith("allow delete")
+        assert updated[1].endswith("everyone deny delete")
+        assert original <= {line.split(": ", 1)[1] for line in updated}
+        staged.unlink()
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("timing", ["before-cleanup", "capture"])
+@pytest.mark.parametrize("replacement", ["file", "symlink", "hardlink"])
+def test_macos_cleanup_never_deletes_replaced_temporary(
+        macos_delete_workspace, monkeypatch, timing, replacement):
+    root, target = macos_delete_workspace
+    victim = root / "victim.txt"
+    victim.write_bytes(b"not temporary")
+    subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(victim)], check=True)
+    subprocess.run(["/usr/bin/xattr", "-w", "com.msagent.test", "victim", str(victim)], check=True)
+    before, acl = victim.stat(), _macos_acl(victim)
+    real_cleanup, real_rename = workspace._cleanup_macos_temporary, workspace._MacOSCleanup.rename
+    descriptors = []
+    displaced = root / "displaced.txt"
+
+    def substitute(name):
+        os.rename(root / name, displaced)
+        if replacement == "symlink":
+            (root / name).symlink_to(victim)
+        elif replacement == "hardlink":
+            os.link(victim, root / name)
+        else:
+            os.rename(victim, root / name)
+
+    def fsync(fd):
+        if timing == "before-cleanup":
+            workspace._MacOSCleanup().allow_delete(fd)
+            staged, = root.glob(f"{workspace._WRITE_PREFIX}*.tmp")
+            substitute(staged.name)
+        raise OSError("fsync failed")
+
+    def cleanup(parent, name, fd, identity):
+        descriptors.append(fd)
+        return real_cleanup(parent, name, fd, identity)
+
+    def capture(self, source_parent, source, destination_parent, destination):
+        if destination.endswith(".cleanup"):
+            substitute(source)
+        return real_rename(self, source_parent, source, destination_parent, destination)
+
+    monkeypatch.setattr(workspace.os, "fsync", fsync)
+    monkeypatch.setattr(workspace, "_cleanup_macos_temporary", cleanup)
+    if timing == "capture":
+        monkeypatch.setattr(workspace._MacOSCleanup, "rename", capture)
+    with pytest.raises(Conflict, match="Temporary file changed"):
+        workspace._atomic_write(root, target, b"replacement", target.stat())
+    staged, = root.glob(f"{workspace._WRITE_PREFIX}*.tmp")
+    remaining = staged if replacement == "file" else victim
+    assert remaining.read_bytes() == b"not temporary"
+    assert remaining.stat().st_ino == before.st_ino
+    assert _macos_acl(remaining) == acl
+    assert subprocess.check_output(["/usr/bin/xattr", "-p", "com.msagent.test", str(remaining)]) == b"victim\n"
+    assert target.read_bytes() == b"original"
+    assert displaced.read_bytes() == b"replacement"
+    assert not list(root.glob("*.cleanup"))
+    for fd in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize("failure", ["acl", "capture", "unlink"])
+def test_macos_cleanup_errors_are_not_suppressed(macos_delete_workspace, monkeypatch, failure):
+    root, target = macos_delete_workspace
+    real_unlink = os.unlink
+
+    def fail(*_args, **_kwargs):
+        raise FileNotFoundError("cleanup failed")
+
+    def unlink(name, *args, **kwargs):
+        if name.endswith(".cleanup"):
+            raise OSError("cleanup failed")
+        return real_unlink(name, *args, **kwargs)
+
+    monkeypatch.setattr(workspace.os, "fsync", lambda _fd:
+                        (_ for _ in ()).throw(OSError("fsync failed")))
+    if failure == "acl":
+        monkeypatch.setattr(workspace._MacOSCleanup, "allow_delete", fail)
+    elif failure == "capture":
+        monkeypatch.setattr(workspace._MacOSCleanup, "rename", fail)
+    else:
+        monkeypatch.setattr(workspace.os, "unlink", unlink)
+    with pytest.raises(OSError, match="cleanup failed"):
+        workspace._atomic_write(root, target, b"replacement", target.stat())
+    assert target.read_bytes() == b"original"
+    assert "deny delete" in " ".join(_macos_acl(target))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS cleanup ownership")
+def test_macos_metadata_copy_refuses_to_transfer_temporary_ownership(tmp_path, monkeypatch):
+    target, staged = tmp_path / "a.txt", tmp_path / "staged.txt"
+    target.write_bytes(b"original")
+    staged.write_bytes(b"replacement")
+    real_fstat = os.fstat
+    with target.open("rb") as source, staged.open("wb") as destination:
+        def foreign_owner(fd):
+            metadata = real_fstat(fd)
+            if fd == source.fileno():
+                values = list(metadata)
+                values[4] = os.geteuid() + 1
+                return os.stat_result(values)
+            return metadata
+
+        def no_chown(*_args):
+            raise AssertionError("Must reject before relinquishing temporary ownership")
+
+        monkeypatch.setattr(workspace.os, "fstat", foreign_owner)
+        monkeypatch.setattr(workspace.os, "fchown", no_chown)
+        with pytest.raises(BadRequest, match="ownership"):
+            workspace._copy_file_metadata(source.fileno(), destination.fileno())
+        assert real_fstat(destination.fileno()).st_uid == os.geteuid()
+    assert target.read_bytes() == b"original"
+
+
+def test_macos_cleanup_after_native_group_transfer(macos_delete_workspace, monkeypatch):
+    root, target = macos_delete_workspace
+    groups = set(os.getgroups()) - {target.stat().st_gid}
+    if not groups:
+        pytest.skip("requires a second supplementary group for native fchown")
+    group = min(groups)
+    os.chown(target, -1, group)
+    before, acl = target.stat(), _macos_acl(target)
+    real_chown = os.fchown
+    calls = []
+
+    def chown(fd, uid, gid):
+        calls.append((uid, gid))
+        real_chown(fd, uid, gid)
+        assert os.fstat(fd).st_uid == os.geteuid()
+        assert os.fstat(fd).st_gid == group
+
+    monkeypatch.setattr(workspace.os, "fchown", chown)
+    monkeypatch.setattr(workspace.os, "fsync", lambda _fd:
+                        (_ for _ in ()).throw(OSError("fsync failed")))
+    with pytest.raises(OSError, match="fsync failed"):
+        workspace._atomic_write(root, target, b"replacement", before)
+    assert calls == [(before.st_uid, group)]
+    assert target.read_bytes() == b"original"
+    assert (target.stat().st_uid, target.stat().st_gid) == (before.st_uid, group)
+    assert _macos_acl(target) == acl
+    assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+
+
+def test_macos_unprivileged_fchown_cannot_relinquish_cleanup_ownership(macos_delete_workspace):
+    root, _ = macos_delete_workspace
+    staged = root / "staged.txt"
+    staged.write_bytes(b"replacement")
+    fd = os.open(staged, os.O_WRONLY | os.O_NOFOLLOW)
+    try:
+        with pytest.raises(PermissionError):
+            os.fchown(fd, os.geteuid() + 1, -1)
+        assert os.fstat(fd).st_uid == os.geteuid()
+        workspace._MacOSCleanup().allow_delete(fd)
+        staged.unlink()
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("changed", ["owner", "inode"])
+def test_macos_cleanup_refuses_changed_descriptor(macos_delete_workspace, monkeypatch, changed):
+    root, target = macos_delete_workspace
+    staged = root / f"{workspace._WRITE_PREFIX}test.tmp"
+    staged.write_bytes(b"replacement")
+    fd = os.open(staged, os.O_WRONLY | os.O_NOFOLLOW)
+    identity = os.fstat(fd)
+    real_fstat = os.fstat
+
+    def changed_stat(descriptor):
+        metadata = real_fstat(descriptor)
+        if descriptor == fd:
+            values = list(metadata)
+            values[4 if changed == "owner" else 1] += 1
+            return os.stat_result(values)
+        return metadata
+
+    def no_acl(*_args, **_kwargs):
+        raise AssertionError("Must not change ACLs on an unowned or unpinned inode")
+
+    monkeypatch.setattr(workspace.os, "fstat", changed_stat)
+    monkeypatch.setattr(workspace._MacOSCleanup, "allow_delete", no_acl)
+    parent = os.open(root, workspace._dir_flags())
+    try:
+        with pytest.raises(BadRequest, match="identity or ownership"):
+            workspace._cleanup_macos_temporary(parent, staged.name, fd, identity)
+    finally:
+        os.close(parent)
+        os.close(fd)
+    assert staged.read_bytes() == b"replacement"
+    assert target.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX metadata preservation")
+@pytest.mark.parametrize("operation", ["update", "upload"])
+def test_metadata_copy_failure_aborts_without_losing_original(monkeypatch, operation):
+    pid = _new_project("ws-metadata-failure")
+    workspace.save_upload(pid, "a.txt", b"original")
+    root = Path(workspace._project_path(pid))
+    target = root / "a.txt"
+    before = target.stat()
+
+    def fail_copy(source, destination):
+        assert os.fstat(source).st_ino == before.st_ino
+        assert os.fstat(destination).st_ino != before.st_ino
+        os.fchmod(destination, 0o400)  # a partially applied metadata copy
+        raise OSError("ACL/xattr preservation failed")
+
+    monkeypatch.setattr(workspace, "_copy_file_metadata", fail_copy)
+    with pytest.raises(NotFound if operation == "update" else BadRequest):
+        if operation == "update":
+            workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                content="replacement", expected_version=hashlib.sha256(b"original").hexdigest()))
+        else:
+            workspace.save_upload(pid, "a.txt", b"replacement")
+    assert target.read_bytes() == b"original"
+    after = target.stat()
+    assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (
+        before.st_ino, before.st_mode, before.st_mtime_ns)
+    assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX metadata syscalls")
+@pytest.mark.parametrize("operation", ["update", "upload"])
+def test_native_metadata_copy_error_is_not_ignored(monkeypatch, operation):
+    pid = _new_project("ws-native-metadata-error")
+    workspace.save_upload(pid, "a.txt", b"original")
+    root = Path(workspace._project_path(pid))
+    if sys.platform == "darwin":
+        import ctypes
+        import errno
+
+        class FailedCopy:
+            def __call__(self, source, destination, state, flags):
+                assert flags == 1 | 4
+                assert os.fstat(source).st_ino == (root / "a.txt").stat().st_ino
+                ctypes.set_errno(errno.EPERM)
+                return -1
+
+        patch = ctypes.CDLL(None, use_errno=True)
+        patch.fcopyfile = FailedCopy()
+        monkeypatch.setattr(ctypes, "CDLL", lambda *_args, **_kwargs: patch)
+    else:
+        def denied_xattrs(*_args):
+            raise PermissionError("Cannot read security metadata")
+
+        monkeypatch.setattr(workspace.os, "listxattr", denied_xattrs)
+    with pytest.raises(NotFound if operation == "update" else BadRequest):
+        if operation == "update":
+            workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                content="replacement", expected_version=hashlib.sha256(b"original").hexdigest()))
+        else:
+            workspace.save_upload(pid, "a.txt", b"replacement")
+    assert (root / "a.txt").read_bytes() == b"original"
+    assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX noncooperating inode replacement")
+@pytest.mark.parametrize("operation", ["update", "upload", "new-upload"])
+def test_atomic_commit_refuses_changed_destination_without_retry(monkeypatch, operation):
+    pid = _new_project("ws-commit-race")
+    root = Path(workspace._project_path(pid))
+    if operation != "new-upload":
+        workspace.save_upload(pid, "a.txt", b"original")
+    real_fsync = os.fsync
+    calls = 0
+
+    def replace_destination(fd):
+        nonlocal calls
+        calls += 1
+        real_fsync(fd)
+        other = root / "other.txt"
+        other.write_bytes(b"concurrent-winner")
+        os.replace(other, root / "a.txt")
+
+    monkeypatch.setattr(workspace.os, "fsync", replace_destination)
+    with pytest.raises(Conflict):
+        if operation == "update":
+            workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                content="replacement", expected_version=hashlib.sha256(b"original").hexdigest()))
+        else:
+            workspace.save_upload(pid, "a.txt", b"replacement")
+    assert calls == 1
+    assert (root / "a.txt").read_bytes() == b"concurrent-winner"
+    assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+
+
+def test_concurrent_dedup_uploads_keep_every_distinct_file():
+    pid = _new_project("ws-concurrent-uploads")
+    ready = threading.Barrier(4)
+
+    def upload(data):
+        ready.wait(timeout=5)
+        return workspace.save_upload(pid, "uploads/a.bin", data, dedup=True)
+
+    contents = [b"first", b"second", b"third", b"fourth"]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        saved = list(pool.map(upload, contents))
+    assert len({entry.path for entry in saved}) == 4
+    root = Path(workspace._project_path(pid))
+    for entry, data in zip(saved, contents):
+        assert (root / entry.path).read_bytes() == data
+    assert not list(root.rglob(f"{workspace._WRITE_PREFIX}*"))
+
+
+def test_atomic_staging_is_hidden_from_read_download_and_archive(monkeypatch):
+    pid = _new_project("ws-atomic-hidden")
+    workspace.save_upload(pid, "a.txt", b"original")
+    root = Path(workspace._project_path(pid))
+    version = workspace.get_file(pid, "a.txt").version
+    real_fsync = os.fsync
+    observed = False
+
+    def inspect_stage(fd):
+        nonlocal observed
+        staged, = root.glob(f"{workspace._WRITE_PREFIX}*")
+        observed = True
+        assert staged.read_bytes() == b"replacement"
+        assert staged.name not in {entry.path for entry in workspace.list_files(pid)}
+        for read in (workspace.get_file, workspace.raw_file):
+            with pytest.raises(NotFound):
+                read(pid, staged.name)
+        with pytest.raises(NotFound):
+            workspace.archive(pid, staged.name)
+        with zipfile.ZipFile(io.BytesIO(b"".join(workspace.archive(pid)[1]))) as archive:
+            assert staged.name not in archive.namelist()
+            assert archive.read("a.txt") == b"original"
+        real_fsync(fd)
+
+    monkeypatch.setattr(workspace.os, "fsync", inspect_stage)
+    workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+        content="replacement", expected_version=version))
+    assert observed
+    assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+
+
+@pytest.mark.parametrize("relative", [
+    ".GiT/config", "SeSsIoNs/log.json", ".Ms_AgEnT/SnApShOtS/history.txt",
+    ".ms_agent/MeMoRy/worker.JSON", "nested/.GIT/config",
+])
+def test_hidden_names_are_case_insensitive_on_every_platform(relative):
+    pid = _new_project("ws-hidden-case")
+    root = Path(workspace._project_path(pid))
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"synthetic-hidden-state")
+    for read in (workspace.get_file, workspace.raw_file, workspace.archive):
+        with pytest.raises(NotFound):
+            read(pid, relative)
+    with pytest.raises(NotFound):
+        workspace.move_file(pid, relative, "visible.txt")
+    assert relative not in {entry.path for entry in workspace.list_files(pid)}
+    with zipfile.ZipFile(io.BytesIO(b"".join(workspace.archive(pid)[1]))) as archive:
+        assert all(archive.read(name) != b"synthetic-hidden-state" for name in archive.namelist()
+                   if not name.endswith("/"))
+
+
+@pytest.mark.parametrize("source, hidden", [
+    (".ms_agent", ".ms_agent/snapshots/secret.txt"),
+    (".ms_agent/memory", ".ms_agent/memory/worker.json"),
+    (".ms_agent/memory/nested", ".ms_agent/memory/nested/worker.json"),
+    ("outer/.ms_agent", "outer/.ms_agent/locks/secret.txt"),
+])
+def test_moving_internal_containers_cannot_reveal_hidden_children(source, hidden):
+    pid = _new_project("ws-protected-move")
+    root = Path(workspace._project_path(pid))
+    target = root / hidden
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"synthetic-hidden-state")
+    with pytest.raises(BadRequest):
+        workspace.move_file(pid, source, "relocated")
+    assert target.read_bytes() == b"synthetic-hidden-state"
+    assert not (root / "relocated").exists()
+    with zipfile.ZipFile(io.BytesIO(b"".join(workspace.archive(pid)[1]))) as archive:
+        assert all(archive.read(name) != b"synthetic-hidden-state" for name in archive.namelist()
+                   if not name.endswith("/"))
+
+
+def test_protected_moves_preserve_hidden_ancestry_and_visible_memory():
+    pid = _new_project("ws-preserve-move")
+    root = Path(workspace._project_path(pid))
+    memory = root / ".ms_agent/memory/nested"
+    memory.mkdir(parents=True, exist_ok=True)
+    (memory / "worker.json").write_bytes(b"synthetic-hidden-state")
+    (memory / "MEMORY.md").write_text("human memory")
+    workspace.move_file(pid, ".ms_agent/memory/nested", ".ms_agent/memory/renamed")
+    with pytest.raises(BadRequest):
+        workspace.move_file(pid, ".ms_agent", "outer/.ms_agent")
+    assert workspace.get_file(pid, ".ms_agent/memory/renamed/MEMORY.md").content == "human memory"
+    with pytest.raises(NotFound):
+        workspace.raw_file(pid, ".ms_agent/memory/renamed/worker.json")
+    workspace.move_file(pid, ".ms_agent/memory/renamed/MEMORY.md", "MEMORY.md")
+    assert workspace.get_file(pid, "MEMORY.md").content == "human memory"
+
+
+def test_two_concurrent_precondition_writes_only_one_succeeds():
+    pid = _new_project("ws-version-concurrent")
+    workspace.save_upload(pid, "a.txt", b"original")
+    version = workspace.get_file(pid, "a.txt").version
+    ready = threading.Barrier(2)
+
+    def save(content):
+        ready.wait(timeout=5)
+        try:
+            workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                content=content, expected_version=version))
+            return content, 200
+        except Conflict as exc:
+            return content, exc.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(save, ["first", "second"]))
+    assert sorted(status for _, status in results) == [200, 409]
+    winner = next(content for content, status in results if status == 200)
+    assert workspace.get_file(pid, "a.txt").content == winner
+
+
+@pytest.mark.parametrize("writer", ["write_file", "write_bytes", "save_upload"])
+def test_sdk_writes_share_api_critical_section(monkeypatch, writer):
+    from ms_agent.project import Workspace
+
+    pid = _new_project(f"ws-sdk-lock-{writer}")
+    workspace.save_upload(pid, "a.txt", b"original")
+    version = workspace.get_file(pid, "a.txt").version
+    sdk = Workspace(workspace._project_path(pid))
+    comparing = threading.Event()
+    resume = threading.Event()
+    sdk_started = threading.Event()
+    sdk_finished = threading.Event()
+    real_open = workspace._open_file
+
+    def paused_open(root, target, mode="rb", **kwargs):
+        source = real_open(root, target, mode, **kwargs)
+        if mode == "rb":
+            comparing.set()
+            assert resume.wait(timeout=5)
+        return source
+
+    monkeypatch.setattr(workspace, "_open_file", paused_open)
+
+    def sdk_write():
+        sdk_started.set()
+        if writer == "write_file":
+            sdk.write_file("a.txt", "SDK")
+        elif writer == "write_bytes":
+            sdk.write_bytes("a.txt", b"SDK")
+        else:
+            sdk.save_upload("a.txt", io.BytesIO(b"SDK"))
+        sdk_finished.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        api = pool.submit(workspace.update_file, pid, "a.txt", WorkspaceFileUpdate(
+            content="API", expected_version=version))
+        assert comparing.wait(timeout=5)
+        other = pool.submit(sdk_write)
+        try:
+            assert sdk_started.wait(timeout=5)
+            assert not sdk_finished.wait(timeout=0.05)
+        finally:
+            resume.set()
+        assert api.result(timeout=5).version == hashlib.sha256(b"API").hexdigest()
+        other.result(timeout=5)
+    got = workspace.get_file(pid, "a.txt")
+    assert got.content == "SDK"
+    with pytest.raises(Conflict):
+        workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+            content="stale", expected_version=version))
+
+
+@pytest.mark.parametrize("alias_kind", [
+    "hidden-file", "external-file", "visible-file", "dangling",
+    "hidden-directory", "external-directory", "visible-directory",
+])
+def test_symlink_aliases_are_rejected_everywhere(tmp_path, alias_kind):
+    pid = _new_project(f"ws-link-{alias_kind}")
+    root = Path(workspace._project_path(pid))
+    workspace.save_upload(pid, "visible/file.txt", b"visible")
+    version = workspace.get_file(pid, "visible/file.txt").version
+    hidden = root / ".ms_agent" / "memory"
+    hidden.mkdir(parents=True, exist_ok=True)
+    (hidden / "file.yaml").write_bytes(b"synthetic-hidden-secret")
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "file.txt").write_bytes(b"synthetic-external-secret")
+    targets = {
+        "hidden-file": hidden / "file.yaml",
+        "external-file": external / "file.txt",
+        "visible-file": root / "visible/file.txt",
+        "dangling": tmp_path / "missing",
+        "hidden-directory": hidden,
+        "external-directory": external,
+        "visible-directory": root / "visible",
+    }
+    directory = alias_kind.endswith("directory")
+    alias = root / ("linked" if directory else "alias.txt")
+    alias.symlink_to(targets[alias_kind], target_is_directory=directory)
+    rel = ("linked/file.yaml" if alias_kind == "hidden-directory" else
+           "linked/file.txt" if directory else "alias.txt")
+    actions = [
+        lambda: workspace.get_file(pid, rel),
+        lambda: workspace.raw_file(pid, rel),
+        lambda: workspace.save_upload(pid, rel, b"overwrite", dedup=True),
+        lambda: workspace.update_file(pid, rel, WorkspaceFileUpdate(
+            content="overwrite", expected_version=version)),
+        lambda: workspace.create_file(pid, WorkspaceFileCreate(path=rel)),
+        lambda: workspace.delete_file(pid, rel),
+        lambda: workspace.move_file(pid, rel, "moved.txt"),
+        lambda: workspace.move_file(pid, "visible/file.txt", rel),
+        lambda: workspace.archive(pid, alias.name),
+    ]
+    for action in actions:
+        with pytest.raises((BadRequest, NotFound)):
+            action()
+    paths = {f.path for f in workspace.list_files(pid)}
+    assert not any(p == alias.name or p.startswith(alias.name + "/") for p in paths)
+    _, members = _unzip(pid)
+    assert not any(p == alias.name or p.startswith(alias.name + "/") for p in members)
+    assert not any(b"synthetic-hidden-secret" in value or b"synthetic-external-secret" in value
+                   for value in members.values())
+    assert (hidden / "file.yaml").read_bytes() == b"synthetic-hidden-secret"
+    assert (external / "file.txt").read_bytes() == b"synthetic-external-secret"
+    assert workspace.get_file(pid, "visible/file.txt").content == "visible"
+    # Folder totals use exactly the same no-link, no-hidden boundary.
+    assert workspace.get_file(pid, ".ms_agent/memory").size == 0
+    with _client() as client:
+        prefix = f"/api/projects/{pid}/workspace"
+        assert client.get(f"{prefix}/raw/{rel}").status_code in (400, 404)
+        assert client.get(f"{prefix}/archive", params={"path": alias.name}).status_code in (400, 404)
+
+
+@pytest.mark.parametrize("hidden_target", [False, True])
+@pytest.mark.parametrize("parent_swap", [False, True])
+@pytest.mark.parametrize("operation", ["get", "raw", "update", "upload", "archive"])
+def test_swapped_link_at_actual_open_is_not_followed(
+        monkeypatch, tmp_path, parent_swap, operation, hidden_target):
+    """Swap AFTER prechecks, inside os.open, so an is_symlink check cannot win."""
+    pid = _new_project(f"ws-open-swap-{operation}-{parent_swap}")
+    root = Path(workspace._project_path(pid))
+    workspace.save_upload(pid, "folder/victim.txt", b"original")
+    version = workspace.get_file(pid, "folder/victim.txt").version
+    external = (root / ".ms_agent" / "snapshots" if hidden_target
+                else tmp_path / "external")
+    external.mkdir(parents=True, exist_ok=True)
+    secret = external / "victim.txt"
+    if hidden_target and not parent_swap:
+        memory = root / ".ms_agent" / "memory"
+        memory.mkdir(parents=True, exist_ok=True)
+        secret = memory / "victim.yaml"
+    secret.write_bytes(b"synthetic-external-secret")
+    real_open = os.open
+    swapped = False
+    # Enumerate before the injected swap; secure open must defend the snapshot.
+    chunks = workspace.archive(pid)[1] if operation == "archive" else None
+
+    def swapping_open(path, flags, *args, **kwargs):
+        nonlocal swapped
+        expected_name = "folder" if parent_swap else "victim.txt"
+        if path == expected_name and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            assert flags & os.O_NOFOLLOW
+            if parent_swap:
+                (root / "folder").rename(root / "old-folder")
+                (root / "folder").symlink_to(external, target_is_directory=True)
+            else:
+                (root / "folder/victim.txt").unlink()
+                (root / "folder/victim.txt").symlink_to(secret)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(workspace.os, "open", swapping_open)
+    if operation == "archive":
+        with zipfile.ZipFile(io.BytesIO(b"".join(chunks))) as zf:
+            assert "folder/victim.txt" not in zf.namelist()
+            assert all(b"synthetic-external-secret" not in zf.read(n) for n in zf.namelist())
+    else:
+        with pytest.raises((BadRequest, NotFound)):
+            if operation == "get":
+                workspace.get_file(pid, "folder/victim.txt")
+            elif operation == "raw":
+                workspace.raw_file(pid, "folder/victim.txt")
+            elif operation == "update":
+                workspace.update_file(pid, "folder/victim.txt", WorkspaceFileUpdate(
+                    content="overwrite", expected_version=version))
+            else:
+                workspace.save_upload(pid, "folder/victim.txt", b"overwrite")
+    assert swapped
+    assert secret.read_bytes() == b"synthetic-external-secret"
+
+
+def test_raw_response_keeps_validated_inode_and_closes_it(monkeypatch, tmp_path):
+    from app.api.workspace import raw_file
+
+    pid = _new_project("ws-raw-pinned")
+    root = Path(workspace._project_path(pid))
+    workspace.save_upload(pid, "a.txt", b"original")
+    secret = tmp_path / "secret.txt"
+    secret.write_bytes(b"synthetic-secret")
+    response = raw_file(pid, "a.txt")
+    (root / "a.txt").unlink()
+    (root / "a.txt").symlink_to(secret)
+    app = FastAPI()
+
+    @app.get("/pinned")
+    def pinned():
+        return response
+
+    with TestClient(app) as client:
+        got = client.get("/pinned")
+    assert got.status_code == 200
+    assert got.content == b"original"
+    assert response.source.closed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stage", ["http.response.start", "http.response.body"])
+async def test_raw_response_closes_on_interrupted_send(tmp_path, stage):
+    from app.api.workspace import _RawFileResponse
+
+    path = tmp_path / "raw.txt"
+    path.write_bytes(b"original")
+    source = path.open("rb")
+    response = _RawFileResponse(source, "text/plain")
+
+    async def send(message):
+        if message["type"] == stage:
+            raise RuntimeError("synthetic disconnect")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(RuntimeError, match="synthetic disconnect"):
+        await response({"type": "http", "method": "GET", "headers": [],
+                        "asgi": {"spec_version": "2.4"}}, receive, send)
+    assert source.closed
+
+
+@pytest.mark.parametrize("method,headers,status,body", [
+    ("GET", {}, 200, b"0123456789"),
+    ("GET", {"Range": "bytes=2-5"}, 206, b"2345"),
+    ("GET", {"Range": "bytes=-3"}, 206, b"789"),
+    ("GET", {"Range": "bytes=10-"}, 416, b""),
+    ("GET", {"Range": "bytes=2-5", "If-Range": "stale"}, 200, b"0123456789"),
+    ("HEAD", {}, 200, b""),
+    ("HEAD", {"Range": "bytes=2-5"}, 206, b""),
+])
+def test_raw_response_preserves_file_response_semantics(method, headers, status, body):
+    from app.api.workspace import raw_file
+
+    pid = _new_project("ws-raw-range")
+    workspace.save_upload(pid, "media.mp4", b"0123456789")
+    sources = []
+    app = FastAPI()
+
+    @app.api_route("/media", methods=["GET", "HEAD"])
+    def media():
+        response = raw_file(pid, "media.mp4")
+        sources.append(response.source)
+        return response
+
+    with TestClient(app) as client:
+        got = client.request(method, "/media", headers=headers)
+    assert got.status_code == status
+    assert got.content == body
+    if status != 416:
+        assert got.headers["accept-ranges"] == "bytes"
+        size = len(body) if method == "GET" else 4 if status == 206 else 10
+        assert got.headers["content-length"] == str(size)
+    if headers.get("Range") == "bytes=2-5" and status == 206:
+        assert got.headers["content-range"] == "bytes 2-5/10"
+    assert sources[0].closed
+
+
+@pytest.mark.anyio
+async def test_raw_response_disables_deferred_pathsend(tmp_path):
+    from app.api.workspace import _RawFileResponse
+
+    path = tmp_path / "raw.txt"
+    path.write_bytes(b"original")
+    source = path.open("rb")
+    response = _RawFileResponse(source, "text/plain")
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    await response({"type": "http", "method": "GET", "headers": [],
+                    "extensions": {"http.response.pathsend": {}},
+                    "asgi": {"spec_version": "2.4"}}, receive, send)
+    assert all(message["type"] != "http.response.pathsend" for message in messages)
+    assert b"".join(message.get("body", b"") for message in messages) == b"original"
+    assert source.closed
+
+
+@pytest.mark.parametrize("data,headers", [
+    (b"", {}),
+    (b"0123456789", {"Range": "bytes=0-1,8-9"}),
+    (b"0123456789", {"Range": "bytes=2-5"}),
+])
+def test_raw_response_never_reopens_a_path(monkeypatch, tmp_path, data, headers):
+    import anyio
+    from app.api.workspace import _RawFileResponse
+
+    path = tmp_path / "raw.bin"
+    path.write_bytes(data)
+    source = path.open("rb")
+
+    async def forbidden_open(*args, **kwargs):
+        raise AssertionError("Raw responses must read the secured descriptor")
+
+    monkeypatch.setattr(anyio, "open_file", forbidden_open)
+    app = FastAPI()
+
+    @app.get("/raw")
+    def raw():
+        return _RawFileResponse(source, "application/octet-stream")
+
+    with TestClient(app) as client:
+        got = client.get("/raw", headers=headers)
+    assert got.status_code == (206 if headers else 200)
+    assert int(got.headers["content-length"]) == len(got.content)
+    if headers.get("Range") == "bytes=0-1,8-9":
+        assert got.headers["content-type"].startswith("multipart/byteranges;")
+        assert b"Content-Range: bytes 0-1/10\r\n\r\n01\r\n" in got.content
+        assert b"Content-Range: bytes 8-9/10\r\n\r\n89\r\n" in got.content
+    else:
+        assert got.content == (b"2345" if headers else data)
+    assert source.closed
+
+
+def test_replaced_workspace_root_is_rejected(monkeypatch, tmp_path):
+    pid = _new_project("ws-root-link")
+    root = Path(workspace._project_path(pid))
+    workspace.save_upload(pid, "a.txt", b"original")
+    version = workspace.get_file(pid, "a.txt").version
+    external = tmp_path / "external"
+    external.mkdir()
+    (external / "a.txt").write_bytes(b"synthetic-secret")
+    old_root = root.with_name(root.name + "-original")
+    root.rename(old_root)
+    root.symlink_to(external, target_is_directory=True)
+    # Keep the original project metadata available independently of its moved
+    # directory, as with a cached/project-external metadata provider.
+    monkeypatch.setattr(workspace, "_project_path", lambda _pid: str(root))
+    try:
+        for action in (
+            lambda: workspace.get_file(pid, "a.txt"),
+            lambda: workspace.raw_file(pid, "a.txt"),
+            lambda: workspace.list_files(pid),
+            lambda: workspace.archive(pid),
+            lambda: workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
+                content="overwrite", expected_version=version)),
+            lambda: workspace.save_upload(pid, "a.txt", b"overwrite"),
+        ):
+            with pytest.raises(BadRequest):
+                action()
+        assert (external / "a.txt").read_bytes() == b"synthetic-secret"
+    finally:
+        root.unlink()
+        old_root.rename(root)
+
+
+def test_get_version_and_metadata_describe_actual_read(monkeypatch):
+    pid = _new_project("ws-read-snapshot")
+    workspace.save_upload(pid, "a.txt", b"old")
+    real_open = workspace._open_file
+    data = "new\r\n保留尾部".encode("utf-8")
+
+    def replaced_open(root, target, mode="rb", **kwargs):
+        target.write_bytes(data)  # Synthetic noncooperating writer after stat.
+        return real_open(root, target, mode, **kwargs)
+
+    monkeypatch.setattr(workspace, "_open_file", replaced_open)
+    got = workspace.get_file(pid, "a.txt")
+    assert got.content.encode("utf-8") == data
+    assert got.version == hashlib.sha256(data).hexdigest()
+    assert got.size == len(data)
+
+
+def test_archive_closes_open_file_when_stream_is_cancelled(monkeypatch):
+    pid = _new_project("ws-zip-cancel")
+    workspace.save_upload(pid, "large.bin", os.urandom(300 * 1024))
+    real_open = workspace._open_file
+    opened = []
+
+    def tracked_open(*args, **kwargs):
+        source = real_open(*args, **kwargs)
+        opened.append(source)
+        return source
+
+    monkeypatch.setattr(workspace, "_open_file", tracked_open)
+    _, chunks = workspace.archive(pid)
+    for chunk in chunks:
+        assert chunk
+        if any(not source.closed for source in opened):
+            break
+    assert any(not source.closed for source in opened)
+    chunks.close()
+    assert all(source.closed for source in opened)
