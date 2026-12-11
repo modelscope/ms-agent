@@ -8,11 +8,14 @@ interface Props {
 const { parts, outputs, caption } = Astro.props;
 ---
 
-<div class="agent-diagram" role="img" aria-label={`${parts.join(' / ')} → Agent Harness → ${outputs.join(' / ')}`}>
+<div
+  class="agent-diagram"
+  role="img"
+  aria-label={`${parts.join(' / ')} → Agent Harness → ${outputs.join(' / ')}`}
+>
   <div class="diagram-grid" aria-hidden="true"></div>
   <div class="orbit orbit-one" aria-hidden="true"></div>
   <div class="orbit orbit-two" aria-hidden="true"></div>
-  <span class="diagram-coordinate">MS / AGENT SYSTEM</span>
   <svg class="connectors" viewBox="0 0 560 470" aria-hidden="true">
     <defs
       ><linearGradient id="wire" x2="0" y2="1"
@@ -23,6 +26,15 @@ const { parts, outputs, caption } = Astro.props;
       d="M125 116H180Q200 116 200 140V217H242M435 116H380Q360 116 360 140V217H318M125 292H180Q200 292 200 270V249H242M435 292H380Q360 292 360 270V249H318"
     ></path>
     <path d="M280 278V355M110 391V373Q110 355 130 355H430Q450 355 450 373V391M280 355V391"></path>
+    <g class="signal-paths">
+      <path pathLength="100" d="M125 116H180Q200 116 200 140V217H242"></path>
+      <path pathLength="100" d="M435 116H380Q360 116 360 140V217H318"></path>
+      <path pathLength="100" d="M125 292H180Q200 292 200 270V249H242"></path>
+      <path pathLength="100" d="M435 292H380Q360 292 360 270V249H318"></path>
+      <path pathLength="100" d="M280 278V355H130Q110 355 110 373V391"></path>
+      <path pathLength="100" d="M280 278V391"></path>
+      <path pathLength="100" d="M280 278V355H430Q450 355 450 373V391"></path>
+    </g>
     <circle cx="200" cy="184" r="3" fill="#9bb6ed"></circle>
     <circle cx="360" cy="272" r="3" fill="#9bb6ed"></circle>
   </svg>

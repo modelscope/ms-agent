@@ -15,7 +15,7 @@ for (const page of pages) {
   assert.equal(new Set(ids).size, ids.length, `${page}: duplicate element IDs`);
   assert.match(html, /<html lang="(?:zh-CN|en)"/);
   assert.equal((html.match(/<h1\b/g) || []).length, 1, `${page}: exactly one main heading`);
-  assert.equal((html.match(/class="install-code"/g) || []).length, 3, `${page}: three installation snippets`);
+  assert.equal((html.match(/class="install-code"/g) || []).length, 4, `${page}: four installation snippets`);
   for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)) {
     if (script[1].trim()) inlineScripts.add(script[1]);
   }

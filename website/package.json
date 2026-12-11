@@ -11,6 +11,7 @@
     "build": "astro build",
     "preview": "astro preview --host 127.0.0.1",
     "check": "astro check && node scripts/check-site.mjs",
+    "test:showcase": "node --test scripts/showcase.test.mjs",
     "format": "prettier --write ."
   },
   "dependencies": {
@@ -21,6 +22,7 @@
     "@fontsource-variable/inter": "5.2.8"
   },
   "devDependencies": {
+    "playwright": "1.62.1",
     "@astrojs/check": "0.9.10",
     "typescript": "5.9.3",
     "axe-core": "4.13.0",

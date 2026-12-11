@@ -1,0 +1,134 @@
+---
+import Icon from './Icon.astro';
+import { type Language } from '../data/content';
+interface Props {
+  language: Language;
+}
+const { language } = Astro.props;
+const zh = language === 'zh';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const chapters = zh
+  ? [
+      '认识 MS-Agent',
+      '智能体协作',
+      'Agent Harness',
+      '自主执行',
+      '工作台演示',
+      '专业应用',
+      '技能进化',
+      '开放生态',
+      '开始构建',
+    ]
+  : [
+      'Meet MS-Agent',
+      'Agents',
+      'Agent Harness',
+      'Autonomy',
+      'WebUI demo',
+      'Applications',
+      'Skill evolution',
+      'Ecosystem',
+      'Get started',
+    ];
+const ids = [
+  'overview',
+  'design',
+  'harness',
+  'autonomy',
+  'demo',
+  'applications',
+  'evolution',
+  'ecosystem',
+  'get-started',
+];
+---
+
+<div id="showcase-controls" hidden>
+  <div class="showcase-topbar">
+    <a class="brand" href="#overview" data-showcase-home
+      ><img src={`${base}/logo.png`} width="31" height="36" alt="" /><span>MS-Agent</span></a
+    >
+    <div class="showcase-top-actions">
+      <label class="showcase-speed">
+        <span class="sr-only">{zh ? '播放节奏' : 'Playback timing'}</span>
+        <select
+          id="showcase-speed"
+          aria-label={zh ? '播放节奏' : 'Playback timing'}
+          title={zh ? '播放节奏' : 'Playback timing'}
+        >
+          <option value="auto" selected>{zh ? '自动' : 'Auto'}</option>
+          <option value="5">{zh ? '5 秒' : '5 seconds'}</option>
+          <option value="8">{zh ? '8 秒' : '8 seconds'}</option>
+          <option value="12">{zh ? '12 秒' : '12 seconds'}</option>
+        </select>
+      </label>
+      <button
+        class="showcase-icon-button"
+        data-showcase-fullscreen
+        aria-label={zh ? '进入全屏' : 'Enter fullscreen'}
+        title={zh ? '全屏（F）' : 'Fullscreen (F)'}><Icon name="fullscreen" size={20} /></button
+      >
+      <button
+        class="showcase-exit"
+        data-showcase-exit
+        aria-label={zh ? '退出播放' : 'Exit presentation'}
+        title={zh ? '退出播放（Esc）' : 'Exit presentation (Esc)'}><Icon name="close" size={18} /></button
+      >
+    </div>
+  </div>
+  <div class="showcase-bottom">
+    <div class="showcase-transport">
+      <div class="showcase-now">
+        <span data-showcase-count>01 / 09</span><strong data-showcase-title>{chapters[0]}</strong>
+      </div>
+      <div class="showcase-playback">
+        <span class="showcase-state" data-showcase-state></span>
+        <button
+          class="showcase-icon-button"
+          data-showcase-prev
+          aria-label={zh ? '上一页' : 'Previous slide'}
+          title={zh ? '上一页（←）' : 'Previous slide (←)'}><Icon name="previous" size={21} /></button
+        >
+        <button
+          class="showcase-toggle"
+          data-showcase-toggle
+          aria-label={zh ? '暂停' : 'Pause'}
+          title={zh ? '暂停（空格）' : 'Pause (Space)'}
+          ><span data-showcase-pause-icon><Icon name="pause" size={20} /></span><span
+            data-showcase-play-icon
+            hidden><Icon name="play" size={20} /></span
+          ></button
+        >
+        <button
+          class="showcase-icon-button"
+          data-showcase-next
+          aria-label={zh ? '下一页' : 'Next slide'}
+          title={zh ? '下一页（→）' : 'Next slide (→)'}><Icon name="next" size={21} /></button
+        >
+      </div>
+    </div>
+    <nav class="showcase-chapters" aria-label={zh ? '介绍目录' : 'Presentation slides'}>
+      {
+        chapters.map((chapter, i) => (
+          <button
+            data-showcase-chapter={ids[i]}
+            data-chapter-title={chapter}
+            aria-current={i === 0 ? 'step' : undefined}
+            aria-label={`${i + 1}. ${chapter}`}
+          >
+            <>
+              <span class="chapter-track">
+                <i />
+              </span>
+              <span class="chapter-label">
+                <span>{String(i + 1).padStart(2, '0')}</span>
+                {chapter}
+              </span>
+            </>
+          </button>
+        ))
+      }
+    </nav>
+    <p class="showcase-notice" data-showcase-notice role="status"></p>
+  </div>
+</div>

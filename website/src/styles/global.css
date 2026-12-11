@@ -249,9 +249,6 @@ h2 {
   font-weight: 700;
   white-space: nowrap;
 }
-.brand-period {
-  color: var(--color-brand);
-}
 .site-header nav {
   display: flex;
   gap: 29px;
@@ -446,14 +443,6 @@ h2 {
 .orbit-two {
   width: 81%;
   aspect-ratio: 1;
-}
-.diagram-coordinate {
-  position: absolute;
-  left: 6%;
-  top: 6%;
-  font-size: var(--type-label);
-  letter-spacing: 0.16em;
-  color: #7289ac;
 }
 .connectors {
   position: absolute;
@@ -1315,19 +1304,6 @@ h2 {
   font-size: var(--type-ui);
   padding: 8px 12px;
 }
-.demo-caption {
-  font-size: var(--type-small);
-  line-height: 1.8;
-  text-align: center;
-  color: #596d8c;
-  margin-top: 17px;
-}
-.demo-caption span {
-  display: block;
-  color: #606d82;
-  font-size: var(--type-label);
-  margin-top: 2px;
-}
 .demo-benefits {
   display: flex;
   justify-content: center;
@@ -1763,9 +1739,25 @@ h2 {
   margin-top: 29px;
 }
 .install-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
+.install-block > [role='tabpanel'] {
+  grid-area: 2 / 1;
+  min-width: 0;
+  align-self: start;
+}
+/* Keep inactive panels in the sizing grid, but out of view and keyboard navigation. */
+@layer base {
+  /* Match the layer of Tailwind's important [hidden] rule. */
+  .install-block > [role='tabpanel'][hidden] {
+    display: block !important;
+    visibility: hidden;
+  }
+}
 .install-tabs {
+  grid-row: 1;
   display: flex;
   border-bottom: 1px solid #dfe6f2;
   gap: 25px;
@@ -1826,6 +1818,7 @@ h2 {
   min-height: 0;
 }
 .install-block > .install-links {
+  grid-row: 3;
   display: flex;
   gap: 28px;
   border-top: 1px solid #e4eaf4;
@@ -2696,10 +2689,6 @@ html[lang='en'] .eyebrow {
     min-height: 32px;
     width: 100%;
     padding: 8px 12px;
-  }
-  .demo-caption {
-    line-height: 1.8;
-    margin-top: 15px;
   }
   .demo-benefits {
     gap: 17px;

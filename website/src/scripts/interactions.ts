@@ -30,6 +30,10 @@ document.querySelectorAll<HTMLElement>('[data-tab-group]').forEach((group) => {
     });
     if (focus) tab.focus();
   };
+  group.addEventListener('showcase:tab', (event) => {
+    const index = (event as CustomEvent<number>).detail;
+    if (tabs[index]) activate(tabs[index]);
+  });
   tabs.forEach((tab, i) => {
     tab.addEventListener('click', () => activate(tab));
     tab.addEventListener('keydown', (event) => {
@@ -69,7 +73,19 @@ document.querySelectorAll<HTMLButtonElement>('[data-copy]').forEach((button) => 
   });
 });
 
+document.querySelectorAll<HTMLAnchorElement>('[data-install-target]').forEach((link) => {
+  link.addEventListener('click', () => {
+    document
+      .querySelector('#get-started [data-tab-group]')
+      ?.dispatchEvent(new CustomEvent('showcase:tab', { detail: Number(link.dataset.installTarget) }));
+  });
+});
+
 const video = document.querySelector<HTMLVideoElement>('#demo-video');
+if (video) {
+  video.defaultPlaybackRate = 2;
+  video.playbackRate = 2;
+}
 const picture = document.querySelector<HTMLButtonElement>('[data-enlarge]');
 const screenshot = document.querySelector<HTMLImageElement>('#demo-image');
 const play = document.querySelector<HTMLButtonElement>('[data-play]');
@@ -100,6 +116,8 @@ play?.addEventListener('click', async () => {
   const source = video.querySelector('source');
   if (source && !source.hasAttribute('src')) {
     source.src = source.dataset.src || '';
+    video.load();
+  } else if (video.networkState === HTMLMediaElement.NETWORK_NO_SOURCE || video.error) {
     video.load();
   }
   video.hidden = false;
