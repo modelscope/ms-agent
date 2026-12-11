@@ -31,9 +31,7 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
   <header class="site-header" id="top">
     <div class="container nav-wrap">
       <a class="brand" href={`${base}/${language === 'en' ? 'en/' : ''}`} aria-label="MS-Agent"
-        ><img src={`${base}/logo.png`} width="31" height="36" alt="" /><span
-          >MS-Agent<span class="brand-period">.</span></span
-        ></a
+        ><img src={`${base}/logo.png`} width="31" height="36" alt="" /><span>MS-Agent</span></a
       >
       <nav id="main-nav" aria-label={language === 'zh' ? '主导航' : 'Main navigation'}>
         {c.nav.map((n, i) => <a href={`#${anchors[i]}`}>{n}</a>)}
@@ -533,7 +531,7 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
       <div class="footer-main">
         <div>
           <a class="brand" href="#top"
-            ><img src={`${base}/logo.png`} width="28" height="32" alt="" /><span>MS-Agent.</span></a
+            ><img src={`${base}/logo.png`} width="28" height="32" alt="" /><span>MS-Agent</span></a
           ><p>{c.footerLine}</p>
         </div><div class="footer-links">
           <a href="https://modelscope.cn/">ModelScope<Icon name="external" size={13} /></a><a

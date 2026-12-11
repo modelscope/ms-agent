@@ -249,9 +249,6 @@ h2 {
   font-weight: 700;
   white-space: nowrap;
 }
-.brand-period {
-  color: var(--color-brand);
-}
 .site-header nav {
   display: flex;
   gap: 29px;

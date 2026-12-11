@@ -83,8 +83,8 @@ document.querySelectorAll<HTMLAnchorElement>('[data-install-target]').forEach((l
 
 const video = document.querySelector<HTMLVideoElement>('#demo-video');
 if (video) {
-  video.defaultPlaybackRate = 1.5;
-  video.playbackRate = 1.5;
+  video.defaultPlaybackRate = 2;
+  video.playbackRate = 2;
 }
 const picture = document.querySelector<HTMLButtonElement>('[data-enlarge]');
 const screenshot = document.querySelector<HTMLImageElement>('#demo-image');
