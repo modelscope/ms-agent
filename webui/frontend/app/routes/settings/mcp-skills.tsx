@@ -31,8 +31,12 @@ export async function loader({ request }: Route.LoaderArgs) {
     : { scope, mcps: await orThrow(api.listMcps(scope)) }
 }
 
-export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
-  return loadResourceSnapshot(serverLoader)
+export function clientLoader({ request, serverLoader }: Route.ClientLoaderArgs) {
+  const search = new URL(request.url).searchParams
+  return loadResourceSnapshot(serverLoader, [{
+    kind: search.get('tab') === 'skills' ? 'skills' : 'mcps',
+    scope: (search.get('scope') ?? 'global') as Scope
+  }])
 }
 
 export function shouldRevalidate({

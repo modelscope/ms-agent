@@ -78,7 +78,9 @@ export async function loader() {
 }
 
 export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
-  return loadResourceSnapshot(serverLoader)
+  return loadResourceSnapshot(serverLoader, (
+    ['providers', 'models', 'agentSettings', 'mcps', 'skills', 'searchSettings'] as const
+  ).map((kind) => ({ kind, scope: 'global' })))
 }
 
 // Moving between sessions re-ran this whole loader — eight backend calls, six of

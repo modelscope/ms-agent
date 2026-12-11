@@ -213,7 +213,7 @@ function notifyMutation(input: RequestInfo, init: RequestInit | undefined, statu
     || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(init?.method?.toUpperCase() ?? 'GET')) return
   const [path, query] = input.split('?')
   if (!/^\/api\/(mcps|skills|models|providers|agent-settings|instructions|profile|search-settings)(\/|$)/.test(path)
-    && !/^\/api\/projects\/[^/]+\/(workspace|memory)(\/|$)/.test(path)
+    && !/^\/api\/projects(\/|$)/.test(path)
     && !/^\/api\/sessions\/[^/]+\/(model|thinking)$/.test(path)) return
   if (path.startsWith('/api/skills/') && (status === 202 || path.startsWith('/api/skills/operations/'))) return
   let scopes: Scope[] | undefined
@@ -348,6 +348,22 @@ const fp = (path: string) =>
  * Stateless REST helpers. The chat stream is owned by AgentChatProvider +
  * useXChat (see app/lib/agentProvider.ts), not this module.
  */
+const mutationWrites = new Map<string, Promise<unknown>>()
+
+/** Snapshot prior accepted mutations without adding a read to their FIFO. */
+export function waitForApiWrites(key: string): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve()
+  return (mutationWrites.get(key) ?? Promise.resolve()).then(() => {}, () => {})
+}
+
+export function enqueueApiWrite<T>(key: string, run: () => Promise<T>): Promise<T> {
+  if (typeof window === 'undefined') return run()
+  const request = (mutationWrites.get(key) ?? Promise.resolve()).catch(() => {}).then(run)
+  mutationWrites.set(key, request)
+  const clear = () => { if (mutationWrites.get(key) === request) mutationWrites.delete(key) }
+  request.then(clear, clear)
+  return request
+}
 const pendingSkillChecks = new Map<string, Promise<SkillOperation>>()
 const recentSkillChecks = new Map<Scope, { at: number; request: Promise<SkillOperation> }>()
 let skillSettings: Promise<{ auto_check: boolean }> | null = null
@@ -429,8 +445,8 @@ export const api = {
   getContext: (id: string, opts: ApiCallOpts = { silent: true }) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, opts),
   retryContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/context/retry`, { method: 'POST' }, opts),
   compactContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }, opts),
-  getSession: (id: string, opts?: ApiCallOpts) =>
-    json<Session>(`/api/sessions/${pid(id)}`, {}, opts),
+  getSession: (id: string, opts?: ApiCallOpts & { signal?: AbortSignal }) =>
+    json<Session>(`/api/sessions/${pid(id)}`, { signal: opts?.signal }, opts),
   listSessionMessages: (id: string, opts?: ApiCallOpts) =>
     json<SessionMessage[]>(`/api/sessions/${pid(id)}/messages`, {}, opts),
   getSessionPlan: (id: string, opts?: ApiCallOpts) =>
@@ -602,8 +618,8 @@ export const api = {
       undefined,
       { silent: true }
     ),
-  skillOperation: <T = unknown>(id: string) =>
-    json<SkillOperation<T>>(`/api/skills/operations/${pid(id)}`, undefined, {
+  skillOperation: <T = unknown>(id: string, signal?: AbortSignal) =>
+    json<SkillOperation<T>>(`/api/skills/operations/${pid(id)}`, { signal }, {
       silent: true,
       fresh: true
     }),
@@ -781,12 +797,12 @@ export const api = {
       },
       opts
     ),
-  putWorkspaceFile: (projectId: string, path: string, content: string) =>
+  putWorkspaceFile: (projectId: string, path: string, content: string, expectedVersion: string) =>
     json<WorkspaceFile>(
       `/api/projects/${pid(projectId)}/workspace/files/${fp(path)}`,
       {
         method: 'PUT',
-        body: JSON.stringify({ content })
+        body: JSON.stringify({ content, expected_version: expectedVersion })
       }
     ),
   // Rename or move a file/folder within the workspace (both paths are
@@ -811,20 +827,20 @@ export const api = {
   getInstruction: (scope: Scope, opts?: ApiCallOpts) =>
     json<Instruction>(`/api/instructions${q({ scope })}`, undefined, opts),
   putInstruction: (scope: Scope, content: string) =>
-    json<Instruction>(`/api/instructions${q({ scope })}`, {
+    enqueueApiWrite(`instructions:${scope}`, () => json<Instruction>(`/api/instructions${q({ scope })}`, {
       method: 'PUT',
       body: JSON.stringify({ content })
-    }),
+    })),
 
   // Profile (global singleton — user.md analogue)
   getProfile: (opts?: ApiCallOpts) => json<Profile>('/api/profile', undefined, opts),
   putProfile: (
     body: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>
   ) =>
-    json<Profile>('/api/profile', {
+    enqueueApiWrite('profile', () => json<Profile>('/api/profile', {
       method: 'PUT',
       body: JSON.stringify(body)
-    }),
+    })),
 
   // Providers + Models
   getCatalogStatus: () => json<CatalogStatus>('/api/model-catalog'),
@@ -925,10 +941,10 @@ export const api = {
 
   getAgentSettings: (opts?: ApiCallOpts) => json<AgentSettings>('/api/agent-settings', undefined, opts),
   putAgentSettings: (body: Partial<AgentSettings>, opts?: ApiCallOpts) =>
-    json<AgentSettings>('/api/agent-settings', {
+    enqueueApiWrite('agent-settings', () => json<AgentSettings>('/api/agent-settings', {
       method: 'PUT',
       body: JSON.stringify(body)
-    }, opts),
+    }, opts)),
 
   listSearchProviders: () =>
     json<SearchProvider[]>('/api/search-settings/providers'),

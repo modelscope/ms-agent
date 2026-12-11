@@ -34,7 +34,9 @@ export async function loader() {
 }
 
 export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
-  return loadResourceSnapshot(serverLoader)
+  return loadResourceSnapshot(serverLoader, (
+    ['providers', 'models', 'agentSettings'] as const
+  ).map((kind) => ({ kind, scope: 'global' })))
 }
 
 export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {

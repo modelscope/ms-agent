@@ -10,7 +10,7 @@ import {
 } from 'antd'
 import type { MenuProps, TreeDataNode } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { RefObject } from 'react'
+import type { RefObject, SetStateAction } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { EmptyState } from '~/components/common/EmptyState'
 import { FolderTree } from '~/components/common/FolderTree'
@@ -248,15 +248,20 @@ const joinPath = (dir: string, name: string) => (dir ? `${dir}/${name}` : name)
 // user is warned before they have typed a paragraph over someone else's work.
 const OPEN_FILE_POLL_MS = 15_000
 
-// Unsaved text for a file that is not the open one. `disk` is what the file held
-// when the buffer was parked, which is what lets a later save tell an external
-// write from its own. `changed` carries the "changed elsewhere" warning along
-// with it: nothing on the way back can re-derive a warning that was ALREADY up.
+// Unsaved text for a file that is not the open one. `disk` and `version` are
+// the saved baseline the draft was based on. `changed` carries the external
+// change warning across navigation without authorizing a stale overwrite.
 interface ParkedBuffer {
   draft: string
   disk: string
+  version: string | null
   changed: boolean
 }
+
+type BufferWrite =
+  | { status: 'saved'; file: WorkspaceFile }
+  | { status: 'conflict' }
+  | { status: 'failed' }
 
 export function SessionRightRail({
   project,
@@ -269,6 +274,9 @@ export function SessionRightRail({
 }: Props) {
   const { t } = useT()
   const { message, modal } = App.useApp()
+  const scopeRef = useRef({ projectId: project.id })
+  if (scopeRef.current.projectId !== project.id)
+    scopeRef.current = { projectId: project.id }
   const { items, failed, refresh } = useWorkspaceFiles(project.id)
   const files = items ?? (failed ? [] : null)
   const [refreshing, spin] = useSpin()
@@ -289,7 +297,9 @@ export function SessionRightRail({
   // `putSelectedFile` so the two cannot drift.
   const selectedFileRef = useRef<string | null>(null)
   const selectionRevision = useRef(0)
+  const selectionScope = useRef({})
   const putSelectedFile = (path: string | null) => {
+    selectionScope.current = {}
     if (path === null) selectionRevision.current += 1
     selectedFileRef.current = path
     setSelectedFile(path)
@@ -297,8 +307,11 @@ export function SessionRightRail({
   const [fileContent, setFileContent] = useState<string | null>(null)
   // Live editor buffer; diverges from `fileContent` while the user edits.
   const [draft, setDraft] = useState('')
+  const draftRevision = useRef(0)
+  const reloadRequest = useRef(0)
   const [fileLoading, setFileLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const overwritePrompt = useRef(false)
   const [previewKind, setPreviewKind] = useState<PreviewKind>('text')
   // Markdown/HTML files open rendered; 'code' is the editor behind that.
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview')
@@ -310,13 +323,58 @@ export function SessionRightRail({
   // content, so a state read inside that listener would still see the old text
   // and mistake our own write for someone else's.
   const diskContent = useRef<string | null>(null)
+  // CAS always uses the version of the saved buffer, not a later external read.
+  const bufferVersion = useRef<string | null>(null)
+  const pendingWrites = useRef(new Map<string, { target: { projectId: string; path: string }; request: Promise<BufferWrite> }>())
+  const isBufferDirty = (projectId: string, path: string, text: string, disk: string | null, changed: boolean) =>
+    disk !== null && (changed || text !== disk || pendingWrites.current.has(JSON.stringify([projectId, path])))
   // Unsaved buffers of files the user navigated AWAY from. Clicking another file
   // parks the current one here instead of dropping it — an editor that loses what
   // you typed because you looked at a second file is an editor you cannot use.
-  const [stash, setStash] = useState<Record<string, ParkedBuffer>>({})
+  const [stash, setStashState] = useState<Record<string, ParkedBuffer>>({})
+  const editorRef = useRef({ draft, fileContent, externalChanged, stash })
+  editorRef.current = { draft, fileContent, externalChanged, stash }
+  const setStash = (value: SetStateAction<Record<string, ParkedBuffer>>) => {
+    const next = typeof value === 'function' ? value(editorRef.current.stash) : value
+    editorRef.current.stash = next
+    setStashState(next)
+  }
+  const putDraft = (text: string) => {
+    editorRef.current.draft = text
+    setDraft(text)
+  }
+  const putFileContent = (text: string | null) => {
+    editorRef.current.fileContent = text
+    setFileContent(text)
+  }
+  const putExternalChanged = (changed: boolean) => {
+    editorRef.current.externalChanged = changed
+    setExternalChanged(changed)
+  }
+  const projectBuffers = useRef(new Map<string, Record<string, ParkedBuffer>>())
+  const prevProjectRef = useRef(project.id)
+  const collectUnsaved = () => {
+    const buffers = new Map(projectBuffers.current)
+    const current = { ...editorRef.current.stash }
+    const path = selectedFileRef.current
+    const { draft, fileContent, externalChanged } = editorRef.current
+    if (path && fileContent !== null && isBufferDirty(prevProjectRef.current, path, draft, fileContent, externalChanged))
+      current[path] = { draft, disk: fileContent, version: bufferVersion.current, changed: externalChanged }
+    buffers.set(prevProjectRef.current, current)
+    return [...buffers].flatMap(([projectId, entries]) =>
+      Object.entries(entries)
+        .filter(([path, buffer]) => isBufferDirty(projectId, path, buffer.draft, buffer.disk, buffer.changed))
+        .map(([path, buffer]) => ({ projectId, path, buffer })))
+  }
   // The close the guard is holding back, shown as a list of what would be lost.
-  const [unsavedPrompt, setUnsavedPrompt] = useState(false)
+  const [unsavedPrompt, setUnsavedPromptState] = useState(false)
+  const closeRequest = useRef(0)
+  const setUnsavedPrompt = (open: boolean) => {
+    closeRequest.current++
+    setUnsavedPromptState(open)
+  }
   const [savingAll, setSavingAll] = useState(false)
+  const savingAllRef = useRef(false)
   // Set for the one close that follows the user's answer to that prompt, so the
   // guard doesn't ask again about a stash React has not re-rendered without yet.
   const skipGuard = useRef(false)
@@ -324,7 +382,7 @@ export function SessionRightRail({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
 
-  const dirty = selectedFile !== null && draft !== (fileContent ?? '')
+  const dirty = selectedFile !== null && isBufferDirty(prevProjectRef.current, selectedFile, draft, fileContent, externalChanged)
 
   // What the open file can be shown as, beyond its source.
   const docKind = selectedFile ? docKindFor(selectedFile) : null
@@ -346,16 +404,16 @@ export function SessionRightRail({
 
   // Everything holding text that is not on disk: the parked buffers plus the open
   // one, if it has been edited.
-  const unsavedPaths = useMemo(() => {
-    const paths = Object.keys(stash)
-    if (selectedFile && dirty) paths.push(selectedFile)
-    return paths.sort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stash, selectedFile, dirty])
+  const unsavedPaths = Object.entries(stash)
+    .filter(([path, buffer]) => isBufferDirty(prevProjectRef.current, path, buffer.draft, buffer.disk, buffer.changed))
+    .map(([path]) => path)
+  if (selectedFile && dirty) unsavedPaths.push(selectedFile)
+  unsavedPaths.sort()
   const dirtyKeys = useMemo(
     () => unsavedPaths.map((p) => `file:${p}`),
     [unsavedPaths]
   )
+  const unsavedEntries = collectUnsaved()
 
   // Set webkitdirectory attribute via DOM (React doesn't support it natively)
   useEffect(() => {
@@ -367,22 +425,37 @@ export function SessionRightRail({
 
   // The shared hook switches listing scopes immediately. Editor state still
   // belongs to the previous workspace and must be reset on a project switch.
-  const prevProjectRef = useRef(project.id)
   useEffect(() => {
     if (prevProjectRef.current === project.id) return
+    const { draft, fileContent, externalChanged, stash } = editorRef.current
+    const parked = { ...stash }
+    const path = selectedFileRef.current
+    if (path && fileContent !== null && isBufferDirty(prevProjectRef.current, path, draft, fileContent, externalChanged))
+      parked[path] = {
+        draft,
+        disk: fileContent,
+        version: bufferVersion.current,
+        changed: externalChanged
+      }
+    projectBuffers.current.set(prevProjectRef.current, parked)
     prevProjectRef.current = project.id
     putSelectedFile(null)
-    setFileContent(null)
-    setDraft('')
-    // Buffers are keyed by workspace-relative path, which means nothing in
-    // another project's workspace.
-    setStash({})
+    putFileContent(null)
+    putDraft('')
+    diskContent.current = null
+    bufferVersion.current = null
+    setFileLoading(false)
+    putExternalChanged(false)
+    setNewEntry(null)
+    setUnsavedPrompt(false)
+    setStash(projectBuffers.current.get(project.id) ?? {})
+    projectBuffers.current.delete(project.id)
   }, [project.id])
 
   // Re-read the OPEN file after someone else touched the workspace — on the
-  // in-tab event below, on regaining focus, on a poll while it stays open, and
-  // once more right before a save. Defined before the listener, which lists it as
-  // a dependency.
+  // in-tab event below, on regaining focus, and on a poll while it stays open.
+  // Defined before the listener, which lists it as a dependency. Saves use CAS
+  // rather than a non-atomic preflight read.
   //
   // Three outcomes: unchanged on disk (the common one — the event was about
   // other files, or it was our own save), changed while the buffer is clean
@@ -396,11 +469,15 @@ export function SessionRightRail({
     if (!path || previewKind !== 'text') return
     if (diskContent.current === null) return
     const revision = selectionRevision.current
+    const scope = scopeRef.current
+    if (scope.projectId !== project.id) return
     let latest: string
+    let version: string | null
     try {
       const f = await api.getWorkspaceFile(project.id, path)
       if (previewKindOf(f) !== 'text') return
       latest = f.content ?? f.preview ?? ''
+      version = f.version ?? null
     } catch {
       // Gone or unreadable now — the list refresh is the honest signal for that;
       // don't blame the editor for it.
@@ -408,21 +485,24 @@ export function SessionRightRail({
     }
     // A different selection or project may now own this same relative path.
     if (
+      scopeRef.current !== scope ||
       selectionRevision.current !== revision ||
       selectedFileRef.current !== path
     )
       return
     if (latest === diskContent.current) return
     diskContent.current = latest
-    if (dirty) {
-      setExternalChanged(true)
+    const { draft, fileContent, externalChanged } = editorRef.current
+    if (isBufferDirty(project.id, path, draft, fileContent, externalChanged)) {
+      putExternalChanged(true)
       return
     }
-    setFileContent(latest)
-    setDraft(latest)
+    bufferVersion.current = version
+    putFileContent(latest)
+    putDraft(latest)
     // The path comes from the ref above, not from `selectedFile`, so this does
     // not need to be rebuilt when the selection changes.
-  }, [project.id, previewKind, dirty])
+  }, [project.id, previewKind])
 
   const onWorkspaceChanged = useCallback((_created?: string[], refresh = true) => {
     if (refresh) void syncOpenFile()
@@ -559,73 +639,76 @@ export function SessionRightRail({
   // which goes back on top of the file's content so the user's edits survive the
   // round trip through another file.
   const loadPath = (path: string, restore: ParkedBuffer | null) => {
+    if (scopeRef.current.projectId !== project.id) return
     putSelectedFile(path)
     const revision = ++selectionRevision.current
-    setFileContent(null)
-    setDraft('')
+    const scope = scopeRef.current
+    putFileContent(null)
+    putDraft('')
     setPreviewKind('text')
     setViewMode('preview')
-    setExternalChanged(false)
+    putExternalChanged(false)
     diskContent.current = null
+    bufferVersion.current = null
     setFileLoading(true)
     api
       .getWorkspaceFile(project.id, path)
       .then((f) => {
         // A later selection owns the editor, even if it returned to this path.
-        if (selectionRevision.current !== revision) return
+        if (scopeRef.current !== scope || selectionRevision.current !== revision)
+          return
         const kind = previewKindOf(f)
         setPreviewKind(kind)
         if (kind === 'text') {
           const content = f.content ?? f.preview ?? ''
-          setFileContent(content)
-          setDraft(restore ? restore.draft : content)
+          const parked = editorRef.current.stash[path] ?? restore
+          const clean = !parked || !isBufferDirty(project.id, path, parked.draft, content, parked.changed)
+          putFileContent(clean ? content : parked.disk)
+          putDraft(parked ? parked.draft : content)
+          bufferVersion.current = clean ? f.version ?? null : parked.version
           diskContent.current = content
-          // The badge means "this draft no longer sits on top of what is on disk",
-          // which stays true across a trip through another file — whether it was
-          // already up when the buffer was parked, or the file moved on while it
-          // sat there. `disk !== content` alone covers only the second case: this
-          // line adopts the latest content as the new base, so the next park would
-          // record "same as disk" and the warning would silently vanish on the
-          // second visit. It stops mattering once the draft matches disk again —
-          // then there is nothing left to overwrite.
-          if (
-            restore &&
-            restore.draft !== content &&
-            (restore.changed || restore.disk !== content)
-          )
-            setExternalChanged(true)
+          // A fresh read reports an external change, but cannot silently rebase
+          // an older draft onto that version and authorize an overwrite.
+          putExternalChanged(!clean && (parked.changed || parked.disk !== content))
+          // Keep the parked buffer until the editor has successfully read its disk base.
+          setStash((prev) => {
+            if (!prev[path]) return prev
+            const next = { ...prev }
+            delete next[path]
+            return next
+          })
         }
       })
       .catch(() => {
-        if (selectionRevision.current !== revision) return
+        // An empty string would make a failed read look like an editable, savable file.
+        if (scopeRef.current !== scope || selectionRevision.current !== revision)
+          return
         setPreviewKind('text')
-        setFileContent('')
-        setDraft('')
       })
       .finally(() => {
-        if (selectionRevision.current === revision) setFileLoading(false)
+        if (scopeRef.current === scope && selectionRevision.current === revision)
+          setFileLoading(false)
       })
   }
 
-  // Open a file the user picked. The buffer being left is parked rather than
-  // dropped, and the one parked for `path` comes back with it. Both sides of that
-  // swap are computed here, in one pass over the current stash: an entry parked
-  // through `setStash` would not be readable until the next render.
   const selectPath = (path: string) => {
-    // Already open: re-reading it would be the one click that discards a buffer.
-    if (path === selectedFile) return
+    const selectedFile = selectedFileRef.current
+    const { draft, fileContent, externalChanged, stash } = editorRef.current
+    // Retry failed reads only; re-reading a loaded file would discard its live buffer.
+    if (path === selectedFile) {
+      if (fileContent === null && !fileLoading && previewKind === 'text')
+        loadPath(path, stash[path] ?? null)
+      return
+    }
     const next = { ...stash }
     const parked = next[path] ?? null
-    delete next[path]
-    if (selectedFile && previewKind === 'text') {
-      if (draft !== (fileContent ?? ''))
+    if (selectedFile && previewKind === 'text' && fileContent !== null) {
+      if (isBufferDirty(project.id, selectedFile, draft, fileContent, externalChanged))
         next[selectedFile] = {
           draft,
-          // `diskContent`, not `fileContent`: after an external write the latter
-          // is still the text the draft was based on, while the former is what
-          // the file actually holds — the value a later save has to compare, so
-          // that saving a parked buffer behaves exactly like saving the open one.
-          disk: diskContent.current ?? fileContent ?? '',
+          // Keep the original saved baseline and CAS token across navigation.
+          disk: fileContent,
+          version: bufferVersion.current,
           changed: externalChanged
         }
       else delete next[selectedFile]
@@ -638,15 +721,20 @@ export function SessionRightRail({
   // exists would be offered for saving and fail), or carry them to where the file
   // moved. `dest === null` = deleted. Folders take their children's buffers with
   // them either way.
-  const remapStash = (src: string, dest: string | null) =>
-    setStash((prev) => {
-      const next: Record<string, ParkedBuffer> = {}
-      for (const [p, buf] of Object.entries(prev)) {
-        if (p !== src && !p.startsWith(`${src}/`)) next[p] = buf
-        else if (dest !== null) next[dest + p.slice(src.length)] = buf
-      }
-      return next
-    })
+  const remapStash = (src: string, dest: string | null) => {
+    const current = prevProjectRef.current === project.id
+    const buffers = current ? editorRef.current.stash : projectBuffers.current.get(project.id)
+    if (!buffers) return
+    const next: Record<string, ParkedBuffer> = {}
+    for (const [p, buf] of Object.entries(buffers)) {
+      if (p !== src && !p.startsWith(`${src}/`)) next[p] = buf
+      else if (dest !== null) next[dest + p.slice(src.length)] = buf
+    }
+    if (current) {
+      editorRef.current.stash = next
+      setStash(next)
+    } else projectBuffers.current.set(project.id, next)
+  }
 
   const handleSelect = (key: string) => {
     if (!key.startsWith('file:')) return
@@ -666,6 +754,9 @@ export function SessionRightRail({
   const commitNewEntry = async (name: string) => {
     if (!newEntry) return
     const { dir, kind } = newEntry
+    const scope = scopeRef.current
+    const revision = selectionRevision.current
+    const path = selectedFileRef.current
     // Close the row first: the creation is the user's answer to it, and leaving
     // it open would invite a second Enter on the same name.
     setNewEntry(null)
@@ -676,6 +767,12 @@ export function SessionRightRail({
       kind,
       existingPaths: (files ?? []).map((f) => f.path)
     })
+    if (
+      scopeRef.current !== scope ||
+      selectionRevision.current !== revision ||
+      selectedFileRef.current !== path
+    )
+      return
     if (!res.ok) {
       message.error(
         res.reason === 'exists'
@@ -693,6 +790,14 @@ export function SessionRightRail({
   // Rewrite the open file's path when it (or its parent folder) is moved/renamed
   // so the editor keeps pointing at the same file after the tree refreshes.
   const remapSelected = (src: string, dest: string) => {
+    for (const [key, pending] of [...pendingWrites.current]) {
+      if (pending.target.projectId !== project.id ||
+        (pending.target.path !== src && !pending.target.path.startsWith(`${src}/`))) continue
+      pendingWrites.current.delete(key)
+      pending.target.path = dest + pending.target.path.slice(src.length)
+      pendingWrites.current.set(JSON.stringify([project.id, pending.target.path]), pending)
+    }
+    if (prevProjectRef.current !== project.id) return
     // Read through the ref: `moveMany` calls this once per move, and each call
     // has to see the previous one's result rather than the same pre-batch state.
     const cur = selectedFileRef.current
@@ -738,12 +843,7 @@ export function SessionRightRail({
         try {
           await api.deleteWorkspaceFile(project.id, path)
           remapStash(path, null)
-          const cur = selectedFileRef.current
-          if (cur === path || cur?.startsWith(`${path}/`)) {
-            putSelectedFile(null)
-            setFileContent(null)
-            setDraft('')
-          }
+          clearSelectedIfUnder([path])
           dispatchWorkspaceChanged(undefined, project.id, false)
         } catch {
           message.error(t.workspace.saveFailed)
@@ -793,35 +893,34 @@ export function SessionRightRail({
   // ---- Batch actions (multi-selection) ----
 
   const clearSelectedIfUnder = (paths: string[]) => {
+    if (prevProjectRef.current !== project.id) return
     const cur = selectedFileRef.current
     if (cur && paths.some((p) => cur === p || cur.startsWith(`${p}/`))) {
       putSelectedFile(null)
-      setFileContent(null)
-      setDraft('')
+      putFileContent(null)
+      putDraft('')
     }
   }
 
-  const deleteMany = (items: { path: string; isDir: boolean }[]) =>
-    modal.confirm({
+  const deleteMany = (items: { path: string; isDir: boolean }[]) => {
+    return modal.confirm({
       title: `${t.workspace.deleteConfirm} ${items.length} ${t.workspace.selectedItems}？`,
       okText: t.workspace.delete,
       okButtonProps: { danger: true },
       cancelText: t.workspace.cancel,
       onOk: async () => {
-        try {
-          await Promise.all(
-            items.map((it) =>
-              api.deleteWorkspaceFile(project.id, it.path).catch(() => {})
-            )
-          )
-          clearSelectedIfUnder(items.map((it) => it.path))
-          for (const it of items) remapStash(it.path, null)
+        const results = await Promise.allSettled(
+          items.map((it) => api.deleteWorkspaceFile(project.id, it.path))
+        )
+        const deleted = items.filter((_, i) => results[i].status === 'fulfilled')
+        clearSelectedIfUnder(deleted.map((it) => it.path))
+        for (const it of deleted) remapStash(it.path, null)
+        if (deleted.length > 0)
           dispatchWorkspaceChanged(undefined, project.id, false)
-        } catch {
-          message.error(t.workspace.saveFailed)
-        }
+        if (deleted.length !== items.length) message.error(t.workspace.saveFailed)
       }
     })
+  }
 
   // Every download fetches its bytes, so failures are ours to report (see
   // lib/download.ts) — an unhandled rejection would otherwise leave the click
@@ -854,18 +953,14 @@ export function SessionRightRail({
 
   const moveMany = async (moves: { src: string; dest: string }[]) => {
     if (moves.length === 0) return
-    try {
-      await Promise.all(
-        moves.map((m) =>
-          api.moveWorkspaceFile(project.id, m.src, m.dest).catch(() => {})
-        )
-      )
-      for (const m of moves) remapSelected(m.src, m.dest)
-      for (const m of moves) remapStash(m.src, m.dest)
-      dispatchWorkspaceChanged(undefined, project.id, false)
-    } catch {
-      message.error(t.workspace.moveFailed)
-    }
+    const results = await Promise.allSettled(
+      moves.map((m) => api.moveWorkspaceFile(project.id, m.src, m.dest))
+    )
+    const moved = moves.filter((_, i) => results[i].status === 'fulfilled')
+    for (const m of moved) remapSelected(m.src, m.dest)
+    for (const m of moved) remapStash(m.src, m.dest)
+    if (moved.length > 0) dispatchWorkspaceChanged(undefined, project.id, false)
+    if (moved.length !== moves.length) message.error(t.workspace.moveFailed)
   }
 
   const treeActions: FolderTreeActions = {
@@ -903,69 +998,85 @@ export function SessionRightRail({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [createEntry?.nonce])
 
-  // Write one buffer to disk, refusing to flatten a change that landed after that
-  // buffer was read. `knownDisk` is what the file held then; null = unknown, so
-  // there is nothing to compare and the write goes ahead.
-  //
-  // Shared by the open file and the parked ones, so "save" means the same thing
-  // whichever of them is being written.
-  const writeBuffer = async (
-    path: string,
-    text: string,
-    knownDisk: string | null
-  ): Promise<
-    | { status: 'saved'; file: WorkspaceFile }
-    | { status: 'conflict'; latest: string }
-    | { status: 'failed' }
-  > => {
-    if (knownDisk !== null) {
-      let latest: string | null = null
-      try {
-        const f = await api.getWorkspaceFile(project.id, path)
-        if (previewKindOf(f) === 'text') latest = f.content ?? f.preview ?? ''
-      } catch {
-        // Unreadable right now — let the PUT below be the one to report it.
-      }
-      if (latest !== null && latest !== knownDisk)
-        return { status: 'conflict', latest }
+  // A same-file return can still have an obsolete read in flight.
+  const reconcileWrite = (projectId: string, path: string, text: string, res: BufferWrite) => {
+    if (res.status === 'failed') return
+    const current = prevProjectRef.current === projectId
+    const selected = current && selectedFileRef.current === path
+    const reconcile = (buffers: Record<string, ParkedBuffer>) => {
+      const buffer = buffers[path]
+      if (!buffer) return buffers
+      const next = { ...buffers }
+      if (res.status === 'saved' && (selected || buffer.draft === text)) delete next[path]
+      else next[path] = res.status === 'saved'
+        ? { ...buffer, disk: text, version: res.file.version ?? null, changed: false }
+        : { ...buffer, changed: true }
+      return next
     }
-    try {
-      return {
-        status: 'saved',
-        file: await api.putWorkspaceFile(project.id, path, text)
+    if (selected) {
+      if (res.status === 'saved') {
+        const latestDraft = editorRef.current.fileContent === null
+          ? editorRef.current.stash[path]?.draft ?? text : editorRef.current.draft
+        // Invalidate reads only; write reconciliation does not use this revision.
+        selectionRevision.current++
+        setFileLoading(false)
+        setPreviewKind('text')
+        putFileContent(text)
+        putDraft(latestDraft)
+        diskContent.current = text
+        bufferVersion.current = res.file.version ?? null
       }
-    } catch {
-      return { status: 'failed' }
+      putExternalChanged(res.status === 'conflict')
     }
+    if (current) setStash(reconcile)
+    else {
+      const buffers = projectBuffers.current.get(projectId)
+      if (buffers) projectBuffers.current.set(projectId, reconcile(buffers))
+    }
+    if (res.status === 'saved') dispatchWorkspaceChanged(undefined, projectId, false)
   }
 
-  // Write the OPEN file. False = nothing was written: the file changed underneath
-  // (recorded so a second press overwrites deliberately), or the request failed.
-  // `quiet` is for the save-all below, which reports once for the whole batch
-  // instead of per file.
+  const writeBuffer = (
+    projectId: string, path: string, text: string,
+    version: string | null | (() => Promise<string | null>)
+  ): Promise<BufferWrite> => {
+    const key = JSON.stringify([projectId, path])
+    const pending = pendingWrites.current.get(key)
+    if (pending) return pending.request
+    const target = { projectId, path }
+    // Register synchronously, before even pre-render callbacks can admit a second PUT.
+    const request = Promise.resolve().then(async (): Promise<BufferWrite> => {
+      let res: BufferWrite
+      try {
+        const expectedVersion = typeof version === 'function' ? await version() : version
+        res = expectedVersion === null ? { status: 'failed' } : {
+          status: 'saved', file: await api.putWorkspaceFile(projectId, path, text, expectedVersion)
+        }
+      } catch (error) {
+        res = (error as { status?: number }).status === 409
+          ? { status: 'conflict' } : { status: 'failed' }
+      }
+      reconcileWrite(target.projectId, target.path, text, res)
+      return res
+    }).finally(() => { pendingWrites.current.delete(JSON.stringify([target.projectId, target.path])) })
+    pendingWrites.current.set(key, { target, request })
+    return request
+  }
+
+  const awaitPendingWrites = async () => {
+    while (pendingWrites.current.size > 0)
+      await Promise.all([...pendingWrites.current.values()].map(pending => pending.request))
+  }
+
   const saveSelected = async (quiet = false): Promise<boolean> => {
-    if (!selectedFile) return false
-    const res = await writeBuffer(selectedFile, draft, diskContent.current)
-    if (res.status === 'conflict') {
-      diskContent.current = res.latest
-      setExternalChanged(true)
-      if (!quiet) message.warning(t.workspace.saveConflict)
-      return false
-    }
-    if (res.status === 'failed') {
-      if (!quiet) message.error(t.workspace.saveFailed)
-      return false
-    }
-    setFileContent(draft)
-    // Our text is now the file's text — recorded before the broadcast below,
-    // whose listener runs synchronously and would otherwise read this write as
-    // someone else's. Also settles a pending conflict: the user chose to
-    // overwrite.
-    diskContent.current = draft
-    setExternalChanged(false)
-    // SSE refreshes shared size / mtime metadata for every workspace view.
-    dispatchWorkspaceChanged(undefined, project.id, false)
-    return true
+    if (scopeRef.current.projectId !== project.id) return false
+    const path = selectedFileRef.current
+    const { draft: text, fileContent } = editorRef.current
+    if (!path || fileContent === null) return false
+    const res = await writeBuffer(project.id, path, text, bufferVersion.current)
+    if (!quiet && res.status === 'failed') message.error(t.workspace.saveFailed)
+    if (!quiet && res.status === 'conflict') message.warning(t.workspace.saveConflict)
+    return res.status === 'saved'
   }
 
   const saveFile = async () => {
@@ -978,48 +1089,104 @@ export function SessionRightRail({
     }
   }
 
-  // Write every unsaved buffer, the open one included. Returns the paths that were
-  // NOT written; those keep their buffer, so a failed save never costs the user
-  // what they typed. A conflicted buffer records the newer disk content, which
-  // makes a second attempt the deliberate overwrite.
   const saveAllUnsaved = async (): Promise<string[]> => {
     const rejected: string[] = []
-    const written: string[] = []
-    const conflicts: Record<string, string> = {}
-    for (const [path, buf] of Object.entries(stash)) {
-      const res = await writeBuffer(path, buf.draft, buf.disk)
-      if (res.status === 'saved') written.push(path)
-      else {
-        if (res.status === 'conflict') conflicts[path] = res.latest
-        rejected.push(path)
-      }
+    for (const { projectId, path, buffer } of collectUnsaved()) {
+      const res = await writeBuffer(projectId, path, buffer.draft, buffer.version)
+      if (res.status !== 'saved') rejected.push(`${projectId}/${path}`)
     }
-    if (written.length > 0 || Object.keys(conflicts).length > 0)
-      setStash((prev) => {
-        const next = { ...prev }
-        for (const p of written) delete next[p]
-        for (const [p, latest] of Object.entries(conflicts))
-          if (next[p]) next[p] = { ...next[p], disk: latest, changed: true }
-        return next
-      })
-    if (written.length > 0) dispatchWorkspaceChanged(undefined, project.id, false)
-    if (selectedFile && dirty && !(await saveSelected(true)))
-      rejected.push(selectedFile)
     return rejected
   }
 
   const selectedLanguage = selectedFile ? languageFor(selectedFile) : ''
 
-  // Drop the buffer and take what's on disk. Confirmed, because the edits being
-  // discarded are the user's and nothing else holds a copy of them. Goes straight
-  // to `loadPath`: `selectPath` would park this buffer and hand it right back.
+  const overwriteOpenFile = () => {
+    const path = selectedFileRef.current
+    const scope = scopeRef.current
+    const revision = selectionRevision.current
+    if (!path || scope.projectId !== project.id || overwritePrompt.current ||
+      pendingWrites.current.has(JSON.stringify([project.id, path]))) return
+    overwritePrompt.current = true
+    modal.confirm({
+      title: t.workspace.overwriteConfirm,
+      content: path,
+      okText: t.workspace.overwrite,
+      okButtonProps: { danger: true },
+      cancelText: t.workspace.cancel,
+      onCancel: () => { overwritePrompt.current = false },
+      onOk: async () => {
+        try {
+          if (scopeRef.current !== scope || selectionRevision.current !== revision ||
+            selectedFileRef.current !== path || editorRef.current.fileContent === null) return
+          setSaving(true)
+          const text = editorRef.current.draft
+          const res = await writeBuffer(project.id, path, text, async () => {
+            const file = await api.getWorkspaceFile(project.id, path, { silent: true, fresh: true })
+            return file.version ?? null
+          })
+          if (res.status === 'failed') message.error(t.workspace.saveFailed)
+          if (res.status === 'conflict') message.warning(t.workspace.saveConflict)
+        } finally {
+          overwritePrompt.current = false
+          setSaving(false)
+        }
+      }
+    })
+  }
+
   const reloadOpenFile = () => {
-    if (!selectedFile) return
+    const path = selectedFileRef.current
+    const scope = scopeRef.current
+    const selection = selectionScope.current
+    if (!path || scope.projectId !== project.id) return
+    const request = ++reloadRequest.current
     modal.confirm({
       title: t.workspace.reloadConfirm,
+      content: path,
       okText: t.workspace.reload,
       cancelText: t.workspace.cancel,
-      onOk: () => loadPath(selectedFile, null)
+      onCancel: () => {
+        if (reloadRequest.current === request) reloadRequest.current++
+      },
+      onOk: async () => {
+        if (reloadRequest.current !== request) return
+        const editRevision = draftRevision.current
+        const text = editorRef.current.draft
+        await awaitPendingWrites()
+        if (reloadRequest.current !== request || draftRevision.current !== editRevision ||
+          scopeRef.current !== scope || selectedFileRef.current !== path ||
+          selectionScope.current !== selection) return
+        const revision = selectionRevision.current
+        try {
+          const file = await api.getWorkspaceFile(project.id, path, { silent: true, fresh: true })
+          if (reloadRequest.current !== request || draftRevision.current !== editRevision ||
+            scopeRef.current !== scope || selectedFileRef.current !== path ||
+            selectionScope.current !== selection || selectionRevision.current !== revision ||
+            editorRef.current.draft !== text) return
+          if (previewKindOf(file) !== 'text') {
+            message.error(t.workspace.reloadFailed)
+            return
+          }
+          const content = file.content ?? file.preview ?? ''
+          selectionRevision.current++
+          setStash((buffers) => {
+            const next = { ...buffers }
+            delete next[path]
+            return next
+          })
+          putFileContent(content)
+          putDraft(content)
+          diskContent.current = content
+          bufferVersion.current = file.version ?? null
+          putExternalChanged(false)
+        } catch {
+          if (reloadRequest.current !== request || draftRevision.current !== editRevision ||
+            scopeRef.current !== scope || selectedFileRef.current !== path ||
+            selectionScope.current !== selection || selectionRevision.current !== revision ||
+            editorRef.current.draft !== text) return
+          message.error(t.workspace.reloadFailed)
+        }
+      }
     })
   }
 
@@ -1034,7 +1201,8 @@ export function SessionRightRail({
         skipGuard.current = false
         return false
       }
-      if (unsavedPaths.length === 0) return false
+      if (collectUnsaved().length === 0 && pendingWrites.current.size === 0 && !savingAllRef.current)
+        return false
       setUnsavedPrompt(true)
       return true
     }
@@ -1052,27 +1220,45 @@ export function SessionRightRail({
     onClose?.()
   }
 
-  const discardAllAndClose = () => {
-    setStash({})
-    // The open file's buffer is state rather than a stash entry: put it back to
-    // the file's content so nothing is left to park on the way out.
-    setDraft(fileContent ?? '')
-    setExternalChanged(false)
-    closeAnyway()
+  const discardAllAndClose = async () => {
+    if (savingAllRef.current) return
+    savingAllRef.current = true
+    const request = closeRequest.current
+    setSavingAll(true)
+    try {
+      await awaitPendingWrites()
+      if (request !== closeRequest.current) return
+      projectBuffers.current.clear()
+      setStash({})
+      putDraft(editorRef.current.fileContent ?? '')
+      putExternalChanged(false)
+      closeAnyway()
+    } finally {
+      savingAllRef.current = false
+      setSavingAll(false)
+    }
   }
 
   const saveAllAndClose = async () => {
+    if (savingAllRef.current) return
+    savingAllRef.current = true
+    const request = closeRequest.current
     setSavingAll(true)
     try {
+      // Settle in-flight writes before collecting buffers and CAS versions.
+      await awaitPendingWrites()
+      if (request !== closeRequest.current) return
       const rejected = await saveAllUnsaved()
-      // Something refused to be written — closing now would throw away exactly
-      // the buffers this prompt exists to protect. Stay open, still listing them.
+      await awaitPendingWrites()
+      if (request !== closeRequest.current) return
       if (rejected.length > 0) {
         message.warning(`${t.workspace.saveSomeFailed}${rejected.join(', ')}`)
         return
       }
+      if (collectUnsaved().length > 0) return
       closeAnyway()
     } finally {
+      savingAllRef.current = false
       setSavingAll(false)
     }
   }
@@ -1313,9 +1499,26 @@ export function SessionRightRail({
                       </Tooltip>
                     </div>
                   </div>
+                  {previewKind === 'text' && externalChanged && (
+                    <div role="alert" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-msa-line-1 bg-msa-fill-warning px-4 py-2">
+                      <span className="flex-1 text-xs text-msa-text-2">{t.workspace.saveConflict}</span>
+                      <Button size="small" disabled={saving} onClick={reloadOpenFile}>
+                        {t.workspace.reload}
+                      </Button>
+                      <Button size="small" danger disabled={saving || fileContent === null} onClick={overwriteOpenFile}>
+                        {t.workspace.overwrite}
+                      </Button>
+                    </div>
+                  )}
                   <div className="min-h-0 flex-1 flex flex-col">
                     {fileLoading ? (
                       <DeferredSkeleton rows={10} className="p-4" />
+                    ) : previewKind === 'text' && fileContent === null ? (
+                      <div className="flex flex-1 items-center justify-center">
+                        <Button onClick={() => selectPath(selectedFile)}>
+                          {t.workspace.refresh}
+                        </Button>
+                      </div>
                     ) : previewKind === 'text' &&
                       docKind === 'markdown' &&
                       viewMode === 'preview' ? (
@@ -1337,7 +1540,10 @@ export function SessionRightRail({
                     ) : previewKind === 'text' ? (
                       <CodeEditor
                         value={draft}
-                        onChange={setDraft}
+                        onChange={(text) => {
+                          draftRevision.current++
+                          putDraft(text)
+                        }}
                         language={selectedLanguage}
                         height="100%"
                         fullFeatures
@@ -1409,7 +1615,7 @@ export function SessionRightRail({
             <Button onClick={() => setUnsavedPrompt(false)}>
               {t.workspace.cancel}
             </Button>
-            <Button danger onClick={discardAllAndClose}>
+            <Button danger disabled={savingAll} onClick={discardAllAndClose}>
               {t.workspace.discardAndClose}
             </Button>
             <Button
@@ -1424,19 +1630,23 @@ export function SessionRightRail({
       >
         <p className="m-0 text-sm text-msa-text-2">{t.workspace.unsavedHint}</p>
         <ul className="m-0 mt-3 flex list-none flex-col gap-1 p-0">
-          {unsavedPaths.map((p) => (
-            <li key={p} className="min-w-0">
-              <button
-                type="button"
-                title={p}
-                onClick={() => {
-                  setUnsavedPrompt(false)
-                  selectPath(p)
-                }}
-                className="max-w-full cursor-pointer truncate border-none bg-transparent p-0 text-sm text-msa-text-brand1"
-              >
-                {p}
-              </button>
+          {unsavedEntries.map(({ projectId, path }) => (
+            <li key={`${projectId}/${path}`} className="min-w-0">
+              {projectId === project.id ? (
+                <button
+                  type="button"
+                  title={path}
+                  onClick={() => {
+                    setUnsavedPrompt(false)
+                    selectPath(path)
+                  }}
+                  className="max-w-full cursor-pointer truncate border-none bg-transparent p-0 text-sm text-msa-text-brand1"
+                >
+                  {path}
+                </button>
+              ) : (
+                <span className="text-sm text-msa-text-2">{projectId}/{path}</span>
+              )}
             </li>
           ))}
         </ul>

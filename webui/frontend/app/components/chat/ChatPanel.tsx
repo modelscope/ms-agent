@@ -228,9 +228,14 @@ export function ChatPanel({
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    if (!mounted.current) return
-    if (!sid && announcedSession.current !== receipt.session_id) {
+    const sessionStarted = !sid && announcedSession.current !== receipt.session_id
+    if (sessionStarted) {
       announcedSession.current = receipt.session_id
+      // Admission binding must survive viewer unmount for later failure recovery.
+      onSessionStarted?.(receipt.session_id, receipt.project_id)
+    }
+    if (!mounted.current) return
+    if (sessionStarted) {
       preserveComposerDraft('new-chat')
       const draft = readComposerDraft('new-chat')
       if (draft) saveComposerDraft(receipt.session_id, draft)
@@ -238,7 +243,6 @@ export function ChatPanel({
       window.history.replaceState(window.history.state, '',
         `/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
       dispatchUrlChange()
-      onSessionStarted?.(receipt.session_id, receipt.project_id)
       revalidator.revalidate()
     }
     refreshPlan()

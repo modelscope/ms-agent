@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '~/lib/api'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
@@ -16,8 +16,11 @@ export function InstructionsCard({ scope }: { scope: Scope }) {
   const savedDraftRevision = useRef(0)
   const savedContent = useRef('')
   const pendingBlur = useRef(false)
+  const activeScope = useRef<Scope | null>(null)
+  const scopeRevision = useRef(0)
 
   const load = useCallback(() => {
+    if (activeScope.current !== scope) return
     const revision = ++requestRevision.current
     const draftAtLoad = draftRevision.current
     const preserveDraft = draftAtLoad !== savedDraftRevision.current
@@ -35,7 +38,8 @@ export function InstructionsCard({ scope }: { scope: Scope }) {
     })
   }, [scope])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    activeScope.current = scope
     setLoaded(false)
     setContent('')
     draftRevision.current = 0
@@ -43,26 +47,33 @@ export function InstructionsCard({ scope }: { scope: Scope }) {
     savedContent.current = ''
     pendingBlur.current = false
     load()
-    return () => { requestRevision.current++ }
-  }, [load])
+    return () => {
+      activeScope.current = null
+      scopeRevision.current++
+      requestRevision.current++
+    }
+  }, [load, scope])
   // Re-fetch when the edit modal saves (it writes to the same endpoint).
   useOnProjectSettingsChanged(load, ['instructions'], scope)
 
   const onBlur = useCallback(async () => {
+    if (activeScope.current !== scope) return
     if (!loaded) {
       pendingBlur.current = true
       return
     }
-    if (content === savedContent.current) {
-      savedDraftRevision.current = draftRevision.current
-      return
-    }
-    const revision = ++requestRevision.current
+    const scopeAtSave = scopeRevision.current
     const draftAtSave = draftRevision.current
-    const saved = await api.putInstruction(scope, content)
-    if (requestRevision.current === revision) {
+    requestRevision.current++
+    try {
+      // Enqueue immediately, before another component can enqueue its write.
+      const saved = await api.putInstruction(scope, content)
+      if (activeScope.current !== scope || scopeRevision.current !== scopeAtSave) return
+      requestRevision.current++
       savedContent.current = saved.content
       savedDraftRevision.current = draftAtSave
+    } catch {
+      // The API reports failures; keep the draft dirty for a subsequent save.
     }
   }, [loaded, content, scope])
 

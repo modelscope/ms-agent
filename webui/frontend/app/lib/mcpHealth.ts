@@ -36,7 +36,7 @@ export function sweepMcpHealth(force = false): Promise<void> {
     generation++
     fetchedAt = 0
     currentRows = {}
-    set({ ...state, sweeping: true })
+    set({ rows: {}, sweeping: true })
   }
   if (inFlight) return force ? inFlight.then(() => sweepMcpHealth()) : inFlight
   const fresh = Object.values(state.rows).every((row) => row.expires_at * 1000 > Date.now())
@@ -72,7 +72,12 @@ export async function testMcpHealth(id: string): Promise<McpHealth> {
 
 export function invalidateMcpHealth() {
   if (listeners.size) void sweepMcpHealth(true)
-  else { generation++; fetchedAt = 0; currentRows = {} }
+  else {
+    generation++
+    fetchedAt = 0
+    currentRows = {}
+    set({ rows: {}, sweeping: false })
+  }
 }
 
 export function useMcpHealth() {

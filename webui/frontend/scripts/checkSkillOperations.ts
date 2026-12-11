@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { waitSkillOperation, SkillOperationError } from '../app/lib/skillManagement'
+import { waitSkillOperation, SkillOperationError, notifySkillCommits } from '../app/lib/skillManagement'
+import { mock } from 'node:test'
 import type { McpHealth, Scope, Skill, SkillItemResult, SkillOperation } from '../app/lib/types'
 import { api, invalidateSkillSettings, subscribeApiChanges, type ApiChange } from '../app/lib/api'
 import { clearResources, getResourceSnapshot, invalidateResources, loadResourceSnapshot, refreshResource, seedResource, subscribeResource, useAgentSettings, useModels, useProviders, useSearchSettings, useSkills } from '../app/lib/resources'
@@ -113,6 +114,27 @@ try {
     (error: unknown) => error instanceof SkillOperationError && error.detail.code === 'PLAN_STALE'
   )
   console.log('PASS cancellation and operation errors remain distinct from item failures')
+
+  const hangingController = new AbortController()
+  const hangingEntered = deferred<void>()
+  globalThis.fetch = async (_url, init) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+    hangingEntered.resolve()
+  })
+  const hanging = waitSkillOperation(operation(), hangingController.signal)
+  await hangingEntered.promise
+  hangingController.abort()
+  await assert.rejects(hanging, { name: 'AbortError' })
+  console.log('PASS cancellation aborts an HTTP request that never replies')
+
+  const now = Date.now
+  let clockReads = 0
+  Date.now = () => now() + (++clockReads > 1 ? 299_990 : 0)
+  try {
+    await assert.rejects(waitSkillOperation(operation(), new AbortController().signal),
+      (error: unknown) => error instanceof SkillOperationError && error.detail.message === 'Timed out')
+  } finally { Date.now = now }
+  console.log('PASS deadline aborts an HTTP request that never replies')
 } finally {
   clearTimeout(timeout)
   globalThis.fetch = originalFetch
@@ -205,6 +227,23 @@ try {
     assert.equal(calls, 4, 'a later navigation seeds new data without a duplicate list request')
     console.log('PASS late route loaders cannot roll back refreshes, while later navigation and other scopes still seed')
   } finally { stopLoaderSkills() }
+
+  for (const kind of ['skills', 'mcps', 'providers', 'models', 'agentSettings', 'searchSettings'] as const) {
+    clearResources()
+    const scope: Scope = kind === 'skills' || kind === 'mcps' ? 'project:first-visit' : 'global'
+    const oldLoad = deferred<unknown>()
+    const loader = loadResourceSnapshot(async () => ({ items: await oldLoad.promise }), [{ kind, scope }])
+    invalidateResources({ kind, scopes: [scope] })
+    const oldItems = kind.endsWith('Settings') ? { enabled: false } : [{ id: 'old-before-mutation' }]
+    oldLoad.resolve(oldItems)
+    const loaded = await loader
+    seedResource(kind, scope, loaded.items as Parameters<typeof seedResource<typeof kind>>[2], loaded.resourceVersions[`${kind}:${scope}`])
+    assert.equal(getResourceSnapshot(kind, scope).items, null, 'a first-visit loader cannot seed after an intervening change')
+    globalThis.fetch = async () => envelope(kind.endsWith('Settings') ? { enabled: true } : [{ id: 'after-mutation' }])
+    await refreshResource(kind, scope)
+    assert.notDeepEqual(getResourceSnapshot(kind, scope).items, oldItems)
+  }
+  console.log('PASS first-visit loaders register all resource kinds before changes can invalidate them')
 
   clearResources()
   calls = 0
@@ -340,11 +379,25 @@ try {
   const newHealth = deferred<Response>()
   globalThis.fetch = async () => newHealth.promise
   const forcedSweep = sweepMcpHealth(true)
-  assert.equal(getMcpHealthSnapshot().rows[health.id].healthy, true)
+  assert.equal(getMcpHealthSnapshot().rows[health.id], undefined)
   newHealth.resolve(envelope([{ ...health, level: 'command', healthy: false }]))
   await forcedSweep
   assert.equal(getMcpHealthSnapshot().rows[health.id].healthy, false)
-  console.log('PASS force refresh retains visible verdicts without merging old-generation results')
+  console.log('PASS force refresh clears invalidated verdicts without merging old-generation results')
+
+  globalThis.fetch = async () => envelope(health)
+  await testMcpHealth(health.id)
+  globalThis.fetch = async () => { throw new Error('Simulated health request failure') }
+  await sweepMcpHealth(true)
+  assert.deepEqual(getMcpHealthSnapshot(), { rows: {}, sweeping: false })
+  globalThis.fetch = async () => envelope([health])
+  await sweepMcpHealth()
+  assert.equal(getMcpHealthSnapshot().rows[health.id].healthy, true)
+  invalidateMcpHealth()
+  assert.deepEqual(getMcpHealthSnapshot(), { rows: {}, sweeping: false })
+  await sweepMcpHealth()
+  assert.equal(getMcpHealthSnapshot().rows[health.id].healthy, true)
+  console.log('PASS failed and unmounted invalidations never expose an old healthy verdict and remain retryable')
 
   const stopHealth = subscribeMcpHealth(() => {})
   calls = 0
@@ -589,7 +642,7 @@ try {
     await flushReads(['/api/agent-settings'])
     await api.putSearchSettings({ enabled: false, provider: 'fixture' })
     await flushReads(['/api/search-settings'])
-    await api.putWorkspaceFile('one', 'new.txt', 'new-content')
+    await api.putWorkspaceFile('one', 'new.txt', 'new-content', 'fixture-version')
     await flushReads(['/api/projects/one/workspace/files'])
     assert.equal(localRevalidations, 0)
     console.log('PASS local model/provider/settings/workspace writes refresh only their dependent resources')
@@ -686,9 +739,43 @@ try {
     await assert.rejects(cancelledApplying, { name: 'AbortError' })
     await assert.rejects(waitSkillOperation(operation({ status: 'succeeded', result: [success] }), abortObserver.signal), { name: 'AbortError' })
     assert.deepEqual(cancelledProgress, ['queued'])
-    assert.deepEqual(localChanges, [])
+    assert.deepEqual(localChanges, [{ path: '/api/skills' }, { path: '/api/skills' }])
+    await flushReads(allSkills)
+    const committed = new Set<string>()
+    notifySkillCommits(operation({ status: 'cancelled', result: [success, failed] }), committed)
+    notifySkillCommits(operation({ status: 'cancelled', result: [success, failed] }), committed)
+    assert.deepEqual(localChanges, [{ path: '/api/skills' }])
+    await flushReads(allSkills)
+    console.log('PASS cancelled applying observers notify confirmed commits without late progress or duplicate receipts')
+
+    writeData = { id: 'one', name: 'renamed' }
+    await api.updateProject('one', { name: 'renamed' })
+    assert.deepEqual(localChanges, [{ path: '/api/projects/one', scopes: undefined }])
     await flushReads([])
-    console.log('PASS cancelled applying observers never publish late or already-completed commits')
+    await api.createProject({ name: 'created' })
+    assert.deepEqual(localChanges, [{ path: '/api/projects', scopes: undefined }])
+    await flushReads([])
+    assert.equal(localRevalidations, 2)
+    console.log('PASS committed project changes refresh locally independently of later workflow steps')
+
+    let boundedRefreshes = 0
+    const boundedQueue = createServerChangeQueue(() => { boundedRefreshes++ })
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      for (let i = 0; i < 20; i++) {
+        boundedQueue.enqueue({ path: '/api/projects/one' })
+        mock.timers.tick(100)
+      }
+      assert.equal(boundedRefreshes, 2)
+      boundedQueue.enqueue({ path: '/api/projects/one' })
+      boundedQueue.dispose()
+      mock.timers.tick(1000)
+      assert.equal(boundedRefreshes, 2)
+    } finally {
+      boundedQueue.dispose()
+      mock.timers.reset()
+    }
+    console.log('PASS continuous notices flush within the maximum wait and disposal clears both timers')
 
     queue.enqueue({ path: '/api/skills' })
     queue.dispose()
@@ -699,7 +786,7 @@ try {
     await api.updateSkill(skill.id, { enabled: true })
     assert.deepEqual(localChanges, [])
     await flushReads([])
-    assert.equal(localRevalidations, 0)
+    assert.equal(localRevalidations, 2)
     console.log('PASS disposed queues and unsubscribed local observers leave no pending refreshes')
   } finally {
     stopLocalChanges()

@@ -2,7 +2,7 @@ import { Input, Select } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { useLoaderData } from 'react-router'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
-import { api, orThrow } from '~/lib/api'
+import { api, enqueueApiWrite, orThrow } from '~/lib/api'
 import { loadResourceSnapshot, useSearchSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import type { SearchSettings } from '~/lib/types'
@@ -23,7 +23,7 @@ export async function loader() {
 }
 
 export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
-  return loadResourceSnapshot(serverLoader)
+  return loadResourceSnapshot(serverLoader, [{ kind: 'searchSettings', scope: 'global' }])
 }
 
 export default function SearchSettingsPage() {
@@ -40,10 +40,20 @@ export default function SearchSettingsPage() {
   // Last value successfully saved per provider, so repeated blurs don't re-PUT
   // the same secret.
   const savedDrafts = useRef<Record<string, string>>({})
+  const keyVersions = useRef<Record<string, number>>({})
+  const settingsRef = useRef(settings)
+  const confirmedSettings = useRef(settings)
+  const settingsVersion = useRef(0)
+  const pendingWrites = useRef(0)
 
   useEffect(() => {
-    if (resource.items) setSettings(resource.items)
-  }, [resource.items])
+    if (pendingWrites.current || resource.refreshing || resource.failed) return
+    if (resource.items) {
+      confirmedSettings.current = resource.items
+      settingsRef.current = resource.items
+      setSettings(resource.items)
+    }
+  }, [resource.items, resource.refreshing, resource.failed])
 
   const provider = providers.find((p) => p.id === settings?.provider) ?? null
   const needsKey = provider?.requires_key ?? true
@@ -59,23 +69,51 @@ export default function SearchSettingsPage() {
     provider?: string
     api_key?: string
   }) => {
-    if (!settings) return
-    const target = patch.provider ?? settings.provider
-    try {
-      const next = await api.putSearchSettings({
-        enabled: patch.enabled ?? settings.enabled,
-        provider: target,
-        // Omitted entirely unless a replacement was typed — sending '' would
-        // clear the stored key on every incidental save.
-        ...(patch.api_key !== undefined ? { api_key: patch.api_key } : {})
-      })
-      setSettings(next)
-      if (patch.api_key !== undefined) {
-        savedDrafts.current[target] = patch.api_key
-      }
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
+    const current = settingsRef.current
+    if (!current) return
+    const target = patch.provider ?? current.provider
+    const version = ++settingsVersion.current
+    const keyVersion = patch.api_key !== undefined
+      ? keyVersions.current[target] = (keyVersions.current[target] ?? 0) + 1
+      : undefined
+    const optimistic = {
+      ...current,
+      enabled: patch.enabled ?? current.enabled,
+      provider: target,
+      ...(target !== current.provider ? { has_key: false, key_status: 'unset' as const } : {})
     }
+    settingsRef.current = optimistic
+    setSettings(optimistic)
+    pendingWrites.current++
+    const write = enqueueApiWrite('search-settings', async () => {
+      try {
+        const next = await api.putSearchSettings({
+          ...patch,
+          ...(patch.api_key !== undefined ? { provider: target } : {})
+        })
+        confirmedSettings.current = next
+        if (version === settingsVersion.current) {
+          settingsRef.current = next
+          setSettings(next)
+        }
+        if (patch.api_key !== undefined && keyVersion === keyVersions.current[target]) {
+          savedDrafts.current[target] = patch.api_key
+        }
+      } catch {
+        // A failed response can follow a partial commit. Keep recovery in the
+        // FIFO queue so the next write uses fresh authoritative settings too.
+        try {
+          confirmedSettings.current = await api.getSearchSettings({ fresh: true })
+        } catch {}
+        if (version === settingsVersion.current) {
+          settingsRef.current = confirmedSettings.current
+          setSettings(confirmedSettings.current)
+        }
+      } finally {
+        pendingWrites.current--
+      }
+    })
+    await write
   }
 
   // '' is the update schema's "clear it" signal. The local draft has to go too,
@@ -84,7 +122,7 @@ export default function SearchSettingsPage() {
   const resetKey = async () => {
     delete savedDrafts.current[providerId]
     setKeyDrafts((prev) => ({ ...prev, [providerId]: '' }))
-    await save({ api_key: '' })
+    await save({ provider: providerId, api_key: '' })
   }
 
   // The toggle carries no policy restriction: enabling web search without a key
@@ -188,7 +226,7 @@ export default function SearchSettingsPage() {
                 onBlur={() => {
                   const next = keyDraft.trim()
                   if (next && next !== savedDrafts.current[providerId]) {
-                    save({ api_key: next })
+                    save({ provider: providerId, api_key: next })
                   }
                 }}
                 suffix={

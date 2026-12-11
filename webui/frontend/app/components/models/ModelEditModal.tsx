@@ -291,10 +291,15 @@ export function ModelEditModal({
         patch.advanced_params = advanced
       }
     }
+    if (baseline && Object.keys(patch).length === 0) {
+      submitPending.current = false
+      onClose()
+      return
+    }
     setSubmitting(true)
     try {
       const saved = baseline
-        ? Object.keys(patch).length ? await api.updateModel(baseline.id, patch) : baseline
+        ? await api.updateModel(baseline.id, patch)
         : await api.createModel({ provider_id: v.provider_id, name: v.name.trim(), ...patch })
       dispatchModelsChanged({ kind: 'models', refresh: false })
       onSaved(saved)

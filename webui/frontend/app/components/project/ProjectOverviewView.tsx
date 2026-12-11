@@ -285,6 +285,7 @@ export function ProjectOverviewView({
                 children: (
                   <WorkspacePanel
                     project={project}
+                    active={activeTab === 'workspace'}
                     onOpenFile={openWorkspaceFile}
                     onNewEntry={startWorkspaceEntry}
                   />
@@ -467,10 +468,12 @@ function RecentChats({
 
 function WorkspacePanel({
   project,
+  active,
   onOpenFile,
   onNewEntry
 }: {
   project: Project
+  active: boolean
   /** Preview a file in the workspace rail drawer. */
   onOpenFile: (path: string) => void
   /** Create an entry in `dir` — opens the same rail, which names it inline. */
@@ -481,6 +484,9 @@ function WorkspacePanel({
   const { t } = useT()
   const { message } = App.useApp()
   const { items, failed, refresh } = useWorkspaceFiles(project.id)
+  useEffect(() => {
+    if (active) void refresh().catch(() => {})
+  }, [active, refresh])
   const files = items ?? (failed ? [] : null)
   const [refreshing, spin] = useSpin()
   const [currentPath, setCurrentPath] = useState('')

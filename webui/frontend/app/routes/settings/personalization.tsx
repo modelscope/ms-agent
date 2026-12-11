@@ -28,7 +28,7 @@ export async function loader() {
 }
 
 export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
-  return loadResourceSnapshot(serverLoader)
+  return loadResourceSnapshot(serverLoader, [{ kind: 'agentSettings', scope: 'global' }])
 }
 
 export default function PersonalizationSettings() {
@@ -40,12 +40,47 @@ export default function PersonalizationSettings() {
   const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
   const settingsVersion = useRef(0)
   const pendingWrites = useRef(0)
-  const saveQueue = useRef<Promise<unknown>>(Promise.resolve())
+  const instructionVersion = useRef(0)
+  const savedInstructionVersion = useRef(0)
+  const instructionRevision = useRef(0)
+  const instructionRead = useRef(0)
+  const profileVersions = useRef({ agent_calls_user: 0, description: 0 })
+  const savedProfileVersions = useRef({ agent_calls_user: 0, description: 0 })
+  const profileRevision = useRef(0)
+  const profileRead = useRef(0)
 
   const loadInstruction = useCallback(() => {
-    void api.getInstruction('global', { fresh: true }).then((r) => setContent(r.content)).catch(() => {})
+    const revision = instructionRevision.current
+    const read = ++instructionRead.current
+    void api.getInstruction('global', { fresh: true }).then((r) => {
+      if (read === instructionRead.current && revision === instructionRevision.current
+        && instructionVersion.current === savedInstructionVersion.current) setContent(r.content)
+    }).catch(() => {})
   }, [])
-  const loadProfile = useCallback(() => { void api.getProfile({ fresh: true }).then(setProfile).catch(() => {}) }, [])
+  const loadProfile = useCallback(() => {
+    const revision = profileRevision.current
+    const read = ++profileRead.current
+    void api.getProfile({ fresh: true }).then((next) => {
+      if (read !== profileRead.current || revision !== profileRevision.current) return
+      setProfile((current) => {
+        const merged = { ...next }
+        for (const field of ['agent_calls_user', 'description'] as const) {
+          if (current && profileVersions.current[field] !== savedProfileVersions.current[field]) {
+            merged[field] = current[field]
+          }
+        }
+        return merged
+      })
+    }).catch(() => {})
+  }, [])
+  useEffect(() => {
+    loadInstruction()
+    loadProfile()
+    return () => {
+      instructionRead.current++
+      profileRead.current++
+    }
+  }, [loadInstruction, loadProfile])
   useOnProjectSettingsChanged(loadInstruction, ['instructions'], 'global')
   useOnProjectSettingsChanged(loadProfile, ['profile'], 'global')
   useEffect(() => {
@@ -53,20 +88,37 @@ export default function PersonalizationSettings() {
   }, [settingsResource.items])
 
   const saveInstruction = async () => {
+    const version = instructionVersion.current
+    instructionRevision.current++
+    const write = api.putInstruction('global', content)
     try {
-      await api.putInstruction('global', content)
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
-    }
+      const next = await write
+      instructionRevision.current++
+      savedInstructionVersion.current = version
+      if (version === instructionVersion.current) setContent(next.content)
+    } catch {}
   }
 
-  const saveProfile = async (patch: Partial<Profile>) => {
+  const saveProfile = async (patch: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>) => {
+    const versions = { ...profileVersions.current }
+    profileRevision.current++
+    const write = api.putProfile(patch)
     try {
-      const next = await api.putProfile(patch)
-      setProfile(next)
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
-    }
+      const next = await write
+      profileRevision.current++
+      for (const field of ['agent_calls_user', 'description'] as const) {
+        if (patch[field] !== undefined) savedProfileVersions.current[field] = versions[field]
+      }
+      setProfile((current) => {
+        const merged = { ...next }
+        for (const field of ['agent_calls_user', 'description'] as const) {
+          if (current && profileVersions.current[field] !== savedProfileVersions.current[field]) {
+            merged[field] = current[field]
+          }
+        }
+        return merged
+      })
+    } catch {}
   }
 
   const updateSettings = async (patch: Partial<AgentSettings>) => {
@@ -77,8 +129,7 @@ export default function PersonalizationSettings() {
     const version = ++settingsVersion.current
     pendingWrites.current++
     setSettings((current) => current ? { ...current, ...patch } : current)
-    const write = saveQueue.current.then(() => api.putAgentSettings(patch))
-    saveQueue.current = write.catch(() => {})
+    const write = api.putAgentSettings(patch)
     try {
       const next = await write
       if (version === settingsVersion.current) setSettings(next)
@@ -102,7 +153,10 @@ export default function PersonalizationSettings() {
         </div>
         <MsaTextArea
           value={content}
-          onChange={(e) => setContent(e.target.value)}
+          onChange={(e) => {
+            instructionVersion.current++
+            setContent(e.target.value)
+          }}
           onBlur={saveInstruction}
           placeholder={t.settings.personalizationDesc}
           autoSize={{ minRows: 8, maxRows: 8 }}
@@ -122,13 +176,11 @@ export default function PersonalizationSettings() {
             <Input
               value={profile?.agent_calls_user ?? ''}
               placeholder={t.profile.callsPlaceholder}
-              onChange={(e) =>
-                setProfile(
-                  profile
-                    ? { ...profile, agent_calls_user: e.target.value }
-                    : null
-                )
-              }
+              onChange={(e) => {
+                profileVersions.current.agent_calls_user++
+                const value = e.target.value
+                setProfile((current) => current ? { ...current, agent_calls_user: value } : current)
+              }}
               onBlur={() =>
                 profile &&
                 saveProfile({ agent_calls_user: profile.agent_calls_user })
@@ -143,11 +195,11 @@ export default function PersonalizationSettings() {
               value={profile?.description ?? ''}
               placeholder={t.profile.descPlaceholder}
               autoSize={{ minRows: 3, maxRows: 8 }}
-              onChange={(e) =>
-                setProfile(
-                  profile ? { ...profile, description: e.target.value } : null
-                )
-              }
+              onChange={(e) => {
+                profileVersions.current.description++
+                const value = e.target.value
+                setProfile((current) => current ? { ...current, description: value } : current)
+              }}
               onBlur={() =>
                 profile && saveProfile({ description: profile.description })
               }

@@ -1,4 +1,4 @@
-import { App, Pagination } from 'antd'
+import { App, Button, Pagination } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
@@ -33,13 +33,14 @@ export function McpsPanel({
   // Scope lives in the URL (?scope=), so it is derived, not mirrored in state.
   const activeScope: Scope =
     (searchParams.get('scope') as Scope | null) ?? 'global'
-  const { items: rows, failed } = useMcps(activeScope)
-  const items = rows ?? (failed ? [] : null)
+  const { items, failed, refreshing, refresh } = useMcps(activeScope)
+  const retry = () => { void refresh().catch(() => {}) }
   const [editingMcp, setEditingMcp] = useState<Mcp | null>(null)
   const [importingInternal, setImportingInternal] = useState<ImportSource>(null)
   const [page, setPage] = useState(1)
 
   const PAGE_SIZE = 12
+  const currentPage = Math.min(page, Math.max(1, Math.ceil((items?.length ?? 0) / PAGE_SIZE)))
 
   const importing = importingProp ?? importingInternal
   const setImporting = onImportingChange ?? setImportingInternal
@@ -100,7 +101,27 @@ export function McpsPanel({
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-auto">
-        {items === null ? (
+        {failed && items !== null && items.length > 0 && (
+          <div role="alert" className="mb-4 flex items-center justify-between gap-2 text-sm text-msa-text-2">
+            <span>{t.errors.requestFailed}</span>
+            <Button size="small" loading={refreshing} onClick={retry}>
+              {t.skillManagement.retry}
+            </Button>
+          </div>
+        )}
+        {failed && (items === null || items.length === 0) ? (
+          <div role="alert">
+            <EmptyState
+              size="lg"
+              description={t.errors.requestFailed}
+              action={
+                <EmptyStateAction loading={refreshing} onClick={retry}>
+                  {t.skillManagement.retry}
+                </EmptyStateAction>
+              }
+            />
+          </div>
+        ) : items === null ? (
           <CardSkeletonGrid />
         ) : items.length === 0 ? (
           <EmptyState
@@ -116,7 +137,7 @@ export function McpsPanel({
           <>
             <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
               {items
-                .slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+                .slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
                 .map((m) => (
                   <McpCard
                     key={m.id}
@@ -165,7 +186,7 @@ export function McpsPanel({
             {items.length > PAGE_SIZE && (
               <div className="mt-4 flex justify-end">
                 <Pagination
-                  current={page}
+                  current={currentPage}
                   pageSize={PAGE_SIZE}
                   total={items.length}
                   onChange={setPage}
@@ -181,7 +202,7 @@ export function McpsPanel({
         open={viaJson}
         scope={activeScope}
         scopeBadge={scopeBadge}
-        items={items ?? []}
+        items={failed ? null : items}
         onSaved={() => onViaJsonChange?.(false)}
         onClose={() => onViaJsonChange?.(false)}
       />

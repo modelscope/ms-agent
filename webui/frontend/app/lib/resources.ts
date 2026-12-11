@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react'
 import { useRouteLoaderData } from 'react-router'
 import type { loader as appLoader } from '~/layouts/app'
-import { api } from './api'
+import { api, invalidateSkillSettings } from './api'
 import type { AgentSettings, Mcp, MemoryProviderOption, Model, Provider, Scope, SearchSettings, Skill, WorkspaceFile } from './types'
 
 export interface ResourceChange {
@@ -16,6 +16,7 @@ type ResourceItems = {
   models: Model[]
   agentSettings: AgentSettings
   searchSettings: SearchSettings
+  skillSettings: { auto_check: boolean }
   memoryProviders: MemoryProviderOption[]
   workspace: WorkspaceFile[]
 }
@@ -27,6 +28,10 @@ const fetchers: { [K in Kind]: (scope: Scope) => Promise<ResourceItems[K]> } = {
   models: () => api.listModels(undefined, { fresh: true }),
   agentSettings: () => api.getAgentSettings({ fresh: true }),
   searchSettings: () => api.getSearchSettings({ fresh: true }),
+  skillSettings: () => {
+    invalidateSkillSettings()
+    return api.skillManagementSettings()
+  },
   memoryProviders: () => api.listMemoryProviders({ fresh: true }),
   workspace: (scope) => api.listWorkspaceFiles(scope.slice('project:'.length), { silent: true, fresh: true })
 }
@@ -48,7 +53,10 @@ type Entry<K extends Kind> = {
 const entries = new Map<string, Entry<Kind>>()
 type ResourceVersions = { resourceVersions?: Record<string, number> }
 
-export async function loadResourceSnapshot<T>(load: () => Promise<T>) {
+export async function loadResourceSnapshot<T>(
+  load: () => Promise<T>, resources: { kind: Kind; scope: Scope }[] = []
+) {
+  for (const { kind, scope } of resources) entryFor(kind, scope)
   // A loader may finish after a newer resource refresh or invalidation.
   const resourceVersions = Object.fromEntries([...entries].map(([key, entry]) => [key, entry.generation]))
   return { ...await load(), resourceVersions }
@@ -153,7 +161,10 @@ export function getResourceSnapshot<K extends Kind>(kind: K, scope: Scope) {
 export function subscribeResource(kind: Kind, scope: Scope, listener: () => void) {
   const entry = entryFor(kind, scope)
   entry.listeners.add(listener)
-  return () => { entry.listeners.delete(listener) }
+  return () => {
+    entry.listeners.delete(listener)
+    if (!entry.listeners.size) entry.stale = true
+  }
 }
 
 function useResource<K extends Kind>(kind: K, scope: Scope | null) {
@@ -177,11 +188,15 @@ function useResource<K extends Kind>(kind: K, scope: Scope | null) {
   const listed = settings?.scope === scope
     ? kind === 'mcps' ? settings.mcps : kind === 'skills' ? settings.skills : undefined
     : undefined
-  const initial = scope === 'global' ? globals[kind] ?? listed : listed
-  const globalSource = kind === 'providers' || kind === 'models' ? catalog ?? app
-    : kind === 'agentSettings' ? personalization ?? catalog ?? app
-    : kind === 'searchSettings' ? search ?? app : app
-  const source = scope === 'global' && globals[kind] !== undefined ? globalSource : settings
+  // Pair each value with the loader that actually supplied it. A matching
+  // settings list is newer than the still-mounted app loader, even globally.
+  const initial = listed ?? (scope === 'global' ? globals[kind] : undefined)
+  const globalSource = kind === 'providers' ? catalog?.providers != null ? catalog : app
+    : kind === 'models' ? catalog?.models != null ? catalog : app
+    : kind === 'agentSettings' ? personalization?.agentSettings != null ? personalization
+      : catalog?.agentSettings != null ? catalog : app
+    : kind === 'searchSettings' ? search?.searchSettings != null ? search : app : app
+  const source = listed !== undefined ? settings : scope === 'global' ? globalSource : undefined
   const generation = scope ? source?.resourceVersions?.[`${kind}:${scope}`] ?? 0 : 0
   const serverSnapshot = useMemo<Snapshot<K>>(() => ({
     items: (initial as ResourceItems[K] | undefined) ??
@@ -215,5 +230,6 @@ export const useProviders = () => useResource('providers', 'global')
 export const useModels = () => useResource('models', 'global')
 export const useAgentSettings = () => useResource('agentSettings', 'global')
 export const useSearchSettings = () => useResource('searchSettings', 'global')
+export const useSkillSettings = () => useResource('skillSettings', 'global')
 export const useMemoryProviders = () => useResource('memoryProviders', 'global')
 export const useWorkspaceFiles = (projectId: string | null) => useResource('workspace', projectId === null ? null : `project:${projectId}`)

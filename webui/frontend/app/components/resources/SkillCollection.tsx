@@ -10,8 +10,8 @@ import { useEffect, useState } from 'react'
 import MoreIcon from '~/assets/icons/more.svg?react'
 import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
 import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
-import { api } from '~/lib/api'
-import { useSkills } from '~/lib/resources'
+import { api, notifyApiChange } from '~/lib/api'
+import { useSkills, useSkillSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import {
   isCancelled,
@@ -47,7 +47,8 @@ export function SkillCollection({
   const [filter, setFilter] = useState('all')
   const [page, setPage] = useState(1)
   const [checking, setChecking] = useState(false)
-  const [autoCheck, setAutoCheck] = useState(true)
+  const { items: managementSettings } = useSkillSettings()
+  const autoCheck = managementSettings?.auto_check ?? true
   const [error, setError] = useState('')
   const pageSize = 12
 
@@ -66,6 +67,7 @@ export function SkillCollection({
       const result = (await operation.run(() =>
         api.checkSkillUpdates(scope, force)
       )) as { remote_status: string }[]
+      notifyApiChange({ path: '/api/skills', scopes: scope === 'global' ? undefined : [scope] })
       if (
         force &&
         result.every(
@@ -79,20 +81,6 @@ export function SkillCollection({
       setChecking(false)
     }
   }
-
-  useEffect(() => {
-    let disposed = false
-    api
-      .skillManagementSettings()
-      .then((settings) => {
-        if (disposed) return
-        setAutoCheck(settings.auto_check)
-      })
-      .catch(() => {})
-    return () => {
-      disposed = true
-    }
-  }, [scope])
 
   const updates =
     items?.filter((item) => item.update?.remote_status === 'available')
@@ -153,7 +141,6 @@ export function SkillCollection({
                         const value = e.target.checked
                         try {
                           await api.setSkillManagementSettings(value)
-                          setAutoCheck(value)
                         } catch {
                           /* global API feedback */
                         }

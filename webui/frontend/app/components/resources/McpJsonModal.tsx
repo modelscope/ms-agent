@@ -1,5 +1,5 @@
 import { App, Button, Modal } from 'antd'
-import { useEffect, useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
@@ -11,7 +11,7 @@ interface McpJsonModalProps {
   open: boolean
   scope: Scope
   scopeBadge?: string
-  items: Mcp[]
+  items: Mcp[] | null
   onSaved: () => void
   onClose: () => void
 }
@@ -36,22 +36,58 @@ export function McpJsonModal({
   const { t } = useT()
   const { message } = App.useApp()
   const original = useMemo(
-    () => JSON.stringify(toMcpServers(items), null, 2),
+    () => items === null ? '' : JSON.stringify(toMcpServers(items), null, 2),
     [items]
   )
   const [text, setText] = useState(original)
+  const [baseline, setBaseline] = useState(original)
   const [saving, setSaving] = useState(false)
+  const draftRef = useRef(original)
+  const baselineRef = useRef(original)
+  const activeScope = useRef(scope)
+  const editorOpen = useRef(false)
+  const editRevision = useRef(0)
+  const pendingWrites = useRef(new Set<Scope>())
 
-  // Reseed on every open, not just when `items` change: this component outlives
-  // the dialog (only the body is destroyed), so an abandoned edit would still be
-  // sitting in `text` the next time the dialog is opened.
-  useEffect(() => {
-    if (open) setText(original)
-  }, [open, original])
+  useLayoutEffect(() => {
+    const changedScope = activeScope.current !== scope
+    const reopened = open && !editorOpen.current
+    if (changedScope || reopened || open !== editorOpen.current) editRevision.current++
+    activeScope.current = scope
+    editorOpen.current = open
+    // External refreshes advance clean drafts only. A real reopen/scope change
+    // discards the previous editor's abandoned draft, even with identical items.
+    if (changedScope || reopened || (open && draftRef.current === baselineRef.current)) {
+      draftRef.current = original
+      setText(original)
+    }
+    baselineRef.current = original
+    setBaseline(original)
+    setSaving(pendingWrites.current.has(scope))
+  }, [open, scope, original])
 
-  const dirty = text !== original
+  useLayoutEffect(() => () => {
+    editorOpen.current = false
+    editRevision.current++
+  }, [])
+
+  const changeDraft = (next: string) => {
+    if (next !== draftRef.current) editRevision.current++
+    draftRef.current = next
+    setText(next)
+  }
+
+  const closeEditor = () => {
+    editorOpen.current = false
+    editRevision.current++
+    onClose()
+  }
+
+  const dirty = text !== baseline
 
   const save = async () => {
+    if (items === null || !editorOpen.current || activeScope.current !== scope || pendingWrites.current.has(scope)) return
+    const revision = editRevision.current
     let parsed
     try {
       parsed = fromMcpServers(text)
@@ -59,29 +95,41 @@ export function McpJsonModal({
       message.error(`${t.resources.jsonInvalid} (${(e as Error).message})`)
       return
     }
+    pendingWrites.current.add(scope)
     setSaving(true)
     try {
       // ONE atomic call. Deleting every server and re-creating them from the
       // document (what this did before) meant a rename left the old server
       // behind whenever its delete was lost to a concurrent one, and a single
       // rejected entry wiped the whole scope, since the deletes had landed.
-      await api.replaceMcps(
+      const saved = await api.replaceMcps(
         scope,
         parsed.map((m) => ({ ...m, scope }))
       )
-      onSaved()
-      // Dismiss on success — the dialog's only other way out is "cancel", which
-      // would read as "discard" right after a save that already landed.
-      onClose()
+      if (activeScope.current !== scope) return
+      const stored = JSON.stringify(toMcpServers(saved), null, 2)
+      baselineRef.current = stored
+      setBaseline(stored)
+      // Both callbacks may dismiss the modal. Never call either for a newer
+      // draft, a reopened editor, or another scope; the API already refreshes.
+      if (editorOpen.current && editRevision.current === revision) {
+        onSaved()
+        if (activeScope.current === scope && editorOpen.current && editRevision.current === revision) {
+          closeEditor()
+        }
+      }
+    } catch {
+      // The API reports failures; retain the draft for retry.
     } finally {
-      setSaving(false)
+      pendingWrites.current.delete(scope)
+      if (activeScope.current === scope) setSaving(false)
     }
   }
 
   return (
     <Modal
       open={open}
-      onCancel={onClose}
+      onCancel={closeEditor}
       // Saving replaces every server in ONE scope, so the title says which —
       // same badge the add/edit dialog carries.
       title={
@@ -93,14 +141,14 @@ export function McpJsonModal({
       // The three buttons this view has always had, now the dialog's footer.
       footer={
         <>
-          <Button onClick={onClose}>{t.resources.cancel}</Button>
-          <Button disabled={!dirty} onClick={() => setText(original)}>
+          <Button onClick={closeEditor}>{t.resources.cancel}</Button>
+          <Button disabled={!dirty} onClick={() => changeDraft(baseline)}>
             {t.resources.jsonReset}
           </Button>
           <Button
             type="primary"
             loading={saving}
-            disabled={!dirty}
+            disabled={items === null || !dirty || saving}
             onClick={save}
           >
             {t.resources.jsonSave}
@@ -115,7 +163,7 @@ export function McpJsonModal({
       <div className="overflow-hidden rounded-xl border border-msa-line-1">
         <CodeEditor
           value={text}
-          onChange={setText}
+          onChange={changeDraft}
           language="json"
           height={460}
         />

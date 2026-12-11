@@ -1,11 +1,8 @@
 import { App, Button, Form, Input, Modal, Radio, Tooltip } from 'antd'
 import type { UploadFile } from 'antd'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from '~/lib/api'
-import {
-  dispatchWorkspaceChanged,
-  dispatchProjectSettingsChanged
-} from '~/lib/events'
+import { dispatchWorkspaceChanged } from '~/lib/events'
 import { collectDroppedFiles } from '~/lib/dropFiles'
 import { useHosted } from '~/lib/hosted'
 import { useAgentSettings } from '~/lib/resources'
@@ -65,9 +62,50 @@ export function NewProjectModal({
   // Editing a project whose memory was ever enabled: the backend is frozen.
   // Creating always starts unlocked — the lock is applied server-side the
   // moment the project is saved with memory on.
-  const backendLocked = !!project?.memory_backend_locked
+  const [createdProject, setCreatedProject] = useState<Project | null>(null)
+  const backendLocked = !!(project ?? createdProject)?.memory_backend_locked
   const [files, setFiles] = useState<UploadFile[]>([])
   const [submitting, setSubmitting] = useState(false)
+  const formRevision = useRef(0)
+  const pendingSubmit = useRef<number | null>(null)
+  const fileRequest = useRef(0)
+  const instructionRequest = useRef(0)
+  const instructionRead = useRef(false)
+  const instructionEdited = useRef(false)
+  const [instructionStatus, setInstructionStatus] = useState<'loading' | 'loaded' | 'failed'>('loading')
+  const projectRef = useRef(project)
+  projectRef.current = project
+  useLayoutEffect(() => {
+    formRevision.current++
+    instructionRequest.current++
+    instructionRead.current = false
+    instructionEdited.current = false
+    setInstructionStatus(project?.id ? 'loading' : 'loaded')
+    pendingSubmit.current = null
+    setSubmitting(false)
+    setCreatedProject(null)
+    return () => { formRevision.current++ }
+  }, [open, project?.id])
+
+  const loadInstruction = useCallback((projectId: string) => {
+    if (pendingSubmit.current !== null) return
+    const revision = formRevision.current
+    const request = ++instructionRequest.current
+    setInstructionStatus('loading')
+    api.getInstruction(`project:${projectId}`, { silent: true, fresh: true })
+      .then((ins) => {
+        if (revision !== formRevision.current || request !== instructionRequest.current) return
+        instructionRead.current = true
+        setInstructionStatus('loaded')
+        // A slow initial read (or retry) must not replace explicit user input.
+        if (!instructionEdited.current) form.setFieldsValue({ instructions: ins.content ?? '' })
+      })
+      .catch(() => {
+        if (revision === formRevision.current && request === instructionRequest.current) {
+          setInstructionStatus('failed')
+        }
+      })
+  }, [form])
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   // Callback ref: set webkitdirectory the moment the input appears in the DOM
@@ -87,7 +125,8 @@ export function NewProjectModal({
     if (!open) return
     setMemoryErrors({})
     let active = true
-    if (isEditing) {
+    const project = projectRef.current
+    if (project) {
       // Edit mode: load existing project data
       setMemoryEnabled(project.memory_enabled ?? true)
       setMemoryBackend(project.memory_backend ?? 'file')
@@ -105,23 +144,17 @@ export function NewProjectModal({
         instructions: '',
         local_path: project.local_path ?? ''
       })
-      // Load existing instruction
-      api
-        .getInstruction(`project:${project.id}`)
-        .then((ins) => {
-          if (!active) return
-          form.setFieldsValue({ instructions: ins.content ?? '' })
-        })
-        .catch(() => {
-          // No instruction saved yet
-        })
+      loadInstruction(project.id)
     } else {
+      // Seed before the asynchronous defaults arrive, never over typed input.
+      setFiles([])
+      form.setFieldsValue({ name: '', instructions: '', local_path: '' })
       // Create mode: reset form with default settings
       const defaults = settingsRef.current
         ? Promise.resolve(settingsRef.current)
         : refreshSettings()
       defaults.then((s) => {
-        if (!active) return
+        if (!active || pendingSubmit.current !== null) return
         setMemoryEnabled(s.default_memory_enabled)
         setMemoryBackend(s.default_memory_backend ?? 'file')
         setMemoryModels({
@@ -132,115 +165,104 @@ export function NewProjectModal({
           memory_embed_model: s.memory_embed_model ?? null,
           memory_recall_top_k: s.memory_recall_top_k ?? null
         })
-        setFiles([])
-        form.setFieldsValue({ name: '', instructions: '', local_path: '' })
       }).catch(() => {})
     }
     return () => { active = false }
-  }, [open, project, form, isEditing, refreshSettings])
+    // A refresh of the same project's metadata is not a new form lifetime.
+  }, [open, project?.id, form, loadInstruction, refreshSettings])
 
   const submit = async () => {
-    const v = await form.validateFields()
-    // The memory-model group is not part of the antd Form, so validate it here.
-    // Only guards the vector backend (the file backend has no such fields).
-    const memoryChanged = !project || !project.memory_enabled ||
-      Object.entries(memoryModels).some(([key, value]) =>
-        key !== 'memory_recall_top_k' && value !== (project[key as keyof Project] ?? null))
-    if (memoryEnabled && memoryBackend === 'vector' && memoryChanged) {
-      const errs = memoryModelErrors(memoryModels)
-      if (Object.keys(errs).length > 0) {
-        setMemoryErrors(errs)
-        message.error(t.personalization.memoryModelIncomplete)
-        return
-      }
-    }
+    if (!open || pendingSubmit.current !== null) return
+    const revision = formRevision.current
+    const writeInstruction = instructionRead.current || instructionEdited.current
+    pendingSubmit.current = revision
+    fileRequest.current++ // Invalidate folder walks started before this submission.
     setSubmitting(true)
     try {
+      const v = await form.validateFields().catch(() => null)
+      if (!v || revision !== formRevision.current) return
+      const memoryChanged = !project || !project.memory_enabled ||
+        Object.entries(memoryModels).some(([key, value]) =>
+          key !== 'memory_recall_top_k' && value !== (project[key as keyof Project] ?? null))
       if (memoryEnabled && memoryBackend === 'vector' && memoryChanged) {
+        const errs = memoryModelErrors(memoryModels)
+        if (Object.keys(errs).length > 0) {
+          setMemoryErrors(errs)
+          message.error(t.personalization.memoryModelIncomplete)
+          return
+        }
         const checked = await api.checkMemoryModels({ ...memoryModels, probe: true }).catch(() => {
-          message.error(t.personalization.memoryCheckFailed)
+          if (revision === formRevision.current) message.error(t.personalization.memoryCheckFailed)
           return null
         })
-        if (!checked) return
+        if (!checked || revision !== formRevision.current) return
         if (!checked.valid) {
           message.error(checked.errors.map((e) => e.message).join('\n'))
           return
         }
       }
-      if (isEditing) {
-        // Update existing project
-        const updated = await api.updateProject(project.id, {
+      const existing = project ?? createdProject
+      const saved = existing
+        ? await api.updateProject(existing.id, {
           name: v.name,
           // local_path is deliberately not sent: it is read-only when editing
           // and the server rejects a change anyway.
           memory_enabled: memoryEnabled,
           // Omitted once locked: the server rejects a change, and re-sending
           // the current value would be a pointless round trip.
-          ...(backendLocked || !memoryEnabled ? {} : { memory_backend: memoryBackend }),
+          ...(existing.memory_backend_locked || !memoryEnabled ? {} : { memory_backend: memoryBackend }),
           ...(memoryEnabled && memoryBackend === 'vector' ? memoryModels : {})
         })
-        await api.putInstruction(`project:${project.id}`, v.instructions.trim())
-        if (files.length > 0) {
-          const uploads = files
-            .filter((f) => f.originFileObj)
-            .map((f) =>
-              api
-                .uploadWorkspaceFile(
-                  project.id,
-                  f.originFileObj!,
-                  f.originFileObj!.webkitRelativePath || f.name
-                )
-                .catch(() => {})
-            )
-          await Promise.all(uploads)
-          dispatchWorkspaceChanged(undefined, project.id, false)
-        }
-        form.resetFields()
-        dispatchProjectSettingsChanged({ kind: 'project', scopes: [`project:${project.id}`], refresh: false })
-        onUpdated?.(updated)
-      } else {
-        // Create new project
-        const created = await api.createProject({
+        : await api.createProject({
           name: v.name,
-          // Omitted rather than sent empty when hosted: the field is not
-          // rendered there, so there is no value to speak for, and the server
-          // already creates the default location for an absent path.
           ...(hosted ? {} : { local_path: v.local_path }),
           memory_enabled: memoryEnabled,
           memory_backend: memoryEnabled ? memoryBackend : 'file',
           ...(memoryEnabled && memoryBackend === 'vector' ? memoryModels : {})
         })
-        if (v.instructions.trim()) {
-          await api.putInstruction(`project:${created.id}`, v.instructions)
-        }
-        if (files.length > 0) {
-          const uploads = files
-            .filter((f) => f.originFileObj)
-            .map((f) =>
-              api
-                .uploadWorkspaceFile(
-                  created.id,
-                  f.originFileObj!,
-                  f.originFileObj!.webkitRelativePath || f.name
-                )
-                .catch(() => {})
-            )
-          await Promise.all(uploads)
-          dispatchWorkspaceChanged(undefined, created.id, false)
-        }
-        form.resetFields()
-        onCreated(created)
+      if (revision !== formRevision.current) return
+      if (!project) setCreatedProject(saved)
+      if (project ? writeInstruction : instructionEdited.current || !!v.instructions.trim()) {
+        await api.putInstruction(`project:${saved.id}`, v.instructions.trim())
       }
+      if (revision !== formRevision.current) return
+      const selected = files.filter((f) => f.originFileObj)
+      const uploads = await Promise.allSettled(selected.map((f) =>
+        api.uploadWorkspaceFile(saved.id, f.originFileObj!, f.originFileObj!.webkitRelativePath || f.name)
+      ))
+      if (uploads.some((result) => result.status === 'fulfilled')) {
+        dispatchWorkspaceChanged(undefined, saved.id, false)
+      }
+      if (revision !== formRevision.current) return
+      const failed = new Set(selected.filter((_, index) => uploads[index].status === 'rejected').map((f) => f.uid))
+      setFiles((prev) => prev.filter((f) => failed.has(f.uid)))
+      if (failed.size > 0) return
+      form.resetFields()
+      if (project) onUpdated?.(saved)
+      else onCreated(saved)
+    } catch {
+      // Successful project creation is retained for retrying unfinished writes.
     } finally {
-      setSubmitting(false)
+      if (revision === formRevision.current) {
+        pendingSubmit.current = null
+        setSubmitting(false)
+      }
     }
+  }
+
+  const guardPendingEdit = (event: React.SyntheticEvent) => {
+    if (pendingSubmit.current === null) return
+    // Keep keyboard navigation to Cancel and the modal's Escape dismissal.
+    if ('key' in event && (event.key === 'Escape' || event.key === 'Tab')) return
+    event.preventDefault()
+    event.stopPropagation()
   }
 
   return (
     <Modal
       open={open}
       title={isEditing ? t.projects.editTitle : t.projects.createTitle}
-      onCancel={onClose}
+      onCancel={() => { formRevision.current++; onClose() }}
       onOk={submit}
       okText={isEditing ? t.projects.save : t.projects.create}
       cancelText={t.projects.cancel}
@@ -248,7 +270,22 @@ export function NewProjectModal({
       destroyOnHidden
       width={520}
     >
-      <Form form={form} layout="vertical" className="!mt-4">
+      <Form
+        form={form}
+        layout="vertical"
+        disabled={submitting}
+        className="!mt-4"
+        // The ref closes the event window before the disabled render commits.
+        onClickCapture={guardPendingEdit}
+        onKeyDownCapture={guardPendingEdit}
+        onBeforeInputCapture={guardPendingEdit}
+        onPasteCapture={guardPendingEdit}
+        onChangeCapture={guardPendingEdit}
+        onValuesChange={(changed) => {
+          if (pendingSubmit.current !== null) return
+          if ('instructions' in changed) instructionEdited.current = true
+        }}
+      >
         <Form.Item
           label={`${t.projects.nameLabel}`}
           name="name"
@@ -257,7 +294,19 @@ export function NewProjectModal({
           <Input placeholder={t.projects.namePlaceholder} autoFocus />
         </Form.Item>
 
-        <Form.Item label={t.newProject.instructionsLabel} name="instructions">
+        <Form.Item
+          label={t.newProject.instructionsLabel}
+          name="instructions"
+          validateStatus={instructionStatus === 'failed' ? 'error' : undefined}
+          help={isEditing && instructionStatus === 'failed' ? (
+            <span role="alert">
+              {t.errors.requestFailed}{' '}
+              <Button type="link" size="small" onClick={() => loadInstruction(project.id)}>
+                {t.skillManagement.retry}
+              </Button>
+            </span>
+          ) : undefined}
+        >
           <Input.TextArea
             rows={3}
             placeholder={t.newProject.instructionsPlaceholder}
@@ -268,19 +317,24 @@ export function NewProjectModal({
         <Form.Item label={t.newProject.addFilesLabel}>
           {/* Unified drop zone: accepts file & folder drops + two pick buttons */}
           <div
+            aria-disabled={submitting}
             className="flex cursor-pointer flex-col items-center gap-3 rounded-lg border border-dashed border-msa-line-2 bg-msa-fill-1 px-4 py-8 transition-colors hover:border-msa-purple-5"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => { if (pendingSubmit.current === null) fileInputRef.current?.click() }}
             onDragOver={(e) => {
               e.preventDefault()
-              e.dataTransfer.dropEffect = 'copy'
+              e.dataTransfer.dropEffect = pendingSubmit.current === null ? 'copy' : 'none'
             }}
             onDrop={async (e) => {
               e.preventDefault()
               e.stopPropagation()
+              if (pendingSubmit.current !== null) return
+              const revision = formRevision.current
+              const request = fileRequest.current
               // Folders are walked (see lib/dropFiles): `dataTransfer.files`
               // would report a dropped directory as one unreadable entry.
               const entries = await collectDroppedFiles(e.dataTransfer)
-              if (entries.length === 0) return
+              if (pendingSubmit.current !== null || revision !== formRevision.current ||
+                request !== fileRequest.current || entries.length === 0) return
               const dropped = entries.map(({ file, path }) => ({
                 uid: `${path}-${file.lastModified}-${Math.random()}`,
                 name: path,
@@ -298,13 +352,15 @@ export function NewProjectModal({
             <div className="flex gap-3" onClick={(e) => e.stopPropagation()}>
               <Button
                 className="rounded-sm"
-                onClick={() => fileInputRef.current?.click()}
+                disabled={submitting}
+                onClick={() => { if (pendingSubmit.current === null) fileInputRef.current?.click() }}
               >
                 {t.workspace.uploadFile}
               </Button>
               <Button
                 className="rounded-sm"
-                onClick={() => folderInputRef.current?.click()}
+                disabled={submitting}
+                onClick={() => { if (pendingSubmit.current === null) folderInputRef.current?.click() }}
               >
                 {t.workspace.uploadFolder}
               </Button>
@@ -314,9 +370,11 @@ export function NewProjectModal({
           <input
             ref={fileInputRef}
             type="file"
+            disabled={submitting}
             multiple
             className="hidden"
             onChange={(e) => {
+              if (pendingSubmit.current !== null) { e.target.value = ''; return }
               if (!e.target.files) return
               const selected = Array.from(e.target.files).map(
                 (file) =>
@@ -335,8 +393,10 @@ export function NewProjectModal({
           <input
             ref={folderRef}
             type="file"
+            disabled={submitting}
             className="hidden"
             onChange={(e) => {
+              if (pendingSubmit.current !== null) { e.target.value = ''; return }
               if (!e.target.files) return
               const selected = Array.from(e.target.files).map(
                 (file) =>
@@ -368,9 +428,11 @@ export function NewProjectModal({
                       type="text"
                       size="small"
                       icon={<CloseIcon className="h-3.5 w-3.5" />}
-                      onClick={() =>
+                      disabled={submitting}
+                      onClick={() => {
+                        if (pendingSubmit.current !== null) return
                         setFiles((prev) => prev.filter((x) => x.uid !== f.uid))
-                      }
+                      }}
                     />
                   </Tooltip>
                 </div>
@@ -395,8 +457,8 @@ export function NewProjectModal({
             >
               <Input
                 placeholder={t.newProject.locationPlaceholder}
-                readOnly={isEditing}
-                disabled={isEditing}
+                readOnly={isEditing || !!createdProject}
+                disabled={isEditing || !!createdProject || submitting}
               />
             </Form.Item>
             {/* Hint styled like the memory-backend one below rather than antd's
@@ -420,6 +482,7 @@ export function NewProjectModal({
               {t.newProject.memoryDesc}
             </span>
             <MsaSwitch checked={memoryEnabled} disabled={submitting} onChange={(enabled) => {
+              if (pendingSubmit.current !== null) return
               setMemoryEnabled(enabled)
               setMemoryErrors({})
             }} />
@@ -433,8 +496,9 @@ export function NewProjectModal({
                 </span>
                 <Radio.Group
                   value={memoryBackend}
-                  disabled={backendLocked}
+                  disabled={backendLocked || submitting}
                   onChange={(e) => {
+                    if (pendingSubmit.current !== null) return
                     setMemoryBackend(e.target.value)
                     setMemoryErrors({})
                   }}
@@ -453,7 +517,9 @@ export function NewProjectModal({
                   <MemoryModelConfig
                     value={memoryModels}
                     errors={memoryErrors}
+                    disabled={submitting}
                     onChange={(patch) => {
+                      if (pendingSubmit.current !== null) return
                       setMemoryModels((cur) => ({ ...cur, ...patch }))
                       setMemoryErrors({})
                     }}

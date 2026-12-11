@@ -1,4 +1,4 @@
-import { Pagination, Segmented } from 'antd'
+import { Button, Pagination, Segmented } from 'antd'
 import { App } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
@@ -41,14 +41,15 @@ export function McpTabPanel({ project }: Props) {
       },
       { replace: true }
     )
-  const { items: rows, failed } = useMcps(activeScope)
-  const items = rows ?? (failed ? [] : null)
+  const { items, failed, refreshing, refresh } = useMcps(activeScope)
+  const retry = () => { void refresh().catch(() => {}) }
   const [importing, setImporting] = useState<ImportSource>(null)
   const [editingMcp, setEditingMcp] = useState<Mcp | null>(null)
   const [viaJson, setViaJson] = useState(false)
   const [page, setPage] = useState(1)
 
   const PAGE_SIZE = 10
+  const currentPage = Math.min(page, Math.max(1, Math.ceil((items?.length ?? 0) / PAGE_SIZE)))
 
   // Reachability, same contract as McpsPanel: the verdicts come from the shared
   // `useMcpHealth` cache (this tab and the composer pill mount together, and
@@ -123,6 +124,7 @@ export function McpTabPanel({ project }: Props) {
           <MsaButton
             variant="tonal"
             className="rounded-[12px] text-[13px]"
+            disabled={items === null || failed}
             onClick={() => setViaJson(true)}
           >
             {t.resources.viaJson}
@@ -140,7 +142,27 @@ export function McpTabPanel({ project }: Props) {
 
       {/* Content */}
       <div className="min-h-0 flex-1 overflow-auto overflow-x-hidden">
-        {items === null ? (
+        {failed && items !== null && items.length > 0 && (
+          <div role="alert" className="mb-4 flex items-center justify-between gap-2 text-sm text-msa-text-2">
+            <span>{t.errors.requestFailed}</span>
+            <Button size="small" loading={refreshing} onClick={retry}>
+              {t.skillManagement.retry}
+            </Button>
+          </div>
+        )}
+        {failed && (items === null || items.length === 0) ? (
+          <div role="alert">
+            <EmptyState
+              size="lg"
+              description={t.errors.requestFailed}
+              action={
+                <EmptyStateAction loading={refreshing} onClick={retry}>
+                  {t.skillManagement.retry}
+                </EmptyStateAction>
+              }
+            />
+          </div>
+        ) : items === null ? (
           <CardSkeletonGrid className="grid grid-cols-1 gap-3 md:grid-cols-2" />
         ) : items.length === 0 ? (
           <EmptyState
@@ -156,7 +178,7 @@ export function McpTabPanel({ project }: Props) {
           <>
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {items
-                .slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+                .slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
                 .map((m) => (
                   <McpCard
                     key={m.id}
@@ -207,7 +229,7 @@ export function McpTabPanel({ project }: Props) {
             {items.length > PAGE_SIZE && (
               <div className="mt-3 flex justify-end">
                 <Pagination
-                  current={page}
+                  current={currentPage}
                   pageSize={PAGE_SIZE}
                   total={items.length}
                   onChange={setPage}
@@ -224,7 +246,7 @@ export function McpTabPanel({ project }: Props) {
         open={viaJson}
         scope={activeScope}
         scopeBadge={scopeBadge}
-        items={items ?? []}
+        items={failed ? null : items}
         onSaved={() => setViaJson(false)}
         onClose={() => setViaJson(false)}
       />
