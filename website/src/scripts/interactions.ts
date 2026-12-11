@@ -30,6 +30,10 @@ document.querySelectorAll<HTMLElement>('[data-tab-group]').forEach((group) => {
     });
     if (focus) tab.focus();
   };
+  group.addEventListener('showcase:tab', (event) => {
+    const index = (event as CustomEvent<number>).detail;
+    if (tabs[index]) activate(tabs[index]);
+  });
   tabs.forEach((tab, i) => {
     tab.addEventListener('click', () => activate(tab));
     tab.addEventListener('keydown', (event) => {
@@ -100,6 +104,8 @@ play?.addEventListener('click', async () => {
   const source = video.querySelector('source');
   if (source && !source.hasAttribute('src')) {
     source.src = source.dataset.src || '';
+    video.load();
+  } else if (video.networkState === HTMLMediaElement.NETWORK_NO_SOURCE || video.error) {
     video.load();
   }
   video.hidden = false;

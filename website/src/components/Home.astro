@@ -7,6 +7,7 @@ import AgentDiagram from './AgentDiagram.astro';
 import ApplicationArt from './ApplicationArt.astro';
 import Ecosystem from './Ecosystem.astro';
 import SkillEvolution from './SkillEvolution.astro';
+import ShowcaseControls from './ShowcaseControls.astro';
 import { content, repo, roleCode, installCode, type Language } from '../data/content';
 interface Props {
   language: Language;
@@ -36,6 +37,7 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
         {c.nav.map((n, i) => <a href={`#${anchors[i]}`}>{n}</a>)}
       </nav>
       <div class="nav-actions">
+        <button class="nav-showcase" data-showcase-start hidden aria-label={language === 'zh' ? '进入展台模式' : 'Start showcase'}><Icon name="screen" size={18} /><span>{language === 'zh' ? '展台模式' : 'Showcase'}</span></button>
         <a class="nav-docs" href={docLink}>{c.docs}<Icon name="external" size={13} /></a><a
           class="language-link"
           href={`${base}/${language === 'zh' ? 'en/' : ''}`}
@@ -49,7 +51,7 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
     </div>
   </header>
   <main id="main">
-    <section class="hero">
+    <section class="hero" id="overview">
       <div class="hero-glow" aria-hidden="true"></div><div class="container">
         <div class="hero-grid">
           <div class="hero-copy">
@@ -66,6 +68,11 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
               <a class="license-label" href={`${repo}/blob/main/LICENSE`}>Apache 2.0</a>
               <span class="entry-points">SDK <i></i> WebUI <i></i> CLI</span>
             </div>
+            <button class="showcase-launch" data-showcase-start hidden>
+              <span class="showcase-launch-icon"><Icon name="play" size={17} /></span>
+              <span>{language === 'zh' ? '让 MS-Agent 自己讲述' : 'Let MS-Agent tell its story'}<small>{language === 'zh' ? '开启展台模式，自动轮播全站' : 'An automatic tour, chapter by chapter'}</small></span>
+              <Icon name="arrow" size={18} />
+            </button>
           </div><AgentDiagram parts={c.parts} outputs={c.outputs} caption={c.heroCaption} />
         </div>
         <div class="feature-strip">
@@ -490,6 +497,7 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
       </div></Section
     >
   </main>
+  <ShowcaseControls language={language} />
   <footer>
     <div class="container">
       <div class="footer-main">
@@ -517,5 +525,6 @@ const frames = ['webui-plan.webp', 'webui-result.webp', 'webui-files.webp'];
   <div class="sr-only" id="announcer" role="status" aria-live="polite"></div>
   <script>
     import '../scripts/interactions';
+    import '../scripts/showcase';
   </script>
 </Layout>

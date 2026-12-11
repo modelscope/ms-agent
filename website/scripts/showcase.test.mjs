@@ -1,0 +1,205 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { chromium } from 'playwright';
+
+const base = process.env.SHOWCASE_URL || 'http://127.0.0.1:4322/ms-agent/';
+const chapters = [
+  'overview',
+  'design',
+  'harness',
+  'autonomy',
+  'demo',
+  'applications',
+  'evolution',
+  'ecosystem',
+  'get-started',
+];
+let browser;
+before(async () => {
+  browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
+});
+after(async () => {
+  await browser?.close();
+});
+
+async function visit(t, path = '', options = {}) {
+  const context = await browser.newContext({ viewport: { width: 1920, height: 1080 }, ...options });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  t.after(async () => {
+    await context.close();
+    assert.deepEqual(errors, [], 'No browser runtime errors');
+  });
+  await page.goto(new URL(path, base).href);
+  await page.waitForFunction(() => document.querySelector('.nav-showcase')?.hidden === false);
+  await page.evaluate(() => document.fonts.ready);
+  return page;
+}
+const scene = (page) => page.locator('#main > .is-current').getAttribute('id');
+const paused = (page) => page.locator('html').evaluate((el) => el.classList.contains('showcase-paused'));
+
+test('ordinary browsing retains navigation, tab keyboard controls and image enlargement', async (t) => {
+  const page = await visit(t);
+  assert.equal(await page.locator('html').evaluate((el) => el.classList.contains('is-showcase')), false);
+  assert.equal(await page.locator('#main > section:visible').count(), 9);
+  await page.locator('#role-tab-1').click();
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.locator('#role-tab-2').getAttribute('aria-selected'), 'true');
+  assert.equal(await page.locator('#role-panel-2').isVisible(), true);
+  await page.locator('[data-enlarge]').click();
+  assert.equal(await page.locator('.image-dialog').evaluate((el) => el.open), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.image-dialog').evaluate((el) => el.open), false);
+});
+
+test('autoplay advances chapters and tabs; pause freezes both; interaction takes priority', async (t) => {
+  const page = await visit(t);
+  await page.clock.install();
+  await page.locator('.nav-showcase').click();
+  await page.locator('#showcase-speed').selectOption('12');
+  await page.clock.runFor(12_200);
+  assert.equal(await scene(page), 'design');
+  await page.clock.runFor(2600);
+  assert.equal(await page.locator('#role-tab-1').getAttribute('aria-selected'), 'true');
+  await page.locator('[data-showcase-toggle]').click();
+  assert.equal(await paused(page), true);
+  await page.clock.runFor(25_000);
+  assert.equal(await scene(page), 'design');
+  assert.equal(await page.locator('#role-tab-1').getAttribute('aria-selected'), 'true');
+  await page.locator('[data-showcase-toggle]').click();
+  await page.locator('#role-tab-3').click();
+  assert.equal(await paused(page), true);
+  await page.clock.runFor(20_000);
+  assert.equal(await scene(page), 'design');
+  assert.equal(await page.locator('#role-tab-3').getAttribute('aria-selected'), 'true');
+});
+
+test('chapter controls and keyboard navigation wrap without restarting paused playback', async (t) => {
+  const page = await visit(t, '?showcase=1');
+  await page.locator('[data-showcase-chapter="get-started"]').click();
+  await page.locator('[data-showcase-next]').click();
+  assert.equal(await scene(page), 'overview');
+  await page.keyboard.press('ArrowLeft');
+  assert.equal(await scene(page), 'get-started');
+  assert.equal(await paused(page), true);
+  await page.locator('[data-showcase-toggle]').focus();
+  await page.keyboard.press('Space');
+  assert.equal(await paused(page), false);
+  await page.keyboard.press('Space');
+  assert.equal(await paused(page), true);
+});
+
+test('exit restores reading position, focus and all nine sections', async (t) => {
+  const page = await visit(t);
+  await page.evaluate(() => scrollTo({ top: 1200, behavior: 'instant' }));
+  const before = await page.evaluate(() => scrollY);
+  // Click the visible sticky button without Playwright scrolling its ancestor into view.
+  const button = await page.locator('.nav-showcase').boundingBox();
+  await page.mouse.click(button.x + button.width / 2, button.y + button.height / 2);
+  await page.locator('[data-showcase-chapter="ecosystem"]').click();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#showcase-controls').isVisible(), false);
+  assert.equal(await page.locator('#main > section:visible').count(), 9);
+  assert.equal(await page.locator('#main > section[inert]').count(), 0);
+  assert.equal(await page.evaluate(() => scrollY), before);
+  assert.equal(await page.locator('.nav-showcase').evaluate((el) => el === document.activeElement), true);
+  assert.equal(new URL(page.url()).searchParams.has('showcase'), false);
+});
+
+test('reduced motion starts paused and still permits explicit playback and navigation', async (t) => {
+  const page = await visit(t, '?showcase=1', { reducedMotion: 'reduce' });
+  assert.equal(await paused(page), true);
+  await page.clock.install();
+  await page.clock.runFor(25_000);
+  assert.equal(await scene(page), 'overview');
+  await page.locator('[data-showcase-next]').click();
+  assert.equal(await scene(page), 'design');
+  await page.locator('[data-showcase-toggle]').click();
+  await page.clock.runFor(20_200);
+  assert.equal(await scene(page), 'harness');
+});
+
+test('demo plays muted, pauses with the tour, and stops when leaving its chapter', async (t) => {
+  const page = await visit(t, '?showcase=1');
+  await page.locator('[data-showcase-chapter="demo"]').click();
+  await page.locator('[data-showcase-toggle]').click();
+  await page.waitForFunction(() => {
+    const v = document.querySelector('#demo-video');
+    return !v.hidden && !v.paused && v.readyState >= 2;
+  });
+  assert.equal(await page.locator('#demo-video').evaluate((v) => v.muted), true);
+  await page.locator('[data-showcase-toggle]').click();
+  assert.equal(await page.locator('#demo-video').evaluate((v) => v.paused), true);
+  await page.locator('[data-showcase-next]').click();
+  assert.equal(await page.locator('#demo-video').evaluate((v) => v.paused && v.hidden), true);
+  assert.equal(await scene(page), 'applications');
+});
+
+test('a failed demo request falls back to its screenshot without stopping the tour', async (t) => {
+  const page = await visit(t, '?showcase=1');
+  await page.route('**/webui-demo.mp4', (route) => route.abort());
+  await page.locator('[data-showcase-chapter="demo"]').click();
+  await page.locator('[data-showcase-toggle]').click();
+  await page.waitForFunction(() => document.querySelector('[data-showcase-notice]').textContent.length > 0);
+  assert.equal(await page.locator('[data-enlarge]').isVisible(), true);
+  assert.equal(await paused(page), false);
+  await page.unroute('**/webui-demo.mp4');
+  await page.locator('[data-play]').click();
+  await page.waitForFunction(() => {
+    const video = document.querySelector('#demo-video');
+    return !video.hidden && !video.paused && video.readyState >= 2;
+  });
+  assert.equal(await paused(page), true, 'Manual playback owns the presentation after retry');
+});
+
+test('fullscreen control enters and exits without losing the current chapter', async (t) => {
+  const page = await visit(t, '?showcase=1');
+  await page.locator('[data-showcase-chapter="harness"]').click();
+  await page.locator('[data-showcase-fullscreen]').click();
+  await page.waitForFunction(() => document.fullscreenElement === document.documentElement);
+  assert.equal(await scene(page), 'harness');
+  await page.locator('[data-showcase-fullscreen]').click();
+  await page.waitForFunction(() => !document.fullscreenElement);
+  assert.equal(await scene(page), 'harness');
+});
+
+test('all chapters fit both desktop languages and retain readable mobile scrolling', async (t) => {
+  for (const language of ['', 'en/']) {
+    for (const viewport of [
+      { width: 1920, height: 1080 },
+      { width: 1366, height: 768 },
+      { width: 390, height: 844 },
+    ]) {
+      const page = await visit(t, `${language}?showcase=1`, { viewport, reducedMotion: 'reduce' });
+      for (const id of chapters) {
+        await page.locator(`[data-showcase-chapter="${id}"]`).click();
+        await page.locator(`#${id}`).evaluate((el) => el.getAnimations().forEach((a) => a.finish()));
+        const bounds = await page.locator(`#${id} > .container`).evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          const m = document.querySelector('#main').getBoundingClientRect();
+          return {
+            left: r.left,
+            right: r.right,
+            top: r.top,
+            bottom: r.bottom,
+            stageTop: m.top,
+            stageBottom: m.bottom,
+            overflow: el.scrollWidth - el.clientWidth,
+          };
+        });
+        assert.ok(
+          bounds.left >= -1 && bounds.right <= viewport.width + 1,
+          `${language}${id}: horizontal bounds`,
+        );
+        assert.ok(bounds.overflow <= 1, `${language}${id}: no horizontal content overflow`);
+        if (viewport.width > 760)
+          assert.ok(
+            bounds.top >= bounds.stageTop - 1 && bounds.bottom <= bounds.stageBottom + 1,
+            `${language}${id}: vertical bounds`,
+          );
+      }
+      await page.close();
+    }
+  }
+});
