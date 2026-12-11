@@ -52,7 +52,7 @@ export function memoryModelErrors(value: MemoryModelValue): MemoryModelErrors {
 
 interface Props {
   value: MemoryModelValue
-  onChange: (patch: Partial<MemoryModelValue>) => void
+  onChange: (patch: Partial<MemoryModelValue>, source?: 'normalize') => void
   /** Fields to flag as invalid (set by the parent on a failed submit). */
   errors?: MemoryModelErrors
   disabled?: boolean
@@ -172,7 +172,7 @@ export function MemoryModelConfig({ value, onChange, errors, disabled = false }:
       !value.memory_embed_provider_id &&
       providers.length
     ) {
-      onChange({ memory_embed_provider_id: providers[0].id })
+      onChange({ memory_embed_provider_id: providers[0].id }, 'normalize')
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [disabled, providers, value.memory_embed_mode, value.memory_embed_provider_id])

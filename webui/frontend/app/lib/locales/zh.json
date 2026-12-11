@@ -303,7 +303,9 @@
     "memoryDocHint": "记忆以一个 Markdown 文件保存，Agent 每轮对话都会读取它。",
     "save": "保存",
     "cancel": "取消",
-    "memorySaved": "记忆已保存"
+    "memorySaved": "记忆已保存",
+    "documentConflictTitle": "文档已在其他位置修改",
+    "documentConflictHint": "用当前草稿覆盖最新文档？取消可继续编辑。"
   },
   "resources": {
     "add": "添加",
@@ -328,6 +330,13 @@
     "noDescription": "暂无服务说明",
     "jsonSave": "保存",
     "jsonReset": "重置",
+    "jsonReload": "重新加载最新配置",
+    "jsonResetConfirm": "放弃当前 JSON 草稿并重新加载最新 MCP 配置？此操作不可撤销。",
+    "jsonConflict": "MCP 配置已在别处变化。当前草稿已保留，点击保存可选择是否覆盖，或重新加载最新配置以放弃草稿。",
+    "jsonConflictTitle": "MCP 配置已变化",
+    "jsonOverwrite": "确认覆盖",
+    "jsonOverwriteConfirm": "用当前草稿覆盖此作用域的全部 MCP 配置？",
+    "jsonUnavailable": "MCP 编辑基线或最新配置不可用。当前草稿已保留，保存已阻止。重新加载最新配置会放弃草稿并重试读取。",
     "jsonInvalid": "JSON 格式不正确，请先修复后再保存",
     "probing": "检测中…",
     "statusOk": "连接测试通过",

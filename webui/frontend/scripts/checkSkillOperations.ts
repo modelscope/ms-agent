@@ -651,7 +651,7 @@ try {
     const onSettings = (event: Event) => { settingsChanges.push((event as CustomEvent).detail) }
     window.addEventListener('msa:project-settings-changed', onSettings)
     try {
-      await api.putInstruction('project:one', 'new instructions')
+      await api.putInstruction('project:one', 'new instructions', '')
       assert.deepEqual(localChanges, [{ path: '/api/instructions', scopes: ['project:one'] }])
       await flushReads([])
       await api.putProfile({ description: 'new profile' })

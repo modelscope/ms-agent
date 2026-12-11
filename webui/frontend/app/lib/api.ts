@@ -511,11 +511,16 @@ export const api = {
    * atomic call for the raw-JSON editor, whose document IS the whole scope.
    * Doing it client-side (delete every server, then re-create) lost everything
    * whenever a later create was rejected. */
-  replaceMcps: (scope: Scope, servers: Omit<Mcp, 'id' | 'created_at'>[]) =>
+  replaceMcps: (
+    scope: Scope,
+    servers: Omit<Mcp, 'id' | 'created_at'>[],
+    expected_servers?: Omit<Mcp, 'id' | 'created_at'>[],
+    opts?: ApiCallOpts
+  ) =>
     json<Mcp[]>('/api/mcps', {
       method: 'PUT',
-      body: JSON.stringify({ scope, servers })
-    }),
+      body: JSON.stringify({ scope, servers, expected_servers })
+    }, opts),
   updateMcp: (
     id: string,
     body: Partial<Omit<Mcp, 'id' | 'created_at' | 'scope'>>
@@ -535,7 +540,7 @@ export const api = {
    *  every surface, rather than calling this per mount. */
   reconnectMcp: (id: string) =>
     json<{ scheduled: number; status: 'scheduled' }>(`/api/mcps/${pid(id)}/reconnect`, { method: 'POST' }),
-  listMcpHealth: () => json<McpHealth[]>('/api/mcps/health'),
+  listMcpHealth: (opts?: ApiCallOpts) => json<McpHealth[]>('/api/mcps/health', undefined, opts),
 
   // Skills
   listSkills: (scope?: Scope, opts?: ApiCallOpts) =>
@@ -722,11 +727,11 @@ export const api = {
   // 400). Same store as the item endpoints above, viewed wholesale.
   getMemoryDoc: (projectId: string, opts?: ApiCallOpts) =>
     json<MemoryDoc>(`/api/projects/${pid(projectId)}/memory/doc`, {}, opts),
-  putMemoryDoc: (projectId: string, content: string) =>
+  putMemoryDoc: (projectId: string, content: string, expectedContent: string, opts?: ApiCallOpts) =>
     json<MemoryDoc>(`/api/projects/${pid(projectId)}/memory/doc`, {
       method: 'PUT',
-      body: JSON.stringify({ content })
-    }),
+      body: JSON.stringify({ content, expected_content: expectedContent })
+    }, opts),
 
   // Workspace files
   listWorkspaceFiles: (projectId: string, opts?: ApiCallOpts) =>
@@ -826,11 +831,11 @@ export const api = {
   // the project rail's InstructionsCard.
   getInstruction: (scope: Scope, opts?: ApiCallOpts) =>
     json<Instruction>(`/api/instructions${q({ scope })}`, undefined, opts),
-  putInstruction: (scope: Scope, content: string) =>
+  putInstruction: (scope: Scope, content: string, expectedContent: string, opts?: ApiCallOpts) =>
     enqueueApiWrite(`instructions:${scope}`, () => json<Instruction>(`/api/instructions${q({ scope })}`, {
       method: 'PUT',
-      body: JSON.stringify({ content })
-    })),
+      body: JSON.stringify({ content, expected_content: expectedContent })
+    }, opts)),
 
   // Profile (global singleton — user.md analogue)
   getProfile: (opts?: ApiCallOpts) => json<Profile>('/api/profile', undefined, opts),

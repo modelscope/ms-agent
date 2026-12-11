@@ -122,6 +122,8 @@ const form = {
   async validateFields() { return { ...this.values } }
 }
 const settings = { default_memory_enabled: true, default_memory_backend: 'file', default_model_id: 'fixture-model' }
+const memoryModelDefaults = { memory_llm_provider_id: null, memory_llm_model: null, memory_embed_mode: 'provider',
+  memory_embed_provider_id: null, memory_embed_model: null, memory_recall_top_k: null }
 const eligibleModels = [{ id: 'fixture-model', provider_id: 'fixture-provider', effective_supports_vision: true }]
 const eligibleProviders = [{ id: 'fixture-provider', enabled: true }]
 let selectionReady = () => Promise.resolve({ modelId: 'fixture-model', reasoningEffort: undefined })
@@ -133,7 +135,17 @@ const emptyItems: unknown[] = []
 const appData = { projects: emptyItems, sessions: [] as { id: string; unread: boolean }[], agentSettings: {} }
 let chatFixture: any
 let realUseSessionChat: ((...args: any[]) => any) | undefined
+let realUseOnProjectSettingsChanged: ((...args: any[]) => any) | undefined
+const memoryNotices: string[] = []
+const documentConfirmations: any[] = []
+const personalizationInitial = {
+  instruction: { content: 'instruction baseline' },
+  profile: { agent_calls_user: 'original name', description: 'original description' },
+  agentSettings: settings
+}
 const hostEffects = { revalidations: 0, urlChanges: 0, historyChanges: 0 }
+const navigations: string[] = []
+let revalidation: Promise<void> | undefined
 let availableSkills: any[] = []
 const refresh = () => defaults ?? Promise.resolve(settings)
 const dict = JSON.parse(readFileSync(new URL('../app/lib/locales/en.json', import.meta.url), 'utf8'))
@@ -147,10 +159,16 @@ function loadComponent(relative: string, name: string): (...args: any[]) => any 
     if (id === 'react') return hooks
     if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' }
     if (id === 'antd') return {
-      App: { useApp: () => ({ message: { error() {}, warning() {} } }) },
+      App: { useApp: () => ({ message: { error() {}, warning() {}, success(text: string) { memoryNotices.push(text) } },
+        modal: { confirm(options: any) {
+          documentConfirmations.push(options)
+          return { destroy() { options.destroyed = true; options.afterClose?.() } }
+        } } }) },
       Input: { TextArea: 'TextArea' },
-      Radio: { Group: 'RadioGroup' }, Button: 'Button', Modal: 'Modal', Tooltip: 'Tooltip',
-      Dropdown: 'Dropdown', Typography: { Text: 'TypographyText' }
+      Radio: { Group: 'RadioGroup' }, AutoComplete: 'AutoComplete', InputNumber: 'InputNumber', Select: 'Select',
+      Button: 'Button', Modal: 'Modal', Tooltip: 'Tooltip',
+      Dropdown: 'Dropdown', Typography: { Text: 'TypographyText', Title: 'TypographyTitle' },
+      Skeleton: {}, Tabs: 'Tabs', Drawer: 'Drawer', Segmented: 'Segmented', Table: 'Table', Space: 'Space', Popconfirm: 'Popconfirm'
     }
     if (id === '~/lib/api' || id === './api') return { api, ApiError, describeFailure }
     if (id === './agentProvider') return agentProvider
@@ -166,14 +184,18 @@ function loadComponent(relative: string, name: string): (...args: any[]) => any 
       }
     }
     if (id === '~/lib/i18n' || id === './i18n') return { useT: () => ({ t: dict }) }
-    if (id === '~/lib/events' || id === './events') return new Proxy({}, { get: (_target, key) => () => {
-      if (key === 'dispatchUrlChange') hostEffects.urlChanges++
+    if (id === '~/lib/events' || id === './events') return new Proxy({}, { get: (_target, key) => {
+      if (key === 'useOnProjectSettingsChanged' && realUseOnProjectSettingsChanged) return realUseOnProjectSettingsChanged
+      return () => { if (key === 'dispatchUrlChange') hostEffects.urlChanges++ }
     } })
     if (id === '~/lib/clientId') return { clientId: () => crypto.randomUUID() }
     if (id === '~/lib/hosted') return { useHosted: () => false }
     if (id === '~/lib/dropFiles') return { collectDroppedFiles: () => { dropCalls++; return dropped } }
     if (id === 'react-router') return {
-      useNavigate: () => () => {}, useRevalidator: () => ({ revalidate() { hostEffects.revalidations++ } }), useRouteLoaderData: () => appData,
+      useNavigate: () => (path: string) => { navigations.push(path) },
+      useRevalidator: () => ({ revalidate() { hostEffects.revalidations++; return revalidation } }),
+      useLoaderData: () => personalizationInitial,
+      useRouteLoaderData: () => appData, useSearchParams: () => [new URLSearchParams(), () => {}],
       useLocation: () => ({ state: null })
     }
     if (id === '~/lib/resources') return new Proxy({}, { get: (_target, key) => () => ({
@@ -188,7 +210,7 @@ function loadComponent(relative: string, name: string): (...args: any[]) => any 
     if (id === './FileCard') return { FileCard: 'FileCard', FileTypeIcon: 'FileTypeIcon',
       fileToAttached: loadComponent('../app/components/common/FileCard.tsx', 'fileToAttached') }
     if (id === './MemoryModelConfig') return {
-      MEMORY_MODEL_DEFAULTS: { memory_llm_provider_id: null, memory_llm_model: null, memory_embed_mode: 'local', memory_embed_provider_id: null, memory_embed_model: null, memory_recall_top_k: null },
+      MEMORY_MODEL_DEFAULTS: memoryModelDefaults,
       MemoryModelConfig: 'MemoryModelConfig', memoryModelErrors: () => ({})
     }
     return new Proxy({}, { get: (_target, key) =>
@@ -761,6 +783,283 @@ try {
     assert.equal(draftStore.readComposerDraft(sid)?.text.match(new RegExp(failedText, 'g'))?.length, 1)
     console.log(`PASS real useSessionChat admission lifecycle: ${scenario}`)
   }
+  const HookProbe = (props: any) => jsx('HookProbe', { chat: realUseSessionChat!(props.sessionId, [], props.projectId) })
+  for (const projectId of [null, 'hook-upgrade-project']) {
+    storage.clear()
+    const requests: AgentInput[] = [], gates: ReturnType<typeof deferred<Response>>[] = []
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      if (path === '/api/chat/inputs') {
+        requests.push(JSON.parse(String(init?.body)))
+        const gate = deferred<Response>(); gates.push(gate)
+        return gate.promise
+      }
+      return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort',
+        () => reject(new Error('viewer detached')), { once: true }))
+    }
+    const owner = new Fixture(HookProbe, { projectId, sessionId: null })
+    const chat = () => owner.find('HookProbe').props.chat
+    const captured = chat().submit
+    const accept = (index: number) => {
+      const request = requests[index]
+      gates[index].resolve(envelope({ cursor: `hook:${index + 1}`, session_id: 'hook-upgraded-session',
+        project_id: projectId ?? 'hook-resolved-project', pending: [], running: false, stopping: false, turn_id: null,
+        input: { input_id: request.input_id, request, revision: 1, state: 'pending', delivery: 'steer', held: null, dispatching: false } }))
+    }
+    const first = captured({ project_id: projectId, session_id: null, delivery: 'steer',
+      model_id: 'fixture-model', message: { role: 'user', content: 'first' } })
+    await tick(); accept(0); await first; owner.flush()
+    owner.update({ projectId: projectId ?? 'hook-resolved-project', sessionId: 'hook-upgraded-session' })
+    assert.equal(chat().state.pending[0].input_id, requests[0].input_id, 'route upgrade preserves the first admission state')
+    const second = chat().submit({ project_id: owner.props.projectId, session_id: owner.props.sessionId, delivery: 'steer',
+      message: { role: 'user', content: 'after receipt before SSE' } })
+    await tick()
+    assert.equal(requests[1].expected_input_id, requests[0].input_id, 'real hook retains the first-input anchor across route upgrade')
+    accept(1); await second; owner.flush()
+    const late = captured({ project_id: projectId, session_id: null, delivery: 'steer',
+      model_id: 'fixture-model', message: { role: 'user', content: 'late captured submission' } })
+    await tick()
+    assert.equal(requests[2].session_id, 'hook-upgraded-session', 'a captured submission in the same lifecycle cannot create a second session')
+    assert.equal(requests[2].model_id, undefined)
+    accept(2); await late; owner.flush()
+    owner.unmount(); await tick()
+    assert.equal(owner.writesAfterUnmount, 0)
+  }
+  {
+    storage.clear()
+    const request: AgentInput = { project_id: 'hook-roundtrip-A', session_id: null,
+      message: { role: 'user', content: 'identical text' } }
+    const gates = [deferred<Response>(), deferred<Response>()], requests: AgentInput[] = []
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      if (path === '/api/chat/inputs') {
+        requests.push(JSON.parse(String(init?.body)))
+        return gates[requests.length - 1].promise
+      }
+      return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort',
+        () => reject(new Error('viewer detached')), { once: true }))
+    }
+    const owner = new Fixture(HookProbe, { projectId: request.project_id, sessionId: null })
+    const chat = () => owner.find('HookProbe').props.chat
+    const obsolete = chat().submit
+    const old = obsolete(request); await tick()
+    storage.set(`msa:input:new:${request.project_id}`, JSON.stringify({ signature: JSON.stringify(request), request: requests[0] }))
+    owner.update({ projectId: 'hook-roundtrip-B', sessionId: null })
+    owner.update({ projectId: request.project_id, sessionId: null })
+    const fresh = chat().submit(request); await tick()
+    assert.notEqual(requests[1].input_id, requests[0].input_id, 'A-B-A identical text gets a fresh identity')
+    const accept = (index: number, session_id: string) => gates[index].resolve(envelope({
+      cursor: `roundtrip:${index + 1}`, session_id, project_id: request.project_id,
+      pending: [], running: false, stopping: false, turn_id: null,
+      input: { input_id: requests[index].input_id, request: requests[index], revision: 1, state: 'pending',
+        delivery: 'queue', held: null, dispatching: false } }))
+    accept(0, 'hook-old-session'); await old; owner.flush()
+    assert.equal(chat().sessionId, null, 'old receipt cannot bind the returned A view')
+    assert.deepEqual(chat().state.pending, [])
+    await assert.rejects(obsolete(request), (error: unknown) => error instanceof ApiError && error.status === 409)
+    assert.equal(requests.length, 2, 'an obsolete callback cannot start another creation')
+    accept(1, 'hook-fresh-session'); await fresh; owner.flush()
+    assert.equal(chat().sessionId, 'hook-fresh-session')
+    assert.deepEqual(chat().state.pending.map((item: any) => item.input_id), [requests[1].input_id])
+    owner.unmount(); await tick()
+  }
+  console.log('PASS real hook route upgrade, resolved project, stale creation callback and identical-text A-B-A identity isolation')
+
+  // Keep the real hook mounted while the homepage picker changes before admission.
+  for (const roundtrip of [false, true]) {
+    storage.clear()
+    for (const key of ['new-chat', 'scope-session-A', 'scope-session-B', 'scope-session-A-new']) {
+      draftStore.takeComposerDraft(key); draftStore.saveComposerDraft(key, makeDraft(''))
+    }
+    const projectA = { id: 'scope-A', name: 'A', is_default: true }
+    const projectB = { id: 'scope-B', name: 'B' }
+    appData.projects = [projectA, projectB]
+    const gates = new Map(['A first', 'A second', 'B first', 'B second', 'A returned']
+      .map(text => [text, deferred<Response>()]))
+    const requests: AgentInput[] = [], viewers: string[] = []
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      if (path === '/api/chat/inputs') {
+        const request = JSON.parse(String(init?.body)) as AgentInput
+        requests.push(request)
+        return gates.get(String(request.message.content))!.promise
+      }
+      if (path.endsWith('/events')) {
+        viewers.push(path)
+        return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort',
+          () => reject(new Error('viewer detached')), { once: true }))
+      }
+      if (path.endsWith('/plan')) return envelope({ tasks: [] })
+      if (path.endsWith('/artifacts')) return envelope([])
+      if (path === `/api/projects/${projectA.id}`) return envelope(projectA)
+      if (path === `/api/projects/${projectB.id}`) return envelope(projectB)
+      return envelope({})
+    }
+    const view = new Fixture(ChatView, { project: null, sessionId: null })
+    const panel = new Fixture(ChatPanel, view.find('ChatPanel').props)
+    const editor = new Fixture(Composer, panel.find('Composer').props)
+    const sync = () => {
+      view.flush(); panel.update(view.find('ChatPanel').props); editor.update(panel.find('Composer').props)
+    }
+    sync()
+    const send = async (text: string) => {
+      editor.sender.slots = [{ type: 'text', value: text }]; editor.changeSender(); editor.flush()
+      const task = editor.find('StableSender').props.onSubmit(text) as Promise<void>
+      await tick(); editor.flush()
+      return { task }
+    }
+    const choose = (id: string) => {
+      const dropdown = nodes(editor.tree).find(node => node.type === 'Dropdown' &&
+        node.props.menu?.items?.some((item: any) => item.key === id))!
+      dropdown.props.menu.items.find((item: any) => item.key === id).onClick()
+      sync()
+    }
+    const accept = (text: string, sid: string) => {
+      const request = requests.find(request => request.message.content === text)!
+      assert.ok(request, `${text} has started admission`)
+      gates.get(text)!.resolve(envelope({ session_id: sid, project_id: request.project_id,
+        pending: [], running: false, stopping: false, turn_id: null,
+        input: { input_id: request.input_id, request, revision: 1, state: 'pending', delivery: 'queue', held: null, dispatching: false } }))
+    }
+    const first = await send('A first'), second = await send('A second')
+    const oldConversation = editor.props.draftConversation
+    choose(projectB.id)
+    const bFirst = await send('B first'), bSecond = await send('B second')
+    assert.equal(requests.length, 2, 'B admission need not wait for the detached A request')
+    assert.equal(requests[1].project_id, projectB.id)
+    assert.equal(requests[1].session_id, null, 'B starts without session-A')
+    let returned: { task: Promise<void> } | undefined
+    if (roundtrip) { choose(projectA.id); returned = await send('A returned') }
+    const before = { ...hostEffects }
+    accept('A first', 'scope-session-A')
+    await first.task; await tick(); sync()
+    assert.equal(oldConversation.sessionId, 'scope-session-A', 'detached admission still binds failure recovery')
+    assert.deepEqual(hostEffects, before, 'old A receipt cannot update URL or revalidate the current UI')
+    assert.equal(editor.props.sessionId, null)
+    assert.ok(!viewers.some(path => path.includes('scope-session-A')), 'hook must not attach B to A events')
+    const aSecond = requests.find(request => request.message.content === 'A second')!
+    assert.equal(aSecond.project_id, projectA.id)
+    assert.equal(aSecond.session_id, 'scope-session-A', 'same-lifetime A burst remains serial and bound')
+    gates.get('A second')!.resolve(Response.json({ code: 409, message: 'old A rejected' }, { status: 409 }))
+    await second.task; await tick(); sync()
+    assert.equal(draftStore.readComposerDraft('scope-session-A')?.text, 'A second')
+    assert.equal(panel.find('MessageList').props.items.some((item: any) => item.status === 'error'), false)
+    accept('B first', 'scope-session-B')
+    await bFirst.task; await tick(); sync()
+    assert.equal(requests.find(request => request.message.content === 'B second')?.session_id, 'scope-session-B')
+    accept('B second', 'scope-session-B')
+    await bSecond.task; await tick(); sync()
+    if (returned) {
+      assert.deepEqual(hostEffects, before, 'B receipt is stale too after A -> B -> A')
+      assert.equal(editor.props.sessionId, null)
+      assert.equal(requests.find(request => request.message.content === 'A returned')?.session_id, null)
+      accept('A returned', 'scope-session-A-new')
+      await returned.task; await tick(); sync()
+      assert.equal(editor.props.sessionId, 'scope-session-A-new')
+    } else assert.equal(editor.props.sessionId, 'scope-session-B')
+    assert.equal(panel.find('MessageList').props.items.some((item: any) => item.id === aSecond.input_id), false)
+    editor.unmount(); panel.unmount(); view.unmount(); await tick()
+    console.log(`PASS real homepage project ${roundtrip ? 'roundtrip' : 'switch'}: independent admission, receipt isolation and detached recovery`)
+  }
+
+  const prefillRejection = deferred<Response>()
+  let prefills = 0
+  globalThis.fetch = async (_url, init) => {
+    assert.equal(JSON.parse(String(init?.body)).project_id, 'prefill-A')
+    prefills++; return prefillRejection.promise
+  }
+  const prefillProps = { sessionId: null, projectId: 'prefill-A', autoSubmitMessage: 'carried input',
+    renderSender: (ctx: any) => jsx('Composer', ctx) }
+  const prefillPanel = new Fixture(ChatPanel, prefillProps)
+  await tick(); prefillPanel.flush()
+  prefillPanel.update({ ...prefillProps, projectId: 'prefill-B' })
+  prefillRejection.resolve(Response.json({ code: 409, message: 'old prefill rejected' }, { status: 409 }))
+  await tick(); prefillPanel.flush()
+  assert.equal(prefills, 1, 'scope changes cannot auto-submit the old prefill again')
+  assert.equal(nodes(prefillPanel.tree).some(node => node.type === 'Button' && node.props.children === dict.home.send), false,
+    'stale prefill failure cannot expose a retry button in B')
+  assert.deepEqual(prefillPanel.find('MessageList').props.items, [])
+  prefillPanel.unmount()
+  console.log('PASS detached prefill failure cannot report or expose retries in another project')
+
+  const ProjectOverviewView = loadComponent('../app/components/project/ProjectOverviewView.tsx', 'ProjectOverviewView')
+  for (const stage of ['receipt', 'settled', 'revalidate', 'post-revalidate-settled', 'roundtrip', 'unmount']) {
+    storage.clear(); navigations.length = 0
+    const projectA = { id: `overview-A-${stage}`, name: 'A' }, projectB = { id: `overview-B-${stage}`, name: 'B' }
+    const gates = new Map(['A first', 'A second', 'B first'].map(text => [text, deferred<Response>()]))
+    const requests: AgentInput[] = [], viewers: string[] = []
+    const revalidateGate = deferred<void>()
+    revalidation = stage.includes('revalidate') ? revalidateGate.promise : undefined
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      if (path === '/api/chat/inputs') {
+        const request = JSON.parse(String(init?.body)) as AgentInput
+        requests.push(request); return gates.get(String(request.message.content))!.promise
+      }
+      if (path.endsWith('/events')) {
+        viewers.push(path)
+        return new Promise<Response>((_resolve, reject) => init?.signal?.addEventListener('abort',
+          () => reject(new Error('viewer detached')), { once: true }))
+      }
+      return envelope([])
+    }
+    const overview = new Fixture(ProjectOverviewView, { project: projectA, sessions: [] })
+    const oldComposer = overview.find('Composer').props
+    const first = oldComposer.onSubmit('A first') as Promise<void>
+    let second = stage === 'settled' ? oldComposer.onSubmit('A second') as Promise<void> : null
+    await tick(); overview.flush()
+    const accept = (text: string, sid: string) => {
+      const request = requests.find(request => request.message.content === text)!
+      gates.get(text)!.resolve(envelope({ session_id: sid, project_id: request.project_id,
+        pending: [], running: false, stopping: false, turn_id: null,
+        input: { input_id: request.input_id, request, revision: 1, state: 'pending', delivery: 'queue', held: null, dispatching: false } }))
+    }
+    if (stage === 'settled' || stage.includes('revalidate')) { accept('A first', 'overview-session-A'); await tick(); overview.flush() }
+    if (stage === 'post-revalidate-settled') {
+      second = oldComposer.onSubmit('A second')
+      await tick(); overview.flush()
+      revalidateGate.resolve(); await tick(); overview.flush()
+    }
+    if (stage === 'unmount') overview.unmount()
+    else {
+      overview.update({ project: projectB, sessions: [] })
+      if (stage === 'roundtrip') overview.update({ project: projectA, sessions: [] })
+    }
+    const before = { ...hostEffects }
+    let other: Promise<void> | undefined
+    if (stage !== 'unmount') {
+      assert.equal(overview.find('Composer').props.sessionId, null)
+      other = overview.find('Composer').props.onSubmit('B first')
+      await tick(); overview.flush()
+      const target = requests.find(request => request.message.content === 'B first')!
+      assert.equal(target.project_id, stage === 'roundtrip' ? projectA.id : projectB.id)
+      assert.equal(target.session_id, undefined, 'new overview lifetime has no old session binding')
+    }
+    if (second) { accept('A second', 'overview-session-A'); await second }
+    else if (stage === 'revalidate') revalidateGate.resolve()
+    else accept('A first', 'overview-session-A')
+    await first; await tick()
+    if (stage !== 'unmount') overview.flush()
+    oldComposer.onError(new ApiError('stale failure', 409, 409), { role: 'user', content: 'stale' })
+    if (stage !== 'unmount') overview.flush()
+    assert.deepEqual(hostEffects, before, 'old overview continuation cannot revalidate after leaving its scope')
+    assert.deepEqual(navigations, [], 'every async navigation boundary is scope guarded')
+    if (stage === 'receipt' || stage === 'roundtrip') assert.ok(!viewers.some(path => path.includes('overview-session-A')))
+    if (other) {
+      assert.equal(overview.find('Composer').props.sessionId, null)
+      const items = nodes(overview.tree).find(node => node.type === 'MessageList')?.props.items ?? []
+      assert.equal(items.some((item: any) => item.status === 'error' || item.id === requests[0].input_id), false)
+      accept('B first', 'overview-session-current')
+      await other; await tick(); overview.flush()
+      assert.equal(navigations.length, 1, 'only the current scope can navigate')
+      assert.match(navigations[0], /overview-session-current$/)
+      overview.unmount()
+    }
+    assert.equal(overview.writesAfterUnmount, 0)
+    revalidation = undefined
+    await tick()
+    console.log(`PASS real project overview ${stage}: hook receipt and asynchronous navigation isolation`)
+  }
   realUseSessionChat = undefined
   availableSkills = []
   appData.projects = emptyItems
@@ -850,7 +1149,7 @@ try {
     }
     assert.equal(writes.length, 1)
     assert.equal(writes[0].name, 'B')
-    assert.equal(writes[0].memory_enabled, true)
+    assert.equal(writes[0].memory_enabled, editing ? undefined : true, 'unchanged edit fields are omitted')
     assert.notEqual(writes[0].memory_backend, 'file')
     assert.notEqual(writes[0].memory_recall_top_k, 50)
     const duplicate = modal.find('Modal').props.onOk()
@@ -969,7 +1268,7 @@ try {
       assert.deepEqual(selected(), scenario === 'partial' ? ['failed.txt'] : ['failed.txt', 'ok.txt'])
       assert.equal(uploads.length, scenario === 'instruction-fail' ? 0 : 2)
       assert.equal(creates, editing ? 0 : 1)
-      assert.equal(updates, editing ? 1 : 0)
+      assert.equal(updates, 0, 'instruction/attachment-only submissions do not PATCH metadata')
       if (!editing) {
         const location = nodes(modal.tree).find(node => node.type === 'FormItem' && node.props.name === 'local_path')!
         assert.equal(location.props.children.props.readOnly, true)
@@ -979,7 +1278,7 @@ try {
       modal.flush()
       assert.equal(callbacks, 1)
       assert.equal(creates, editing ? 0 : 1, 'retry never creates a second project')
-      assert.equal(updates, editing ? 2 : 1)
+      assert.equal(updates, 0, 'unchanged retry preserves the admitted metadata without a PATCH')
       assert.equal(form.resets, resets + 1)
       assert.deepEqual(selected(), [])
       assert.equal(uploads.length, scenario === 'partial' ? 3 : scenario === 'instruction-fail' ? 2 : 4)
@@ -989,6 +1288,470 @@ try {
       modal.unmount()
       console.log(`PASS ${editing ? 'update' : 'create'} ${scenario} preserves attachments and form, then retries the same project`)
     }
+  }
+
+  for (const origin of ['new', 'existing', 'existing-directory']) {
+    const saved = { id: `instruction-cas-${origin}`, name: 'CAS project', memory_enabled: true,
+      memory_backend: 'file', memory_backend_locked: true }
+    let disk = origin === 'new' ? '' : '  loaded baseline\n'
+    let callbacks = 0
+    const writes: { content: string; expected_content: string }[] = []
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      if (path === '/api/instructions') {
+        if (init?.method !== 'PUT') return envelope({ content: disk })
+        const body = JSON.parse(String(init.body))
+        assert.ok(!('force' in body))
+        writes.push(body)
+        if (body.expected_content !== disk) return Response.json({ code: 409, message: 'external instruction' }, { status: 409 })
+        disk = body.content
+        return envelope({ content: disk })
+      }
+      if (init?.body instanceof FormData) return Response.json({ code: 500, message: 'hold for retry' }, { status: 500 })
+      return envelope(saved)
+    }
+    const props = { open: true, project: origin === 'existing' ? saved : undefined,
+      onClose() {}, onCreated() { callbacks++ }, onUpdated() { callbacks++ } }
+    const modal = new Fixture(NewProjectModal, props)
+    await tick(); modal.flush()
+    form.setFieldsValue({ name: saved.name, instructions: '  chosen draft\n', local_path: '/fixture/cas' })
+    modal.find('Form').props.onValuesChange({ instructions: form.values.instructions })
+    if (origin === 'new') {
+      nodes(modal.tree).find(node => node.type === 'input' && node.props.multiple)!.props.onChange({
+        target: { files: [new File(['retry'], 'retry.txt')], value: '' }
+      })
+      modal.flush()
+    }
+    documentConfirmations.length = 0
+    if (origin === 'existing') disk = '  external version\n'
+    const firstSubmit = modal.find('Modal').props.onOk()
+    if (origin !== 'new') {
+      for (let i = 0; i < 20 && !documentConfirmations.length; i++) await tick()
+      assert.equal(documentConfirmations.length, 1)
+      modal.flush()
+      assert.equal(modal.find('Form').props.disabled, true)
+      documentConfirmations[0].onCancel()
+      documentConfirmations[0].afterClose()
+    }
+    await firstSubmit; modal.flush()
+    assert.equal(writes[0].expected_content, origin === 'existing' ? '  loaded baseline\n' : '',
+      'Existing reads preserve the exact content baseline; creation starts with the empty baseline')
+    assert.equal(writes[0].content, 'chosen draft')
+    assert.equal(callbacks, 0)
+    assert.equal(form.values.instructions, '  chosen draft\n')
+    if (origin === 'new') { assert.equal(disk, 'chosen draft'); disk = '  external version\n' }
+    const expected = origin === 'new' ? 'chosen draft' : writes[0].expected_content
+    const confirmationsBefore = documentConfirmations.length
+    const secondSubmit = modal.find('Modal').props.onOk()
+    for (let i = 0; i < 20 && documentConfirmations.length === confirmationsBefore; i++) await tick()
+    assert.equal(documentConfirmations.length, confirmationsBefore + 1)
+    assert.equal(writes.length, 2, 'A failed CAS never retries without a decision')
+    assert.equal(writes[1].expected_content, expected,
+      'Cancelling a conflict cannot adopt the external text')
+    const latest = disk
+    const overwrite = documentConfirmations.at(-1)!
+    overwrite.onOk()
+    overwrite.afterClose()
+    await secondSubmit; modal.flush()
+    assert.equal(writes.length, 3)
+    assert.equal(writes[2].expected_content, latest)
+    assert.equal(disk, 'chosen draft')
+    assert.equal(documentConfirmations.length, confirmationsBefore + 1,
+      'One overwrite decision does not trigger a second danger confirmation')
+    assert.equal(callbacks, origin === 'new' ? 0 : 1)
+    const external = '  newer external version\n'
+    disk = external
+    const reopened = { ...props, project: saved }
+    modal.update({ ...reopened, open: false }); modal.update(reopened)
+    await tick(); modal.flush()
+    assert.equal(form.values.instructions, external, 'Reopening actually reads the current instruction')
+    form.setFieldsValue({ instructions: 'explicit reopened draft' })
+    modal.find('Form').props.onValuesChange({ instructions: form.values.instructions })
+    await modal.find('Modal').props.onOk(); modal.flush()
+    assert.equal(writes.at(-1)!.expected_content, external)
+    assert.equal(disk, 'explicit reopened draft')
+    assert.equal(callbacks, origin === 'new' ? 1 : 2)
+    modal.unmount()
+    console.log(`PASS NewProjectModal ${origin}: exact CAS, conflict cancellation, explicit overwrite and reopening`)
+  }
+
+  {
+    documentConfirmations.length = 0
+    const saved = { id: 'instruction-newer-version', name: 'Versioned project', memory_enabled: true,
+      memory_backend: 'file', memory_backend_locked: true }
+    let disk = 'initial', callbacks = 0
+    const writes: { expected_content: string; content: string }[] = []
+    globalThis.fetch = async (url, init) => {
+      if (new URL(String(url), 'http://fixture').pathname !== '/api/instructions') return envelope(saved)
+      if (init?.method !== 'PUT') return envelope({ content: disk })
+      const body = JSON.parse(String(init.body)); writes.push(body)
+      if (body.expected_content !== disk) return Response.json({ code: 409, message: 'changed' }, { status: 409 })
+      disk = body.content
+      return envelope({ content: disk })
+    }
+    const modal = new Fixture(NewProjectModal, { open: true, project: saved, onClose() {}, onUpdated() { callbacks++ } })
+    await tick(); modal.flush()
+    form.setFieldsValue({ instructions: 'my draft' })
+    modal.find('Form').props.onValuesChange({ instructions: form.values.instructions })
+    disk = 'external one'
+    const submit = modal.find('Modal').props.onOk()
+    for (let i = 0; i < 20 && !documentConfirmations.length; i++) await tick()
+    assert.equal(documentConfirmations.length, 1)
+    const first = documentConfirmations[0]
+    disk = 'external two'
+    first.onOk()
+    for (let i = 0; i < 20 && documentConfirmations.length < 2; i++) await tick()
+    assert.equal(documentConfirmations.length, 2, 'A genuinely newer version requires another decision')
+    assert.deepEqual(writes.map(write => write.expected_content), ['initial', 'external one'])
+    assert.equal(callbacks, 0)
+    first.afterClose()
+    documentConfirmations[1].onOk()
+    documentConfirmations[1].afterClose()
+    await submit; modal.flush()
+    assert.deepEqual(writes.map(write => write.expected_content), ['initial', 'external one', 'external two'])
+    assert.equal(disk, 'my draft')
+    assert.equal(callbacks, 1)
+    modal.unmount()
+    console.log('PASS NewProjectModal: newer external version requires a fresh overwrite decision')
+  }
+
+  {
+    documentConfirmations.length = 0
+    const saved = { id: 'instruction-refresh-retry', name: 'Retry project', memory_enabled: true,
+      memory_backend: 'file', memory_backend_locked: true }
+    let disk = 'initial', reads = 0, callbacks = 0
+    const writes: { expected_content: string; content: string }[] = []
+    globalThis.fetch = async (url, init) => {
+      if (new URL(String(url), 'http://fixture').pathname !== '/api/instructions') return envelope(saved)
+      if (init?.method !== 'PUT') {
+        if (++reads === 2) return Response.json({ code: 500, message: 'refresh failed' }, { status: 500 })
+        return envelope({ content: disk })
+      }
+      const body = JSON.parse(String(init.body)); writes.push(body)
+      if (body.expected_content !== disk) return Response.json({ code: 409, message: 'changed' }, { status: 409 })
+      disk = body.content
+      return envelope({ content: disk })
+    }
+    const modal = new Fixture(NewProjectModal, { open: true, project: saved, onClose() {}, onUpdated() { callbacks++ } })
+    await tick(); modal.flush()
+    form.setFieldsValue({ instructions: 'retained draft' })
+    modal.find('Form').props.onValuesChange({ instructions: form.values.instructions })
+    disk = 'external'
+    await modal.find('Modal').props.onOk(); modal.flush()
+    assert.equal(form.values.instructions, 'retained draft')
+    assert.equal(modal.find('Form').props.disabled, false)
+    assert.equal(documentConfirmations.length, 0)
+    assert.equal(callbacks, 0)
+    const submit = modal.find('Modal').props.onOk()
+    for (let i = 0; i < 20 && !documentConfirmations.length; i++) await tick()
+    assert.equal(documentConfirmations.length, 1)
+    assert.deepEqual(writes.map(write => write.expected_content), ['initial', 'initial'])
+    documentConfirmations[0].onOk()
+    documentConfirmations[0].afterClose()
+    await submit; modal.flush()
+    assert.equal(disk, 'retained draft')
+    assert.equal(callbacks, 1)
+    modal.unmount()
+    console.log('PASS NewProjectModal: failed conflict refresh retains draft and CAS for explicit retry')
+  }
+
+  for (const phase of ['write', 'read', 'dialog']) {
+    for (const exit of ['cancel-reopen', 'roundtrip', 'unmount']) {
+      documentConfirmations.length = 0
+      const saved = { id: `instruction-lifetime-${phase}-${exit}`, name: 'Owned project', memory_enabled: true,
+        memory_backend: 'file', memory_backend_locked: true }
+      const latest = deferred<Response>(), reading = deferred<void>()
+      const rejected = deferred<Response>(), writing = deferred<void>()
+      let disk = 'initial', reads = 0, writes = 0, callbacks = 0, closes = 0
+      globalThis.fetch = async (url, init) => {
+        if (new URL(String(url), 'http://fixture').pathname !== '/api/instructions') return envelope(saved)
+        if (init?.method !== 'PUT') {
+          if (++reads === 2 && phase !== 'write') { reading.resolve(); return latest.promise }
+          return envelope({ content: disk })
+        }
+        writes++
+        writing.resolve()
+        if (phase === 'write') return rejected.promise
+        return Response.json({ code: 409, message: 'changed' }, { status: 409 })
+      }
+      const props = { open: true, project: saved, onClose() { closes++ }, onUpdated() { callbacks++ } }
+      const modal = new Fixture(NewProjectModal, props)
+      await tick(); modal.flush()
+      form.setFieldsValue({ instructions: 'retired draft' })
+      modal.find('Form').props.onValuesChange({ instructions: form.values.instructions })
+      disk = 'external'
+      const submit = modal.find('Modal').props.onOk()
+      await (phase === 'write' ? writing.promise : reading.promise)
+      if (phase === 'dialog') {
+        latest.resolve(envelope({ content: disk }))
+        for (let i = 0; i < 20 && !documentConfirmations.length; i++) await tick()
+        assert.equal(documentConfirmations.length, 1)
+      }
+      const dialog = documentConfirmations[0]
+      if (exit === 'unmount') modal.unmount()
+      else if (exit === 'roundtrip') {
+        modal.update({ ...props, project: { ...saved, id: `${saved.id}-other` } })
+        modal.update(props)
+      } else {
+        modal.find('Modal').props.onCancel()
+        modal.update({ ...props, open: false }); modal.update(props)
+        assert.equal(closes, 1)
+      }
+      if (phase === 'write') rejected.resolve(Response.json({ code: 409, message: 'late conflict' }, { status: 409 }))
+      else if (phase === 'read') latest.resolve(envelope({ content: 'late external read' }))
+      else { assert.equal(dialog.destroyed, true); dialog.onOk() }
+      await submit; await tick(); modal.flush()
+      assert.equal(documentConfirmations.length, phase === 'dialog' ? 1 : 0,
+        'Retired reads cannot create a conflict dialog')
+      assert.equal(writes, 1, 'Retired confirmations cannot retry the write')
+      assert.equal(callbacks, 0)
+      if (exit !== 'unmount') {
+        assert.equal(form.values.instructions, disk)
+        assert.equal(modal.find('Form').props.disabled, false)
+        modal.unmount()
+      }
+      assert.equal(modal.writesAfterUnmount, 0)
+      console.log(`PASS NewProjectModal ${phase}/${exit}: late conflict work is retired with its owner`)
+    }
+  }
+
+  // Create-mode opening an existing directory returns its authoritative metadata.
+  // Retry may only PATCH edits made against that returned baseline.
+  for (const scenario of ['all-fail', 'partial', 'instruction-fail']) {
+    for (const edit of ['none', 'name', 'memory', 'recall', 'model']) {
+      let retry = false, creates = 0, callbacks = 0, probes = 0
+      const patches: Record<string, unknown>[] = [], uploads: string[] = [], instructions: string[] = []
+      const saved = { id: `existing-directory-${scenario}-${edit}`, name: 'existing authoritative name',
+        local_path: '/fixture/existing', memory_enabled: true, memory_backend: 'vector', memory_backend_locked: true,
+        memory_llm_provider_id: 'old-llm-provider', memory_llm_model: 'old-llm-model',
+        memory_embed_mode: 'local', memory_embed_provider_id: null, memory_embed_model: 'old-embedding', memory_recall_top_k: 7 }
+      let result: any
+      globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url), 'http://fixture').pathname
+        if (path === '/api/memory/check') { probes++; return envelope({ valid: true, errors: [] }) }
+        if (path === '/api/projects' && init?.method === 'POST') {
+          creates++
+          const body = JSON.parse(String(init.body))
+          assert.equal(body.name, 'create-form name')
+          assert.equal(body.memory_backend, 'file')
+          return envelope(saved)
+        }
+        if (path === `/api/projects/${saved.id}` && init?.method === 'PATCH') {
+          const patch = JSON.parse(String(init.body)); patches.push(patch); Object.assign(saved, patch)
+          return envelope(saved)
+        }
+        if (path === '/api/instructions' && init?.method === 'PUT') {
+          instructions.push(JSON.parse(String(init.body)).content)
+          if (scenario === 'instruction-fail' && !retry)
+            return Response.json({ code: 500, message: 'instruction failure' }, { status: 500 })
+          return envelope({})
+        }
+        if (init?.body instanceof FormData) {
+          const filename = String(init.body.get('path')); uploads.push(filename)
+          assert.equal(String(url).includes(saved.id), true, 'attachment targets the returned existing project')
+          assert.equal(await (init.body.get('file') as File).text(), filename === 'failed.txt' ? 'failed original bytes' : 'ok original bytes',
+            'every retry uploads the retained original attachment bytes')
+          if (!retry && (scenario !== 'partial' || filename === 'failed.txt'))
+            return Response.json({ code: 500, message: 'upload failure' }, { status: 500 })
+          return envelope({ path: filename, project_id: saved.id })
+        }
+        return envelope({})
+      }
+      const modal = new Fixture(NewProjectModal, { open: true, onClose() {}, onCreated(project: any) { callbacks++; result = project } })
+      await tick(); modal.flush()
+      form.setFieldsValue({ name: 'create-form name', instructions: 'draft instructions', local_path: '/fixture/existing' })
+      modal.find('Form').props.onValuesChange({ name: 'create-form name', instructions: 'draft instructions' })
+      const selectedFiles = [new File(['failed original bytes'], 'failed.txt'), new File(['ok original bytes'], 'ok.txt')]
+      nodes(modal.tree).find(node => node.type === 'input' && node.props.multiple)!.props.onChange({
+        target: { files: selectedFiles, value: '' }
+      })
+      modal.flush()
+      const staleBackend = modal.find('RadioGroup').props.onChange
+      await modal.find('Modal').props.onOk(); modal.flush()
+      assert.equal(creates, 1); assert.equal(callbacks, 0); assert.equal(patches.length, 0)
+      assert.equal(form.values.name, saved.name, 'server metadata replaces create-form defaults after admission')
+      assert.equal(form.values.instructions, 'draft instructions', 'metadata hydration retains the instruction draft')
+      assert.equal(modal.find('MsaSwitch').props.checked, true)
+      assert.equal(modal.find('RadioGroup').props.value, 'vector')
+      assert.equal(modal.find('RadioGroup').props.disabled, true)
+      assert.deepEqual(modal.find('MemoryModelConfig').props.value, Object.fromEntries(Object.entries(saved).filter(([key]) =>
+        key.startsWith('memory_') && !['memory_enabled', 'memory_backend', 'memory_backend_locked'].includes(key))))
+      staleBackend({ target: { value: 'file' } }); modal.flush()
+      assert.equal(modal.find('RadioGroup').props.value, 'vector', 'even a pre-admission callback respects the returned backend lock')
+      const selected = () => nodes(modal.tree).filter(node => node.type === 'span' &&
+        ['failed.txt', 'ok.txt'].includes(node.props.children)).map(node => node.props.children)
+      assert.deepEqual(selected(), scenario === 'partial' ? ['failed.txt'] : ['failed.txt', 'ok.txt'])
+      if (edit === 'name') {
+        form.setFieldsValue({ name: 'explicit new name' }); modal.find('Form').props.onValuesChange({ name: 'explicit new name' })
+      } else if (edit === 'memory') modal.find('MsaSwitch').props.onChange(false)
+      else if (edit === 'recall' || edit === 'model') modal.find('MemoryModelConfig').props.onChange(edit === 'recall'
+        ? { memory_recall_top_k: 9 } : { memory_llm_model: 'explicit-model' })
+      modal.flush(); retry = true
+      await modal.find('Modal').props.onOk(); modal.flush()
+      const expected = edit === 'none' ? [] : [edit === 'name' ? { name: 'explicit new name' } :
+        edit === 'memory' ? { memory_enabled: false } : edit === 'recall' ? { memory_recall_top_k: 9 } : { memory_llm_model: 'explicit-model' }]
+      assert.deepEqual(patches, expected, 'retry submits only the field actually changed after metadata adoption')
+      assert.equal(creates, 1, 'retry never creates another project')
+      assert.equal(callbacks, 1)
+      assert.equal(probes, edit === 'model' ? 1 : 0, 'unchanged locked vector settings need no validation probe')
+      assert.equal(result.memory_backend, 'vector'); assert.equal(result.memory_backend_locked, true)
+      assert.equal(result.name, edit === 'name' ? 'explicit new name' : 'existing authoritative name')
+      assert.equal(result.memory_embed_model, 'old-embedding')
+      assert.deepEqual(selected(), [])
+      assert.deepEqual(instructions, ['draft instructions', 'draft instructions'])
+      assert.equal(uploads.length, scenario === 'partial' ? 3 : scenario === 'instruction-fail' ? 2 : 4)
+      assert.equal(await selectedFiles[0].text(), 'failed original bytes')
+      modal.unmount()
+      console.log(`PASS existing-directory ${scenario}/${edit}: authoritative metadata, minimal retry PATCH, locked backend and attachment draft`)
+    }
+  }
+
+  const adoptedDefaults = deferred<any>()
+  defaults = adoptedDefaults.promise
+  const adopted = { id: 'adopted-defaults', name: 'existing disabled memory', memory_enabled: false,
+    memory_backend: 'file', memory_backend_locked: true }
+  let adoptedCreates = 0
+  globalThis.fetch = async (url, init) => {
+    if (new URL(String(url), 'http://fixture').pathname === '/api/projects') { adoptedCreates++; return envelope(adopted) }
+    if (init?.body instanceof FormData) return Response.json({ code: 500, message: 'upload failed' }, { status: 500 })
+    return envelope({})
+  }
+  const adoptedModal = new Fixture(NewProjectModal, { open: true, onClose() {}, onCreated() {} })
+  form.setFieldsValue({ name: 'create name' })
+  nodes(adoptedModal.tree).find(node => node.type === 'input' && node.props.multiple)!.props.onChange({
+    target: { files: [new File(['pending'], 'pending.txt')], value: '' }
+  })
+  adoptedModal.flush()
+  await adoptedModal.find('Modal').props.onOk(); adoptedModal.flush()
+  assert.equal(adoptedCreates, 1)
+  assert.equal(adoptedModal.find('MsaSwitch').props.checked, false)
+  adoptedDefaults.resolve({ ...settings, default_memory_enabled: true, default_memory_backend: 'vector' })
+  await tick(); adoptedModal.flush()
+  assert.equal(adoptedModal.find('MsaSwitch').props.checked, false, 'late defaults cannot replace admitted metadata after a failed upload')
+  assert.equal(form.values.name, adopted.name)
+  adoptedModal.unmount(); defaults = undefined
+  console.log('PASS late defaults after failed existing-directory upload retain authoritative metadata')
+
+  const MemoryModelConfig = loadComponent('../app/components/project/MemoryModelConfig.tsx', 'MemoryModelConfig')
+  for (const action of ['normalize-only', 'real-model-edit', 'disable-memory']) {
+    const gate = deferred<any>()
+    defaults = gate.promise
+    const modal = new Fixture(NewProjectModal, { open: true, onClose() {}, onCreated() {} })
+    modal.find('RadioGroup').props.onChange({ target: { value: 'vector' } }); modal.flush()
+    const child = new Fixture(MemoryModelConfig, modal.find('MemoryModelConfig').props)
+    modal.flush()
+    child.update(modal.find('MemoryModelConfig').props)
+    const normalized = { ...memoryModelDefaults, memory_embed_provider_id: eligibleProviders[0].id }
+    assert.deepEqual(modal.find('MemoryModelConfig').props.value, normalized,
+      'The actual child automatically fills the provider before defaults arrive')
+    if (action === 'real-model-edit') child.find('InputNumber').props.onChange(17)
+    if (action === 'disable-memory') modal.find('MsaSwitch').props.onChange(false)
+    const lateModels = { memory_llm_provider_id: 'late-llm', memory_llm_model: 'late-model',
+      memory_embed_mode: 'provider', memory_embed_provider_id: 'late-embed', memory_embed_model: 'complete-default-embedding',
+      memory_recall_top_k: 3 }
+    gate.resolve({ ...settings, default_memory_enabled: true, default_memory_backend: 'vector', ...lateModels })
+    await tick(); modal.flush()
+    if (action === 'disable-memory') {
+      assert.equal(modal.find('MsaSwitch').props.checked, false, 'Normalization does not permit defaults to reopen disabled memory')
+      modal.find('MsaSwitch').props.onChange(true); modal.flush()
+    }
+    assert.deepEqual(modal.find('MemoryModelConfig').props.value,
+      action === 'real-model-edit' ? { ...normalized, memory_recall_top_k: 17 } : lateModels,
+      'Only actual user model edits protect the model group; normalization accepts complete late defaults')
+    child.unmount(); modal.unmount(); defaults = undefined
+    console.log(`PASS actual MemoryModelConfig normalization followed by ${action} and complete late defaults`)
+  }
+
+  for (const edited of ['enabled', 'backend', 'models', 'all']) {
+    const gate = deferred<any>()
+    defaults = gate.promise
+    const modalProps = { open: true, onClose() {}, onCreated() {} }
+    const modal = new Fixture(NewProjectModal, modalProps)
+    const customModels = { memory_llm_provider_id: 'typed-provider', memory_llm_model: 'typed-model',
+      memory_embed_mode: 'local', memory_embed_provider_id: null, memory_embed_model: 'typed-embedding', memory_recall_top_k: 17 }
+    const lateModels = { memory_llm_provider_id: 'late-provider', memory_llm_model: 'late-model',
+      memory_embed_mode: 'local', memory_embed_provider_id: null, memory_embed_model: 'late-embedding', memory_recall_top_k: 3 }
+    if (edited !== 'enabled') {
+      modal.find('RadioGroup').props.onChange({ target: { value: 'vector' } }); modal.flush()
+      if (edited === 'models' || edited === 'all') modal.find('MemoryModelConfig').props.onChange(customModels)
+      if (edited === 'backend' || edited === 'all') modal.find('RadioGroup').props.onChange({ target: { value: 'file' } })
+    }
+    if (edited === 'enabled' || edited === 'all') modal.find('MsaSwitch').props.onChange(false)
+    // Do not render the last user edit before resolving defaults: the marker is synchronous.
+    gate.resolve({ ...settings, default_memory_backend: 'vector', ...lateModels })
+    await tick(); modal.flush()
+    assert.equal(modal.find('MsaSwitch').props.checked, edited !== 'enabled' && edited !== 'all',
+      'Late defaults cannot reopen explicitly disabled memory')
+    if (!modal.find('MsaSwitch').props.checked) { modal.find('MsaSwitch').props.onChange(true); modal.flush() }
+    assert.equal(modal.find('RadioGroup').props.value, edited === 'backend' || edited === 'all' ? 'file' : 'vector',
+      'Each edited backend group is protected, including a choice equal to the initial value')
+    if (modal.find('RadioGroup').props.value === 'file') {
+      modal.find('RadioGroup').props.onChange({ target: { value: 'vector' } }); modal.flush()
+    }
+    assert.deepEqual(modal.find('MemoryModelConfig').props.value, edited === 'models' || edited === 'all' ? customModels : lateModels,
+      'Only the edited model group is protected; untouched groups still initialize')
+
+    const reopened = deferred<any>()
+    defaults = reopened.promise
+    modal.find('MsaSwitch').props.onChange(false); modal.flush()
+    modal.update({ ...modalProps, open: false }); modal.update(modalProps)
+    assert.equal(modal.find('MsaSwitch').props.checked, true, 'A new create lifetime seeds memory deterministically')
+    assert.equal(modal.find('RadioGroup').props.value, 'file', 'A new form never inherits the previous backend')
+    const nextModels = { ...lateModels, memory_llm_model: 'reopened-default-model', memory_recall_top_k: 9 }
+    reopened.resolve({ ...settings, default_memory_enabled: false, default_memory_backend: 'vector', ...nextModels })
+    await tick(); modal.flush()
+    assert.equal(modal.find('MsaSwitch').props.checked, false, 'Reopening clears the enabled edit marker')
+    modal.find('MsaSwitch').props.onChange(true); modal.flush()
+    assert.equal(modal.find('RadioGroup').props.value, 'vector', 'Reopening clears the backend edit marker')
+    assert.deepEqual(modal.find('MemoryModelConfig').props.value, nextModels, 'Reopening clears the models edit marker')
+    modal.unmount(); defaults = undefined
+    console.log(`PASS late create defaults protect ${edited} edits independently and reopen resets memory state and markers`)
+  }
+
+  for (const lifecycle of ['reopen', 'project-roundtrip', 'same-project']) {
+    const oldDefaults = deferred<any>(), nextDefaults = deferred<any>()
+    defaults = oldDefaults.promise
+    const modalProps = { open: true, onClose() {}, onCreated() {} }
+    const modal = new Fixture(NewProjectModal, modalProps)
+    modal.find('RadioGroup').props.onChange({ target: { value: 'vector' } }); modal.flush()
+    modal.find('MemoryModelConfig').props.onChange({ memory_llm_model: 'previous draft', memory_embed_mode: 'local' })
+    modal.find('MsaSwitch').props.onChange(false); modal.flush()
+    defaults = nextDefaults.promise
+    if (lifecycle === 'reopen') {
+      modal.update({ ...modalProps, open: false }); modal.update(modalProps)
+    } else {
+      globalThis.fetch = async () => envelope({ content: '' })
+      const project = { id: 'defaults-edit-project', name: 'existing', memory_enabled: true, memory_backend: 'vector',
+        memory_embed_mode: 'local', memory_llm_model: 'existing model' }
+      modal.update({ ...modalProps, project }); await tick(); modal.flush()
+      if (lifecycle === 'same-project') {
+        modal.find('MemoryModelConfig').props.onChange({ memory_llm_model: 'same-project draft' })
+        modal.find('MsaSwitch').props.onChange(false); modal.flush()
+        const resets = form.resets
+        modal.update({ ...modalProps, project: { ...project, name: 'external metadata', memory_llm_model: 'external model' } })
+        assert.equal(modal.find('MsaSwitch').props.checked, false, 'Same-project metadata refresh does not reset the form')
+        assert.equal(form.values.name, 'existing')
+        assert.equal(form.resets, resets)
+      } else modal.update(modalProps)
+    }
+    oldDefaults.resolve({ ...settings, default_memory_enabled: true, default_memory_backend: 'vector', memory_llm_model: 'stale defaults' })
+    await tick(); modal.flush()
+    if (lifecycle === 'same-project') {
+      assert.equal(modal.find('MsaSwitch').props.checked, false)
+      modal.find('MsaSwitch').props.onChange(true); modal.flush()
+      assert.equal(modal.find('MemoryModelConfig').props.value.memory_llm_model, 'same-project draft')
+      nextDefaults.resolve(settings)
+    } else {
+      assert.equal(modal.find('MsaSwitch').props.checked, true)
+      assert.equal(modal.find('RadioGroup').props.value, 'file', 'The old defaults receipt cannot initialize the new form')
+      nextDefaults.reject(new Error('defaults unavailable'))
+      await tick(); modal.flush()
+      modal.find('RadioGroup').props.onChange({ target: { value: 'vector' } }); modal.flush()
+      assert.deepEqual(modal.find('MemoryModelConfig').props.value, memoryModelDefaults,
+        'Failed new defaults retain deterministic model seeds, not the previous draft or project')
+    }
+    modal.unmount(); defaults = undefined
+    console.log(`PASS create defaults ${lifecycle}: retired receipts ignored, deterministic fallback and same-project draft preservation`)
   }
 
   const defaultsGate = deferred<any>()
@@ -1007,6 +1770,598 @@ try {
   defaultsModal.unmount()
   defaults = undefined
   console.log('PASS late defaults do not change memory during submission')
+
+  realUseOnProjectSettingsChanged = loadComponent('../app/lib/events.ts', 'useOnProjectSettingsChanged')
+  const MemoryDocCard = loadComponent('../app/components/widgets/MemoryDocCard.tsx', 'MemoryDocCard')
+  const memoryButton = (card: Fixture, label: string) => {
+    const button = nodes(card.tree).find(node => node.type === 'Button' && node.props.children === label)
+    assert.ok(button, `missing memory button ${label}`)
+    return button.props
+  }
+  const memoryChanged = (projectId: string) => window.dispatchEvent(new CustomEvent('msa:project-settings-changed', {
+    detail: { kind: 'memory', scopes: [`project:${projectId}`] }
+  }))
+  const memoryFixture = async (id: string, enabled = true) => {
+    memoryNotices.length = 0
+    const project = { id, memory_enabled: enabled, memory_backend: 'file' }
+    const requests: { path: string; method: string; content?: string; expected?: string }[] = []
+    const reads: ReturnType<typeof deferred<Response>>[] = []
+    const writes: ReturnType<typeof deferred<Response>>[] = []
+    let baseline = 'stored baseline'
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      assert.match(path, /^\/api\/projects\/[^/]+\/memory\/doc$/)
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      requests.push({ path, method, content: body?.content, expected: body?.expected_content })
+      return (method === 'PUT' ? writes.shift() : reads.shift())?.promise ?? envelope({ content: baseline })
+    }
+    const card = new Fixture(MemoryDocCard, { project })
+    await tick(); card.flush()
+    const open = () => { card.find('WidgetCard').props.onEdit(); card.flush() }
+    const type = (text: string) => { card.find('CodeEditor').props.onChange(text); card.flush() }
+    const update = (next: typeof project) => card.update({ project: next })
+    return { card, project, requests, reads, writes, open, type, update, baseline(text: string) { baseline = text } }
+  }
+
+  for (const draft of ['unsaved memory', '']) {
+    const owner = await memoryFixture(`memory-toggle-${draft ? 'text' : 'empty'}`)
+    const { card, project, requests } = owner
+    owner.open(); owner.type(draft)
+    const oldChange = card.find('CodeEditor').props.onChange
+    const oldSave = memoryButton(card, dict.widgets.save).onClick
+    const oldClose = card.find('Drawer').props.onClose
+    if (!draft) { oldClose(); card.flush() }
+    owner.update({ ...project, memory_enabled: false })
+    const before = requests.length
+    memoryChanged(project.id)
+    oldChange('stale disabled edit'); await oldSave(); oldClose(); card.flush()
+    assert.equal(requests.length, before, 'disabled callbacks and memory events never request')
+    assert.equal(nodes(card.tree).some(node => node.type === 'Drawer'), false)
+    owner.baseline('external baseline')
+    owner.update(project); await tick(); card.flush(); owner.open()
+    assert.equal(card.find('CodeEditor').props.value, draft, 'same-project re-enable preserves even an empty dirty draft')
+    const resumed = requests.length
+    oldChange('stale resumed edit'); await oldSave(); oldClose(); card.flush()
+    assert.equal(requests.length, resumed, 'retired save cannot request after re-enable')
+    assert.equal(card.find('Drawer').props.open, true, 'retired close cannot close the restored drawer')
+    assert.equal(card.find('CodeEditor').props.value, draft)
+    memoryButton(card, dict.widgets.cancel).onClick(); card.flush(); owner.open()
+    assert.equal(card.find('CodeEditor').props.value, draft, 'Cancel is not discard')
+    memoryButton(card, dict.resources.jsonReset).onClick(); card.flush()
+    assert.equal(card.find('CodeEditor').props.value, 'external baseline', 'Reset explicitly discards against the latest baseline')
+    assert.equal(memoryButton(card, dict.widgets.save).disabled, true)
+    card.find('Drawer').props.onClose(); card.flush(); owner.open()
+    assert.equal(card.find('CodeEditor').props.value, 'external baseline')
+    owner.type('saved after resume')
+    await memoryButton(card, dict.widgets.save).onClick(); card.flush()
+    assert.equal(requests.filter(request => request.method === 'PUT').at(-1)?.content, 'saved after resume', 'restored editing identity can save')
+    assert.equal(card.find('Drawer').props.open, false)
+    assert.deepEqual(memoryNotices, [dict.widgets.memorySaved])
+    card.unmount()
+    console.log(`PASS real MemoryDocCard disable/re-enable: ${draft ? 'text' : 'empty'} draft, stale callbacks, Cancel, explicit Reset and restored save`)
+  }
+
+  const disabledMemory = await memoryFixture('memory-initially-off', false)
+  memoryChanged(disabledMemory.project.id); await tick(); disabledMemory.card.flush()
+  assert.deepEqual(disabledMemory.requests, [], 'initially disabled memory has no background requests')
+  disabledMemory.update({ ...disabledMemory.project, memory_enabled: true })
+  await tick(); disabledMemory.card.flush(); disabledMemory.open()
+  assert.equal(disabledMemory.card.find('CodeEditor').props.value, 'stored baseline')
+  disabledMemory.card.unmount()
+  console.log('PASS real MemoryDocCard initially disabled: no reads until enabled')
+
+  const refreshedMemory = await memoryFixture('memory-external-refresh')
+  refreshedMemory.open(); refreshedMemory.type('keep local draft')
+  refreshedMemory.card.find('Drawer').props.onClose(); refreshedMemory.card.flush()
+  const lateRefresh = deferred<Response>()
+  refreshedMemory.reads.push(lateRefresh); memoryChanged(refreshedMemory.project.id)
+  refreshedMemory.open()
+  lateRefresh.resolve(envelope({ content: 'latest external baseline' }))
+  await tick(); refreshedMemory.card.flush()
+  assert.equal(refreshedMemory.card.find('CodeEditor').props.value, 'keep local draft', 'late refresh updates only the baseline')
+  assert.equal(refreshedMemory.card.find('Markdown').props.content, 'latest external baseline')
+  memoryButton(refreshedMemory.card, dict.resources.jsonReset).onClick(); refreshedMemory.card.flush()
+  assert.equal(refreshedMemory.card.find('CodeEditor').props.value, 'latest external baseline')
+  refreshedMemory.card.unmount()
+  console.log('PASS real MemoryDocCard late refresh after Cancel/reopen preserves draft and updates Reset baseline')
+
+  for (const scenario of ['disabled', 're-enabled', 'project', 'project-roundtrip', 'unmount']) {
+    const owner = await memoryFixture(`memory-late-read-${scenario}`)
+    const { card, project } = owner
+    owner.open(); owner.type('A local draft')
+    const late = deferred<Response>()
+    owner.reads.push(late); memoryChanged(project.id); card.flush()
+    if (scenario === 'unmount') card.unmount()
+    else if (scenario.startsWith('project')) {
+      owner.baseline('B baseline'); owner.update({ ...project, id: `${project.id}-B` })
+      await tick(); card.flush(); owner.open(); owner.type('B local draft')
+      if (scenario === 'project-roundtrip') {
+        owner.baseline('new A baseline'); owner.update(project); await tick(); card.flush(); owner.open()
+        assert.equal(card.find('CodeEditor').props.value, 'new A baseline', 'project changes discard the other scope draft')
+        owner.type('new A draft')
+      }
+    } else {
+      owner.update({ ...project, memory_enabled: false })
+      if (scenario === 're-enabled') {
+        owner.baseline('re-enabled baseline'); owner.update(project); await tick(); card.flush(); owner.open()
+      }
+    }
+    late.resolve(envelope({ content: 'stale A read' })); await tick()
+    if (scenario !== 'unmount') {
+      card.flush()
+      if (scenario !== 'disabled') {
+        assert.equal(card.find('CodeEditor').props.value, scenario === 'project' ? 'B local draft' :
+          scenario === 'project-roundtrip' ? 'new A draft' : 'A local draft')
+        assert.notEqual(card.find('Markdown').props.content, 'stale A read')
+      } else {
+        owner.update(project); await tick(); card.flush(); owner.open()
+        assert.equal(card.find('CodeEditor').props.value, 'A local draft')
+      }
+      card.unmount()
+    }
+    assert.equal(card.writesAfterUnmount, 0)
+    console.log(`PASS real MemoryDocCard late refresh isolation: ${scenario}`)
+  }
+
+  for (const scenario of ['current', 'newer-draft', 'cancel-reopen', 'cancel-reopen-unchanged', 'disabled', 'disabled-rejection',
+    're-enabled', 'project', 'project-roundtrip', 'unmount', 'failure']) {
+    const owner = await memoryFixture(`memory-late-save-${scenario}`)
+    const { card, project, requests } = owner
+    owner.open(); owner.type('submitted A draft')
+    const late = deferred<Response>()
+    owner.writes.push(late)
+    const oldChange = card.find('CodeEditor').props.onChange
+    const oldSave = memoryButton(card, dict.widgets.save).onClick
+    const oldClose = card.find('Drawer').props.onClose
+    const saving = oldSave(); card.flush()
+    assert.equal(memoryButton(card, dict.widgets.save).loading, true)
+    await oldSave()
+    assert.equal(requests.filter(request => request.method === 'PUT').length, 1, 'pendingWrites prevents duplicate writes')
+    if (scenario === 'newer-draft') owner.type('newer A draft')
+    else if (scenario.startsWith('cancel-reopen')) {
+      card.find('Drawer').props.onClose(); card.flush(); owner.open()
+      assert.equal(card.find('CodeEditor').props.value, 'submitted A draft')
+      assert.equal(memoryButton(card, dict.widgets.save).loading, true, 'reopening does not unlock pendingWrites')
+      if (scenario === 'cancel-reopen') owner.type('reopened A draft')
+    } else if (scenario === 'unmount') card.unmount()
+    else if (scenario.startsWith('project')) {
+      owner.baseline('B baseline'); owner.update({ ...project, id: `${project.id}-B` })
+      await tick(); card.flush(); owner.open(); owner.type('B local draft')
+      assert.equal(memoryButton(card, dict.widgets.save).loading, false, 'pending A write does not lock B')
+      if (scenario === 'project-roundtrip') {
+        owner.baseline('new A baseline'); owner.update(project); await tick(); card.flush(); owner.open()
+        assert.equal(card.find('CodeEditor').props.value, 'new A baseline')
+        assert.equal(memoryButton(card, dict.widgets.save).loading, true, 'returning to A still tracks its old write')
+        owner.type('new A draft')
+      }
+    } else if (scenario.startsWith('disabled') || scenario === 're-enabled') {
+      owner.update({ ...project, memory_enabled: false })
+      const before = requests.length
+      memoryChanged(project.id); oldChange('disabled stale edit'); await oldSave(); oldClose(); card.flush()
+      assert.equal(requests.length, before)
+      if (scenario === 're-enabled') {
+        owner.baseline('re-enabled baseline'); owner.update(project); await tick(); card.flush(); owner.open()
+        assert.equal(card.find('CodeEditor').props.value, 'submitted A draft')
+        assert.equal(memoryButton(card, dict.widgets.save).loading, true)
+        owner.type('restored new A draft')
+      }
+    }
+    if (scenario === 'failure' || scenario === 'disabled-rejection')
+      late.resolve(Response.json({ code: 400, message: 'memory disabled' }, { status: 400 }))
+    else late.resolve(envelope({ content: 'stored submitted A draft' }))
+    await saving; await tick()
+    if (scenario !== 'unmount') {
+      card.flush()
+      if (scenario.startsWith('disabled')) {
+        owner.update(project); await tick(); card.flush(); owner.open()
+        assert.equal(card.find('CodeEditor').props.value, 'submitted A draft', 'disabled completion never discards the draft')
+      } else if (scenario === 'current') {
+        assert.equal(card.find('Drawer').props.open, false)
+        assert.equal(card.find('Markdown').props.content, 'stored submitted A draft')
+        owner.open()
+        assert.equal(card.find('CodeEditor').props.value, 'stored submitted A draft', 'successful save retires the old draft identity')
+      } else {
+        assert.equal(card.find('Drawer').props.open, true, 'old completion cannot close a newer drawer')
+        const expected = scenario === 'newer-draft' ? 'newer A draft' : scenario === 'cancel-reopen' ? 'reopened A draft' :
+          scenario === 'project' ? 'B local draft' : scenario === 'project-roundtrip' ? 'new A draft' :
+            scenario === 're-enabled' ? 'restored new A draft' : 'submitted A draft'
+        assert.equal(card.find('CodeEditor').props.value, expected)
+        assert.equal(card.find('Markdown').props.content, scenario === 'failure' ? 'stored baseline' :
+          scenario === 'project' ? 'B baseline' : scenario === 'project-roundtrip' ? 'new A baseline' :
+            scenario === 're-enabled' ? 're-enabled baseline' : 'stored submitted A draft')
+        if (scenario !== 'newer-draft' && scenario !== 'failure') {
+          const before = requests.length
+          oldChange('stale after completion'); await oldSave(); oldClose(); card.flush()
+          assert.equal(requests.length, before)
+          assert.equal(card.find('Drawer').props.open, true)
+          assert.equal(card.find('CodeEditor').props.value, expected)
+        }
+      }
+      assert.equal(memoryButton(card, dict.widgets.save).loading, false, 'completion releases the current project write lock')
+      card.unmount()
+    }
+    assert.deepEqual(memoryNotices, scenario === 'current' ? [dict.widgets.memorySaved] : [])
+    assert.equal(card.writesAfterUnmount, 0)
+    console.log(`PASS real MemoryDocCard late save lifecycle: ${scenario}`)
+  }
+
+  const interleavedMemory = await memoryFixture('memory-refresh-save-order')
+  const staleRead = deferred<Response>(), storedWrite = deferred<Response>()
+  interleavedMemory.open(); interleavedMemory.type('submitted draft')
+  interleavedMemory.reads.push(staleRead); memoryChanged(interleavedMemory.project.id)
+  interleavedMemory.card.flush()
+  interleavedMemory.writes.push(storedWrite)
+  const storing = memoryButton(interleavedMemory.card, dict.widgets.save).onClick()
+  interleavedMemory.card.flush(); interleavedMemory.type('newer unsaved draft')
+  storedWrite.resolve(envelope({ content: 'authoritative saved baseline' }))
+  await storing; interleavedMemory.card.flush()
+  staleRead.resolve(envelope({ content: 'pre-save baseline' }))
+  await tick(); interleavedMemory.card.flush()
+  assert.equal(interleavedMemory.card.find('Markdown').props.content, 'authoritative saved baseline', 'write invalidates an older refresh')
+  assert.equal(interleavedMemory.card.find('CodeEditor').props.value, 'newer unsaved draft', 'write keeps newer editRevision')
+  assert.equal(interleavedMemory.card.find('Drawer').props.open, true)
+  assert.equal(memoryButton(interleavedMemory.card, dict.widgets.save).loading, false)
+  assert.deepEqual(memoryNotices, [])
+  interleavedMemory.card.unmount()
+  console.log('PASS real MemoryDocCard interleaved refresh/save keeps authoritative baseline and newer draft')
+
+  {
+    documentConfirmations.length = 0
+    const owner = await memoryFixture('memory-cas')
+    owner.open(); owner.type('local memory draft')
+    owner.baseline('external memory')
+    memoryChanged(owner.project.id); await tick(); owner.card.flush()
+    const rejected = deferred<Response>()
+    owner.writes.push(rejected)
+    const saving = memoryButton(owner.card, dict.widgets.save).onClick()
+    rejected.resolve(Response.json({ code: 409, message: 'changed' }, { status: 409 }))
+    await saving; owner.card.flush()
+    assert.equal(owner.requests.find(request => request.method === 'PUT')?.expected, 'stored baseline',
+      'a resource refresh cannot rebase a dirty memory draft')
+    assert.equal(documentConfirmations.length, 1)
+    assert.equal(owner.card.find('CodeEditor').props.value, 'local memory draft')
+    const dialog = documentConfirmations[0]
+    await dialog.onOk(); owner.card.flush()
+    assert.equal(owner.requests.filter(request => request.method === 'PUT').at(-1)?.expected, 'external memory')
+    assert.equal(documentConfirmations.length, 1, 'overwrite requires no second confirmation')
+    assert.equal(owner.card.find('Drawer').props.open, false)
+    owner.card.unmount()
+    console.log('PASS memory CAS retains original baseline and confirms latest overwrite once')
+  }
+  {
+    documentConfirmations.length = 0
+    const owner = await memoryFixture('memory-cas-unmount')
+    owner.open(); owner.type('local draft')
+    const rejected = deferred<Response>()
+    owner.writes.push(rejected)
+    const saving = memoryButton(owner.card, dict.widgets.save).onClick()
+    owner.card.unmount()
+    const before = owner.requests.length
+    rejected.resolve(Response.json({ code: 409, message: 'changed' }, { status: 409 }))
+    await saving
+    assert.equal(owner.requests.length, before, 'late conflict cannot issue a read after unmount')
+    assert.equal(documentConfirmations.length, 0)
+    assert.equal(owner.card.writesAfterUnmount, 0)
+    console.log('PASS memory late conflict is inert after unmount')
+  }
+
+  {
+    documentConfirmations.length = 0
+    const owner = await memoryFixture('memory-cas-new-version')
+    owner.open(); owner.type('local draft')
+    owner.baseline('external A')
+    const rejected = deferred<Response>()
+    owner.writes.push(rejected)
+    const saving = memoryButton(owner.card, dict.widgets.save).onClick()
+    rejected.resolve(Response.json({ code: 409, message: 'changed' }, { status: 409 }))
+    await saving; owner.card.flush()
+    const dialog = documentConfirmations[0]
+    const newer = deferred<Response>()
+    owner.writes.push(newer)
+    const overwriting = dialog.onOk()
+    newer.resolve(Response.json({ code: 409, message: 'newer external version' }, { status: 409 }))
+    await assert.rejects(overwriting, /newer external version/)
+    owner.card.flush()
+    assert.equal(owner.card.find('CodeEditor').props.value, 'local draft')
+    assert.equal(owner.card.find('Drawer').props.open, true)
+    assert.equal(documentConfirmations.length, 1, 'newer external writes are not retried without a new decision')
+    const before = owner.requests.length
+    owner.card.unmount()
+    assert.equal(dialog.destroyed, true)
+    await dialog.onOk()
+    assert.equal(owner.requests.length, before, 'destroyed confirmation cannot write after unmount')
+    console.log('PASS memory overwrite retains CAS for newer versions and orphaned dialogs')
+  }
+
+  const InstructionsCard = loadComponent('../app/components/widgets/InstructionsCard.tsx', 'InstructionsCard')
+  {
+    documentConfirmations.length = 0
+    const requests: any[] = []
+    let stored = 'instruction A'
+    globalThis.fetch = async (_url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      requests.push({ method: init?.method ?? 'GET', body })
+      if (init?.method === 'PUT') {
+        if (body.expected_content !== stored) return Response.json({ code: 409, message: 'changed' }, { status: 409 })
+        stored = body.content.trim()
+      }
+      return envelope({ content: stored })
+    }
+    const card = new Fixture(InstructionsCard, { scope: 'project:instruction-cas' })
+    await tick(); card.flush()
+    await card.find('MsaTextArea').props.onBlur()
+    assert.equal(requests.filter(request => request.method === 'PUT').length, 0, 'untouched blur is read-only')
+    const oldBlur = card.find('MsaTextArea').props.onBlur
+    card.find('MsaTextArea').props.onChange({ target: { value: 'instruction B' } }); card.flush()
+    stored = 'external instruction C'
+    window.dispatchEvent(new CustomEvent('msa:project-settings-changed', {
+      detail: { kind: 'instructions', scopes: ['project:instruction-cas'] }
+    }))
+    await tick(); card.flush()
+    assert.equal(card.find('MsaTextArea').props.value, 'instruction B')
+    await card.find('MsaTextArea').props.onBlur(); card.flush()
+    assert.equal(requests.find(request => request.method === 'PUT').body.expected_content, 'instruction A')
+    assert.equal(documentConfirmations.length, 1)
+    await documentConfirmations[0].onOk(); documentConfirmations[0].afterClose(); card.flush()
+    assert.equal(stored, 'instruction B')
+    assert.equal(requests.filter(request => request.method === 'PUT').at(-1).body.expected_content, 'external instruction C')
+    card.update({ scope: 'project:other-instruction' }); await tick(); card.flush()
+    card.update({ scope: 'project:instruction-cas' }); await tick(); card.flush()
+    const before = requests.length
+    await oldBlur()
+    assert.equal(requests.length, before, 'A-to-B-to-A does not revive old blur callbacks')
+    card.unmount()
+    console.log('PASS instructions untouched blur, frozen CAS, single overwrite and scope lifetime')
+  }
+  {
+    const requests: any[] = []
+    let stored = 'A'
+    const gate = deferred<Response>()
+    let first = true
+    globalThis.fetch = async (_url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      requests.push({ method: init?.method ?? 'GET', body })
+      if (init?.method === 'PUT') {
+        if (first) { first = false; return gate.promise }
+        stored = body.content
+      }
+      return envelope({ content: stored })
+    }
+    const card = new Fixture(InstructionsCard, { scope: 'project:instruction-pending' })
+    await tick(); card.flush()
+    card.find('MsaTextArea').props.onChange({ target: { value: 'B' } }); card.flush()
+    const saving = card.find('MsaTextArea').props.onBlur(); card.flush()
+    card.find('MsaTextArea').props.onChange({ target: { value: 'C' } }); card.flush()
+    await card.find('MsaTextArea').props.onBlur()
+    stored = 'B'; gate.resolve(envelope({ content: 'B' }))
+    await saving; await tick(); card.flush(); await tick(); card.flush()
+    const writes = requests.filter(request => request.method === 'PUT')
+    assert.deepEqual(writes.map(request => [request.body.content, request.body.expected_content]), [['B', 'A'], ['C', 'B']])
+    assert.equal(card.find('MsaTextArea').props.value, 'C')
+    card.unmount()
+    console.log('PASS instructions pending save retains newer draft and rebases only on own successful write')
+  }
+
+  for (const scenario of ['switch', 'roundtrip', 'old-failure', 'current-failure', 'refocused', 'untouched']) {
+    const firstScope = `project:instruction-loading-${scenario}-A`
+    const secondScope = `project:instruction-loading-${scenario}-B`
+    const scopes = scenario === 'roundtrip' ? [firstScope, secondScope, firstScope] : [firstScope, secondScope]
+    const stored = new Map([[firstScope, 'baseline A'], [secondScope, 'baseline B']])
+    const reads: { scope: string; gate: ReturnType<typeof deferred<Response>> }[] = []
+    const writes: { scope: string; content: string; expected_content: string }[] = []
+    globalThis.fetch = async (url, init) => {
+      const scope = new URL(String(url), 'http://fixture').searchParams.get('scope')!
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body))
+        writes.push({ scope, ...body })
+        assert.equal(body.expected_content, stored.get(scope))
+        stored.set(scope, body.content)
+        return envelope({ content: body.content })
+      }
+      const gate = deferred<Response>()
+      reads.push({ scope, gate })
+      return gate.promise
+    }
+    const card = new Fixture(InstructionsCard, { scope: firstScope })
+    await tick()
+    const retired = [card.find('MsaTextArea').props]
+    await retired[0].onBlur()
+    for (const scope of scopes.slice(1)) {
+      card.update({ scope }); await tick()
+      if (scope !== scopes.at(-1) || retired.length < scopes.length - 1) retired.push(card.find('MsaTextArea').props)
+    }
+    assert.deepEqual(reads.map(read => read.scope), scopes)
+    const currentScope = scopes.at(-1)!
+    const draft = 'typed while current project is loading'
+    if (scenario !== 'untouched') {
+      card.find('MsaTextArea').props.onChange({ target: { value: draft } }); card.flush()
+      assert.equal(card.find('MsaTextArea').props.value, draft, 'new-scope input is accepted before its first GET returns')
+      await card.find('MsaTextArea').props.onBlur()
+      if (scenario === 'refocused') card.find('MsaTextArea').props.onFocus()
+    }
+    for (const callback of retired) {
+      callback.onChange({ target: { value: 'retired input' } })
+      await callback.onBlur()
+    }
+    card.flush()
+    assert.equal(card.find('MsaTextArea').props.value, scenario === 'untouched' ? '' : draft)
+    assert.equal(writes.length, 0, 'no write is allowed before the current baseline is known')
+    for (const read of reads.slice(0, scopes.length - 1)) {
+      read.gate.resolve(scenario === 'old-failure'
+        ? Response.json({ code: 500, message: 'old read failed' }, { status: 500 })
+        : envelope({ content: stored.get(read.scope) }))
+    }
+    await tick(); card.flush()
+    assert.equal(card.find('MsaTextArea').props.value, scenario === 'untouched' ? '' : draft, 'retired loads cannot replace current input')
+    const currentRead = reads[scopes.length - 1]
+    if (scenario === 'current-failure') {
+      currentRead.gate.resolve(Response.json({ code: 500, message: 'current read failed' }, { status: 500 }))
+      await tick(); card.flush()
+      assert.equal(card.find('MsaTextArea').props.value, draft)
+      assert.equal(writes.length, 0)
+      window.dispatchEvent(new CustomEvent('msa:project-settings-changed', {
+        detail: { kind: 'instructions', scopes: [currentScope] }
+      }))
+      await tick()
+      reads.at(-1)!.gate.resolve(envelope({ content: stored.get(currentScope) }))
+    } else currentRead.gate.resolve(envelope({ content: stored.get(currentScope) }))
+    await tick(); card.flush(); await tick(); card.flush()
+    if (scenario === 'refocused' || scenario === 'untouched') {
+      assert.equal(writes.length, 0, 'a retired blur or a refocused input cannot trigger a save')
+      if (scenario === 'refocused') { await card.find('MsaTextArea').props.onBlur(); card.flush() }
+    }
+    if (scenario !== 'untouched') {
+      assert.deepEqual(writes, [{ scope: currentScope, content: draft,
+        expected_content: currentScope === firstScope ? 'baseline A' : 'baseline B' }])
+      assert.equal(card.find('MsaTextArea').props.value, draft)
+      assert.equal(stored.get(currentScope), draft)
+    }
+    card.unmount()
+    console.log(`PASS instructions initial-load project lifetime: ${scenario}`)
+  }
+
+  const PersonalizationSettings = loadComponent('../app/routes/settings/personalization.tsx', 'default')
+  {
+    documentConfirmations.length = 0
+    const requests: any[] = []
+    let instruction = 'instruction baseline'
+    let profile = { ...personalizationInitial.profile }
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      requests.push({ path, method: init?.method ?? 'GET', body })
+      if (path === '/api/instructions') {
+        if (init?.method === 'PUT') {
+          if (body.expected_content !== instruction) return Response.json({ code: 409, message: 'changed' }, { status: 409 })
+          instruction = body.content.trim()
+        }
+        return envelope({ content: instruction })
+      }
+      if (path === '/api/profile') {
+        if (init?.method === 'PUT') profile = { ...profile, ...body }
+        return envelope(profile)
+      }
+      throw new Error(`unexpected settings request: ${path}`)
+    }
+    const page = new Fixture(PersonalizationSettings, {})
+    await tick(); page.flush()
+    const fields = () => nodes(page.tree).filter(node => node.props.onBlur && node.props.onChange)
+    for (const field of fields()) await field.props.onBlur()
+    assert.equal(requests.filter(request => request.method === 'PUT').length, 0)
+    fields()[0].props.onChange({ target: { value: 'local instruction' } }); page.flush()
+    instruction = 'external instruction'
+    window.dispatchEvent(new CustomEvent('msa:project-settings-changed', { detail: { kind: 'instructions', scopes: ['global'] } }))
+    await tick(); page.flush()
+    assert.equal(fields()[0].props.value, 'local instruction')
+    await fields()[0].props.onBlur(); page.flush()
+    assert.equal(requests.find(request => request.path === '/api/instructions' && request.method === 'PUT').body.expected_content,
+      'instruction baseline')
+    assert.equal(documentConfirmations.length, 1)
+    await documentConfirmations[0].onOk(); documentConfirmations[0].afterClose(); page.flush()
+    assert.equal(instruction, 'local instruction')
+    fields()[2].props.onChange({ target: { value: 'new description' } }); page.flush()
+    await fields()[2].props.onBlur(); page.flush()
+    assert.deepEqual(requests.find(request => request.path === '/api/profile' && request.method === 'PUT').body,
+      { description: 'new description' }, 'profile changes remain field-level')
+    page.unmount()
+    console.log('PASS personalization untouched blur, frozen instruction CAS and field-only profile writes')
+  }
+
+  for (const kind of ['project', 'global']) {
+    for (const scenario of ['success', 'failure', 'refresh', 'unblurred', 'refocused', 'conflict', 'unmount', 'scope']) {
+      if (kind === 'global' && scenario === 'scope') continue
+      documentConfirmations.length = 0
+      const baseline = personalizationInitial.instruction.content
+      const writes: { content: string; expected_content: string }[] = []
+      const gate = deferred<Response>()
+      let stored = baseline
+      globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url), 'http://fixture').pathname
+        if (path === '/api/profile') return envelope(personalizationInitial.profile)
+        assert.equal(path, '/api/instructions')
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body))
+          writes.push(body)
+          if (writes.length === 1) {
+            assert.equal(body.expected_content, baseline)
+            if (scenario === 'conflict') stored = 'external C'
+            else if (scenario !== 'failure') stored = body.content
+            return gate.promise
+          }
+          if (body.expected_content !== stored) return Response.json({ code: 409, message: 'changed' }, { status: 409 })
+          stored = body.content
+        }
+        return envelope({ content: stored })
+      }
+      const scope = `project:instruction-revert-${scenario}`
+      const editor = new Fixture(kind === 'project' ? InstructionsCard : PersonalizationSettings, { scope })
+      const field = () => editor.find('MsaTextArea').props
+      const type = (value: string) => { field().onChange({ target: { value } }); editor.flush() }
+      const refresh = async () => {
+        window.dispatchEvent(new CustomEvent('msa:project-settings-changed', {
+          detail: { kind: 'instructions', scopes: [kind === 'project' ? scope : 'global'] }
+        }))
+        await tick(); editor.flush()
+      }
+      await tick(); editor.flush()
+      type('instruction B')
+      const saving = field().onBlur(); editor.flush(); await tick()
+      type(baseline)
+      if (scenario !== 'unblurred') await field().onBlur()
+      assert.equal(writes.length, 1, 'a pending blur does not issue a parallel write')
+      if (scenario === 'refresh') {
+        await refresh()
+        assert.equal(field().value, baseline, 'a pending return to the old baseline remains a draft')
+      }
+      if (scenario === 'refocused') {
+        field().onFocus()
+        type('focused C')
+      }
+      if (scenario === 'unmount') editor.unmount()
+      if (scenario === 'scope') { editor.update({ scope: 'project:other-revert' }); await tick(); editor.flush() }
+      gate.resolve(scenario === 'failure'
+        ? Response.json({ code: 500, message: 'write failed' }, { status: 500 })
+        : scenario === 'conflict'
+          ? Response.json({ code: 409, message: 'changed' }, { status: 409 })
+          : envelope({ content: 'instruction B' }))
+      await saving; await tick()
+      if (scenario !== 'unmount') { editor.flush(); await tick(); editor.flush(); await tick(); editor.flush() }
+      if (scenario === 'success' || scenario === 'refresh') {
+        assert.deepEqual(writes.map(body => [body.content, body.expected_content]),
+          [['instruction B', baseline], [baseline, 'instruction B']])
+        assert.equal(stored, baseline)
+        assert.equal(field().value, baseline)
+      } else if (scenario === 'conflict') {
+        assert.deepEqual(writes.map(body => [body.content, body.expected_content]),
+          [['instruction B', baseline], [baseline, baseline]])
+        assert.equal(documentConfirmations.length, 1, 'a newer external version still requires an overwrite decision')
+        assert.equal(field().value, baseline)
+        await documentConfirmations[0].onOk(); documentConfirmations[0].afterClose(); editor.flush()
+        assert.equal(writes.at(-1)?.expected_content, 'external C')
+        assert.equal(stored, baseline)
+      } else {
+        assert.equal(writes.length, 1, 'failure, focused typing and retirement must not replay writes')
+        if (scenario === 'failure') {
+          assert.equal(stored, baseline)
+          assert.equal(field().value, baseline)
+          stored = 'external after failure'
+          await refresh()
+          assert.equal(field().value, stored, 'a failed write leaves an unchanged reverted draft clean')
+        }
+        if (scenario === 'unblurred' || scenario === 'refocused') {
+          assert.equal(field().value, scenario === 'unblurred' ? baseline : 'focused C')
+          await field().onBlur(); editor.flush()
+          assert.equal(writes.length, 2, 'only a subsequent real blur saves focused typing')
+          assert.equal(writes[1].expected_content, 'instruction B')
+          assert.equal(stored, field().value)
+        }
+        assert.equal(editor.writesAfterUnmount, 0)
+      }
+      if (scenario !== 'unmount') editor.unmount()
+      console.log(`PASS ${kind} instruction return-to-baseline during pending save: ${scenario}`)
+    }
+  }
 } finally {
   clearTimeout(timeout)
   globalThis.fetch = originalFetch

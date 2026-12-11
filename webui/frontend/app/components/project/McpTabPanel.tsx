@@ -247,7 +247,6 @@ export function McpTabPanel({ project }: Props) {
         scope={activeScope}
         scopeBadge={scopeBadge}
         items={failed ? null : items}
-        onSaved={() => setViaJson(false)}
         onClose={() => setViaJson(false)}
       />
 

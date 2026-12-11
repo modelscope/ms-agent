@@ -67,13 +67,14 @@ try {
       const scope = 'project:remount'
       // B/C are accepted by the old card before it unmounts. D is from the
       // replacement card or project modal, with no component-local queue.
-      const b = api.putInstruction(scope, 'B')
+      const b = api.putInstruction(scope, 'B', 'A')
       const first = await http.next()
-      const c = api.putInstruction(scope, 'C')
-      const d = api.putInstruction(scope, 'D')
+      const c = api.putInstruction(scope, 'C', 'B')
+      const d = api.putInstruction(scope, 'D', 'C')
       assert.equal(http.calls.length, 1)
       assert.equal(changes.length, 0, 'enqueue is not a mutation notification')
-      const independent = api.putInstruction('global', 'other scope')
+      assert.equal(first.body.expected_content, 'A')
+      const independent = api.putInstruction('global', 'other scope', '')
       const other = await http.next()
       other.finish(ok({ content: 'other scope' }))
       await independent
@@ -82,10 +83,13 @@ try {
       await b
       const second = await http.next()
       assert.equal(second.body.content, 'C', 'remount/modal cannot overtake queued C')
+      assert.equal(second.body.expected_content, 'B', 'FIFO retains the caller supplied content baseline')
       second.finish(ok({ content: 'C' }))
       await c
       const third = await http.next()
       assert.equal(third.body.content, 'D')
+      assert.equal(third.body.expected_content, 'C')
+      assert.ok(!('force' in third.body))
       third.finish(ok({ content: 'D' }))
       assert.equal((await d).content, 'D')
       assert.deepEqual(changes.map((change) => change.scopes), [
@@ -322,10 +326,10 @@ try {
     const stop = subscribeApiChanges((change) => { changes.push(change) })
     registerApiErrorReporter((message) => { errors.push(message) })
     try {
-      const rejected = api.putInstruction('project:failure', 'B')
+      const rejected = api.putInstruction('project:failure', 'B', 'A')
       const rejectedCheck = assert.rejects(rejected, /write failed/)
       const first = await http.next()
-      const next = api.putInstruction('project:failure', 'C')
+      const next = api.putInstruction('project:failure', 'C', 'A')
       assert.deepEqual(errors, [])
       first.finish(failure())
       await rejectedCheck
@@ -336,7 +340,7 @@ try {
       second.finish(ok({ content: 'C' }))
       await next
       assert.equal(changes.length, 1)
-      const later = api.putInstruction('project:failure', 'D')
+      const later = api.putInstruction('project:failure', 'D', 'C')
       const third = await http.next()
       third.finish(ok({ content: 'D' }))
       await later

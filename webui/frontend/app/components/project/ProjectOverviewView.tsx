@@ -14,7 +14,7 @@ import {
   Typography
 } from 'antd'
 import type { MenuProps } from 'antd'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useRevalidator, useSearchParams } from 'react-router'
 import { Composer } from '~/components/common/Composer'
 import { IconButton } from '~/components/common/IconButton'
@@ -77,9 +77,15 @@ export function ProjectOverviewView({
   const navigate = useNavigate()
   const revalidator = useRevalidator()
   const [searchParams, setSearchParams] = useSearchParams()
-  const chat = useSessionChat(null)
+  const chat = useSessionChat(null, undefined, project.id)
   const draftKey = `project:${project.id}:new`
-  const navigating = useRef(false)
+  const scope = useMemo(() => ({ navigating: false }), [project.id])
+  const currentScope = useRef<typeof scope | null>(scope)
+  currentScope.current = scope
+  useLayoutEffect(() => {
+    currentScope.current = scope
+    return () => { currentScope.current = null }
+  }, [scope])
   const items = conversationMessages(chat.state, chat.sending, chat.failures)
   const onError = (error: unknown, message?: AgentInput['message']) => {
     chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
@@ -114,11 +120,14 @@ export function ProjectOverviewView({
       project_id: project.id, model_id: modelId, reasoning_effort: reasoningEffort, delivery,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    if (navigating.current) return
-    navigating.current = true
+    if (currentScope.current !== scope || scope.navigating) return
+    scope.navigating = true
     await chat.settled()
+    if (currentScope.current !== scope) return
     await revalidator.revalidate()
+    if (currentScope.current !== scope) return
     await chat.settled()
+    if (currentScope.current !== scope) return
     preserveComposerDraft(draftKey)
     const draft = readComposerDraft(draftKey)
     if (draft) saveComposerDraft(receipt.session_id, draft)

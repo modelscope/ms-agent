@@ -4,7 +4,7 @@ import { CodeEditor } from '~/components/common/CodeEditor'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { EmptyState } from '~/components/common/EmptyState'
 import { Markdown } from '~/components/common/Markdown'
-import { api } from '~/lib/api'
+import { api, ApiError } from '~/lib/api'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { Project } from '~/lib/types'
@@ -26,7 +26,9 @@ type DraftView = 'edit' | 'preview'
  */
 export function MemoryDocCard({ project }: { project: Project }) {
   const { t } = useT()
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
+  const confirmation = useRef<{ destroy: () => void } | null>(null)
+  const [draftBase, setDraftBase] = useState('')
   const [content, setContent] = useState('')
   // Only a successful read (or write) makes the baseline authoritative.
   const [loaded, setLoaded] = useState(false)
@@ -38,12 +40,14 @@ export function MemoryDocCard({ project }: { project: Project }) {
   const [view, setView] = useState<DraftView>('edit')
   const [saving, setSaving] = useState(false)
   const requestRevision = useRef(0)
+  const requestEpoch = useRef(0)
   const activeProjectId = useRef<string | null>(null)
   const editRevision = useRef(0)
+  const editorRevision = editRevision.current
   // A drawer lifetime is shorter than a write; reopening must not unlock it.
   const pendingWrites = useRef(new Set<string>())
   // Reset/Save stay disabled until the draft diverges from what is stored.
-  const dirty = draft !== content
+  const dirty = draft !== draftBase
 
   const memoryOn = project.memory_enabled
 
@@ -76,21 +80,28 @@ export function MemoryDocCard({ project }: { project: Project }) {
   }, [project.id, memoryOn])
 
   useLayoutEffect(() => {
-    activeProjectId.current = memoryOn ? project.id : null
     setLoaded(false)
-    setLoadFailed(false)
-    setRefreshing(false)
     setContent('')
-    setOpen(false)
     setDraft('')
+    setDraftBase('')
     setEditingProjectId(null)
     setView('edit')
+  }, [project.id])
+
+  useLayoutEffect(() => {
+    activeProjectId.current = memoryOn ? project.id : null
+    setLoadFailed(false)
+    setRefreshing(false)
+    setOpen(false)
     setSaving(pendingWrites.current.has(project.id))
     refresh()
     return () => {
       activeProjectId.current = null
+      confirmation.current?.destroy()
+      confirmation.current = null
       editRevision.current++
       requestRevision.current++
+      requestEpoch.current++
     }
   }, [refresh, project.id, memoryOn])
   // The document is also written from the chat side and by external API calls.
@@ -98,49 +109,87 @@ export function MemoryDocCard({ project }: { project: Project }) {
   useOnProjectSettingsChanged(refresh, ['memory'], `project:${project.id}`)
 
   const openEditor = () => {
-    if (!loaded || !memoryOn || activeProjectId.current !== project.id) return
+    if (!loaded || !memoryOn || activeProjectId.current !== project.id
+      || editRevision.current !== editorRevision) return
     editRevision.current++
     setEditingProjectId(project.id)
-    setDraft(content)
+    if (editingProjectId !== project.id || !dirty) {
+      setDraft(content)
+      setDraftBase(content)
+    }
     setView('edit')
     setSaving(pendingWrites.current.has(project.id))
     setOpen(true)
   }
 
   const changeDraft = (next: string) => {
+    if (!loaded || !memoryOn || !open || editingProjectId !== project.id
+      || activeProjectId.current !== project.id
+      || editRevision.current !== editorRevision) return
     editRevision.current++
     setDraft(next)
   }
 
-  const closeEditor = () => {
+  const resetDraft = () => {
+    if (!loaded || !memoryOn || !open || activeProjectId.current !== project.id
+      || editingProjectId !== project.id || editRevision.current !== editorRevision) return
     editRevision.current++
+    setDraft(content)
+    setDraftBase(content)
+  }
+
+  const closeEditor = () => {
+    if (activeProjectId.current !== project.id || editRevision.current !== editorRevision) return
+    editRevision.current++
+    confirmation.current?.destroy()
+    confirmation.current = null
     setOpen(false)
   }
 
   const save = async () => {
     if (!loaded || !memoryOn || !open || editingProjectId !== project.id
       || activeProjectId.current !== editingProjectId
-      || pendingWrites.current.has(editingProjectId)) return
+      || editRevision.current !== editorRevision
+      || pendingWrites.current.has(editingProjectId) || confirmation.current) return
     const projectId = editingProjectId
     const revision = editRevision.current
-    pendingWrites.current.add(projectId)
-    setSaving(true)
-    try {
-      const saved = await api.putMemoryDoc(projectId, draft)
-      if (activeProjectId.current !== projectId) return
-      // The baseline belongs to the project, not to the drawer/draft revision.
+    const epoch = requestEpoch.current
+    const isCurrent = () => activeProjectId.current === projectId && requestEpoch.current === epoch
+    const accept = (saved: { content: string }) => {
+      if (!isCurrent()) return
       requestRevision.current++
-      setContent(saved.content ?? '')
+      setContent(saved.content)
+      setDraftBase(saved.content)
       setLoaded(true)
       setLoadFailed(false)
       setRefreshing(false)
       if (editRevision.current === revision) {
+        setDraft(saved.content)
         setOpen(false)
         setEditingProjectId(null)
         message.success(t.widgets.memorySaved)
       }
-    } catch {
-      // The API reports write failures; keep the draft available for retry.
+    }
+    pendingWrites.current.add(projectId)
+    setSaving(true)
+    try {
+      accept(await api.putMemoryDoc(projectId, draft, draftBase, { silent: [409] }))
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 409 || !isCurrent()) return
+      const latest = await api.getMemoryDoc(projectId, { fresh: true }).catch(() => null)
+      if (!latest || !isCurrent() || editRevision.current !== revision) return
+      setContent(latest.content)
+      confirmation.current = modal.confirm({
+        title: t.widgets.documentConflictTitle,
+        content: t.widgets.documentConflictHint,
+        okText: t.resources.jsonOverwrite,
+        cancelText: t.widgets.cancel,
+        onOk: async () => {
+          if (!isCurrent() || editRevision.current !== revision) return
+          accept(await api.putMemoryDoc(projectId, draft, latest.content))
+        },
+        afterClose: () => { confirmation.current = null }
+      })
     } finally {
       pendingWrites.current.delete(projectId)
       if (activeProjectId.current === projectId) setSaving(false)
@@ -205,7 +254,7 @@ export function MemoryDocCard({ project }: { project: Project }) {
              what is stored. */
           <div className="flex items-center justify-end gap-2">
             <Button onClick={closeEditor}>{t.widgets.cancel}</Button>
-            <Button disabled={!loaded || !dirty} onClick={() => changeDraft(content)}>
+            <Button disabled={!loaded || !dirty} onClick={resetDraft}>
               {t.resources.jsonReset}
             </Button>
             <Button

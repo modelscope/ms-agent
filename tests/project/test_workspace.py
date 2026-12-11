@@ -598,3 +598,355 @@ class TestWorkspace:
         ws.delete('ordinary')
         assert not list(ws.root.rglob('skill-state'))
         assert not (ws.root / '.ms_agent').exists()
+
+    @pytest.fixture(params=[
+        'canonical', 'legacy', 'nested-canonical', 'nested-legacy',
+        'canonical-root', 'legacy-root', 'global', 'marked',
+    ])
+    def managed_workspace(self, tmp_path, monkeypatch, request):
+        layout = request.param
+        internal = '.ms-agent' if 'legacy' in layout else '.ms_agent'
+        root = tmp_path / 'workspace'
+        if layout.endswith('-root'):
+            root /= internal
+        workspace = Workspace(root)
+        if layout == 'global':
+            monkeypatch.setenv('MS_AGENT_HOME', str(root))
+        elif layout == 'marked':
+            (root / 'skill-installs.json').write_text('{}')
+        container = (root if layout in ('global', 'marked') or layout.endswith('-root')
+                     else root / ('outer/nested' if layout.startswith('nested-') else '.')
+                     / internal)
+        return workspace, container / 'skills'
+
+    @staticmethod
+    def state_snapshot(state):
+        return {path: (path.stat().st_ino,
+                       path.read_bytes() if path.is_file() else None)
+                for path in (state, *state.rglob('*'))}
+
+    @staticmethod
+    def mutate(workspace, relative, operation, tmp_path):
+        if operation == 'write_file':
+            workspace.write_file(relative, 'replacement')
+        elif operation == 'write_bytes':
+            workspace.write_bytes(relative, b'replacement')
+        elif operation.startswith('upload_'):
+            stream = (io.BytesIO(b'replacement')
+                      if operation == 'upload_stream' else b'replacement')
+            try:
+                workspace.save_upload(os.path.basename(relative), stream,
+                                      os.path.dirname(relative))
+            except PermissionError:
+                if operation == 'upload_stream':
+                    assert stream.tell() == 0
+                raise
+        elif operation == 'import':
+            target = workspace.root / relative
+            source = tmp_path / 'incoming'
+            if target.is_dir():
+                source.mkdir()
+                (source / 'new.txt').write_text('replacement')
+            else:
+                source.write_text('replacement')
+            (workspace.root / source.name).symlink_to(
+                target, target_is_directory=target.is_dir())
+            workspace.import_path(str(source))
+        else:
+            workspace.delete(relative)
+
+    @pytest.mark.parametrize('target_name', [
+        'state', 'readers', 'content-gate', 'lease', 'gate-lock',
+    ])
+    @pytest.mark.parametrize('operation', [
+        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes', 'import',
+    ])
+    def test_skill_state_mutations_preserve_active_lease(
+            self, managed_workspace, tmp_path, target_name, operation):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        workspace, tree = managed_workspace
+        relative_skill = str((tree / 'demo/SKILL.md').relative_to(workspace.root))
+        workspace.write_file(relative_skill, 'original')
+        state = tree.parent / 'skill-state'
+        with SkillUseLease([tree]) as lease:
+            lease_path, fd = lease.files[0]
+            # The gate resource is backed by a real lock sidecar in .locks.
+            (state / 'content-gate').write_bytes(b'gate')
+            target = {
+                'state': state,
+                'readers': state / 'readers',
+                'content-gate': state / 'content-gate',
+                'lease': lease_path,
+                'gate-lock': next((state / '.locks').glob('*.lock')),
+            }[target_name]
+            snapshot = self.state_snapshot(state)
+            with pytest.raises(PermissionError, match='Reserved Skill state'):
+                self.mutate(workspace, str(target.relative_to(workspace.root)),
+                            operation, tmp_path)
+            assert self.state_snapshot(state) == snapshot
+            assert os.fstat(fd).st_ino == lease_path.stat().st_ino
+            assert workspace.read_file(str(lease_path.relative_to(workspace.root))) == '1'
+            with pytest.raises(SkillManagementError) as error:
+                workspace.delete(str(tree.relative_to(workspace.root)))
+            assert error.value.code == 'SKILL_BUSY'
+        assert not lease_path.exists()
+        workspace.write_file(relative_skill, 'released')
+        assert workspace.read_file(relative_skill) == 'released'
+
+    @pytest.mark.parametrize('directory', [False, True])
+    def test_import_cannot_create_reserved_state_before_first_install(
+            self, managed_workspace, tmp_path, directory):
+        workspace, tree = managed_workspace
+        workspace = Workspace(tree.parent)
+        source = tmp_path / 'skill-state'
+        if directory:
+            source.mkdir()
+            (source / 'new.txt').write_bytes(b'replacement')
+        else:
+            source.write_bytes(b'replacement')
+        with pytest.raises(PermissionError, match='Reserved Skill state'):
+            workspace.import_path(str(source))
+        assert not (tree.parent / 'skill-state').exists()
+        assert not tree.exists()
+
+    @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+    @pytest.mark.parametrize('operation', [
+        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes', 'import',
+    ])
+    def test_skill_mutations_succeed_after_lease_release(
+            self, ws, tmp_path, internal, operation):
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        tree = ws.root / internal / 'skills'
+        relative = f'{internal}/skills/demo/SKILL.md'
+        ws.write_file(relative, 'original')
+        with SkillUseLease([tree]):
+            pass
+        self.mutate(ws, relative, operation, tmp_path)
+        if operation == 'delete':
+            assert not (ws.root / relative).exists()
+        else:
+            assert ws.read_file(relative) == 'replacement'
+
+    @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+    @pytest.mark.parametrize('alias', ['case', 'inbound', 'outbound', 'parent'])
+    @pytest.mark.parametrize('operation', [
+        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes',
+    ])
+    def test_skill_state_aliases_are_reserved(self, ws, internal, alias, operation, tmp_path):
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        tree = ws.root / internal / 'skills'
+        state = tree.parent / 'skill-state'
+        tree.parent.mkdir()
+        if alias == 'outbound':
+            destination = ws.root / 'ordinary-state'
+            destination.mkdir()
+            state.symlink_to(destination, target_is_directory=True)
+        with SkillUseLease([tree]) as lease:
+            lease_path, _ = lease.files[0]
+            if alias == 'case':
+                relative = f'{internal.upper()}/SKILL-STATE/READERS/{lease_path.name}'
+            elif alias == 'inbound':
+                (ws.root / 'alias').symlink_to(state, target_is_directory=True)
+                relative = f'alias/readers/{lease_path.name}'
+            elif alias == 'parent':
+                (ws.root / 'alias').symlink_to(tree.parent, target_is_directory=True)
+                relative = f'alias/skill-state/readers/{lease_path.name}'
+            else:
+                relative = str(lease_path.relative_to(ws.root))
+            snapshot = self.state_snapshot(state)
+            with pytest.raises(PermissionError, match='Reserved Skill state'):
+                self.mutate(ws, relative, operation, tmp_path)
+            assert self.state_snapshot(state) == snapshot
+
+    @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+    @pytest.mark.parametrize('nested', [False, True])
+    @pytest.mark.parametrize('active', [False, True])
+    def test_import_state_ancestor_validates_before_any_copy(
+            self, ws, tmp_path, monkeypatch, internal, nested, active):
+        from contextlib import nullcontext
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        source = tmp_path / 'imports' / ('outer' if nested else internal)
+        source.mkdir(parents=True)
+        (source / 'safe.txt').write_text('replacement')
+        (source / 'new.txt').write_text('new')
+        container = source / 'nested' / internal if nested else source
+        readers = container / 'skill-state/readers'
+        readers.mkdir(parents=True)
+        (readers / 'injected.lease').write_bytes(b'replacement')
+        (readers.parent / 'content-gate').write_bytes(b'replacement')
+        relative = f'{source.name}/safe.txt'
+        ws.write_file(relative, 'original')
+        target_container = (ws.root / source.name / 'nested' / internal
+                            if nested else ws.root / internal)
+        tree = target_container / 'skills'
+        copies = []
+
+        def unexpected_copy(*args, **kwargs):
+            copies.append(True)
+            pytest.fail('Import copied before validating all targets')
+
+        monkeypatch.setattr(shutil, 'copytree', unexpected_copy)
+        monkeypatch.setattr(shutil, 'copy2', unexpected_copy)
+        with SkillUseLease([tree]) if active else nullcontext():
+            snapshot = self.state_snapshot(tree.parent / 'skill-state') if active else None
+            expected = SkillManagementError if active else PermissionError
+            with pytest.raises(expected) as error:
+                ws.import_path(str(source))
+            if active:
+                assert error.value.code == 'SKILL_BUSY'
+                assert self.state_snapshot(tree.parent / 'skill-state') == snapshot
+        assert copies == []
+        assert ws.read_file(relative) == 'original'
+        assert not (ws.root / source.name / 'new.txt').exists()
+        assert not (target_container / 'skill-state/readers/injected.lease').exists()
+
+    @pytest.mark.parametrize('directory_import', [False, True])
+    def test_import_checks_appended_filename_for_reserved_state(
+            self, ws, tmp_path, monkeypatch, directory_import):
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        tree = ws.root / '.ms_agent/skills'
+        with SkillUseLease([tree]) as lease:
+            lease_path, _ = lease.files[0]
+            source = tmp_path / ('source' if directory_import else 'file.txt')
+            if directory_import:
+                source.mkdir()
+                (source / 'safe.txt').write_text('replacement')
+                leaf = source / 'file.txt'
+                ws.write_file('source/safe.txt', 'original')
+            else:
+                leaf = source
+            leaf.write_text('replacement')
+            destination = ws.root / ('source/file.txt' if directory_import else 'file.txt')
+            destination.mkdir()
+            (destination / 'file.txt').symlink_to(lease_path)
+            snapshot = self.state_snapshot(tree.parent / 'skill-state')
+
+            def unexpected_copy(*args, **kwargs):
+                pytest.fail('Import copied before validating the appended filename')
+
+            monkeypatch.setattr(shutil, 'copytree', unexpected_copy)
+            monkeypatch.setattr(shutil, 'copy2', unexpected_copy)
+            with pytest.raises(PermissionError, match='Reserved Skill state'):
+                ws.import_path(str(source))
+            assert self.state_snapshot(tree.parent / 'skill-state') == snapshot
+            if directory_import:
+                assert ws.read_file('source/safe.txt') == 'original'
+
+    def test_every_mutation_lock_argument_is_validated_before_locking(self, ws, monkeypatch):
+        def unexpected_lock():
+            pytest.fail('Reserved state must be rejected before acquiring a workspace lock')
+
+        monkeypatch.setattr(ws, 'write_lock', unexpected_lock)
+        with pytest.raises(PermissionError, match='Reserved Skill state'):
+            with ws.mutation_lock('ordinary.txt', '.ms_agent/skill-state/readers/new.lease'):
+                pytest.fail('Reserved state was admitted')
+        assert not (ws.root / '.ms_agent').exists()
+
+    @pytest.mark.parametrize('operation', [
+        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes',
+    ])
+    def test_final_mutation_path_is_revalidated(self, ws, tmp_path, monkeypatch, operation):
+        from contextlib import contextmanager
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        tree = ws.root / '.ms_agent/skills'
+        ws.write_file('alias', 'ordinary')
+        with SkillUseLease([tree]) as lease:
+            lease_path, _ = lease.files[0]
+            snapshot = self.state_snapshot(tree.parent / 'skill-state')
+
+            @contextmanager
+            def changed_target(*paths):
+                assert ws._resolve_mutation_safe(paths[0]) == ws.root / 'alias'
+                (ws.root / 'alias').unlink()
+                (ws.root / 'alias').symlink_to(lease_path)
+                yield
+
+            monkeypatch.setattr(ws, 'mutation_lock', changed_target)
+            with pytest.raises(PermissionError, match='Reserved Skill state'):
+                self.mutate(ws, 'alias', operation, tmp_path)
+            assert self.state_snapshot(tree.parent / 'skill-state') == snapshot
+
+    def test_managed_state_is_reserved_after_release_without_restricting_reads(
+            self, managed_workspace):
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        workspace, tree = managed_workspace
+        with SkillUseLease([tree]) as lease:
+            path, _ = lease.files[0]
+            relative = str(path.relative_to(workspace.root))
+            assert workspace.read_file(relative) == '1'
+            assert workspace.read_bytes(relative) == b'1'
+            assert path.name in {entry.name for entry in workspace.list_dir(
+                str(path.parent.relative_to(workspace.root)))}
+            with zipfile.ZipFile(io.BytesIO(workspace.zip_download(relative))) as archive:
+                assert archive.read(path.name) == b'1'
+        state = str((tree.parent / 'skill-state').relative_to(workspace.root))
+        with pytest.raises(PermissionError, match='Reserved Skill state'):
+            workspace.delete(state)
+        with pytest.raises(PermissionError, match='Reserved Skill state'):
+            workspace.write_file(f'{state}/readers/new.lease', 'replacement')
+        workspace.write_file(str((tree / 'demo/SKILL.md').relative_to(workspace.root)), 'released')
+        workspace.delete(str(tree.relative_to(workspace.root)))
+
+    @pytest.mark.parametrize('layout', ['global', 'marked'])
+    @pytest.mark.parametrize('nested', [False, True])
+    @pytest.mark.parametrize('operation', ['delete', 'import'])
+    def test_managed_root_ancestor_busy_before_first_install(
+            self, ws, tmp_path, monkeypatch, layout, nested, operation):
+        from ms_agent.skill.management.models import SkillManagementError
+        from ms_agent.skill.management.usage import SkillUseLease
+
+        relative = 'outer' if nested else 'managed'
+        container = ws.root / ('outer/nested/managed' if nested else relative)
+        container.mkdir(parents=True)
+        if layout == 'global':
+            monkeypatch.setenv('MS_AGENT_HOME', str(container))
+        else:
+            (container / 'skill-installs.json').write_text('{}')
+        source = tmp_path / relative
+        source.mkdir()
+        (source / 'new.txt').write_text('imported')
+        tree = container / 'skills'
+        with SkillUseLease([tree]) as lease:
+            path, _ = lease.files[0]
+            assert not tree.exists()
+            with pytest.raises(SkillManagementError) as error:
+                if operation == 'delete':
+                    ws.delete(relative)
+                else:
+                    ws.import_path(str(source))
+            assert error.value.code == 'SKILL_BUSY'
+            assert path.read_bytes() == b'1'
+            assert not (ws.root / relative / 'new.txt').exists()
+        if operation == 'import':
+            ws.import_path(str(source))
+            assert ws.read_file(f'{relative}/new.txt') == 'imported'
+        ws.delete(relative)
+        assert not container.exists()
+
+    @pytest.mark.parametrize('relative', [
+        'skill-state', 'ordinary/skill-state', 'skills/skill-state',
+        '.ms_agent/skills/demo/skill-state',
+    ])
+    def test_ordinary_state_named_directories_remain_writable(self, ws, tmp_path, relative):
+        ws.write_file(f'{relative}/file.txt', 'text')
+        ws.write_bytes(f'{relative}/file.txt', b'bytes')
+        ws.save_upload('file.txt', io.BytesIO(b'stream'), relative)
+        ws.save_upload('file.txt', b'upload', relative)
+        assert ws.read_file(f'{relative}/file.txt') == 'upload'
+        source = tmp_path / 'source'
+        source.mkdir()
+        (source / 'file.txt').write_text('imported')
+        (ws.root / 'source').symlink_to(ws.root / relative, target_is_directory=True)
+        ws.import_path(str(source))
+        assert ws.read_file(f'{relative}/file.txt') == 'imported'
+        ws.delete(relative)
+        assert not (ws.root / relative).exists()

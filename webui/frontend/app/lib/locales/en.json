@@ -303,7 +303,9 @@
     "memoryDocHint": "Memory is kept as a single Markdown file the agent reads on every turn.",
     "save": "Save",
     "cancel": "Cancel",
-    "memorySaved": "Memory saved"
+    "memorySaved": "Memory saved",
+    "documentConflictTitle": "Document changed elsewhere",
+    "documentConflictHint": "Overwrite the latest document with your draft? Cancel to keep editing."
   },
   "resources": {
     "add": "Add",
@@ -328,6 +330,13 @@
     "noDescription": "No description.",
     "jsonSave": "Save",
     "jsonReset": "Reset",
+    "jsonReload": "Reload latest",
+    "jsonResetConfirm": "Discard your JSON draft and reload the latest MCP configuration? This cannot be undone.",
+    "jsonConflict": "MCP configuration changed elsewhere. Your draft is kept. Save to choose whether to overwrite, or reload latest to discard the draft.",
+    "jsonConflictTitle": "MCP configuration changed",
+    "jsonOverwrite": "Confirm overwrite",
+    "jsonOverwriteConfirm": "Overwrite all MCP configuration in this scope with your draft?",
+    "jsonUnavailable": "The MCP baseline or latest configuration is unavailable. Your draft is kept and saving is blocked. Reload latest to discard the draft and retry reading.",
     "jsonInvalid": "JSON is invalid — fix the syntax before saving.",
     "probing": "Checking…",
     "statusOk": "Connection test passed",

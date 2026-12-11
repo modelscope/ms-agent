@@ -51,6 +51,7 @@ interface ChatPanelProps {
   sessionId: string | null
   prepareModel?: () => Promise<{ modelId: string; reasoningEffort?: ReasoningEffort }>
   projectId: string | null
+  onProjectChange?: (projectId: string | null) => void
   /**
    * Whether the workspace rail is open in side-by-side (lg) mode. When true
    * the content column narrows to w-[80%]; otherwise it fills the width
@@ -131,7 +132,7 @@ function toThinkingTasks(tasks: SessionPlanTask[]): ThinkingTask[] {
 }
 
 export function ChatPanel({
-  sessionId, prepareModel, projectId, workspaceOpen, onOpenStep, onOpenFile,
+  sessionId, prepareModel, projectId, onProjectChange, workspaceOpen, onOpenStep, onOpenFile,
   renderWelcome, renderSender, autoSubmitMessage, autoSubmitFiles,
   autoSubmitSegments, initialMessages, initialPlan, initialArtifacts,
   initialRunning, onSessionStarted
@@ -142,14 +143,14 @@ export function ChatPanel({
   revalidateRef.current = revalidator.revalidate
   const hydrated = useHydrated()
   const listRef = useRef<MessageListHandle>(null)
-  const [projectOverride, setProjectOverride] = useState<string | null>(null)
-  const [startedSessionId, setStartedSessionId] = useState<string | null>(null)
-  const announcedSession = useRef(sessionId)
+  const scope = useMemo(() => ({ announcedSession: sessionId }), [sessionId, projectId])
+  const currentScope = useRef(scope)
+  currentScope.current = scope
+  const [started, setStarted] = useState<{ scope: typeof scope; sessionId: string } | null>(null)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  const sid = sessionId ?? startedSessionId
-  const effectiveProject = projectOverride ?? projectId
-  const chat = useSessionChat(sid, initialMessages)
+  const sid = sessionId ?? (started?.scope === scope ? started.sessionId : null)
+  const chat = useSessionChat(sessionId, initialMessages, projectId)
   const { state } = chat
   const onError = useCallback((error: unknown, message?: AgentInput['message']) => {
     chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
@@ -166,12 +167,17 @@ export function ChatPanel({
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [autoFailed, setAutoFailed] = useState(false)
   const refreshPlan = useCallback(() => {
-    if (sid) void api.getSessionPlan(sid).then(setPlan).catch(() => {})
-  }, [sid])
+    if (sid) void api.getSessionPlan(sid).then(value => {
+      if (mounted.current && currentScope.current === scope) setPlan(value)
+    }).catch(() => {})
+  }, [sid, scope])
   const refreshArtifacts = useCallback(() => {
-    if (sid) void api.listArtifacts(sid).then(setArtifacts).catch(() => {})
-  }, [sid])
+    if (sid) void api.listArtifacts(sid).then(value => {
+      if (mounted.current && currentScope.current === scope) setArtifacts(value)
+    }).catch(() => {})
+  }, [sid, scope])
   useEffect(refreshPlan, [refreshPlan])
   useEffect(refreshArtifacts, [refreshArtifacts])
   const onWorkspaceChanged = useCallback((_created?: string[], refresh = true) => {
@@ -202,6 +208,19 @@ export function ChatPanel({
 
   const wasRunning = useRef(false)
   const completedHistory = useRef(initialMessages?.length ?? 0)
+  const [renderedScope, setRenderedScope] = useState(scope)
+  if (renderedScope !== scope) {
+    setRenderedScope(scope)
+    setStarted(null)
+    setHasConversation(false)
+    setStopping(false)
+    setContextActivity(null)
+    setPlan(initialPlan ?? null)
+    setArtifacts(initialArtifacts ?? [])
+    setAutoFailed(false)
+    wasRunning.current = false
+    completedHistory.current = initialMessages?.length ?? 0
+  }
   useEffect(() => {
     if (!sid) return
     if (state.running && !wasRunning.current) dispatchSessionStarted(sid)
@@ -224,22 +243,22 @@ export function ChatPanel({
     // the active task's model; queued inputs keep their admission-time choice.
     const selection = sid ? undefined : modelId ? { modelId, reasoningEffort } : await prepareModel?.()
     const receipt = await chat.submit({
-      session_id: sid, project_id: effectiveProject, delivery,
+      session_id: sid, project_id: projectId, delivery,
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    const sessionStarted = !sid && announcedSession.current !== receipt.session_id
+    const sessionStarted = !sid && scope.announcedSession !== receipt.session_id
     if (sessionStarted) {
-      announcedSession.current = receipt.session_id
+      scope.announcedSession = receipt.session_id
       // Admission binding must survive viewer unmount for later failure recovery.
       onSessionStarted?.(receipt.session_id, receipt.project_id)
     }
-    if (!mounted.current) return
+    if (!mounted.current || currentScope.current !== scope) return
     if (sessionStarted) {
       preserveComposerDraft('new-chat')
       const draft = readComposerDraft('new-chat')
       if (draft) saveComposerDraft(receipt.session_id, draft)
-      setStartedSessionId(receipt.session_id)
+      setStarted({ scope, sessionId: receipt.session_id })
       window.history.replaceState(window.history.state, '',
         `/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
       dispatchUrlChange()
@@ -253,15 +272,17 @@ export function ChatPanel({
     setStopping(true)
     try { await api.interruptChat(sid, state.turn_id) }
     catch (error) { onError(error) }
-    finally { setStopping(false); chat.refresh() }
+    finally {
+      if (mounted.current && currentScope.current === scope) { setStopping(false); chat.refresh() }
+    }
   }
 
   const autoSent = useRef(false)
-  const [autoFailed, setAutoFailed] = useState(false)
   const submitPrefill = async () => {
-    setAutoFailed(false)
+    if (mounted.current && currentScope.current === scope) setAutoFailed(false)
     try { await handleSubmit(autoSubmitMessage ?? '', autoSubmitFiles, autoSubmitSegments) }
     catch (error) {
+      if (!mounted.current || currentScope.current !== scope) return
       setAutoFailed(true)
       onError(error, { role: 'user', content: autoSubmitSegments?.length ? autoSubmitSegments : autoSubmitMessage ?? '', files: autoSubmitFiles })
     }
@@ -285,7 +306,7 @@ export function ChatPanel({
   const ctx: ChatComposerCtx = {
     refreshMessages: chat.refresh, onContextActivityChange: setContextActivity,
     submit: handleSubmit, onError, loading, isEmpty,
-    abort: () => { void stop() }, setProjectOverride, thinking,
+    abort: () => { void stop() }, setProjectOverride: onProjectChange ?? (() => {}), thinking,
     pendingInputs: chat.pendingInputs, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
     scrollToBottom: () => listRef.current?.scrollToBottom()
   }

@@ -116,7 +116,9 @@ export function ChatView({
   // via replaceState (no navigation, so this component is NOT remounted). Track
   // that transition here so the view leaves new-chat mode right away: project
   // picker hidden, workspace available — exactly like the session route.
-  const draftConversation = useMemo<ComposerConversation>(() => ({ sessionId: null, projectId: null }), [sessionId, project?.id])
+  const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
+  const draftConversation = useMemo<ComposerConversation>(() => ({ sessionId: null, projectId: null }),
+    [sessionId, project?.id, pickedProjectId])
   const currentConversation = useRef<ComposerConversation | null>(draftConversation)
   useLayoutEffect(function scopeConversation() {
     currentConversation.current = draftConversation
@@ -156,7 +158,7 @@ export function ChatView({
   const isNewChat = activeSessionId === null
   const showWorkspace = activeProject !== null
 
-  const projectId = project?.id ?? null
+  const projectId = project?.id ?? pickedProjectId
   const isLg = useMatchMedia('(min-width: 1280px)')
   const [railOpen, setRailOpen] = useState(false)
   const [railDrawer, setRailDrawer] = useState(false)
@@ -358,6 +360,7 @@ export function ChatView({
       sessionId={sessionId}
       prepareModel={modelSelection.readySelection}
       projectId={projectId}
+      onProjectChange={setPickedProjectId}
       workspaceOpen={railOpen}
       autoSubmitMessage={prefill}
       autoSubmitFiles={prefillFiles}

@@ -9,7 +9,7 @@ import {
   Tooltip
 } from 'antd'
 import type { MenuProps, TreeDataNode } from 'antd'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject, SetStateAction } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { EmptyState } from '~/components/common/EmptyState'
@@ -298,7 +298,19 @@ export function SessionRightRail({
   const selectedFileRef = useRef<string | null>(null)
   const selectionRevision = useRef(0)
   const selectionScope = useRef({})
+  const mounted = useRef(false)
+  const lifetime = useRef({})
+  const fileDialogs = useRef(new Set<{ destroy: () => void }>())
+  const reloadDialog = useRef<{ destroy: () => void } | null>(null)
+  const dismissFileDialogs = () => {
+    reloadRequest.current++
+    overwritePrompt.current = null
+    for (const dialog of fileDialogs.current) dialog.destroy()
+    fileDialogs.current.clear()
+    reloadDialog.current = null
+  }
   const putSelectedFile = (path: string | null) => {
+    dismissFileDialogs()
     selectionScope.current = {}
     if (path === null) selectionRevision.current += 1
     selectedFileRef.current = path
@@ -311,7 +323,18 @@ export function SessionRightRail({
   const reloadRequest = useRef(0)
   const [fileLoading, setFileLoading] = useState(false)
   const [saving, setSaving] = useState(false)
-  const overwritePrompt = useRef(false)
+  const overwritePrompt = useRef<symbol | null>(null)
+  useLayoutEffect(() => {
+    mounted.current = true
+    lifetime.current = {}
+    setSaving(false)
+    return () => {
+      mounted.current = false
+      lifetime.current = {}
+      dismissFileDialogs()
+      closeRequest.current++
+    }
+  }, [project.id])
   const [previewKind, setPreviewKind] = useState<PreviewKind>('text')
   // Markdown/HTML files open rendered; 'code' is the editor behind that.
   const [viewMode, setViewMode] = useState<'preview' | 'code'>('preview')
@@ -1069,13 +1092,23 @@ export function SessionRightRail({
   }
 
   const saveSelected = async (quiet = false): Promise<boolean> => {
-    if (scopeRef.current.projectId !== project.id) return false
+    if (!mounted.current || scopeRef.current.projectId !== project.id) return false
     const path = selectedFileRef.current
     const { draft: text, fileContent } = editorRef.current
     if (!path || fileContent === null) return false
+    const scope = scopeRef.current
+    const selection = selectionScope.current
+    const revision = selectionRevision.current
+    const editorLifetime = lifetime.current
+    const interactive = !quiet && !savingAllRef.current
     const res = await writeBuffer(project.id, path, text, bufferVersion.current)
-    if (!quiet && res.status === 'failed') message.error(t.workspace.saveFailed)
-    if (!quiet && res.status === 'conflict') message.warning(t.workspace.saveConflict)
+    if (interactive && mounted.current && lifetime.current === editorLifetime &&
+      !savingAllRef.current && scopeRef.current === scope &&
+      selectionScope.current === selection && selectionRevision.current === revision &&
+      selectedFileRef.current === path) {
+      if (res.status === 'failed') message.error(t.workspace.saveFailed)
+      if (res.status === 'conflict') overwriteOpenFile()
+    }
     return res.status === 'saved'
   }
 
@@ -1103,66 +1136,107 @@ export function SessionRightRail({
   const overwriteOpenFile = () => {
     const path = selectedFileRef.current
     const scope = scopeRef.current
+    const selection = selectionScope.current
     const revision = selectionRevision.current
-    if (!path || scope.projectId !== project.id || overwritePrompt.current ||
+    const editorLifetime = lifetime.current
+    if (!mounted.current || !path || scope.projectId !== project.id || overwritePrompt.current ||
       pendingWrites.current.has(JSON.stringify([project.id, path]))) return
-    overwritePrompt.current = true
-    modal.confirm({
+    let cancelled = false
+    const isCurrent = () => !cancelled && mounted.current && lifetime.current === editorLifetime &&
+      scopeRef.current === scope &&
+      selectionScope.current === selection && selectionRevision.current === revision &&
+      selectedFileRef.current === path && editorRef.current.fileContent !== null
+    const prompt = Symbol()
+    overwritePrompt.current = prompt
+    const releasePrompt = () => {
+      if (overwritePrompt.current === prompt) overwritePrompt.current = null
+      fileDialogs.current.delete(dialog)
+      dialog.destroy()
+    }
+    const dialog = modal.confirm({
       title: t.workspace.overwriteConfirm,
-      content: path,
+      content: <>{t.workspace.saveConflict}<br />{path}</>,
       okText: t.workspace.overwrite,
       okButtonProps: { danger: true },
       cancelText: t.workspace.cancel,
-      onCancel: () => { overwritePrompt.current = false },
+      footer: (_, { OkBtn, CancelBtn }) => (
+        <>
+          <CancelBtn />
+          <Button onClick={() => {
+            const current = isCurrent() && overwritePrompt.current === prompt
+            cancelled = true
+            releasePrompt()
+            dialog.destroy()
+            if (current) reloadOpenFile()
+          }}>{t.workspace.reload}</Button>
+          <OkBtn />
+        </>
+      ),
+      onCancel: () => { cancelled = true; releasePrompt() },
       onOk: async () => {
+        if (!isCurrent() || overwritePrompt.current !== prompt) { releasePrompt(); return }
+        let res: BufferWrite | undefined
         try {
-          if (scopeRef.current !== scope || selectionRevision.current !== revision ||
-            selectedFileRef.current !== path || editorRef.current.fileContent === null) return
           setSaving(true)
           const text = editorRef.current.draft
-          const res = await writeBuffer(project.id, path, text, async () => {
+          res = await writeBuffer(project.id, path, text, async () => {
             const file = await api.getWorkspaceFile(project.id, path, { silent: true, fresh: true })
             return file.version ?? null
           })
-          if (res.status === 'failed') message.error(t.workspace.saveFailed)
-          if (res.status === 'conflict') message.warning(t.workspace.saveConflict)
+          if (res.status === 'failed' && isCurrent()) message.error(t.workspace.saveFailed)
         } finally {
-          overwritePrompt.current = false
-          setSaving(false)
+          releasePrompt()
+          if (mounted.current && lifetime.current === editorLifetime) setSaving(false)
+        }
+        if (res?.status === 'conflict' && isCurrent() && !savingAllRef.current) {
+          dialog.destroy()
+          overwriteOpenFile()
         }
       }
     })
+    fileDialogs.current.add(dialog)
   }
 
   const reloadOpenFile = () => {
     const path = selectedFileRef.current
     const scope = scopeRef.current
     const selection = selectionScope.current
-    if (!path || scope.projectId !== project.id) return
+    const editorLifetime = lifetime.current
+    const isCurrent = () => mounted.current && lifetime.current === editorLifetime &&
+      scopeRef.current === scope && selectedFileRef.current === path && selectionScope.current === selection
+    if (!path || scope.projectId !== project.id || !isCurrent()) return
+    reloadDialog.current?.destroy()
+    if (reloadDialog.current) fileDialogs.current.delete(reloadDialog.current)
     const request = ++reloadRequest.current
-    modal.confirm({
+    const release = () => {
+      if (reloadRequest.current === request) reloadRequest.current++
+      if (reloadDialog.current === dialog) reloadDialog.current = null
+      fileDialogs.current.delete(dialog)
+      dialog.destroy()
+    }
+    const dialog = modal.confirm({
       title: t.workspace.reloadConfirm,
       content: path,
       okText: t.workspace.reload,
       cancelText: t.workspace.cancel,
       onCancel: () => {
         if (reloadRequest.current === request) reloadRequest.current++
+        release()
       },
       onOk: async () => {
-        if (reloadRequest.current !== request) return
+        if (!isCurrent() || reloadRequest.current !== request) { release(); return }
         const editRevision = draftRevision.current
         const text = editorRef.current.draft
         await awaitPendingWrites()
-        if (reloadRequest.current !== request || draftRevision.current !== editRevision ||
-          scopeRef.current !== scope || selectedFileRef.current !== path ||
-          selectionScope.current !== selection) return
+        if (!isCurrent() || reloadRequest.current !== request || draftRevision.current !== editRevision) {
+          release()
+          return
+        }
         const revision = selectionRevision.current
         try {
           const file = await api.getWorkspaceFile(project.id, path, { silent: true, fresh: true })
-          if (reloadRequest.current !== request || draftRevision.current !== editRevision ||
-            scopeRef.current !== scope || selectedFileRef.current !== path ||
-            selectionScope.current !== selection || selectionRevision.current !== revision ||
-            editorRef.current.draft !== text) return
+          if (!isCurrent() || reloadRequest.current !== request || draftRevision.current !== editRevision ||
+            selectionRevision.current !== revision || editorRef.current.draft !== text) return
           if (previewKindOf(file) !== 'text') {
             message.error(t.workspace.reloadFailed)
             return
@@ -1180,14 +1254,16 @@ export function SessionRightRail({
           bufferVersion.current = file.version ?? null
           putExternalChanged(false)
         } catch {
-          if (reloadRequest.current !== request || draftRevision.current !== editRevision ||
-            scopeRef.current !== scope || selectedFileRef.current !== path ||
-            selectionScope.current !== selection || selectionRevision.current !== revision ||
-            editorRef.current.draft !== text) return
+          if (!isCurrent() || reloadRequest.current !== request || draftRevision.current !== editRevision ||
+            selectionRevision.current !== revision || editorRef.current.draft !== text) return
           message.error(t.workspace.reloadFailed)
+        } finally {
+          release()
         }
       }
     })
+    reloadDialog.current = dialog
+    fileDialogs.current.add(dialog)
   }
 
   // ---- Unsaved buffers vs. closing the rail ----

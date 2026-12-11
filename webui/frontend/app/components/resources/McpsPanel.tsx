@@ -203,7 +203,6 @@ export function McpsPanel({
         scope={activeScope}
         scopeBadge={scopeBadge}
         items={failed ? null : items}
-        onSaved={() => onViaJsonChange?.(false)}
         onClose={() => onViaJsonChange?.(false)}
       />
 

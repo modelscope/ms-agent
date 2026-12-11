@@ -71,17 +71,19 @@ class Workspace:
         from ms_agent.skill.management.usage import (managed_skill_trees,
                                                      skill_mutation)
 
-        targets = [Workspace._resolve_safe(self, path) for path in rel_paths]
+        targets = [self._resolve_mutation_safe(path) for path in rel_paths]
         candidates = list(targets)
         for target in targets:
             if target.is_dir():
                 for descendant in target.rglob('*'):
                     if descendant.name == 'skills':
                         candidates.append(descendant)
+                    elif descendant.name.casefold() == 'skill-state' and descendant.is_dir():
+                        candidates.append(descendant.parent / 'skills')
                     elif descendant.name in ('.ms_agent', '.ms-agent') and descendant.is_dir():
                         candidates.append(descendant / 'skills')
-            # Also protect the reserved trees before the first installation.
-            if target.is_dir() and target.name in ('.ms_agent', '.ms-agent'):
+            # Include managed/global roots even before their first installation.
+            if target.is_dir():
                 candidates.append(target / 'skills')
         trees = managed_skill_trees(candidates)
         with ExitStack() as stack:
@@ -92,15 +94,15 @@ class Workspace:
 
     def write_file(self, rel_path: str, content: str) -> None:
         with self.mutation_lock(rel_path):
-            target = self._resolve_safe(rel_path)
+            target = self._resolve_mutation_safe(rel_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding='utf-8')
 
     def delete(self, rel_path: str) -> None:
-        if self._resolve_safe(rel_path) == self._root:
+        if self._resolve_mutation_safe(rel_path) == self._root:
             raise PermissionError('Cannot delete the workspace root')
         with self.mutation_lock(rel_path):
-            target = self._resolve_safe(rel_path)
+            target = self._resolve_mutation_safe(rel_path)
             if target == self._root:
                 raise PermissionError('Cannot delete the workspace root')
             if not target.exists():
@@ -117,14 +119,14 @@ class Workspace:
                 raise FileNotFoundError(f'Source not found: {source}')
 
             def validate_target(source: Path, relative: Path) -> Path:
-                target = self._resolve_safe(str(relative))
+                target = self._resolve_mutation_safe(str(relative))
                 if source.is_dir():
                     for child in source.iterdir():
                         validate_target(child, relative / child.name)
                 elif target.is_dir():
                     # copy2 appends the source name to directory targets, including copytree leaves.
                     relative = relative / source.name
-                    target = self._resolve_safe(str(relative))
+                    target = self._resolve_mutation_safe(str(relative))
                     if target.is_dir():
                         raise IsADirectoryError(
                             f'Import target is a directory: {relative}')
@@ -147,7 +149,7 @@ class Workspace:
 
     def write_bytes(self, rel_path: str, data: bytes) -> None:
         with self.mutation_lock(rel_path):
-            target = self._resolve_safe(rel_path)
+            target = self._resolve_mutation_safe(rel_path)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
 
@@ -157,7 +159,7 @@ class Workspace:
         returns the stored path relative to the workspace root."""
         rel = str(Path(subdir) / Path(filename).name)
         with self.mutation_lock(rel):
-            target = self._resolve_safe(rel)
+            target = self._resolve_mutation_safe(rel)
             target.parent.mkdir(parents=True, exist_ok=True)
             if hasattr(stream, 'read'):
                 with open(target, 'wb') as f:
@@ -191,6 +193,24 @@ class Workspace:
                             continue
                         zf.write(p, p.relative_to(target))
         return buf.getvalue()
+
+    def _resolve_mutation_safe(self, rel_path: str) -> Path:
+        """Keep user mutations away from OS-locked Skill bookkeeping."""
+        from ms_agent.skill.management.usage import managed_skill_trees
+
+        # Check lexical and resolved paths so symlink aliases cannot hide reserved state.
+        target = self._resolve_safe(rel_path)
+        for path in (self.root / rel_path, target):
+            for candidate in (path, *path.parents):
+                if candidate.name.casefold() != 'skill-state':
+                    continue
+                parent = candidate.parent
+                tree = parent / 'skills'
+                if (parent.name.casefold() in ('.ms_agent', '.ms-agent')
+                        or tree.resolve() in managed_skill_trees([tree])):
+                    raise PermissionError(
+                        f'Reserved Skill state cannot be modified: {rel_path}')
+        return target
 
     def _resolve_safe(self, rel_path: str) -> Path:
         target = (self.root / rel_path).resolve()

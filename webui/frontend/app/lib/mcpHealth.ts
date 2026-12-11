@@ -38,12 +38,12 @@ export function sweepMcpHealth(force = false): Promise<void> {
     currentRows = {}
     set({ rows: {}, sweeping: true })
   }
-  if (inFlight) return force ? inFlight.then(() => sweepMcpHealth()) : inFlight
+  if (inFlight && !force) return inFlight
   const fresh = Object.values(state.rows).every((row) => row.expires_at * 1000 > Date.now())
   if (fetchedAt && fresh && Date.now() - fetchedAt < 60_000) return Promise.resolve()
   const current = generation
   set({ ...state, sweeping: true })
-  const request = api.listMcpHealth().then((rows) => {
+  const request = api.listMcpHealth(force ? { fresh: true } : undefined).then((rows) => {
     if (current !== generation) return
     fetchedAt = Date.now()
     currentRows = Object.fromEntries(rows.map((row) => [row.id, prefer(currentRows[row.id], row)]))
@@ -52,7 +52,6 @@ export function sweepMcpHealth(force = false): Promise<void> {
     if (current === generation) set({ ...state, sweeping: false })
   }).finally(() => {
     if (inFlight === request) inFlight = null
-    if (current !== generation && listeners.size) void sweepMcpHealth()
   })
   inFlight = request
   return request
@@ -74,6 +73,7 @@ export function invalidateMcpHealth() {
   if (listeners.size) void sweepMcpHealth(true)
   else {
     generation++
+    inFlight = null
     fetchedAt = 0
     currentRows = {}
     set({ rows: {}, sweeping: false })
