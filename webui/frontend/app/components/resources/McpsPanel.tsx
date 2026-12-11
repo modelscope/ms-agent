@@ -44,6 +44,10 @@ export function McpsPanel({
 
   const importing = importingProp ?? importingInternal
   const setImporting = onImportingChange ?? setImportingInternal
+  const closeCustomModal = () => {
+    setImporting(null)
+    setEditingMcp(null)
+  }
 
   // Reachability, by mcp id. Resolved alongside the list so a stale endpoint is
   // visible without the user having to test each card by hand — that manual
@@ -211,14 +215,9 @@ export function McpsPanel({
         scope={activeScope}
         editingMcp={editingMcp}
         scopeBadge={scopeBadge}
-        onClose={() => {
-          setImporting(null)
-          setEditingMcp(null)
-        }}
-        onSaved={() => {
-          setImporting(null)
-          setEditingMcp(null)
-        }}
+        onClose={closeCustomModal}
+        // The modal guards this notification against stale save lifetimes.
+        onSaved={closeCustomModal}
       />
     </div>
   )

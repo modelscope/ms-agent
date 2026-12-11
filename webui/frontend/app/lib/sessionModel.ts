@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useRouteLoaderData } from 'react-router'
 import { api, enqueueApiWrite, waitForApiWrites } from '~/lib/api'
 import type { AgentSettings, ReasoningEffort } from '~/lib/types'
 
@@ -21,6 +22,7 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
     sessionId, broadcast, selected: snapshot.modelId, saved: snapshot.modelId,
     efforts: snapshot.reasoningEfforts, savedEfforts: snapshot.reasoningEfforts,
     explicitlySelected: false, modelRevision: 0, thinkingRevision: 0, refreshRevision: 0,
+    settledModelRevision: 0, settledThinkingRevision: 0,
     modelError: null as unknown, thinkingError: null as unknown, refreshError: null as unknown,
     needsAuthority: !!sessionId, pending: Promise.resolve() as Promise<unknown>,
     authority: Promise.resolve(), changed: wakeSignal(), detached: wakeSignal(), reads: new AbortController()
@@ -41,9 +43,9 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
     target.detached.wake()
     changed(target)
   }
-  const enqueue = <T,>(target: typeof state, run: () => Promise<T>, recover: (failure: unknown) => Promise<never>): Promise<T> => {
+  const enqueue = <T,>(target: typeof state, run: () => Promise<T>, recover: (failure: unknown) => Promise<never>, settle: () => void): Promise<T> => {
     // Recovery GETs belong to local readiness, not the browser-global mutation tail.
-    const request = enqueueApiWrite(WRITE_QUEUE, run).catch(recover)
+    const request = enqueueApiWrite(WRITE_QUEUE, run).catch(recover).finally(settle)
     target.pending = request
     changed(target)
     void request.catch(() => {})
@@ -60,6 +62,8 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
     const barrier = target.needsAuthority ? waitForApiWrites(WRITE_QUEUE) : target.pending.catch(() => {})
     const run = async () => {
       if (!isCurrent(target)) return
+      const modelSettled = target.settledModelRevision === modelVersion
+      const thinkingSettled = target.settledThinkingRevision === thinkingVersion
       try {
         const session = await api.getSession(target.sessionId!, {
           silent: true, fresh: true, signal: target.reads.signal
@@ -67,10 +71,13 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
         if (!isCurrent(target) || target.refreshRevision !== refreshVersion) return
         target.refreshError = null
         target.needsAuthority = false
-        if (target.modelRevision === modelVersion) {
+        if (modelSettled && target.modelRevision === modelVersion
+          && target.settledModelRevision === modelVersion) {
           target.saved = target.selected = session.model_id || ''
         }
-        if (target.thinkingRevision === thinkingVersion) {
+        if (modelSettled && target.modelRevision === modelVersion
+          && target.settledModelRevision === modelVersion && thinkingSettled
+          && target.thinkingRevision === thinkingVersion && target.settledThinkingRevision === thinkingVersion) {
           target.savedEfforts = target.efforts = session.reasoning_efforts ?? {}
         }
         changed(target)
@@ -103,8 +110,43 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
 
   const updateDefault = (initialId: string) => {
     if (!connected || state.sessionId || state.explicitlySelected) return
+    if (state.saved === initialId && state.selected === initialId) return
     state.saved = state.selected = initialId
     emit()
+  }
+
+  // Capture revisions before commit so an old effect cannot overwrite newer choices.
+  const captureInitial = (sessionId: string | null) => {
+    const target = state
+    const modelVersion = target.modelRevision
+    const thinkingVersion = target.thinkingRevision
+    const modelSettled = target.settledModelRevision === modelVersion
+    const thinkingSettled = target.settledThinkingRevision === thinkingVersion
+    return (initialId: string, initialEfforts: Efforts) => {
+      if (!isCurrent(target) || target.sessionId !== sessionId) return
+      if (!sessionId) {
+        updateDefault(initialId)
+        return
+      }
+      const applyModel = modelSettled && target.modelRevision === modelVersion
+        && target.settledModelRevision === modelVersion
+      const applyThinking = applyModel && thinkingSettled
+        && target.thinkingRevision === thinkingVersion && target.settledThinkingRevision === thinkingVersion
+      if (!applyModel) return
+      const shouldPublish = target.selected !== initialId || (applyThinking && (
+        Object.keys(target.efforts).length !== Object.keys(initialEfforts).length
+        || Object.keys(initialEfforts).some(id => target.efforts[id] !== initialEfforts[id])
+      ))
+      // Loader revalidation supersedes an older GET, but never clears a local
+      // mutation error or releases readiness ahead of an unfinished mutation.
+      ++target.refreshRevision
+      target.saved = target.selected = initialId
+      target.needsAuthority = false
+      target.refreshError = null
+      if (applyThinking) target.savedEfforts = target.efforts = initialEfforts
+      changed(target)
+      if (shouldPublish) emit()
+    }
   }
 
   const select = (providerId: string, nextId: string): Promise<AgentSettings> => {
@@ -151,7 +193,7 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
         }
       }
       throw failure
-    })
+    }, () => { target.settledModelRevision = Math.max(target.settledModelRevision, version) })
   }
 
   const setThinking = (nextId: string, effort: ReasoningEffort): Promise<void> => {
@@ -190,7 +232,7 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
         }
       }
       throw failure
-    })
+    }, () => { target.settledThinkingRevision = Math.max(target.settledThinkingRevision, version) })
   }
 
   const readySelection = async () => {
@@ -215,7 +257,7 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
     return { modelId, reasoningEffort: target.efforts[modelId] }
   }
   const ready = async () => (await readySelection()).modelId
-  return { connect, updateDefault, refresh, select, setThinking, ready, readySelection, getSnapshot: () => snapshot }
+  return { connect, updateDefault, captureInitial, refresh, select, setThinking, ready, readySelection, getSnapshot: () => snapshot }
 }
 
 /** Page-local drafts; persisted selections only after a session exists. */
@@ -226,14 +268,21 @@ export function useSessionModel(sessionId: string | null, initialId: string, ena
   const selection = controller.current
   const channel = useRef<BroadcastChannel | null>(null)
 
-  useLayoutEffect(() => {
+  useLayoutEffect(function connectSelection() {
     if (!enabled) return
-    return selection.connect(sessionId, (id) => channel.current?.postMessage(id))
+    const disconnect = selection.connect(sessionId, (id) => channel.current?.postMessage(id))
+    if (!sessionId) selection.updateDefault(initialId)
+    return disconnect
   }, [enabled, selection, sessionId])
 
-  useEffect(() => {
-    if (enabled) selection.updateDefault(initialId)
-  }, [enabled, initialId, selection, sessionId])
+  const loader = useRouteLoaderData<{ sessionId: string; session: unknown }>('routes/project-session')
+  // A newly admitted homepage session still receives new-chat defaults as props.
+  // Only the matching session loader may authorize a persisted selection.
+  const initialSessionId = sessionId && loader?.session ? loader.sessionId : null
+  const applyInitial = selection.captureInitial(initialSessionId)
+  useEffect(function syncLoaderSelection() {
+    if (enabled) applyInitial(initialId, initialEfforts)
+  }, [enabled, initialId, initialEfforts, initialSessionId, selection, sessionId])
 
   useEffect(() => {
     if (!enabled) return

@@ -559,6 +559,195 @@ try {
   }
 
   {
+    const http = server()
+    const { state, connect, changes } = selection()
+    const leave = connect('loader')
+    const initial = await http.next()
+    initial.finish(ok(session('A', { A: 'low' })))
+    await state.readySelection()
+    const refresh = state.refresh('loader')
+    const staleRead = await http.next()
+    state.captureInitial('loader')('B', { B: 'high' })
+    assert.deepEqual(state.getSnapshot(), { modelId: 'B', reasoningEfforts: { B: 'high' } })
+    assert.deepEqual(await state.readySelection(), { modelId: 'B', reasoningEffort: 'high' })
+    staleRead.finish(ok(session('A', { A: 'low' })))
+    await refresh
+    assert.equal(await state.ready(), 'B', 'older GET cannot undo loader authority')
+    state.captureInitial('loader')('B', { B: 'medium' })
+    assert.deepEqual(await state.readySelection(), { modelId: 'B', reasoningEffort: 'medium' })
+    state.captureInitial('loader')('B', {})
+    assert.deepEqual(state.getSnapshot().reasoningEfforts, {}, 'loader can remove old reasoning overrides')
+    const count = changes.length
+    state.captureInitial('loader')('B', {})
+    assert.equal(changes.length, count, 'equal loader effort objects do not trigger redundant renders')
+    leave()
+    console.log('PASS loader model/effort updates supersede stale GETs, including effort-only updates and removal')
+  }
+
+  {
+    const http = server()
+    const { state, connect } = selection()
+    const leave = connect('loader-pending-model')
+    const initial = await http.next()
+    initial.finish(ok(session('A')))
+    await state.ready()
+    const beforeChoice = state.captureInitial('loader-pending-model')
+    const b = state.select('provider', 'B')
+    const first = await http.next()
+    const c = state.select('provider', 'C')
+    const duringChoice = state.captureInitial('loader-pending-model')
+    beforeChoice('external', { external: 'high' })
+    duringChoice('external', { external: 'high' })
+    assert.equal(state.getSnapshot().modelId, 'C', 'loader cannot replace a queued optimistic selection')
+    let readySettled = false
+    const ready = state.readySelection().then(value => { readySettled = true; return value })
+    const refresh = state.refresh('loader-pending-model')
+    first.finish(ok({ session: session('B'), settings: { default_model_id: 'B' } }))
+    await b
+    assert.equal(readySettled, false)
+    const second = await http.next()
+    second.finish(ok({ session: session('C', { C: 'low' }), settings: { default_model_id: 'C' } }))
+    await c
+    const read = await http.next()
+    read.finish(ok(session('C', { C: 'low' })))
+    await refresh
+    duringChoice('external', { external: 'high' })
+    assert.deepEqual(await ready, { modelId: 'C', reasoningEffort: 'low' },
+      'a loader effect captured during a mutation cannot apply after it settles')
+    state.captureInitial('loader-pending-model')('external', { external: 'high' })
+    assert.equal(await state.ready(), 'external', 'a subsequent authoritative loader can update an explicitly selected session')
+    leave()
+    console.log('PASS loader generations preserve queued local models and readiness without permanently freezing explicit selections')
+  }
+
+  {
+    const http = server()
+    const { state, connect } = selection()
+    const leave = connect('loader-pending-thinking')
+    const initial = await http.next()
+    initial.finish(ok(session('A', { A: 'low' })))
+    await state.ready()
+    const thinking = state.setThinking('A', 'high')
+    const write = await http.next()
+    const refresh = state.refresh('loader-pending-thinking')
+    // Queue a background refresh while thinking is optimistic. The loader must
+    // preserve that choice and supersede this read before its barrier releases.
+    const loader = state.captureInitial('loader-pending-thinking')
+    loader('A', { A: 'medium' })
+    assert.equal(state.getSnapshot().reasoningEfforts.A, 'high')
+    let readySettled = false
+    const ready = state.readySelection().then(value => { readySettled = true; return value })
+    await Promise.resolve()
+    assert.equal(readySettled, false, 'loader authority cannot bypass unfinished thinking')
+    write.finish(ok(session('A', { A: 'high' })))
+    await thinking
+    const read = await http.next()
+    read.finish(ok(session('A', { A: 'low' })))
+    await refresh
+    loader('A', { A: 'medium' })
+    assert.deepEqual(await ready, { modelId: 'A', reasoningEffort: 'high' })
+    assert.equal(state.getSnapshot().reasoningEfforts.A, 'high', 'stale captured loader/GET cannot undo thinking completion')
+    state.captureInitial('loader-pending-thinking')('A', { A: 'medium' })
+    assert.equal((await state.readySelection()).reasoningEffort, 'medium')
+    leave()
+    console.log('PASS unfinished thinking survives loader revalidation and stale effects while send waits for completion')
+  }
+
+  {
+    const http = server()
+    const { state, connect, changes } = selection()
+    const leaveA = connect('scope-A')
+    const readA = await http.next()
+    readA.finish(ok(session('A')))
+    await state.ready()
+    const oldLoader = state.captureInitial('scope-A')
+    leaveA()
+    const leaveB = connect('scope-B')
+    const readB = await http.next()
+    const count = changes.length
+    oldLoader('old-loader', { 'old-loader': 'high' })
+    state.captureInitial('scope-A')('old-loader', {})
+    assert.equal(changes.length, count, 'loader scope mismatch cannot publish or authorize a new connection')
+    let readySettled = false
+    const readyB = state.readySelection().then(value => { readySettled = true; return value })
+    await Promise.resolve()
+    assert.equal(readySettled, false)
+    readB.finish(ok(session('B', { B: 'low' })))
+    assert.deepEqual(await readyB, { modelId: 'B', reasoningEffort: 'low' })
+    leaveB()
+    const leaveAgain = connect('scope-A')
+    const readAgain = await http.next()
+    oldLoader('old-loader', {})
+    readAgain.finish(ok(session('new-A')))
+    assert.equal(await state.ready(), 'new-A', 'A -> B -> A still has a different connection lifetime')
+    leaveAgain()
+    console.log('PASS old loader callbacks cannot cross sessions or reattach to a later lifetime of the same session')
+  }
+
+  {
+    const http = server()
+    const { state, connect } = selection()
+    const leave = connect('loader-authority')
+    const stalled = await http.next()
+    const ready = state.readySelection()
+    state.captureInitial('loader-authority')('B', { B: 'high' })
+    assert.deepEqual(await progresses(ready, 'new loader authority did not wake readiness behind a stalled GET'),
+      { modelId: 'B', reasoningEffort: 'high' })
+    leave()
+    stalled.finish(failure())
+    assert.equal(await state.ready(), 'B')
+    console.log('PASS a current loader supplies authority without waiting on an older stalled GET')
+  }
+
+  {
+    const http = server()
+    const { state, connect } = selection()
+    const leave = connect('loader-failed-mutation')
+    const initial = await http.next()
+    initial.finish(ok(session('A')))
+    await state.ready()
+    const write = state.select('provider', 'B')
+    const rejected = assert.rejects(write, /write failed/)
+    const call = await http.next()
+    call.finish(failure())
+    const rollback = await http.next()
+    rollback.finish(ok(session('A')))
+    await rejected
+    state.captureInitial('loader-failed-mutation')('external', {})
+    assert.equal(state.getSnapshot().modelId, 'external')
+    await assert.rejects(state.readySelection(), /write failed/, 'loader does not clear an unfinished recovery contract')
+    leave()
+    console.log('PASS loader synchronization preserves mutation failure readiness semantics')
+  }
+
+  for (const field of ['model', 'thinking'] as const) {
+    const http = server()
+    const { state, connect } = selection()
+    const leave = connect(`loader-recovery-${field}`)
+    const initial = await http.next()
+    initial.finish(ok(session('A', { A: 'low' })))
+    await state.ready()
+    const first = field === 'model' ? state.select('provider', 'B') : state.setThinking('A', 'high')
+    const rejected = assert.rejects(first, /write failed/)
+    const failed = await http.next()
+    failed.finish(failure())
+    const recovery = await http.next() // Recovery is independent of the mutation FIFO.
+    const next = field === 'model' ? state.select('provider', 'C') : state.setThinking('A', 'medium')
+    const successful = await http.next()
+    successful.finish(ok(field === 'model'
+      ? { session: session('C', { C: 'high' }), settings: {} }
+      : session('A', { A: 'medium' })))
+    await next
+    recovery.finish(ok(session('A', { A: 'low' })))
+    await rejected
+    state.captureInitial(`loader-recovery-${field}`)('external', { external: 'low' })
+    assert.deepEqual(await state.readySelection(), { modelId: 'external', reasoningEffort: 'low' },
+      'late older recovery settlement must not make a newer completed mutation look pending')
+    leave()
+    console.log(`PASS loader ${field} settlement generations stay monotonic across an older stalled rollback`)
+  }
+
+  {
     const browserWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')!
     Reflect.deleteProperty(globalThis, 'window')
     try {

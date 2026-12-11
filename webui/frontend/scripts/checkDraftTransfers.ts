@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import ts from 'typescript'
 import * as draftStore from '../app/lib/composerDraft'
 import type { ComposerDraft } from '../app/lib/composerDraft'
-import { ApiError, api, describeFailure } from '../app/lib/api'
+import { ApiError, api, describeFailure, enqueueApiWrite, waitForApiWrites, registerApiErrorReporter } from '../app/lib/api'
 import * as sessionChat from '../app/lib/sessionChat'
 import * as agentProvider from '../app/lib/agentProvider'
 import type { AgentInput } from '../app/lib/agentProvider'
@@ -75,6 +75,7 @@ class Fixture {
   }
 }
 const hooks = {
+  useContext(context: any) { return context === 'MessageErrorContext' ? forkError : null },
   useState(value: any) {
     const owner = active, index = owner.cursor++
     if (!owner.cells[index]) owner.cells[index] = { value: typeof value === 'function' ? value() : value }
@@ -145,6 +146,11 @@ const personalizationInitial = {
 }
 const hostEffects = { revalidations: 0, urlChanges: 0, historyChanges: 0 }
 const navigations: string[] = []
+const forkNotices: string[] = []
+let forkError: ((error: unknown) => void) | null = null
+const initialLocation = { state: null, key: 'fixture', pathname: '/fixture', search: '', hash: '' }
+let routeLocation = initialLocation
+let sessionModelLoader: { sessionId: string; session: unknown } | undefined
 let revalidation: Promise<void> | undefined
 let availableSkills: any[] = []
 const refresh = () => defaults ?? Promise.resolve(settings)
@@ -159,7 +165,8 @@ function loadComponent(relative: string, name: string): (...args: any[]) => any 
     if (id === 'react') return hooks
     if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment: 'Fragment' }
     if (id === 'antd') return {
-      App: { useApp: () => ({ message: { error() {}, warning() {}, success(text: string) { memoryNotices.push(text) } },
+      App: { useApp: () => ({ message: { error(text: string) { forkNotices.push(text) },
+        info(text: string) { forkNotices.push(text) }, warning() {}, success(text: string) { memoryNotices.push(text) } },
         modal: { confirm(options: any) {
           documentConfirmations.push(options)
           return { destroy() { options.destroyed = true; options.afterClose?.() } }
@@ -170,7 +177,7 @@ function loadComponent(relative: string, name: string): (...args: any[]) => any 
       Dropdown: 'Dropdown', Typography: { Text: 'TypographyText', Title: 'TypographyTitle' },
       Skeleton: {}, Tabs: 'Tabs', Drawer: 'Drawer', Segmented: 'Segmented', Table: 'Table', Space: 'Space', Popconfirm: 'Popconfirm'
     }
-    if (id === '~/lib/api' || id === './api') return { api, ApiError, describeFailure }
+    if (id === '~/lib/api' || id === './api') return { api, ApiError, describeFailure, enqueueApiWrite, waitForApiWrites }
     if (id === './agentProvider') return agentProvider
     if (id === '~/lib/sessionChat') return { ...sessionChat,
       useSessionChat: (...args: any[]) => realUseSessionChat ? realUseSessionChat(...args) : chatFixture }
@@ -195,8 +202,9 @@ function loadComponent(relative: string, name: string): (...args: any[]) => any 
       useNavigate: () => (path: string) => { navigations.push(path) },
       useRevalidator: () => ({ revalidate() { hostEffects.revalidations++; return revalidation } }),
       useLoaderData: () => personalizationInitial,
-      useRouteLoaderData: () => appData, useSearchParams: () => [new URLSearchParams(), () => {}],
-      useLocation: () => ({ state: null })
+      useRouteLoaderData: (id: string) => id === 'routes/project-session' ? sessionModelLoader : appData,
+      useSearchParams: () => [new URLSearchParams(), () => {}],
+      useLocation: () => routeLocation, Link: 'Link'
     }
     if (id === '~/lib/resources') return new Proxy({}, { get: (_target, key) => () => ({
       items: key === 'useAgentSettings' ? defaults ? null : settings :
@@ -255,6 +263,198 @@ Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value:
 } })
 const timeout = setTimeout(() => { throw new Error('Draft transfer checks timed out') }, 15_000)
 try {
+  {
+    const useSessionModel = loadComponent('../app/lib/sessionModel.ts', 'useSessionModel')
+    const ModelHost = (props: any) => jsx('SessionModel', {
+      selection: useSessionModel(props.sessionId, props.modelId, props.enabled ?? true, props.efforts)
+    })
+    const calls: { path: string; method: string; gate: ReturnType<typeof deferred<Response>> }[] = []
+    globalThis.fetch = async (url, init) => {
+      const gate = deferred<Response>()
+      calls.push({ path: new URL(String(url), 'http://fixture').pathname, method: init?.method ?? 'GET', gate })
+      return gate.promise
+    }
+    sessionModelLoader = { sessionId: 'model-loader-A', session: {} }
+    const page = new Fixture(ModelHost, { sessionId: 'model-loader-A', modelId: 'A', efforts: { A: 'low' } })
+    const selected = () => page.find('SessionModel').props.selection
+    await tick()
+    calls[0].gate.resolve(envelope({ model_id: 'A', reasoning_efforts: { A: 'low' } }))
+    await selected().readySelection(); page.flush()
+    page.update({ sessionId: 'model-loader-A', modelId: 'B', efforts: { B: 'high' } })
+    assert.equal(selected().modelId, 'B', 'actual hook displays revalidated loader model')
+    assert.deepEqual(await selected().readySelection(), { modelId: 'B', reasoningEffort: 'high' })
+    page.update({ sessionId: 'model-loader-A', modelId: 'B', efforts: { B: 'medium' } })
+    assert.equal(selected().reasoningEfforts.B, 'medium', 'actual hook depends on loader efforts, not only model ID')
+    const local = selected().select('provider', 'C'); page.flush(); await tick()
+    page.update({ sessionId: 'model-loader-A', modelId: 'external', efforts: { external: 'low' } })
+    assert.equal(selected().modelId, 'C', 'pending local model stays visible during loader revalidation')
+    calls[1].gate.resolve(envelope({ session: { model_id: 'C', reasoning_efforts: { C: 'high' } }, settings: {} }))
+    await local; page.flush()
+    assert.equal(selected().modelId, 'C', 'an ignored loader must not replay on the mutation rerender')
+    page.update({ sessionId: 'model-loader-B', modelId: 'external', efforts: { external: 'high' } })
+    await tick()
+    let readySettled = false
+    const ready = selected().readySelection().then((value: unknown) => { readySettled = true; return value })
+    await tick()
+    assert.equal(readySettled, false, 'scope change with old loader props still needs the new session authority')
+    assert.equal(calls[2].path, '/api/sessions/model-loader-B')
+    calls[2].gate.resolve(envelope({ model_id: 'D', reasoning_efforts: { D: 'low' } }))
+    assert.deepEqual(await ready, { modelId: 'D', reasoningEffort: 'low' }); page.flush()
+    assert.equal(selected().modelId, 'D', 'initial props from another scope cannot replace the new GET')
+    page.update({ sessionId: 'model-loader-B', modelId: 'wrong-scope', efforts: { 'wrong-scope': 'high' } })
+    assert.equal(selected().modelId, 'D', 'later old-scope loader values cannot update the connected session either')
+    sessionModelLoader = { sessionId: 'model-loader-B', session: {} }
+    page.update({ sessionId: 'model-loader-B', modelId: 'E', efforts: { E: 'high' } })
+    assert.equal(selected().modelId, 'E')
+    sessionModelLoader = undefined
+    page.update({ sessionId: 'model-loader-B', modelId: 'homepage-default', efforts: {} })
+    assert.equal(selected().modelId, 'E', 'homepage defaults cannot authorize a newly admitted session')
+    sessionModelLoader = { sessionId: 'model-loader-B', session: null }
+    page.update({ sessionId: 'model-loader-B', modelId: '', efforts: {} })
+    assert.equal(selected().modelId, 'E', 'failed best-effort loader cannot clear a persisted selection')
+    sessionModelLoader = undefined
+    page.unmount()
+    assert.equal(page.writesAfterUnmount, 0)
+
+    const draft = new Fixture(ModelHost, { sessionId: null, modelId: 'old', efforts: {}, enabled: false })
+    draft.update({ sessionId: null, modelId: 'default', efforts: {}, enabled: true })
+    assert.equal(draft.find('SessionModel').props.selection.modelId, 'default')
+    draft.update({ sessionId: null, modelId: 'new-default', efforts: {}, enabled: true })
+    assert.equal(draft.find('SessionModel').props.selection.modelId, 'new-default')
+    draft.unmount()
+    console.log('PASS actual session-model hook applies loader models/efforts, protects local writes and isolates new scopes')
+  }
+
+  {
+    const ForkReplyButton = loadComponent('../app/components/messages/ForkActions.tsx', 'ForkReplyButton')
+    const errors: unknown[] = []
+    const globalErrors: string[] = []
+    registerApiErrorReporter(text => { globalErrors.push(text) })
+    for (const scenario of ['session', 'route', 'return', 'seq', 'unmount'] as const) {
+      for (const succeeds of [true, false]) {
+        const calls: { path: string; body: { after_seq: number; request_id: string }; gate: ReturnType<typeof deferred<Response>> }[] = []
+        globalThis.fetch = async (url, init) => {
+          const gate = deferred<Response>()
+          calls.push({ path: new URL(String(url), 'http://fixture').pathname, body: JSON.parse(String(init?.body)), gate })
+          return gate.promise
+        }
+        forkError = succeeds ? null : error => { errors.push(error) }
+        const before = { navigations: navigations.length, revalidations: hostEffects.revalidations,
+          errors: errors.length, notices: forkNotices.length, global: globalErrors.length }
+        routeLocation = { ...initialLocation, key: `fork-A-${scenario}`, pathname: '/projects/project-A/sessions/fork-A' }
+        const props = { sessionId: 'fork-A', afterSeq: 12 }
+        const old = new Fixture(ForkReplyButton, props)
+        const oldClick = old.find('IconButton').props.onClick
+        oldClick(); oldClick(); old.flush()
+        assert.equal(calls.length, 1, 'synchronous double-click admits only one fork')
+        assert.equal(old.find('IconButton').props.loading, true)
+        let current = old
+        if (scenario === 'unmount') {
+          old.unmount()
+          routeLocation = { ...initialLocation, key: 'fork-B', pathname: '/projects/project-B/sessions/fork-B' }
+          current = new Fixture(ForkReplyButton, { sessionId: 'fork-B', afterSeq: 12 })
+        } else if (scenario === 'session') {
+          old.update({ sessionId: 'fork-B', afterSeq: 12 })
+        } else if (scenario === 'seq') {
+          old.update({ ...props, afterSeq: 15 })
+        } else {
+          routeLocation = { ...routeLocation, key: 'other-entry', pathname: '/another-route', search: '?changed=1' }
+          old.update(props)
+          if (scenario === 'return') {
+            routeLocation = { ...initialLocation, key: `fork-A-${scenario}`, pathname: '/projects/project-A/sessions/fork-A' }
+            old.update(props)
+          }
+        }
+        assert.equal(current.find('IconButton').props.loading, false, 'new scope does not inherit old pending UI')
+        oldClick()
+        assert.equal(calls.length, 1, 'a detached route callback cannot submit another old fork')
+        current.find('IconButton').props.onClick(); current.flush()
+        assert.equal(calls.length, 2, 'new scope can fork while the old transport is pending')
+        assert.notEqual(calls[0].body.request_id, calls[1].body.request_id, 'request IDs are scoped, even for equal sequence numbers')
+        calls[0].gate.resolve(succeeds
+          ? envelope({ id: 'old-child', project_id: 'project-A' })
+          : Response.json({ code: 500, message: 'detached fork failed' }, { status: 500 }))
+        await tick()
+        assert.equal(navigations.length, before.navigations, 'detached success cannot navigate to A child')
+        assert.equal(hostEffects.revalidations, before.revalidations, 'detached success cannot revalidate B')
+        assert.equal(errors.length, before.errors, 'detached failure cannot enter B error context')
+        assert.equal(forkNotices.length, before.notices, 'detached failure cannot toast in B')
+        assert.equal(globalErrors.length, before.global, 'API reporter cannot bypass the component guard')
+        assert.equal(old.writesAfterUnmount, 0, 'detached finally cannot write unmounted state')
+        current.flush()
+        assert.equal(current.find('IconButton').props.loading, true, 'old finally cannot clear the new fork pending state')
+        current.find('IconButton').props.onClick()
+        assert.equal(calls.length, 2, 'old finally cannot reopen new-scope synchronous admission')
+        calls[1].gate.resolve(envelope({ id: 'new child', project_id: 'project/B' }))
+        await tick(); current.flush()
+        assert.equal(current.find('IconButton').props.loading, false)
+        assert.equal(navigations.at(-1), '/projects/project%2FB/sessions/new%20child')
+        assert.equal(hostEffects.revalidations, before.revalidations + 1)
+        current.unmount()
+        console.log(`PASS fork ${succeeds ? 'success' : 'failure'} scope/lifetime guards: ${scenario}`)
+      }
+    }
+    // Also cover a detached failure with no local error context: no global toast.
+    forkError = null
+    routeLocation = initialLocation
+    const gate = deferred<Response>()
+    globalThis.fetch = async () => gate.promise
+    const detached = new Fixture(ForkReplyButton, { sessionId: 'fork-no-context', afterSeq: 1 })
+    detached.find('IconButton').props.onClick()
+    detached.update({ sessionId: 'fork-other', afterSeq: 1 })
+    const noticeCount = forkNotices.length, globalCount = globalErrors.length
+    gate.resolve(Response.json({ code: 500, message: 'detached without context' }, { status: 500 }))
+    await tick()
+    assert.equal(forkNotices.length, noticeCount)
+    assert.equal(globalErrors.length, globalCount)
+    detached.unmount()
+
+    for (const withContext of [true, false]) {
+      const calls: { id: string; gate: ReturnType<typeof deferred<Response>> }[] = []
+      globalThis.fetch = async (_url, init) => {
+        const gate = deferred<Response>()
+        calls.push({ id: JSON.parse(String(init?.body)).request_id, gate })
+        return gate.promise
+      }
+      forkError = withContext ? error => { errors.push(error) } : null
+      const errorCount = errors.length, noticeCount = forkNotices.length, globalCount = globalErrors.length
+      const page = new Fixture(ForkReplyButton, { sessionId: 'fork-retry', afterSeq: 10 })
+      page.find('IconButton').props.onClick(); page.flush()
+      calls[0].gate.resolve(Response.json({ code: 500, message: 'current fork failed' }, { status: 500 }))
+      await tick(); page.flush()
+      assert.equal(page.find('IconButton').props.loading, false)
+      assert.equal(errors.length - errorCount, withContext ? 1 : 0)
+      assert.equal(forkNotices.length - noticeCount, withContext ? 0 : 1)
+      if (!withContext) assert.equal(forkNotices.at(-1), 'current fork failed')
+      assert.equal(globalErrors.length, globalCount, 'current failures are reported exactly once after the guard')
+      page.find('IconButton').props.onClick(); page.flush()
+      assert.equal(calls[0].id, calls[1].id, 'retry reuses its idempotent fork request ID')
+      calls[1].gate.resolve(envelope({ id: 'retried-child', project_id: 'project-A' }))
+      await tick(); page.flush()
+      page.update({ sessionId: 'fork-retry', afterSeq: 11 })
+      page.find('IconButton').props.onClick()
+      assert.notEqual(calls[1].id, calls[2].id, 'another sequence is a new idempotent operation')
+      calls[2].gate.resolve(envelope({ id: 'another-child', project_id: 'project-A' }))
+      await tick(); page.unmount()
+      console.log(`PASS current fork failure reports once and idempotent retry survives: ${withContext ? 'error context' : 'toast'}`)
+    }
+    const stop = draftStore.registerComposer('fork-upload', () => false)
+    let calls = 0
+    globalThis.fetch = async () => { calls++; throw new Error('must not fork with pending upload') }
+    const blocked = new Fixture(ForkReplyButton, { sessionId: 'fork-upload', afterSeq: 2 })
+    blocked.find('IconButton').props.onClick(); blocked.flush()
+    assert.equal(calls, 0)
+    assert.equal(forkNotices.at(-1), dict.chat.forkUploadPending)
+    assert.equal(blocked.find('IconButton').props.loading, false)
+    blocked.unmount(); stop()
+    registerApiErrorReporter(null)
+    forkError = null
+    routeLocation = initialLocation
+    navigations.length = 0
+    hostEffects.revalidations = 0
+    console.log('PASS fork preserves upload admission and suppresses detached global errors')
+  }
+
   const Composer = loadComponent('../app/components/common/Composer.tsx', 'Composer')
   const recalled = {
     input_id: 'queued', revision: 3, delivery: 'queue', state: 'pending', held: null, dispatching: false,
@@ -2266,6 +2466,179 @@ try {
       { description: 'new description' }, 'profile changes remain field-level')
     page.unmount()
     console.log('PASS personalization untouched blur, frozen instruction CAS and field-only profile writes')
+  }
+
+  for (const field of ['agent_calls_user', 'description'] as const) {
+    for (const scenario of ['success', 'failure', 'refresh', 'unblurred', 'refocused', 'other-draft', 'unmount']) {
+      const baseline = personalizationInitial.profile[field]
+      const otherField = field === 'agent_calls_user' ? 'description' : 'agent_calls_user'
+      const writes: Partial<typeof personalizationInitial.profile>[] = []
+      const gate = deferred<Response>()
+      let stored = { ...personalizationInitial.profile }
+      globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url), 'http://fixture').pathname
+        if (path === '/api/instructions') return envelope(personalizationInitial.instruction)
+        assert.equal(path, '/api/profile')
+        if (init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body))
+          writes.push(body)
+          if (writes.length === 1) {
+            if (scenario !== 'failure') stored = { ...stored, ...body }
+            return gate.promise
+          }
+          stored = { ...stored, ...body }
+        }
+        return envelope(stored)
+      }
+      const page = new Fixture(PersonalizationSettings, {})
+      const profileField = (name = field) => nodes(page.tree).filter(node => node.props.onBlur && node.props.onChange)[
+        name === 'agent_calls_user' ? 1 : 2].props
+      const type = (value: string, name = field) => {
+        profileField(name).onChange({ target: { value } }); page.flush()
+      }
+      const refreshProfile = async () => {
+        window.dispatchEvent(new CustomEvent('msa:project-settings-changed', {
+          detail: { kind: 'profile', scopes: ['global'] }
+        }))
+        await tick(); page.flush()
+      }
+      await tick(); page.flush()
+      profileField().onFocus?.()
+      type('profile A')
+      const saving = profileField().onBlur(); page.flush(); await tick()
+      profileField().onFocus?.()
+      type(baseline)
+      if (scenario !== 'unblurred') await profileField().onBlur()
+      assert.deepEqual(writes, [{ [field]: 'profile A' }], 'a pending blur must wait, not write concurrently')
+      if (scenario === 'refresh') {
+        await refreshProfile()
+        assert.equal(profileField().value, baseline, 'refresh cannot clean a pending reverted field')
+      }
+      if (scenario === 'refocused') {
+        profileField().onFocus?.()
+        type('focused profile C')
+      }
+      if (scenario === 'other-draft') type('other unblurred draft', otherField)
+      if (scenario === 'unmount') page.unmount()
+      gate.resolve(scenario === 'failure'
+        ? Response.json({ code: 500, message: 'write failed' }, { status: 500 })
+        : envelope(stored))
+      await saving; await tick()
+      if (scenario !== 'unmount') {
+        page.flush(); await tick(); page.flush(); await tick(); page.flush()
+      }
+      if (scenario === 'success' || scenario === 'refresh' || scenario === 'other-draft') {
+        assert.deepEqual(writes, [{ [field]: 'profile A' }, { [field]: baseline }],
+          'the blurred return to O must replay after A with only its own field')
+        assert.equal(stored[field], baseline)
+        assert.equal(profileField().value, baseline)
+        if (scenario === 'other-draft') {
+          assert.equal(stored[otherField], personalizationInitial.profile[otherField], 'replay cannot save another unblurred field')
+          assert.equal(profileField(otherField).value, 'other unblurred draft', 'replay response preserves another field draft')
+          await profileField(otherField).onBlur(); page.flush()
+          assert.deepEqual(writes.at(-1), { [otherField]: 'other unblurred draft' })
+        }
+      } else {
+        assert.equal(writes.length, 1, 'failure, unblurred edits, refocus and unmount cannot replay writes')
+        if (scenario === 'failure') {
+          assert.equal(stored[field], baseline)
+          assert.equal(profileField().value, baseline)
+          stored[field] = 'external after failure'
+          await refreshProfile()
+          assert.equal(profileField().value, stored[field], 'the failed unchanged revert becomes clean')
+        }
+        if (scenario === 'unblurred' || scenario === 'refocused') {
+          assert.equal(profileField().value, scenario === 'unblurred' ? baseline : 'focused profile C')
+          await profileField().onBlur(); page.flush()
+          assert.deepEqual(writes[1], { [field]: profileField().value }, 'only a later real blur saves the current draft')
+          assert.equal(stored[field], profileField().value)
+        }
+        assert.equal(page.writesAfterUnmount, 0)
+      }
+      if (scenario !== 'unmount') page.unmount()
+      console.log(`PASS personalization ${field} pending blur replay: ${scenario}`)
+    }
+  }
+
+  {
+    const writes: Partial<typeof personalizationInitial.profile>[] = []
+    const gate = deferred<Response>()
+    let stored = { ...personalizationInitial.profile }
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(String(url), 'http://fixture').pathname
+      if (path === '/api/instructions') return envelope(personalizationInitial.instruction)
+      assert.equal(path, '/api/profile')
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body))
+        writes.push(body)
+        stored = { ...stored, ...body }
+        if (writes.length === 1) return gate.promise
+      }
+      return envelope(stored)
+    }
+    const page = new Fixture(PersonalizationSettings, {})
+    const fields = () => nodes(page.tree).filter(node => node.props.onBlur && node.props.onChange)
+    await tick(); page.flush()
+    fields()[1].props.onChange({ target: { value: 'name A' } }); page.flush()
+    const nameSave = fields()[1].props.onBlur(); page.flush(); await tick()
+    fields()[2].props.onChange({ target: { value: 'description B' } }); page.flush()
+    const descriptionSave = fields()[2].props.onBlur(); page.flush(); await tick()
+    fields()[1].props.onChange({ target: { value: personalizationInitial.profile.agent_calls_user } }); page.flush()
+    await fields()[1].props.onBlur()
+    assert.deepEqual(writes, [{ agent_calls_user: 'name A' }], 'the existing API FIFO still owns cross-field ordering')
+    gate.resolve(envelope({ ...stored, agent_calls_user: 'name A' }))
+    await nameSave; await tick(); page.flush()
+    await descriptionSave; await tick(); page.flush(); await tick(); page.flush()
+    assert.deepEqual(writes, [{ agent_calls_user: 'name A' }, { description: 'description B' },
+      { agent_calls_user: personalizationInitial.profile.agent_calls_user }])
+    assert.deepEqual(stored, { agent_calls_user: personalizationInitial.profile.agent_calls_user, description: 'description B' })
+    page.unmount()
+    console.log('PASS personalization cross-field FIFO precedes pending name blur replay')
+  }
+
+  {
+    const MemoryModelConfig = loadComponent('../app/components/project/MemoryModelConfig.tsx', 'MemoryModelConfig')
+    const config = new Fixture(MemoryModelConfig, {
+      value: { ...memoryModelDefaults, memory_llm_provider_id: 'fixture-provider', memory_llm_model: 'O', memory_embed_mode: 'local' },
+      onChange() {}
+    })
+    const modelNode = nodes(config.tree).find(node => typeof node.type === 'function' && node.props.onCommit)
+    assert.ok(modelNode, 'render the actual private ModelInput, not a reimplementation')
+    for (const scenario of ['untouched', 'edited', 'reverted', 'selected', 'selected-current', 'trimmed', 'blank', 'disabled']) {
+      const commits: (string | null)[] = []
+      let refreshes = 0
+      let props = { ...modelNode.props, value: 'O', disabled: scenario === 'disabled',
+        onCommit: (value: string | null) => { commits.push(value) }, refresh: () => { refreshes++ } }
+      const input: Fixture = new Fixture(modelNode.type, props)
+      const field = () => input.find('AutoComplete').props
+      const type = (value: string) => { field().onChange(value); input.flush() }
+      field().onFocus()
+      assert.equal(refreshes, 1)
+      if (scenario === 'untouched' || scenario === 'edited' || scenario === 'reverted') {
+        if (scenario !== 'untouched') type('typed A')
+        props = { ...props, value: 'N' }; input.update(props)
+        if (scenario !== 'untouched') assert.equal(field().value, 'typed A')
+        assert.deepEqual(commits, [], 'external updates and typing do not save anything')
+        if (scenario === 'reverted') type('O')
+      } else if (scenario === 'selected' || scenario === 'selected-current') {
+        const selected = scenario === 'selected' ? 'selected S' : 'O'
+        type(selected)
+        field().onSelect(selected); input.flush()
+        assert.deepEqual(commits, scenario === 'selected' ? ['selected S'] : [])
+        // Do not acknowledge through props: select followed by blur must commit once even with a slow parent.
+      } else type(scenario === 'blank' ? '   ' : '  trimmed model  ')
+      field().onBlur(); input.flush()
+      const expected = scenario === 'untouched' || scenario === 'selected-current' || scenario === 'disabled' ? [] :
+        scenario === 'edited' ? ['typed A'] : scenario === 'reverted' ? ['O'] :
+          scenario === 'selected' ? ['selected S'] : scenario === 'blank' ? [null] : ['trimmed model']
+      assert.deepEqual(commits, expected)
+      if (scenario === 'untouched') assert.equal(field().value, 'N', 'an unedited field follows the external model')
+      field().onFocus(); field().onBlur(); input.flush()
+      assert.deepEqual(commits, expected, 'another untouched focus/blur never re-commits a previously selected or typed model')
+      input.unmount()
+      console.log(`PASS actual memory ModelInput edit ownership and single commit: ${scenario}`)
+    }
+    config.unmount()
   }
 
   for (const kind of ['project', 'global']) {

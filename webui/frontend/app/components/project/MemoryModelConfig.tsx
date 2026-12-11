@@ -70,8 +70,9 @@ function ModelInput({ value, onCommit, options, invalid, refresh, disabled }: {
   const { t } = useT()
   const [draft, setDraft] = useState(value ?? '')
   const focused = useRef(false)
+  const edited = useRef(false)
   useEffect(() => {
-    if (!focused.current) setDraft(value ?? '')
+    if (!focused.current || !edited.current) setDraft(value ?? '')
   }, [value])
   return <AutoComplete
     size="small"
@@ -81,14 +82,22 @@ function ModelInput({ value, onCommit, options, invalid, refresh, disabled }: {
     options={options}
     status={invalid ? 'error' : undefined}
     placeholder={t.personalization.memoryModelPlaceholder}
-    onChange={setDraft}
+    onChange={(next) => { edited.current = true; setDraft(next) }}
     onFocus={() => { focused.current = true; refresh() }}
     onBlur={() => {
       focused.current = false
+      if (!edited.current) return
+      edited.current = false
       const next = draft.trim() || null
+      setDraft(next ?? '')
       if (!disabled && next !== value) onCommit(next)
     }}
-    onSelect={(next) => { setDraft(next); onCommit(next) }}
+    onSelect={(selected) => {
+      edited.current = false
+      const next = selected.trim() || null
+      setDraft(next ?? '')
+      if (!disabled && next !== value) onCommit(next)
+    }}
     showSearch={{ filterOption: (input, option) =>
       (option?.value ?? '').toLowerCase().includes(input.toLowerCase()) }}
   />

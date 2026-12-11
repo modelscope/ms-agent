@@ -55,6 +55,9 @@ export default function PersonalizationSettings() {
   const instructionRead = useRef(0)
   const profileVersions = useRef({ agent_calls_user: 0, description: 0 })
   const savedProfileVersions = useRef({ agent_calls_user: 0, description: 0 })
+  const profilePending = useRef({ agent_calls_user: false, description: false })
+  const profileBlur = useRef({ agent_calls_user: false, description: false })
+  const [profileSaving, setProfileSaving] = useState({ agent_calls_user: false, description: false })
   const profileRevision = useRef(0)
   const profileRead = useRef(0)
 
@@ -159,10 +162,24 @@ export default function PersonalizationSettings() {
 
   const saveProfile = async (patch: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>) => {
     if (!mounted.current) return
-    const changed = Object.fromEntries(Object.entries(patch).filter(([field, value]) =>
-      value !== profileBaseline.current?.[field as 'agent_calls_user' | 'description']))
+    const changed: typeof patch = {}
+    for (const field of ['agent_calls_user', 'description'] as const) {
+      if (patch[field] === undefined) continue
+      if (profilePending.current[field]) {
+        // Only a real blur may replay this field after its accepted write.
+        profileBlur.current[field] = true
+      } else if (patch[field] !== profileBaseline.current?.[field]) {
+        changed[field] = patch[field]
+      } else {
+        savedProfileVersions.current[field] = profileVersions.current[field]
+      }
+    }
     if (!Object.keys(changed).length) return
     const versions = { ...profileVersions.current }
+    for (const field of ['agent_calls_user', 'description'] as const) {
+      if (changed[field] !== undefined) profilePending.current[field] = true
+    }
+    setProfileSaving({ ...profilePending.current })
     profileRevision.current++
     const write = api.putProfile(changed)
     try {
@@ -182,8 +199,22 @@ export default function PersonalizationSettings() {
         }
         return merged
       })
-    } catch {}
+    } catch {} finally {
+      for (const field of ['agent_calls_user', 'description'] as const) {
+        if (changed[field] !== undefined) profilePending.current[field] = false
+      }
+      if (mounted.current) setProfileSaving({ ...profilePending.current })
+    }
   }
+
+  useEffect(() => {
+    if (!profile) return
+    for (const field of ['agent_calls_user', 'description'] as const) {
+      if (profileSaving[field] || !profileBlur.current[field]) continue
+      profileBlur.current[field] = false
+      void saveProfile({ [field]: profile[field] })
+    }
+  }, [profileSaving, profile])
 
   const updateSettings = async (patch: Partial<AgentSettings>) => {
     if (!settings) return
@@ -248,9 +279,10 @@ export default function PersonalizationSettings() {
               onChange={(e) => {
                 profileVersions.current.agent_calls_user++
                 const value = e.target.value
-                if (value === profileBaseline.current?.agent_calls_user) savedProfileVersions.current.agent_calls_user = profileVersions.current.agent_calls_user
+                if (!profilePending.current.agent_calls_user && value === profileBaseline.current?.agent_calls_user) savedProfileVersions.current.agent_calls_user = profileVersions.current.agent_calls_user
                 setProfile((current) => current ? { ...current, agent_calls_user: value } : current)
               }}
+              onFocus={() => { profileBlur.current.agent_calls_user = false }}
               onBlur={() =>
                 profile &&
                 saveProfile({ agent_calls_user: profile.agent_calls_user })
@@ -268,9 +300,10 @@ export default function PersonalizationSettings() {
               onChange={(e) => {
                 profileVersions.current.description++
                 const value = e.target.value
-                if (value === profileBaseline.current?.description) savedProfileVersions.current.description = profileVersions.current.description
+                if (!profilePending.current.description && value === profileBaseline.current?.description) savedProfileVersions.current.description = profileVersions.current.description
                 setProfile((current) => current ? { ...current, description: value } : current)
               }}
+              onFocus={() => { profileBlur.current.description = false }}
               onBlur={() =>
                 profile && saveProfile({ description: profile.description })
               }

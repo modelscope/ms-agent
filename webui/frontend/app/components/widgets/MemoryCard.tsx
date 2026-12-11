@@ -1,6 +1,6 @@
 import { LoadingOutlined } from '@ant-design/icons'
 import { App, Button, Popconfirm, Tooltip, Typography } from 'antd'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { IconButton } from '~/components/common/IconButton'
 import { EmptyState } from '~/components/common/EmptyState'
 import { api } from '~/lib/api'
@@ -35,6 +35,19 @@ function embedderTitle(status: MemoryStatus | null): string {
 }
 
 export function MemoryCard({ project }: Props) {
+  // Reset at the render boundary, before a slow read can expose another scope's
+  // rows, health or actions. Embedder changes also make the old store unreadable.
+  const scope = JSON.stringify([
+    project.id,
+    project.memory_enabled,
+    project.memory_embed_mode,
+    project.memory_embed_provider_id,
+    project.memory_embed_model
+  ])
+  return <MemoryCardContent key={scope} project={project} />
+}
+
+function MemoryCardContent({ project }: Props) {
   const { t } = useT()
   const { message } = App.useApp()
   const [items, setItems] = useState<MemoryItem[]>([])
@@ -46,10 +59,20 @@ export function MemoryCard({ project }: Props) {
   // must read as a problem with a remedy, not as an empty store forever.
   const [error, setError] = useState('')
   const requestRevision = useRef(0)
+  const active = useRef(true)
+
+  useLayoutEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+      requestRevision.current++
+    }
+  }, [])
 
   const memoryOn = project.memory_enabled
 
   const refresh = useCallback(() => {
+    if (!active.current) return
     const revision = ++requestRevision.current
     if (!memoryOn) {
       setItems([])
@@ -117,14 +140,17 @@ export function MemoryCard({ project }: Props) {
   }, [status, refresh])
 
   const deleteItem = async (id: string) => {
+    if (!active.current) return
     await api.deleteMemoryItem(project.id, id)
-    setItems((rows) => rows.filter((row) => row.id !== id))
+    if (active.current) setItems((rows) => rows.filter((row) => row.id !== id))
   }
 
   const rebuild = async () => {
+    if (!active.current) return
     setRebuilding(true)
     try {
       const result = await api.rebuildMemory(project.id)
+      if (!active.current) return
       // Say what actually happened: entries are carried over now, and a store
       // that already speaks the current model is left alone entirely.
       message.success(
@@ -135,7 +161,7 @@ export function MemoryCard({ project }: Props) {
     } catch {
       // surfaced by the global toast
     } finally {
-      setRebuilding(false)
+      if (active.current) setRebuilding(false)
     }
   }
 
