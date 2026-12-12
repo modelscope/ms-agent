@@ -14,9 +14,9 @@ from copy import copy
 from types import TracebackType
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
-from ms_agent.llm.utils import Tool, ToolCall
-from ms_agent.tools.arg_coercion import coerce_arguments
+from ms_agent.llm.utils import Tool, ToolCall, ToolResult
 from ms_agent.tools.agent_tool import AgentTool
+from ms_agent.tools.arg_coercion import coerce_arguments
 from ms_agent.tools.ask_user_tool import AskUserTool
 from ms_agent.tools.base import SELF_MANAGED_TIMEOUT, ToolBase
 from ms_agent.tools.code import CodeExecutionTool, LocalCodeExecutionTool
@@ -428,8 +428,7 @@ class ToolManager:
                     f'failed to connect: {e}; disabling.')
                 key = _config_key(tool)
                 if key:
-                    self.connect_failures[key] = _connect_failure_text(
-                        tool, e)
+                    self.connect_failures[key] = _connect_failure_text(tool, e)
 
         # reindex_tool() self-gates its MCP portion on _skip_mcp_reindex, so it
         # is always safe to call here: extra tools get indexed in every path,
@@ -525,9 +524,8 @@ class ToolManager:
             # Same segment call_tool receives: everything after the first
             # separator. A tool id may itself contain ``---``.
             suffix_matches = [
-                key for key in self._tool_index
-                if splitter in key and self._registered_tool_suffix(
-                    key, splitter) == tool_name
+                key for key in self._tool_index if splitter in key
+                and self._registered_tool_suffix(key, splitter) == tool_name
             ]
             if len(suffix_matches) == 1:
                 return suffix_matches[0], self._resolved_note(
@@ -544,7 +542,8 @@ class ToolManager:
         import difflib
 
         available = sorted(self._tool_index)
-        close = difflib.get_close_matches(tool_name, available, n=3, cutoff=0.4)
+        close = difflib.get_close_matches(
+            tool_name, available, n=3, cutoff=0.4)
         if not close:
             prefix = f'{tool_name}{self.TOOL_SPLITER}'
             close = [k for k in available if k.startswith(prefix)][:3]
@@ -705,8 +704,9 @@ class ToolManager:
                 # index; leaving a quoted number quoted just moves the failure
                 # to the tool, which reports it in terms of its own validator.
                 if isinstance(tool_args, dict):
-                    coerced = coerce_arguments(
-                        tool_args, (tool_spec or {}).get('parameters'))
+                    coerced = coerce_arguments(tool_args,
+                                               (tool_spec
+                                                or {}).get('parameters'))
                     if coerced is not tool_args:
                         tool_args = coerced
                         tool_info['arguments'] = tool_args
@@ -870,6 +870,11 @@ class ToolManager:
                 # said it bounds itself (see ToolBase.max_output_chars).
                 if isinstance(response, str):
                     response = _truncate_tool_output(response, tool_ins)
+                elif (isinstance(response, dict)
+                      and 'structuredContent' in response):
+                    response = dict(response)
+                    response['result'] = _truncate_tool_output(
+                        ToolResult.from_raw(response).text, tool_ins)
 
                 if (self.mcp_success_handler is not None
                         and tool_ins is self.servers):
