@@ -177,12 +177,6 @@ def get_settings() -> SearchSettings:
 
 
 def update_settings(body: SearchSettingsUpdate) -> SearchSettings:
-    provider = (body.provider or "").strip().lower()
-    if provider not in _supported_ids():
-        raise BadRequest("This search provider is not supported.")
-
-    _, key_field = _meta(provider)
-
     with settings_lock():
         data = _load()
         tools = data.setdefault("tools", {})
@@ -197,8 +191,14 @@ def update_settings(body: SearchSettingsUpdate) -> SearchSettings:
         # Merge rather than replace: the block may also carry fetcher /
         # max_results / chunking options the UI doesn't surface, and the OTHER
         # providers' keys, which switching provider must never disturb.
+        provider = (body.provider if body.provider is not None else
+                    block.get("engine") or _default_provider()).strip().lower()
+        if provider not in _supported_ids():
+            raise BadRequest("This search provider is not supported.")
+        _, key_field = _meta(provider)
         block["engine"] = provider
-        block["enabled"] = bool(body.enabled)
+        if body.enabled is not None:
+            block["enabled"] = body.enabled
         if body.api_key is not None and key_field is not None:
             key = body.api_key.strip()
             from ms_agent.config.secrets import SecretInputError

@@ -262,6 +262,19 @@ const historyBeforeReceipt = reduceConversation(inputBeforeReceipt, { type: 'sna
 assert.equal(conversationMessages(historyBeforeReceipt, [sending]).length, 1)
 assert.equal(acknowledgeInput(historyBeforeReceipt, dispatching), historyBeforeReceipt)
 
+const withdrawnBeforeReceipt = reduceConversation(
+  reduceConversation(initialChatState(), { type: 'state', cursor: 'withdrawal:10', pending: [dispatching] }),
+  { type: 'state', cursor: 'withdrawal:11', pending: [] })
+for (const cursor of ['withdrawal:10', 'withdrawal:11', 'previous-epoch:99']) {
+  assert.equal(acknowledgeInput(withdrawnBeforeReceipt, dispatching, cursor), withdrawnBeforeReceipt,
+    'an authoritative removal cannot be undone by an older or previous-epoch admission')
+}
+assert.equal(acknowledgeInput(withdrawnBeforeReceipt, dispatching, 'withdrawal:12').pending.length, 1,
+  'an admission newer than the last applied SSE state still appears immediately')
+const snapshotAfterWithdrawal = reduceConversation(initialChatState(), {
+  type: 'snapshot', cursor: 'withdrawal:20', history: [], pending: [] })
+assert.equal(acknowledgeInput(snapshotAfterWithdrawal, dispatching, 'withdrawal:10'), snapshotAfterWithdrawal)
+
 const replyQueues: readonly AgentInput[] = [nextQueued, { ...nextQueued, input_id: 'queue-two' },
   { ...nextQueued, input_id: 'queue-three' }]
 assert.deepEqual(conversationMessages(processingDelivery, replyQueues).map(item => item.id),
@@ -371,7 +384,7 @@ function mockInputSubmitter(initialState: ChatState) {
     getState: () => state,
     isAlive: () => alive,
     onSending: inputs => { sending = inputs; sendingSnapshots.push([...inputs]) },
-    onReceipt: receipt => { receipts.push(receipt); state = acknowledgeInput(state, receipt.input) }
+    onReceipt: receipt => { receipts.push(receipt); state = acknowledgeInput(state, receipt.input, receipt.cursor) }
   })
   api.submitInput = request => {
     if (closing) return Promise.reject(new ApiError('Test finished', 400, 400))
@@ -422,7 +435,9 @@ function receiptFor(request: AgentInput, state: ChatState, session_id = request.
   assert.ok(request.input_id, 'each HTTP admission has an independently allocated input ID')
   const admitted: PendingInput = { input_id: request.input_id, request,
     delivery: request.delivery ?? 'queue', state: 'pending', held: null, dispatching, revision: 1 }
-  return { session_id, project_id: request.project_id ?? 'test-project', input: admitted,
+  const [epoch, sequence] = (state.cursor ?? 'receipt:0').split(':')
+  const cursor = `${epoch}:${(Number(sequence) || 0) + 1}`
+  return { cursor, session_id, project_id: request.project_id ?? 'test-project', input: admitted,
     pending: [...state.pending, admitted], running: state.running, stopping: state.stopping, turn_id: state.turn_id }
 }
 
@@ -472,6 +487,100 @@ await withInputSubmitter(processingDelivery, async control => {
 })
 
 await withInputSubmitter(initialChatState(), async control => {
+  const request: AgentInput = { project_id: 'test-new-session-steer', delivery: 'steer',
+    model_id: 'chosen-model', reasoning_effort: 'high', message: { role: 'user', content: 'correction' } }
+  const first = control.submit(request)
+  const second = control.submit(request)
+  const third = control.submit(request)
+  const firstCall = await control.call(0)
+  assert.equal(firstCall.request.model_id, 'chosen-model')
+  assert.equal(firstCall.request.reasoning_effort, 'high')
+  firstCall.response.resolve(receiptFor(firstCall.request, control.state, 'new-steering-session'))
+  await first
+  const secondCall = await control.call(1)
+  assert.equal(secondCall.request.session_id, 'new-steering-session')
+  assert.equal(secondCall.request.model_id, undefined)
+  assert.equal(secondCall.request.reasoning_effort, undefined)
+  assert.equal(secondCall.request.expected_turn_id, null)
+  assert.equal(secondCall.request.expected_input_id, firstCall.request.input_id,
+    'the first input binds steering even before its generated task ID reaches the browser')
+  secondCall.response.reject(new ApiError('Temporary failure', 500, 500))
+  const retry = await control.call(2)
+  assert.deepEqual(retry.request, secondCall.request, 'retry freezes the rebound request and identity')
+  retry.response.resolve(receiptFor(retry.request, control.state, 'new-steering-session'))
+  await second
+  const thirdCall = await control.call(3)
+  assert.equal(thirdCall.request.expected_input_id, firstCall.request.input_id,
+    'later receipts cannot move the burst to a different task')
+  thirdCall.response.resolve(receiptFor(thirdCall.request, control.state, 'new-steering-session'))
+  await third
+})
+
+for (const project_id of [null, 'upgrade-project']) await withInputSubmitter(initialChatState(), async control => {
+  const request: AgentInput = { project_id, delivery: 'steer',
+    model_id: 'selected-model', message: { role: 'user', content: 'first' } }
+  const first = control.submit(request)
+  const initial = await control.call(0)
+  initial.response.resolve(receiptFor(initial.request, control.state, 'upgraded-session'))
+  await first
+  const second = control.submit({ ...request, project_id: project_id ?? 'test-project', session_id: 'upgraded-session',
+    message: { role: 'user', content: 'after receipt before SSE' } })
+  const upgraded = await control.call(1)
+  assert.equal(upgraded.request.expected_input_id, initial.request.input_id)
+  assert.equal(upgraded.request.expected_turn_id, null)
+  assert.equal(upgraded.request.model_id, undefined)
+  upgraded.response.resolve(receiptFor(upgraded.request, control.state))
+  await second
+  const third = control.submit({ ...request, message: { role: 'user', content: 'late captured new-session request' } })
+  const captured = await control.call(2)
+  assert.equal(captured.request.session_id, 'upgraded-session', 'a captured null session must not create another chat after upgrade')
+  assert.equal(captured.request.expected_input_id, initial.request.input_id)
+  captured.response.resolve(receiptFor(captured.request, control.state))
+  await third
+  control.state = { ...control.state, turn_id: 'authoritative-turn', running: true }
+  const fourth = control.submit({ ...request, session_id: 'upgraded-session' })
+  const synchronized = await control.call(3)
+  assert.equal(synchronized.request.expected_turn_id, 'authoritative-turn')
+  assert.equal(synchronized.request.expected_input_id, undefined)
+  synchronized.response.resolve(receiptFor(synchronized.request, control.state))
+  await fourth
+})
+
+const savedStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+try {
+  const request: AgentInput = { project_id: 'same-text-lifetime', message: { role: 'user', content: 'same text' } }
+  const stale = JSON.stringify({ signature: JSON.stringify(request), request: { ...request, input_id: 'obsolete-input' } })
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: () => stale, setItem() {}, removeItem() {}
+  } })
+  const identities: string[] = []
+  for (const session of ['old-session', 'fresh-session']) {
+    await withInputSubmitter(initialChatState(), async control => {
+      const task = control.submit(request)
+      const call = await control.call(0)
+      assert.notEqual(call.request.input_id, 'obsolete-input', 'new chat lifetimes cannot restore old cached input identities')
+      identities.push(call.request.input_id!)
+      call.response.resolve(receiptFor(call.request, control.state, session))
+      await task
+    })
+  }
+  assert.equal(new Set(identities).size, 2, 'equal text in another lifecycle is a new submission')
+} finally {
+  if (savedStorage) Object.defineProperty(globalThis, 'sessionStorage', savedStorage)
+  else Reflect.deleteProperty(globalThis, 'sessionStorage')
+}
+
+await withInputSubmitter(processingDelivery, async control => {
+  const task = control.submit({ session_id: 'withdrawal-session', delivery: 'queue', message: nextQueued.message })
+  const call = await control.call(0)
+  control.state = reduceConversation(control.state, { type: 'state', cursor: 'withdrawal:5', pending: [] })
+  call.response.resolve({ ...receiptFor(call.request, control.state), cursor: 'withdrawal:4' })
+  await task
+  assert.equal(control.state.pending.some(item => item.input_id === call.request.input_id), false,
+    'the submitter receipt callback respects a withdrawal received before HTTP completes')
+})
+
+await withInputSubmitter(initialChatState(), async control => {
   const request: AgentInput = { project_id: 'test-new-session-burst', delivery: 'queue', message: { role: 'user', content: 'same new message' } }
   const first = control.submit(request)
   const second = control.submit(request)
@@ -509,6 +618,46 @@ await withInputSubmitter(initialChatState(), async control => {
   assert.equal(request.session_id, undefined)
   assert.deepEqual(control.sending, [])
   assert.equal(control.state.running, true)
+})
+
+for (const roundtrip of [false, true]) {
+  await withInputSubmitter(initialChatState(), async control => {
+    const message = (content: string) => ({ role: 'user' as const, content })
+    const first = control.submit({ project_id: 'A', message: message('A first') })
+    const second = control.submit({ project_id: 'A', message: message('A second') })
+    const other = control.submit({ project_id: 'B', message: message('B first') })
+    const returned = roundtrip ? control.submit({ project_id: 'A', message: message('A returned') }) : null
+    const a = await control.call(0)
+    a.response.resolve(receiptFor(a.request, control.state, 'session-A'))
+    await first
+    const a2 = await control.call(1)
+    assert.equal(a2.request.session_id, 'session-A', 'already queued A inputs retain their creation lifetime')
+    a2.response.resolve(receiptFor(a2.request, control.state, 'session-A'))
+    await second
+    const b = await control.call(2)
+    assert.equal(b.request.project_id, 'B')
+    assert.equal(b.request.session_id, undefined, 'B must never carry session-A')
+    b.response.resolve(receiptFor(b.request, control.state, 'session-B'))
+    await other
+    if (returned) {
+      const freshA = await control.call(3)
+      assert.equal(freshA.request.project_id, 'A')
+      assert.equal(freshA.request.session_id, undefined, 'A -> B -> A is a new creation lifetime, not a cached session')
+      freshA.response.resolve(receiptFor(freshA.request, control.state, 'session-A-new'))
+      await returned
+    }
+  })
+}
+await withInputSubmitter(initialChatState(), async control => {
+  const existing = control.submit({ project_id: 'A', session_id: 'existing-A', message: { role: 'user', content: 'existing' } })
+  const fresh = control.submit({ project_id: 'A', message: { role: 'user', content: 'new chat' } })
+  const a = await control.call(0)
+  a.response.resolve(receiptFor(a.request, control.state))
+  await existing
+  const newA = await control.call(1)
+  assert.equal(newA.request.session_id, undefined, 'an explicit session receipt must not bind a later new chat')
+  newA.response.resolve(receiptFor(newA.request, control.state, 'fresh-A'))
+  await fresh
 })
 
 await withInputSubmitter(processingDelivery, async control => {
@@ -621,4 +770,4 @@ for (const session_id of [undefined, 'closing-session']) {
   })
 }
 
-console.log('Session inputs: ordering, segmentation, deduplication, replay, timer, completion, burst submission, serial admission, receipt/failure isolation, new-session binding, 500 retry identity, queue/steer projection, paused queue inheritance/resume, promotion, authorization updates, closed-view admission and revision-safe draft restoration passed.')
+console.log('Session inputs: ordering, segmentation, deduplication, replay, timer, completion, burst submission, serial admission, receipt/failure isolation, project/session-scoped new-session binding and A-B-A lifetimes, 500 retry identity, queue/steer projection, paused queue inheritance/resume, promotion, authorization updates, closed-view admission and revision-safe draft restoration passed.')

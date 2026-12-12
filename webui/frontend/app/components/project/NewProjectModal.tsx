@@ -1,13 +1,11 @@
 import { App, Button, Form, Input, Modal, Radio, Tooltip } from 'antd'
 import type { UploadFile } from 'antd'
-import { useEffect, useRef, useState } from 'react'
-import { api } from '~/lib/api'
-import {
-  dispatchWorkspaceChanged,
-  dispatchProjectSettingsChanged
-} from '~/lib/events'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { api, ApiError } from '~/lib/api'
+import { dispatchWorkspaceChanged } from '~/lib/events'
 import { collectDroppedFiles } from '~/lib/dropFiles'
 import { useHosted } from '~/lib/hosted'
+import { useAgentSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import type { MemoryBackend, Project } from '~/lib/types'
 import UploadIcon from '~/assets/icons/upload.svg?react'
@@ -45,10 +43,13 @@ export function NewProjectModal({
   onUpdated
 }: Props) {
   const { t } = useT()
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   // Hosted: the project always lands in the server's data directory, so there is
   // no location to choose and none worth showing.
   const hosted = useHosted()
+  const { items: settings, refresh: refreshSettings } = useAgentSettings()
+  const settingsRef = useRef(settings)
+  settingsRef.current = settings
   const [form] = Form.useForm<FormValues>()
   const [memoryEnabled, setMemoryEnabled] = useState(true)
   const [memoryBackend, setMemoryBackend] = useState<MemoryBackend>('file')
@@ -61,9 +62,71 @@ export function NewProjectModal({
   // Editing a project whose memory was ever enabled: the backend is frozen.
   // Creating always starts unlocked — the lock is applied server-side the
   // moment the project is saved with memory on.
-  const backendLocked = !!project?.memory_backend_locked
+  const [createdProject, setCreatedProject] = useState<Project | null>(null)
+  const backendLocked = !!(createdProject ?? project)?.memory_backend_locked
+  const retainedProject = useRef<Project | null>(null)
   const [files, setFiles] = useState<UploadFile[]>([])
   const [submitting, setSubmitting] = useState(false)
+  const formRevision = useRef(0)
+  const pendingSubmit = useRef<number | null>(null)
+  const fileRequest = useRef(0)
+  const instructionRequest = useRef(0)
+  const instructionRead = useRef(false)
+  const instructionBaseline = useRef<string | null>(project ? null : '')
+  const instructionConfirmation = useRef<{ destroy: () => void } | null>(null)
+  const cancelInstructionConfirmation = useRef<(() => void) | null>(null)
+  const instructionEdited = useRef(false)
+  const memoryEdited = useRef({ enabled: false, backend: false, models: false })
+  const [instructionStatus, setInstructionStatus] = useState<'loading' | 'loaded' | 'failed'>('loading')
+  const projectRef = useRef(project)
+  projectRef.current = project
+  useLayoutEffect(() => {
+    formRevision.current++
+    instructionRequest.current++
+    instructionRead.current = false
+    instructionBaseline.current = project ? null : ''
+    instructionEdited.current = false
+    memoryEdited.current = { enabled: false, backend: false, models: false }
+    if (open && !project) {
+      // A new create form must not inherit memory state from the last lifetime.
+      setMemoryEnabled(true)
+      setMemoryBackend('file')
+      setMemoryModels(MEMORY_MODEL_DEFAULTS)
+    }
+    setInstructionStatus(project?.id ? 'loading' : 'loaded')
+    pendingSubmit.current = null
+    setSubmitting(false)
+    setCreatedProject(null)
+    retainedProject.current = null
+    return () => {
+      formRevision.current++
+      cancelInstructionConfirmation.current?.()
+      instructionConfirmation.current?.destroy()
+      instructionConfirmation.current = null
+      cancelInstructionConfirmation.current = null
+    }
+  }, [open, project?.id])
+
+  const loadInstruction = useCallback((projectId: string) => {
+    if (pendingSubmit.current !== null) return
+    const revision = formRevision.current
+    const request = ++instructionRequest.current
+    setInstructionStatus('loading')
+    api.getInstruction(`project:${projectId}`, { silent: true, fresh: true })
+      .then((ins) => {
+        if (revision !== formRevision.current || request !== instructionRequest.current) return
+        instructionRead.current = true
+        instructionBaseline.current = ins.content ?? ''
+        setInstructionStatus('loaded')
+        // A slow initial read (or retry) must not replace explicit user input.
+        if (!instructionEdited.current) form.setFieldsValue({ instructions: ins.content ?? '' })
+      })
+      .catch(() => {
+        if (revision === formRevision.current && request === instructionRequest.current) {
+          setInstructionStatus('failed')
+        }
+      })
+  }, [form])
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   // Callback ref: set webkitdirectory the moment the input appears in the DOM
@@ -78,42 +141,45 @@ export function NewProjectModal({
   }
 
   const isEditing = !!project
+  const applyMetadata = useCallback((value: Project) => {
+    form.setFieldsValue({ name: value.name, local_path: value.local_path ?? '' })
+    setMemoryEnabled(value.memory_enabled ?? true)
+    setMemoryBackend(value.memory_backend ?? 'file')
+    setMemoryModels({
+      memory_llm_provider_id: value.memory_llm_provider_id ?? null,
+      memory_llm_model: value.memory_llm_model ?? null,
+      memory_embed_mode: value.memory_embed_mode ?? 'provider',
+      memory_embed_provider_id: value.memory_embed_provider_id ?? null,
+      memory_embed_model: value.memory_embed_model ?? null,
+      memory_recall_top_k: value.memory_recall_top_k ?? null
+    })
+  }, [form])
 
   useEffect(() => {
     if (!open) return
-    if (isEditing) {
+    setMemoryErrors({})
+    let active = true
+    const revision = formRevision.current
+    const project = projectRef.current
+    if (project) {
       // Edit mode: load existing project data
-      setMemoryEnabled(project.memory_enabled ?? true)
-      setMemoryBackend(project.memory_backend ?? 'file')
-      setMemoryModels({
-        memory_llm_provider_id: project.memory_llm_provider_id ?? null,
-        memory_llm_model: project.memory_llm_model ?? null,
-        memory_embed_mode: project.memory_embed_mode ?? 'provider',
-        memory_embed_provider_id: project.memory_embed_provider_id ?? null,
-        memory_embed_model: project.memory_embed_model ?? null,
-        memory_recall_top_k: project.memory_recall_top_k ?? null
-      })
+      applyMetadata(project)
       setFiles([])
-      form.setFieldsValue({
-        name: project.name,
-        instructions: '',
-        local_path: project.local_path ?? ''
-      })
-      // Load existing instruction
-      api
-        .getInstruction(`project:${project.id}`)
-        .then((ins) => {
-          form.setFieldsValue({ instructions: ins.content ?? '' })
-        })
-        .catch(() => {
-          // No instruction saved yet
-        })
+      form.setFieldsValue({ instructions: '' })
+      loadInstruction(project.id)
     } else {
+      // Seed before the asynchronous defaults arrive, never over typed input.
+      setFiles([])
+      form.setFieldsValue({ name: '', instructions: '', local_path: '' })
       // Create mode: reset form with default settings
-      api.getAgentSettings().then((s) => {
-        setMemoryEnabled(s.default_memory_enabled)
-        setMemoryBackend(s.default_memory_backend ?? 'file')
-        setMemoryModels({
+      const defaults = settingsRef.current
+        ? Promise.resolve(settingsRef.current)
+        : refreshSettings()
+      defaults.then((s) => {
+        if (!active || revision !== formRevision.current || pendingSubmit.current !== null || retainedProject.current) return
+        if (!memoryEdited.current.enabled) setMemoryEnabled(s.default_memory_enabled)
+        if (!memoryEdited.current.backend) setMemoryBackend(s.default_memory_backend ?? 'file')
+        if (!memoryEdited.current.models) setMemoryModels({
           memory_llm_provider_id: s.memory_llm_provider_id ?? null,
           memory_llm_model: s.memory_llm_model ?? null,
           memory_embed_mode: s.memory_embed_mode ?? 'provider',
@@ -121,116 +187,152 @@ export function NewProjectModal({
           memory_embed_model: s.memory_embed_model ?? null,
           memory_recall_top_k: s.memory_recall_top_k ?? null
         })
-        setFiles([])
-        form.setFieldsValue({ name: '', instructions: '', local_path: '' })
-      })
+      }).catch(() => {})
     }
-  }, [open, project, form, isEditing])
+    return () => { active = false }
+    // A refresh of the same project's metadata is not a new form lifetime.
+  }, [open, project?.id, form, loadInstruction, refreshSettings, applyMetadata])
 
   const submit = async () => {
-    const v = await form.validateFields()
-    // The memory-model group is not part of the antd Form, so validate it here.
-    // Only guards the vector backend (the file backend has no such fields).
-    const memoryChanged = !project || !project.memory_enabled ||
-      Object.entries(memoryModels).some(([key, value]) =>
-        key !== 'memory_recall_top_k' && value !== (project[key as keyof Project] ?? null))
-    if (memoryEnabled && memoryBackend === 'vector' && memoryChanged) {
-      const errs = memoryModelErrors(memoryModels)
-      if (Object.keys(errs).length > 0) {
-        setMemoryErrors(errs)
-        message.error(t.personalization.memoryModelIncomplete)
-        return
-      }
-    }
+    if (!open || pendingSubmit.current !== null) return
+    const revision = formRevision.current
+    const writeInstruction = instructionRead.current || instructionEdited.current
+    pendingSubmit.current = revision
+    fileRequest.current++ // Invalidate folder walks started before this submission.
     setSubmitting(true)
     try {
-      if (memoryEnabled && memoryBackend === 'vector' && memoryChanged) {
+      const v = await form.validateFields().catch(() => null)
+      if (!v || revision !== formRevision.current) return
+      let expectedContent = instructionBaseline.current
+      const saveInstruction = project ? writeInstruction : instructionEdited.current || !!v.instructions.trim()
+      // Unknown content is not an empty baseline, even if the user has typed.
+      if (saveInstruction && expectedContent === null) return
+      const existing = retainedProject.current ?? project
+      const backend = existing?.memory_backend_locked ? existing.memory_backend ?? 'file' : memoryBackend
+      // Reopening may admit an already configured project with different metadata.
+      const changes = {
+        ...(v.name !== existing?.name ? { name: v.name } : {}),
+        ...(memoryEnabled !== (existing?.memory_enabled ?? true) ? { memory_enabled: memoryEnabled } : {}),
+        ...(!existing?.memory_backend_locked && memoryEnabled && backend !== (existing?.memory_backend ?? 'file')
+          ? { memory_backend: backend } : {}),
+        ...(memoryEnabled && backend === 'vector' ? Object.fromEntries(Object.entries(memoryModels)
+          .filter(([key, value]) => value !== (existing?.[key as keyof Project] ?? (key === 'memory_embed_mode' ? 'provider' : null)))) : {})
+      }
+      const memoryChanged = !existing || !existing.memory_enabled ||
+        Object.keys(changes).some(key => key.startsWith('memory_') && key !== 'memory_recall_top_k')
+      if (memoryEnabled && backend === 'vector' && memoryChanged) {
+        const errs = memoryModelErrors(memoryModels)
+        if (Object.keys(errs).length > 0) {
+          setMemoryErrors(errs)
+          message.error(t.personalization.memoryModelIncomplete)
+          return
+        }
         const checked = await api.checkMemoryModels({ ...memoryModels, probe: true }).catch(() => {
-          message.error(t.personalization.memoryCheckFailed)
+          if (revision === formRevision.current) message.error(t.personalization.memoryCheckFailed)
           return null
         })
-        if (!checked) return
+        if (!checked || revision !== formRevision.current) return
         if (!checked.valid) {
           message.error(checked.errors.map((e) => e.message).join('\n'))
           return
         }
       }
-      if (isEditing) {
-        // Update existing project
-        const updated = await api.updateProject(project.id, {
+      const saved = existing
+        ? (Object.keys(changes).length ? await api.updateProject(existing.id, changes) : existing)
+        : await api.createProject({
           name: v.name,
-          // local_path is deliberately not sent: it is read-only when editing
-          // and the server rejects a change anyway.
-          memory_enabled: memoryEnabled,
-          // Omitted once locked: the server rejects a change, and re-sending
-          // the current value would be a pointless round trip.
-          ...(backendLocked ? {} : { memory_backend: memoryBackend }),
-          // The memory-model group is project-owned; send it whole so the
-          // server replaces the stored copy.
-          ...(memoryBackend === 'vector' ? memoryModels : {})
-        })
-        await api.putInstruction(`project:${project.id}`, v.instructions.trim())
-        if (files.length > 0) {
-          const uploads = files
-            .filter((f) => f.originFileObj)
-            .map((f) =>
-              api
-                .uploadWorkspaceFile(
-                  project.id,
-                  f.originFileObj!,
-                  f.originFileObj!.webkitRelativePath || f.name
-                )
-                .catch(() => {})
-            )
-          await Promise.all(uploads)
-          dispatchWorkspaceChanged()
-        }
-        form.resetFields()
-        dispatchProjectSettingsChanged()
-        onUpdated?.(updated)
-      } else {
-        // Create new project
-        const created = await api.createProject({
-          name: v.name,
-          // Omitted rather than sent empty when hosted: the field is not
-          // rendered there, so there is no value to speak for, and the server
-          // already creates the default location for an absent path.
           ...(hosted ? {} : { local_path: v.local_path }),
           memory_enabled: memoryEnabled,
-          memory_backend: memoryBackend,
-          ...(memoryBackend === 'vector' ? memoryModels : {})
+          memory_backend: memoryEnabled ? memoryBackend : 'file',
+          ...(memoryEnabled && memoryBackend === 'vector' ? memoryModels : {})
         })
-        if (v.instructions.trim()) {
-          await api.putInstruction(`project:${created.id}`, v.instructions)
+      if (revision !== formRevision.current) return
+      retainedProject.current = saved
+      setCreatedProject(saved)
+      // Retain unfinished content while adopting the server's metadata for retries.
+      applyMetadata(saved)
+      if (saveInstruction && expectedContent !== null) {
+        const content = v.instructions.trim()
+        const scope = `project:${saved.id}` as const
+        while (revision === formRevision.current) {
+          try {
+            await api.putInstruction(scope, content, expectedContent, { silent: [409] })
+            if (revision !== formRevision.current) return
+            instructionBaseline.current = content
+            break
+          } catch (error) {
+            if (!(error instanceof ApiError) || error.status !== 409) throw error
+            if (revision !== formRevision.current) return
+            const latest = await api.getInstruction(scope, { fresh: true })
+            if (revision !== formRevision.current) return
+            const overwrite = await new Promise<boolean>((resolve) => {
+              const cancel = () => resolve(false)
+              cancelInstructionConfirmation.current = cancel
+              const dialog = modal.confirm({
+                title: t.widgets.documentConflictTitle,
+                content: t.widgets.documentConflictHint,
+                okText: t.resources.jsonOverwrite,
+                cancelText: t.projects.cancel,
+                onOk: () => resolve(revision === formRevision.current),
+                onCancel: cancel,
+                afterClose: () => {
+                  if (instructionConfirmation.current === dialog) {
+                    instructionConfirmation.current = null
+                    cancelInstructionConfirmation.current = null
+                  }
+                  cancel()
+                }
+              })
+              instructionConfirmation.current = dialog
+            })
+            if (!overwrite || revision !== formRevision.current) return
+            expectedContent = latest.content
+          }
         }
-        if (files.length > 0) {
-          const uploads = files
-            .filter((f) => f.originFileObj)
-            .map((f) =>
-              api
-                .uploadWorkspaceFile(
-                  created.id,
-                  f.originFileObj!,
-                  f.originFileObj!.webkitRelativePath || f.name
-                )
-                .catch(() => {})
-            )
-          await Promise.all(uploads)
-          dispatchWorkspaceChanged()
-        }
-        form.resetFields()
-        onCreated(created)
       }
+      if (revision !== formRevision.current) return
+      const selected = files.filter((f) => f.originFileObj)
+      const uploads = await Promise.allSettled(selected.map((f) =>
+        api.uploadWorkspaceFile(saved.id, f.originFileObj!, f.originFileObj!.webkitRelativePath || f.name)
+      ))
+      if (uploads.some((result) => result.status === 'fulfilled')) {
+        dispatchWorkspaceChanged(undefined, saved.id, false)
+      }
+      if (revision !== formRevision.current) return
+      const failed = new Set(selected.filter((_, index) => uploads[index].status === 'rejected').map((f) => f.uid))
+      setFiles((prev) => prev.filter((f) => failed.has(f.uid)))
+      if (failed.size > 0) return
+      form.resetFields()
+      if (project) onUpdated?.(saved)
+      else onCreated(saved)
+    } catch {
+      // Successful project creation is retained for retrying unfinished writes.
     } finally {
-      setSubmitting(false)
+      if (revision === formRevision.current) {
+        pendingSubmit.current = null
+        setSubmitting(false)
+      }
     }
+  }
+
+  const guardPendingEdit = (event: React.SyntheticEvent) => {
+    if (pendingSubmit.current === null) return
+    // Keep keyboard navigation to Cancel and the modal's Escape dismissal.
+    if ('key' in event && (event.key === 'Escape' || event.key === 'Tab')) return
+    event.preventDefault()
+    event.stopPropagation()
   }
 
   return (
     <Modal
       open={open}
       title={isEditing ? t.projects.editTitle : t.projects.createTitle}
-      onCancel={onClose}
+      onCancel={() => {
+        formRevision.current++
+        cancelInstructionConfirmation.current?.()
+        instructionConfirmation.current?.destroy()
+        onClose()
+      }}
       onOk={submit}
       okText={isEditing ? t.projects.save : t.projects.create}
       cancelText={t.projects.cancel}
@@ -238,7 +340,22 @@ export function NewProjectModal({
       destroyOnHidden
       width={520}
     >
-      <Form form={form} layout="vertical" className="!mt-4">
+      <Form
+        form={form}
+        layout="vertical"
+        disabled={submitting}
+        className="!mt-4"
+        // The ref closes the event window before the disabled render commits.
+        onClickCapture={guardPendingEdit}
+        onKeyDownCapture={guardPendingEdit}
+        onBeforeInputCapture={guardPendingEdit}
+        onPasteCapture={guardPendingEdit}
+        onChangeCapture={guardPendingEdit}
+        onValuesChange={(changed) => {
+          if (pendingSubmit.current !== null) return
+          if ('instructions' in changed) instructionEdited.current = true
+        }}
+      >
         <Form.Item
           label={`${t.projects.nameLabel}`}
           name="name"
@@ -247,7 +364,19 @@ export function NewProjectModal({
           <Input placeholder={t.projects.namePlaceholder} autoFocus />
         </Form.Item>
 
-        <Form.Item label={t.newProject.instructionsLabel} name="instructions">
+        <Form.Item
+          label={t.newProject.instructionsLabel}
+          name="instructions"
+          validateStatus={instructionStatus === 'failed' ? 'error' : undefined}
+          help={isEditing && instructionStatus === 'failed' ? (
+            <span role="alert">
+              {t.errors.requestFailed}{' '}
+              <Button type="link" size="small" onClick={() => loadInstruction(project.id)}>
+                {t.skillManagement.retry}
+              </Button>
+            </span>
+          ) : undefined}
+        >
           <Input.TextArea
             rows={3}
             placeholder={t.newProject.instructionsPlaceholder}
@@ -258,19 +387,24 @@ export function NewProjectModal({
         <Form.Item label={t.newProject.addFilesLabel}>
           {/* Unified drop zone: accepts file & folder drops + two pick buttons */}
           <div
+            aria-disabled={submitting}
             className="flex cursor-pointer flex-col items-center gap-3 rounded-lg border border-dashed border-msa-line-2 bg-msa-fill-1 px-4 py-8 transition-colors hover:border-msa-purple-5"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => { if (pendingSubmit.current === null) fileInputRef.current?.click() }}
             onDragOver={(e) => {
               e.preventDefault()
-              e.dataTransfer.dropEffect = 'copy'
+              e.dataTransfer.dropEffect = pendingSubmit.current === null ? 'copy' : 'none'
             }}
             onDrop={async (e) => {
               e.preventDefault()
               e.stopPropagation()
+              if (pendingSubmit.current !== null) return
+              const revision = formRevision.current
+              const request = fileRequest.current
               // Folders are walked (see lib/dropFiles): `dataTransfer.files`
               // would report a dropped directory as one unreadable entry.
               const entries = await collectDroppedFiles(e.dataTransfer)
-              if (entries.length === 0) return
+              if (pendingSubmit.current !== null || revision !== formRevision.current ||
+                request !== fileRequest.current || entries.length === 0) return
               const dropped = entries.map(({ file, path }) => ({
                 uid: `${path}-${file.lastModified}-${Math.random()}`,
                 name: path,
@@ -288,13 +422,15 @@ export function NewProjectModal({
             <div className="flex gap-3" onClick={(e) => e.stopPropagation()}>
               <Button
                 className="rounded-sm"
-                onClick={() => fileInputRef.current?.click()}
+                disabled={submitting}
+                onClick={() => { if (pendingSubmit.current === null) fileInputRef.current?.click() }}
               >
                 {t.workspace.uploadFile}
               </Button>
               <Button
                 className="rounded-sm"
-                onClick={() => folderInputRef.current?.click()}
+                disabled={submitting}
+                onClick={() => { if (pendingSubmit.current === null) folderInputRef.current?.click() }}
               >
                 {t.workspace.uploadFolder}
               </Button>
@@ -304,9 +440,11 @@ export function NewProjectModal({
           <input
             ref={fileInputRef}
             type="file"
+            disabled={submitting}
             multiple
             className="hidden"
             onChange={(e) => {
+              if (pendingSubmit.current !== null) { e.target.value = ''; return }
               if (!e.target.files) return
               const selected = Array.from(e.target.files).map(
                 (file) =>
@@ -325,8 +463,10 @@ export function NewProjectModal({
           <input
             ref={folderRef}
             type="file"
+            disabled={submitting}
             className="hidden"
             onChange={(e) => {
+              if (pendingSubmit.current !== null) { e.target.value = ''; return }
               if (!e.target.files) return
               const selected = Array.from(e.target.files).map(
                 (file) =>
@@ -358,9 +498,11 @@ export function NewProjectModal({
                       type="text"
                       size="small"
                       icon={<CloseIcon className="h-3.5 w-3.5" />}
-                      onClick={() =>
+                      disabled={submitting}
+                      onClick={() => {
+                        if (pendingSubmit.current !== null) return
                         setFiles((prev) => prev.filter((x) => x.uid !== f.uid))
-                      }
+                      }}
                     />
                   </Tooltip>
                 </div>
@@ -385,8 +527,8 @@ export function NewProjectModal({
             >
               <Input
                 placeholder={t.newProject.locationPlaceholder}
-                readOnly={isEditing}
-                disabled={isEditing}
+                readOnly={isEditing || !!createdProject}
+                disabled={isEditing || !!createdProject || submitting}
               />
             </Form.Item>
             {/* Hint styled like the memory-backend one below rather than antd's
@@ -409,71 +551,68 @@ export function NewProjectModal({
             <span className="text-sm text-msa-text-2">
               {t.newProject.memoryDesc}
             </span>
-            <MsaSwitch checked={memoryEnabled} onChange={setMemoryEnabled} />
+            <MsaSwitch checked={memoryEnabled} disabled={submitting} onChange={(enabled) => {
+              if (pendingSubmit.current !== null) return
+              memoryEdited.current.enabled = true
+              setMemoryEnabled(enabled)
+              setMemoryErrors({})
+            }} />
           </div>
 
-          {/* Storage backend — only meaningful with memory on, and frozen once
-              the project has ever had memory enabled (it decides the on-disk
-              layout, so switching later would orphan stored memory). */}
-          <div className="mt-3 flex items-center gap-3">
-            <span
-              className={`text-sm ${
-                memoryEnabled ? 'text-msa-text-2' : 'text-msa-text-disabled'
-              }`}
-            >
-              {t.newProject.memoryBackendLabel}
-            </span>
-            {/* Disabled while memory is off (nothing to store, so the choice is
-                meaningless) and once the backend is frozen.
-
-                Keyed on the LIVE toggle above, never on the SAVED
-                `project.memory_enabled`: the server only accepts a backend change
-                while memory has NEVER been enabled
-                (projects.py::_backend_locked), so gating on the saved value made
-                the control unreachable exactly when it was still changeable.
-                Flipping the switch here re-enables these instantly. */}
-            <Radio.Group
-              value={memoryBackend}
-              disabled={backendLocked || !memoryEnabled}
-              onChange={(e) => setMemoryBackend(e.target.value)}
-            >
-              <Radio value="file">{t.newProject.backendFile}</Radio>
-              <Radio value="vector">{t.newProject.backendVector}</Radio>
-            </Radio.Group>
-          </div>
-          <div className="mt-1.5 text-xs text-msa-text-3">
-            {backendLocked
-              ? t.newProject.memoryBackendLockedHint
-              : t.newProject.memoryBackendHint}
-          </div>
-
-          {/* Vector-only extended config, owned by THIS project (the global
-              settings only pre-filled it at open). */}
-          {memoryBackend === 'vector' && (
-            <div className="mt-4 border-t border-msa-line-1 pt-4">
-              <MemoryModelConfig
-                value={memoryModels}
-                errors={memoryErrors}
-                onChange={(patch) => {
-                  setMemoryModels((cur) => ({ ...cur, ...patch }))
-                  // Any edit invalidates the last submit's error flags.
-                  setMemoryErrors({})
-                }}
-              />
-              {isEditing &&
-                backendLocked &&
-                project?.memory_backend === 'vector' &&
-                (memoryModels.memory_embed_mode !==
-                  (project.memory_embed_mode ?? 'provider') ||
-                  memoryModels.memory_embed_provider_id !==
-                    (project.memory_embed_provider_id ?? null) ||
-                  memoryModels.memory_embed_model !==
-                    (project.memory_embed_model ?? null)) && (
-                  <div className="mt-2 text-xs text-msa-text-danger">
-                    {t.newProject.embedChangeWarn}
-                  </div>
-                )}
-            </div>
+          {memoryEnabled && (
+            <>
+              <div className="mt-3 flex items-center gap-3">
+                <span className="text-sm text-msa-text-2">
+                  {t.newProject.memoryBackendLabel}
+                </span>
+                <Radio.Group
+                  value={memoryBackend}
+                  disabled={backendLocked || submitting}
+                  onChange={(e) => {
+                    if (pendingSubmit.current !== null || backendLocked || retainedProject.current?.memory_backend_locked) return
+                    memoryEdited.current.backend = true
+                    setMemoryBackend(e.target.value)
+                    setMemoryErrors({})
+                  }}
+                >
+                  <Radio value="file">{t.newProject.backendFile}</Radio>
+                  <Radio value="vector">{t.newProject.backendVector}</Radio>
+                </Radio.Group>
+              </div>
+              <div className="mt-1.5 text-xs text-msa-text-3">
+                {backendLocked
+                  ? t.newProject.memoryBackendLockedHint
+                  : t.newProject.memoryBackendHint}
+              </div>
+              {memoryBackend === 'vector' && (
+                <div className="mt-4 border-t border-msa-line-1 pt-4">
+                  <MemoryModelConfig
+                    value={memoryModels}
+                    errors={memoryErrors}
+                    disabled={submitting}
+                    onChange={(patch, source) => {
+                      if (pendingSubmit.current !== null) return
+                      if (source !== 'normalize') memoryEdited.current.models = true
+                      setMemoryModels((cur) => ({ ...cur, ...patch }))
+                      setMemoryErrors({})
+                    }}
+                  />
+                  {isEditing &&
+                    backendLocked &&
+                    project?.memory_backend === 'vector' &&
+                    (memoryModels.memory_embed_mode !==
+                      (project.memory_embed_mode ?? 'provider') ||
+                      memoryModels.memory_embed_provider_id !==
+                        (project.memory_embed_provider_id ?? null) ||
+                      memoryModels.memory_embed_model !==
+                        (project.memory_embed_model ?? null)) && (
+                      <div className="mt-2 text-xs text-msa-text-danger">
+                        {t.newProject.embedChangeWarn}
+                      </div>
+                    )}
+                </div>
+              )}
+            </>
           )}
         </div>
       </Form>

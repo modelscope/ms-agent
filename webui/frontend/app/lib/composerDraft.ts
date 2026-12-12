@@ -6,7 +6,12 @@ export interface ComposerDraft {
   text: string
   slots: SlotConfigType[]
   skills: { key: string; id: string; name: string }[]
-  files: AttachedFile[]
+  files: (AttachedFile & {
+    projectId?: string | null
+    needsReupload?: boolean
+    /** Original bytes retained for pending uploads and workspace migration. */
+    sourceFile?: File
+  })[]
   delivery?: 'queue'
 }
 
@@ -38,24 +43,58 @@ export function shouldRestoreSubmittedDraft(submittedRevision: number, currentRe
   return submittedRevision === currentRevision
 }
 
-// Tab-local drafts retain uploaded attachments and skill slots across navigation.
-const drafts = new Map<string, ComposerDraft>()
-const editors = new Map<string, () => boolean>()
+export function mergeComposerDrafts(current: ComposerDraft | undefined, incoming: ComposerDraft): ComposerDraft {
+  if (!current) return incoming
+  const slots = (draft: ComposerDraft): SlotConfigType[] => draft.slots.length
+    ? draft.slots : draft.text ? [{ type: 'text', value: draft.text }] : []
+  const separator = slots(current).length && slots(incoming).length ? '\n' : ''
+  return {
+    text: current.text + separator + incoming.text,
+    slots: [...slots(current), ...(separator ? [{ type: 'text' as const, value: separator }] : []), ...slots(incoming)],
+    skills: [...current.skills, ...incoming.skills],
+    files: [...current.files, ...incoming.files],
+    delivery: incoming.delivery ?? current.delivery
+  }
+}
+
+// Late successful withdrawals remain separate until an editor claims them.
+// An already-mounted editor saving newer input must not erase the handoff.
+const drafts = new Map<string, { draft: ComposerDraft; transferred?: ComposerDraft }>()
+const editors = new Map<string, (allowPending?: boolean) => boolean>()
 
 export function readComposerDraft(id: string): ComposerDraft | undefined {
-  return drafts.get(id)
+  const saved = drafts.get(id)
+  return saved?.transferred ? mergeComposerDrafts(saved.draft, saved.transferred) : saved?.draft
 }
 
 export function saveComposerDraft(id: string, draft: ComposerDraft) {
-  if (!draft.text && !draft.skills.length && !draft.files.length) drafts.delete(id)
+  const transferred = drafts.get(id)?.transferred
+  if (!draft.text && !draft.skills.length && !draft.files.length && !transferred) drafts.delete(id)
   else {
     drafts.delete(id)
-    drafts.set(id, draft)
+    drafts.set(id, { draft, transferred })
     if (drafts.size > 50) drafts.delete(drafts.keys().next().value!)
   }
 }
 
-export function registerComposer(id: string, save: () => boolean) {
+export function takeComposerDraft(id: string): ComposerDraft | undefined {
+  const draft = readComposerDraft(id)
+  if (draft) drafts.set(id, { draft })
+  return draft
+}
+
+export function transferComposerDraft(id: string, incoming: ComposerDraft) {
+  // Flush even a pending editor's real snapshot; this is not UI restoration or
+  // permission to navigate while submitting. A newer owner of this key wins.
+  editors.get(id)?.(true)
+  const saved = drafts.get(id)
+  const transferred = mergeComposerDrafts(saved?.transferred, incoming)
+  drafts.delete(id)
+  drafts.set(id, { draft: saved?.draft ?? { text: '', slots: [], skills: [], files: [] }, transferred })
+  if (drafts.size > 50) drafts.delete(drafts.keys().next().value!)
+}
+
+export function registerComposer(id: string, save: (allowPending?: boolean) => boolean) {
   editors.set(id, save)
   return () => { if (editors.get(id) === save) editors.delete(id) }
 }

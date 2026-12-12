@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react'
-import { api, ApiError } from './api'
+import { api, ApiError, notifyApiChange } from './api'
 import type { SkillManagementError, SkillOperation } from './types'
 import type en from './locales/en.json'
 
@@ -57,22 +57,42 @@ function pause(ms: number, signal: AbortSignal) {
   })
 }
 
+export function notifySkillCommits<T>(operation: SkillOperation<T>, committed = new Set<string>()) {
+  if (operation.kind !== 'applying' || !Array.isArray(operation.result)) return
+  const items = operation.result.filter((item) => item.status === 'succeeded' && !committed.has(item.item_id))
+  if (!items.length) return
+  items.forEach((item) => committed.add(item.item_id))
+  notifyApiChange({ path: '/api/skills' })
+}
+
 export async function waitSkillOperation<T>(
   initial: SkillOperation<T>,
   signal: AbortSignal,
-  onProgress?: (operation: SkillOperation<T>) => void
+  onProgress?: (operation: SkillOperation<T>) => void,
+  committed = new Set<string>()
 ): Promise<T> {
   let operation = initial
   const deadline = Date.now() + 300_000
   const publish = () => {
-    // A cancelled observer must not publish a response already in flight.
+    notifySkillCommits(operation, committed)
     if (signal.aborted) throw new DOMException('Cancelled', 'AbortError')
     onProgress?.(operation)
   }
   publish()
+  let firstPoll = true
   while (operation.status === 'queued' || operation.status === 'running') {
-    await pause(700, signal)
-    operation = await api.skillOperation<T>(operation.id)
+    if (!firstPoll) await pause(700, signal)
+    firstPoll = false
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new SkillOperationError({ code: 'INTERRUPTED', message: 'Timed out' })
+    const pollSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining)])
+    try {
+      operation = await api.skillOperation<T>(operation.id, pollSignal)
+    } catch (error) {
+      if (signal.aborted) throw new DOMException('Cancelled', 'AbortError')
+      if (pollSignal.aborted) throw new SkillOperationError({ code: 'INTERRUPTED', message: 'Timed out' })
+      throw error
+    }
     if (Date.now() > deadline)
       throw new SkillOperationError({
         code: 'INTERRUPTED',
@@ -97,6 +117,7 @@ export function useSkillOperation() {
     controller: AbortController
     id?: string
     cancelRequested: boolean
+    committed: Set<string>
   } | null>(null)
   useEffect(() => () => active.current?.controller.abort(), [])
 
@@ -109,14 +130,17 @@ export function useSkillOperation() {
       const current = {
         controller: new AbortController(),
         id: undefined as string | undefined,
-        cancelRequested: false
+        cancelRequested: false,
+        committed: new Set<string>()
       }
       active.current = current
       const operation = await launch()
       current.id = operation.id
-      if (current.cancelRequested)
-        await api.cancelSkillOperation(operation.id).catch(() => {})
-      return waitSkillOperation(operation, current.controller.signal, onProgress)
+      if (current.cancelRequested) {
+        const cancelled = await api.cancelSkillOperation(operation.id).catch(() => null)
+        if (cancelled) notifySkillCommits(cancelled, current.committed)
+      }
+      return waitSkillOperation(operation, current.controller.signal, onProgress, current.committed)
     },
     []
   )
@@ -126,7 +150,10 @@ export function useSkillOperation() {
     if (!current) return
     current.cancelRequested = true
     current.controller.abort()
-    if (current.id) await api.cancelSkillOperation(current.id).catch(() => {})
+    if (current.id) {
+      const cancelled = await api.cancelSkillOperation(current.id).catch(() => null)
+      if (cancelled) notifySkillCommits(cancelled, current.committed)
+    }
   }, [])
   return { run, cancel }
 }

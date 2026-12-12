@@ -12,6 +12,240 @@ from app.core.settings import settings
 
 
 _ORIGINAL_PREPARE = module.Conversation.prepare
+_ORIGINAL_KICK = module.Conversation.kick
+
+
+def test_delivered_steer_retry_during_compaction_compares_full_payload(client, monkeypatch):
+    sid = send(client).json()['data']['session_id']
+    c = module.get(sid).controller
+    c.start_next()
+    c.append_message({'role': 'user', 'content': 'hello'})
+    body = {'session_id': sid, 'input_id': 'steered', 'delivery': 'steer',
+            'expected_turn_id': c.active_turn,
+            'message': {'role': 'user', 'content': 'correction'}}
+    assert client.post('/api/chat/inputs', json=body).status_code == 200
+    c.append_message({'role': 'user', 'content': 'correction', 'input_id': 'steered'})
+    before = c.log.records()
+    monkeypatch.setattr('app.backends.ms_agent.context.is_busy', lambda _: True)
+    retry = client.post('/api/chat/inputs', json=body)
+    assert retry.status_code == 200 and retry.json()['data']['input']['state'] == 'delivered'
+    conflict = client.post('/api/chat/inputs', json={**body, 'message': {
+        'role': 'user', 'content': 'different'}})
+    assert conflict.status_code == 409 and 'another message' in conflict.text
+    assert client.post('/api/chat/inputs', json={**body, 'input_id': 'new'}).status_code == 409
+    assert c.log.records() == before
+
+
+@pytest.mark.parametrize('worker_finishes', [True, False])
+def test_existing_legacy_sse_disconnect_owns_admission_and_worker(client, monkeypatch, worker_finishes):
+    from app.backends.ms_agent import chat
+    from app.schemas.chat import ChatRequest
+
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    conversation.controller.withdraw('one', 1)
+    monkeypatch.setattr(module.Conversation, 'kick', _ORIGINAL_KICK)
+
+    async def scenario():
+        entered, release, running, finish = (asyncio.Event() for _ in range(4))
+        async def prepare(self, request):
+            entered.set()
+            await release.wait()
+            return {'prompt': request['message']['content']}
+        async def run_turn(req, prepared):
+            c = prepared['_input_controller']
+            c.append_message({'role': 'user', 'content': prepared['prompt']})
+            running.set()
+            if not worker_finishes:
+                await finish.wait()
+            c.append_message({'role': 'assistant', 'content': 'answer'})
+            for chunk in [{'type': 'text', 'content': 'answer'}, {'type': 'done'}]:
+                yield {'data': json.dumps(chunk)}
+        monkeypatch.setattr(module.Conversation, 'prepare', prepare)
+        monkeypatch.setattr(chat, 'run_turn', run_turn)
+        body = {'session_id': sid, 'input_id': 'disconnected', 'delivery': 'queue',
+                'message': {'role': 'user', 'content': 'continue'}}
+        incoming = asyncio.Queue()
+        await incoming.put({'type': 'http.request', 'body': json.dumps(body).encode(),
+                            'more_body': False})
+        frames = []
+        async def receive():
+            return await incoming.get()
+        async def send_frame(frame):
+            frames.append(frame)
+        scope = {'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1',
+                 'method': 'POST', 'scheme': 'http', 'path': '/api/chat',
+                 'raw_path': b'/api/chat', 'query_string': b'',
+                 'headers': [(b'content-type', b'application/json')],
+                 'server': ('testserver', 80), 'client': ('test', 1), 'root_path': ''}
+        http = asyncio.create_task(client.app(scope, receive, send_frame))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            admissions = list(conversation.admissions)
+            assert len(admissions) == 1
+            await incoming.put({'type': 'http.disconnect'})
+            await asyncio.wait_for(http, 2)
+            assert frames[0]['type'] == 'http.response.start' and frames[0]['status'] == 200
+            assert not admissions[0].done() and conversation.worker is None
+            release.set()
+            await asyncio.wait_for(running.wait(), 2)
+            await asyncio.gather(*admissions)
+            assert conversation.controller._preparing == {} and not conversation.admissions
+            assert module.conversations[sid] is conversation
+            if worker_finishes:
+                await asyncio.wait_for(conversation.worker, 2)
+                records = conversation.controller.log.records()
+                assert (await module.submit(ChatRequest(**body)))['input']['state'] == 'delivered'
+                await conversation.worker
+                assert conversation.controller.log.records() == records
+            else:
+                assert not conversation.worker.done()
+                await module.discard(sid)
+                assert conversation.worker.cancelled()
+            assert sum(row.get('input_id') == 'disconnected' and row.get('role') == 'user'
+                       for row in conversation.controller.log.get_all_messages()) == 1
+            assert not module._admissions
+        finally:
+            release.set()
+            finish.set()
+            http.cancel()
+            await asyncio.gather(http, return_exceptions=True)
+            await module.discard(sid)
+
+    client.portal.call(scenario)
+
+
+@pytest.mark.parametrize('batch', [False, True])
+@pytest.mark.parametrize('cancellations', [0, 1, 2])
+@pytest.mark.parametrize('failure', [None, RuntimeError, asyncio.CancelledError])
+def test_retirement_joins_all_owned_tasks_despite_cancellation_and_errors(
+        client, monkeypatch, batch, cancellations, failure):
+    from app.schemas.chat import ChatRequest
+
+    owners = [module.get(send(client, f'initial-{i}').json()['data']['session_id'])
+              for i in range(3 if batch else 1)]
+    async def scenario():
+        cleanup_entered, cleanup_release = asyncio.Event(), asyncio.Event()
+        preparing = [asyncio.Event() for _ in owners]
+        working = [asyncio.Event() for _ in owners]
+        admissions = []
+        original_close = owners[0].controller.close
+        async def close():
+            await original_close()
+            cleanup_entered.set()
+            await cleanup_release.wait()
+            if failure is not None:
+                raise failure('fixture cleanup failed')
+        monkeypatch.setattr(owners[0].controller, 'close', close)
+        for i, c in enumerate(owners):
+            async def prepare(request, i=i):
+                preparing[i].set()
+                await asyncio.Event().wait()
+            async def work(i=i):
+                working[i].set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await cleanup_release.wait()
+            monkeypatch.setattr(c, 'prepare', prepare)
+            c.worker = asyncio.create_task(work())
+            admissions.append(asyncio.create_task(module.submit(ChatRequest(
+                session_id=c.session.id, input_id=f'preparing-{i}', delivery='queue',
+                message={'role': 'user', 'content': 'waiting'}))))
+        await asyncio.wait_for(asyncio.gather(*(e.wait() for e in [*preparing, *working])), 2)
+        owned_admissions = [task for c in owners for task in c.admissions]
+        preparations = [task for c in owners for _, task in c.controller._preparing.values()]
+        closing = asyncio.create_task(module.close_all() if batch else module.discard(owners[0].session.id))
+        try:
+            await asyncio.wait_for(cleanup_entered.wait(), 2)
+            for _ in range(cancellations):
+                closing.cancel()
+                await asyncio.sleep(0)
+                assert not closing.done()
+                assert module.conversations.get(owners[0].session.id) is owners[0]
+            cleanup_release.set()
+            if cancellations:
+                with pytest.raises(asyncio.CancelledError):
+                    await closing
+            elif failure is not None:
+                with pytest.raises(failure):
+                    await closing
+            else:
+                await closing
+            await asyncio.gather(*admissions, return_exceptions=True)
+            assert all(task.done() for task in [*owned_admissions, *preparations])
+            for c in owners:
+                assert c.worker.cancelled() and c.controller._preparing == {} and not c.admissions
+                assert c.session.id not in module.conversations
+            assert not module._admissions and not module._closing
+        finally:
+            cleanup_release.set()
+            await asyncio.gather(closing, *admissions, return_exceptions=True)
+            await module.close_all()
+
+    client.portal.call(scenario)
+
+
+def test_real_help_command_notice_survives_history_without_llm_rows(client, monkeypatch):
+    from app.backends.ms_agent import chat, runtime
+    from ms_agent.command import CommandRouter, register_builtin_commands
+    from ms_agent.command.interactive import InteractiveSession
+
+    async def prepare(self, request):
+        return {'prompt': request['message']['content'], 'command': True}
+    monkeypatch.setattr(module.Conversation, 'prepare', prepare)
+    monkeypatch.setattr(chat, '_sync_runtime_skills', Mock())
+    expected = []
+    reply = send(client, 'help', content='/help').json()['data']
+    sid = reply['session_id']
+    conversation = module.get(sid)
+
+    def build(project, session, *, event_sink, input_source, **kwargs):
+        router = CommandRouter()
+        register_builtin_commands(router)
+        def emit(event):
+            expected.append(event.text)
+            event_sink.push({'type': 'notice', 'text': 'unrelated', 'level': 'info', 'code': 'runtime'})
+            event_sink.emit(event)
+        async def run(*args, **kwargs):
+            async def events():
+                await InteractiveSession(router, source='webui', input_source=input_source,
+                                         event_sink=SimpleNamespace(emit=emit)).run_turn()
+                yield None
+            return events()
+        return SimpleNamespace(run=run, session_log=conversation.controller.log,
+                               cleanup_tools=AsyncMock())
+    monkeypatch.setattr(runtime, 'build_agent', build)
+
+    async def scenario():
+        snapshot = SimpleNamespace(key=('offline', 'model'), settings={}, metadata={})
+        rt = runtime.SessionRuntime(conversation.project, conversation.session, model_snapshot=snapshot)
+        monkeypatch.setitem(runtime.registry._runtimes, sid, rt)
+        monkeypatch.setattr(runtime.registry, 'get', AsyncMock(return_value=rt))
+        try:
+            await asyncio.wait_for(rt.input_source.waiting.wait(), 2)
+            # Use the real run_turn, native runtime queue and InteractiveSession
+            # router: /help emits Notice, then re-prompts to end this turn.
+            await asyncio.wait_for(conversation._run(), 2)
+            assert not rt.turn_lock.locked() and rt.watchers == 0
+        finally:
+            await runtime.registry.close(sid)
+        assert rt.run_task.done()
+    client.portal.call(scenario)
+    assert len(expected) == 1 and '/help' in expected[0]
+    assert conversation.controller.log.get_all_messages() == []
+    replies = [row['command_reply'] for row in conversation.controller.log.records()
+               if row.get('command_reply')]
+    assert len(replies) == 1 and replies[0]['content'] == expected[0]
+    history = client.get(f'/api/sessions/{sid}/messages').json()['data']
+    assert [row['content'] for row in history] == ['/help', expected[0]]
+    assert conversation.snapshot()['history'] == history
+    module.conversations.pop(sid)
+    restored = module.get(sid)
+    assert restored.snapshot()['history'] == history
+    assert send(client, 'help', sid, '/help').json()['data']['input']['state'] == 'delivered'
+    client.portal.call(restored._run)
+    assert client.get(f'/api/sessions/{sid}/messages').json()['data'] == history
 
 
 @pytest.fixture
@@ -109,6 +343,119 @@ def test_edit_withdraw_and_restart_agree_with_history(client):
     assert client.get(f'/api/chat/sessions/{sid}/inputs').json()['data']['pending'] == []
 
 
+@pytest.mark.parametrize('batch', [False, True])
+@pytest.mark.parametrize('suppress_cancel', [False, True])
+def test_retirement_owns_paused_edit_before_reconstruction(client, monkeypatch, batch, suppress_cancel):
+    import httpx
+    from app.backends.errors import Conflict
+
+    sid = send(client).json()['data']['session_id']
+    c = module.get(sid)
+
+    async def scenario():
+        entered, cancelled, finish_edit = (asyncio.Event() for _ in range(3))
+
+        async def prepare(request):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await finish_edit.wait()
+                if not suppress_cancel:
+                    raise
+            return {'prompt': request['message']['content']}
+
+        monkeypatch.setattr(c, 'prepare', prepare)
+        body = {'revision': 1, 'request': {'message': {'role': 'user', 'content': 'obsolete edit'}}}
+        url = f'/api/chat/sessions/{sid}/inputs/one'
+        retiring = None
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                    base_url=str(client.base_url)) as http:
+            editing = asyncio.create_task(http.patch(url, json=body))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                owned_edit, = c.edits
+                assert not owned_edit.done() and not c.controller._preparing
+                module.sweep_idle(-1, 0)
+                assert module.conversations[sid] is c
+                retiring = asyncio.create_task(module.close_all() if batch else module.discard(sid))
+                await asyncio.wait_for(cancelled.wait(), 2)
+                assert not retiring.done() and not editing.done()
+                assert module.conversations[sid] is c and c.retirement is not None
+                assert (await http.patch(url, json=body)).status_code == 409
+                assert (await http.get(f'/api/chat/sessions/{sid}/inputs')).status_code == 409
+                with pytest.raises(Conflict, match='closing'):
+                    await c.edit('one', 1, body['request'])
+                retiring.cancel()
+                await asyncio.sleep(0)
+                assert not retiring.done() and module.conversations[sid] is c
+                finish_edit.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(retiring, 2)
+                if suppress_cancel:
+                    assert (await editing).status_code == 409
+                else:
+                    assert owned_edit.cancelled()
+                    result, = await asyncio.gather(editing, return_exceptions=True)
+                    assert isinstance(result, (asyncio.CancelledError, RuntimeError))
+                assert not c.edits and sid not in module.conversations
+                restored = module.get(sid)
+                assert restored is not c and restored.controller.log is not c.controller.log
+                item = restored.controller.inputs['one']
+                assert item['revision'] == 1 and item['request']['message']['content'] == 'hello'
+                assert item['held'] == 'restart'
+                newer = await http.patch(url, json={
+                    'revision': 1, 'request': {'message': {'role': 'user', 'content': 'new edit'}}})
+                assert newer.status_code == 200
+                rows = list(restored.controller.log.records())
+                await asyncio.sleep(0)
+                assert restored.controller.log.records() == rows
+                assert restored.controller.inputs['one']['revision'] == 2
+                assert restored.controller.inputs['one']['request']['message']['content'] == 'new edit'
+                assert not any(row.get('input', {}).get('request', {}).get('message', {}).get('content')
+                               == 'obsolete edit' for row in rows)
+            finally:
+                finish_edit.set()
+                editing.cancel()
+                await asyncio.gather(editing, *([retiring] if retiring else []), return_exceptions=True)
+
+    client.portal.call(scenario)
+
+
+def test_http_cancellation_of_edit_does_not_commit_or_detach(client, monkeypatch):
+    import httpx
+
+    sid = send(client).json()['data']['session_id']
+    c = module.get(sid)
+
+    async def scenario():
+        entered, closed = asyncio.Event(), asyncio.Event()
+        async def prepare(request):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+        monkeypatch.setattr(c, 'prepare', prepare)
+        records = list(c.controller.log.records())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                    base_url=str(client.base_url)) as http:
+            editing = asyncio.create_task(http.patch(f'/api/chat/sessions/{sid}/inputs/one', json={
+                'revision': 1, 'request': {'message': {'role': 'user', 'content': 'cancelled edit'}}}))
+            await asyncio.wait_for(entered.wait(), 2)
+            owned_edit, = c.edits
+            assert not owned_edit.done()
+            editing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await editing
+        assert closed.is_set() and not c.edits
+        assert c.controller.log.records() == records
+        assert c.controller.inputs['one']['revision'] == 1
+
+    client.portal.call(scenario)
+
+
 def test_mode_changes_only_affect_new_inputs_and_stale_target_conflicts(client):
     assert client.get('/api/agent-settings').json()['data']['follow_up_behavior'] == 'queue'
     first = send(client).json()['data']
@@ -126,6 +473,82 @@ def test_mode_changes_only_affect_new_inputs_and_stale_target_conflicts(client):
         'message': {'role': 'user', 'content': 'correction'}}).json()['data']
     assert [item['delivery'] for item in steered['pending']] == ['queue', 'steer']
     assert client.patch('/api/agent-settings', json={'follow_up_behavior': 'unknown'}).status_code == 422
+
+
+@pytest.mark.parametrize('started,delivered', [(False, False), (True, False), (True, True)])
+def test_new_session_followups_bind_first_input_before_task_id_is_known(client, started, delivered):
+    first = send(client).json()['data']
+    sid = first['session_id']
+    controller = module.get(sid).controller
+    assert first['turn_id'] is None
+    if started:
+        controller.start_next()
+    if delivered:
+        controller.append_message({'role': 'user', 'content': 'hello'})
+    response = client.post('/api/chat/inputs', json={
+        'session_id': sid, 'input_id': 'two', 'delivery': 'steer',
+        'expected_input_id': 'one', 'expected_turn_id': None,
+        'message': {'role': 'user', 'content': 'correction'}})
+    assert response.status_code == 200, response.text
+    item = response.json()['data']['input']
+    assert item['delivery'] == ('steer' if started else 'queue')
+    assert item['target_turn_id'] == controller.active_turn
+    assert 'expected_input_id' not in item['request']
+    if started:
+        if not delivered:
+            controller.append_message({'role': 'user', 'content': 'hello'})
+        controller.finish()
+    retry = client.post('/api/chat/inputs', json={
+        'session_id': sid, 'input_id': 'two', 'delivery': 'steer',
+        'expected_input_id': 'one', 'message': {'role': 'user', 'content': 'correction'}})
+    assert retry.status_code == 200, retry.text
+    assert retry.json()['data']['input']['input_id'] == item['input_id']
+
+
+def test_first_model_admission_retry_remains_idempotent_after_task_start(client):
+    sid = send(client).json()['data']['session_id']
+    controller = module.get(sid).controller
+    controller.withdraw('one', 1)
+    request = {'session_id': sid, 'input_id': 'model-input', 'delivery': 'steer',
+               'model_id': 'chosen-model', 'reasoning_effort': 'high',
+               'message': {'role': 'user', 'content': 'hello'}}
+    first = client.post('/api/chat/inputs', json=request)
+    assert first.status_code == 200, first.text
+    controller.start_next()
+    retry = client.post('/api/chat/inputs', json=request)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()['data']['input']['input_id'] == 'model-input'
+    rejected = client.post('/api/chat/inputs', json={**request, 'input_id': 'different',
+                                                   'expected_turn_id': controller.active_turn})
+    assert rejected.status_code == 409
+    assert 'different' not in controller.inputs
+
+
+@pytest.mark.parametrize('anchor', ['missing', 'cancelled', 'previous-task', 'wrong-explicit-turn'])
+def test_first_input_binding_rejects_unrelated_tasks(client, anchor):
+    sid = send(client).json()['data']['session_id']
+    controller = module.get(sid).controller
+    target_input = 'one'
+    target_turn = None
+    if anchor == 'missing':
+        target_input = 'absent'
+    elif anchor == 'cancelled':
+        controller.withdraw('one', 1)
+    elif anchor == 'previous-task':
+        controller.start_next()
+        controller.append_message({'role': 'user', 'content': 'hello'})
+        controller.finish()
+        send(client, 'other', sid)
+        controller.start_next()
+    else:
+        controller.start_next()
+        target_turn = 'obsolete'
+    response = client.post('/api/chat/inputs', json={
+        'session_id': sid, 'input_id': 'correction', 'delivery': 'steer',
+        'expected_input_id': target_input, 'expected_turn_id': target_turn,
+        'message': {'role': 'user', 'content': 'correction'}})
+    assert response.status_code == 409, response.text
+    assert 'correction' not in controller.inputs
 
 
 @pytest.mark.parametrize('phase', ['manual', 'auto', 'cleanup', 'resuming'])
@@ -395,6 +818,60 @@ async def test_timing_inflight(timed_conversation, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('compacting', [False, True])
+async def test_model_retry_during_preparation_after_task_start(timed_conversation, monkeypatch, compacting):
+    from app.backends.errors import Conflict
+    from app.schemas.chat import ChatRequest
+
+    c = timed_conversation.conversation
+    await c.controller.accept('earlier', {'message': {'role': 'user', 'content': 'earlier'}},
+                              AsyncMock(return_value={'prompt': 'earlier'}))
+    entered, release, retried = (asyncio.Event() for _ in range(3))
+    async def prepare(request):
+        entered.set()
+        await release.wait()
+        return {'prompt': request['message']['content']}
+    prepare = AsyncMock(side_effect=prepare)
+    monkeypatch.setattr(c, 'prepare', prepare)
+    accept = c.controller.accept
+    async def tracked_accept(*args):
+        if args[0] in c.controller._preparing:
+            retried.set()
+        return await accept(*args)
+    monkeypatch.setattr(c.controller, 'accept', tracked_accept)
+    req = ChatRequest(session_id=c.session.id, input_id='preparing', delivery='steer',
+                      model_id='selected-model', reasoning_effort='high',
+                      message={'role': 'user', 'content': 'hello'})
+    tasks = [asyncio.create_task(module._accept(req, c, 100))]
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        c.controller.start_next()
+        c.controller.append_message({'role': 'user', 'content': 'earlier'})
+        if compacting:
+            monkeypatch.setattr('app.backends.ms_agent.context.is_busy', lambda _: True)
+        with pytest.raises(Conflict, match='another message'):
+            await module._accept(req.model_copy(update={
+                'model_id': 'different-model'}), c, 100)
+        with pytest.raises(Conflict, match='compaction' if compacting else 'cannot change the model'):
+            await module._accept(req.model_copy(update={'input_id': 'new-input'}), c, 100)
+        retried.clear()
+        tasks.append(asyncio.create_task(module._accept(req, c, 100)))
+        await asyncio.wait_for(retried.wait(), 1)
+        release.set()
+        first, retry = await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert first == retry
+        assert first['input']['delivery'] == 'queue'
+        prepare.assert_awaited_once()
+        assert sum(row.get('input', {}).get('input_id') == 'preparing'
+                   for row in c.controller.log.records()) == 1
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_timing_queue(timed_conversation, monkeypatch):
     from app.backends.ms_agent import chat
     from app.schemas.chat import ChatRequest
@@ -568,6 +1045,59 @@ async def test_timing_runtime(timed_conversation, managed, boundary):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['natural_done', 'natural_error', 'stop_done', 'stop_error'])
+@pytest.mark.parametrize('viewers', [0, 1])
+async def test_worker_unread_and_completion_respect_explicit_stop(
+        timed_conversation, monkeypatch, outcome, viewers):
+    from app.backends.ms_agent import chat, sidecar
+    from app.backends.ms_agent.runtime import registry
+
+    c = timed_conversation.conversation
+    c.viewers = viewers
+    entered = asyncio.Event()
+    await c.controller.accept('one', {'message': {'role': 'user', 'content': 'hello'}},
+                              AsyncMock(return_value={'prompt': 'hello'}))
+    writes = Mock()
+    monkeypatch.setattr(sidecar, 'merge', writes)
+    async def run_turn(req, prepared):
+        c.controller.append_message({'role': 'user', 'content': 'hello'})
+        entered.set()
+        if outcome.startswith('stop'):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass
+        if outcome.endswith('error'):
+            raise RuntimeError('fixture completion error')
+        c.controller.append_message({'role': 'assistant', 'content': 'answer'})
+        yield {'data': json.dumps({'type': 'done'})}
+    monkeypatch.setattr(chat, 'run_turn', run_turn)
+    c.worker = asyncio.create_task(c._run())
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        if outcome.startswith('stop'):
+            async def interrupt(sid):
+                assert c.worker.done() and c.controller.stopping and c.turn_id
+                assert not any(event['type'] == 'snapshot' for event in c.events)
+                return True
+            monkeypatch.setattr(registry, 'interrupt', interrupt)
+            assert await module.interrupt(c.session.id, c.turn_id)
+        else:
+            await asyncio.wait_for(c.worker, 1)
+        if not viewers and outcome.startswith('natural'):
+            writes.assert_called_once_with('sessions', c.session.id, {'unread': True})
+        else:
+            writes.assert_not_called()
+        assert not c.snapshot()['running'] and not c.snapshot()['stopping']
+        assert len([event for event in c.events if event['type'] == 'snapshot']) == 1
+        if outcome == 'natural_error':
+            assert len(c.controller.log.get_errors()) == 1
+    finally:
+        c.worker.cancel()
+        await asyncio.gather(c.worker, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_timing_stop(timed_conversation, monkeypatch):
     from app.backends.ms_agent import chat, runtime
     from app.backends.ms_agent.sessions import _reconstruct
@@ -618,6 +1148,148 @@ async def test_timing_stop(timed_conversation, monkeypatch):
     assert c.snapshot()['history'][-1]['duration_ms'] == 19000
     assert c.controller.inputs['one']['prepared'] == {'prompt': 'hello', 'preparation_ms': 4000}
     rt.turn_lock.release()
+
+
+@pytest.mark.parametrize('cancellations', [0, 1, 2])
+def test_stop_owns_worker_creation_lock_driver_seal_and_memory(client, monkeypatch, cancellations):
+    from app.backends.ms_agent import chat, runtime, session_models
+    from ms_agent.session.input_controller import InputConflict
+
+    sid = send(client).json()['data']['session_id']
+    c = module.get(sid)
+    c.controller.start_next()
+    c.turn_id = c.controller.active_turn
+    c.controller.append_message({'role': 'user', 'content': 'hello'})
+    c.active_frames = [{'type': 'text', 'content': 'partial'}]
+
+    async def scenario():
+        worker_entered, worker_cancelled, finish_worker, tools, finish_tools, memory, finish_memory = (
+            asyncio.Event() for _ in range(7))
+        reg = runtime.RuntimeRegistry()
+        snapshot = session_models.ModelSnapshot(('offline', 'model'), {}, {})
+        monkeypatch.setattr(session_models, 'prepare', lambda p, s: (s, snapshot))
+        monkeypatch.setattr(reg, '_ensure_sweeper', lambda: None)
+        monkeypatch.setattr(reg, '_resolve_mcp', AsyncMock(return_value={}))
+        monkeypatch.setattr(runtime, 'registry', reg)
+        monkeypatch.setattr(chat, 'registry', reg)
+
+        async def run(*args, **kwargs):
+            async def events():
+                await asyncio.Event().wait()
+                yield None
+            return events()
+        monkeypatch.setattr(runtime, 'build_agent', lambda *args, **kwargs: SimpleNamespace(
+            run=run, cleanup_tools=AsyncMock(), session_log=c.controller.log))
+        rt = await reg.get(c.project, c.session)
+        await rt.turn_lock.acquire()
+        lease = Mock()
+        rt.turn_lock.skill_lease = lease
+
+        async def cleanup_tools():
+            tools.set()
+            await finish_tools.wait()
+        async def release_memory(project):
+            assert project.id == c.project.id and rt.run_task.done()
+            memory.set()
+            await finish_memory.wait()
+        rt.agent.cleanup_tools.side_effect = cleanup_tools
+        monkeypatch.setattr(reg, '_release_project_memory', AsyncMock(side_effect=release_memory))
+
+        async def work():
+            worker_entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                worker_cancelled.set()
+                await finish_worker.wait()
+        c.worker = asyncio.create_task(work())
+        await worker_entered.wait()
+        await reg._create_lock.acquire()
+        stop = asyncio.create_task(module.interrupt(sid, c.turn_id))
+        next_message = None
+
+        async def cancel_and_check():
+            for _ in range(cancellations):
+                stop.cancel()
+                await asyncio.sleep(0)
+                assert not stop.done()
+            assert c.controller.stopping and c.turn_id == c.controller.active_turn
+            assert c.active_frames and not any(event['type'] == 'snapshot' for event in c.events)
+            with pytest.raises(InputConflict, match='still stopping'):
+                c.controller.resume()
+
+        try:
+            await asyncio.wait_for(worker_cancelled.wait(), 2)
+            assert rt.explicit_stop_turn is rt.sink._events
+            await cancel_and_check()
+            assert not rt.run_task.done()
+            finish_worker.set()
+            for _ in range(100):
+                if c.worker.done() and any(not waiter.done() for waiter in reg._create_lock._waiters or ()):
+                    break
+                await asyncio.sleep(0)
+            else:
+                pytest.fail('Stop did not reach the occupied creation lock')
+            await cancel_and_check()
+            assert c.worker.cancelled() and not rt.run_task.done()
+            reg._create_lock.release()
+            await asyncio.wait_for(tools.wait(), 2)
+            await cancel_and_check()
+            assert rt.run_task.done() and rt.turn_lock.retired
+            lease.close.assert_not_called()
+            next_message = asyncio.create_task(reg.get(c.project, c.session))
+            await asyncio.sleep(0)
+            assert not next_message.done()
+            finish_tools.set()
+            await asyncio.wait_for(memory.wait(), 2)
+            await cancel_and_check()
+            lease.close.assert_called_once_with()
+            assert c.controller.log.get_all_messages()[-1]['interrupted']
+            assert not next_message.done() and reg._create_lock.locked()
+            finish_memory.set()
+            if cancellations:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(stop, 2)
+            else:
+                assert await asyncio.wait_for(stop, 2)
+            fresh = await asyncio.wait_for(next_message, 2)
+            assert fresh is not rt and fresh.explicit_stop_turn is None
+            assert not c.snapshot()['running'] and not c.snapshot()['stopping']
+            assert c.snapshot()['frames'] == []
+            assert rt.agent.cleanup_tools.await_count == 1
+            assert reg._release_project_memory.await_count == 1
+        finally:
+            finish_worker.set()
+            finish_tools.set()
+            finish_memory.set()
+            if reg._create_lock.locked() and not tools.is_set():
+                reg._create_lock.release()
+            await asyncio.gather(stop, *([next_message] if next_message else []), return_exceptions=True)
+            await reg.close(sid)
+
+    client.portal.call(scenario)
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_does_not_publish_idle(isolated_conversation, monkeypatch):
+    from app.backends.errors import Conflict
+    from app.backends.ms_agent.runtime import registry
+
+    c = isolated_conversation
+    await c.controller.accept('one', {'message': {'content': 'hello'}}, AsyncMock(return_value={'prompt': 'hello'}))
+    c.controller.start_next()
+    c.turn_id = c.controller.active_turn
+    c.active_frames = [{'type': 'text', 'content': 'partial'}]
+    monkeypatch.setattr(registry, 'interrupt', AsyncMock(side_effect=RuntimeError('fixture stop failed')))
+    before = list(c.controller.log.records())
+    with pytest.raises(Conflict, match='target task has ended'):
+        await module.interrupt('session', 'obsolete-turn')
+    assert not c.controller.stopping and c.controller.log.records() == before
+    registry.interrupt.assert_not_awaited()
+    with pytest.raises(RuntimeError, match='fixture stop failed'):
+        await module.interrupt('session', c.turn_id)
+    assert c.snapshot()['running'] and c.snapshot()['stopping'] and c.active_frames
+    assert not any(event['type'] == 'snapshot' for event in c.events)
 
 
 @pytest.mark.asyncio
@@ -1070,6 +1742,55 @@ def test_explicit_steer_delivery_uses_target_without_changing_queue_setting(clie
     assert 'delivery' not in reply.json()['data']['input']['request']
     assert send(client, 'normal', sid).json()['data']['input']['delivery'] == 'queue'
     assert client.get('/api/agent-settings').json()['data'] == before
+
+
+@pytest.mark.parametrize('operation', ['promote', 'edit'])
+def test_failed_preparation_rejects_pending_steer_mutations_without_harming_turn(
+        client, monkeypatch, operation):
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    c = conversation.controller
+    c.start_next()
+    c.append_message({'role': 'user', 'content': 'hello'})
+    turn = c.active_turn
+    assert send(client, 'waiting', sid).status_code == 200
+
+    async def failed(request):
+        return {'prompt': request['message']['content'],
+                'initialization_error': 'Fixture preparation failed'}
+
+    if operation == 'promote':
+        client.portal.call(c.edit, 'waiting', 1, c.inputs['waiting']['request'], failed)
+    else:
+        c.promote('waiting', 1, turn)
+    before, records = c.pending(), c.log.records()
+    monkeypatch.setattr(conversation, 'prepare', failed)
+    url = f'/api/chat/sessions/{sid}/inputs/waiting'
+    if operation == 'promote':
+        rejected = client.post(url + '/promote', json={
+            'revision': 2, 'expected_turn_id': turn})
+    else:
+        rejected = client.patch(url, json={'revision': 2, 'request': {
+            'message': {'role': 'user', 'content': 'replacement'}}})
+    assert rejected.status_code == 400
+    assert rejected.json()['message'] == 'Fixture preparation failed'
+    assert c.pending() == before and c.log.records() == records
+    assert c.active_turn == turn and not c.stopping
+
+    async def ready(request):
+        return {'prompt': request['message']['content']}
+
+    monkeypatch.setattr(conversation, 'prepare', ready)
+    assert client.patch(url, json={'revision': 2, 'request': {
+        'message': {'role': 'user', 'content': 'retry'}}}).status_code == 200
+    if operation == 'promote':
+        assert client.post(url + '/promote', json={
+            'revision': 3, 'expected_turn_id': turn}).status_code == 200
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['waiting']
+    c.append_message({'role': 'user', 'content': 'retry', 'input_id': 'waiting'})
+    assert c.finish()
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['one', 'waiting']
 
 
 @pytest.fixture
@@ -1841,6 +2562,272 @@ def test_different_input_recovers_after_replayed_initialization_error(
     assert restored.controller.log.records() == records
     assert len(client.get('/api/sessions').json()['data']) == 1
     failed_turn_storage.title.assert_awaited_once_with('hello')
+
+
+@pytest.mark.parametrize('failure', ['registry', 'driver'])
+@pytest.mark.parametrize('transition', ['active', 'ended', 'replaced'])
+@pytest.mark.parametrize('content', ['correction', '/help', [
+    {'type': 'skill', 'id': 'fixture-reader', 'name': 'fixture-reader'},
+    {'type': 'text', 'text': 'inspect the fixture'},
+]])
+def test_failed_steering_is_rejected_before_commit(client, monkeypatch, failure, transition, content):
+    import httpx
+    from app.backends.ms_agent import chat, runtime
+    from ms_agent.agent.llm_agent import LLMAgent
+
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    c = conversation.controller
+    c.start_next()
+    c.append_message({'role': 'user', 'content': 'hello'})
+    target = c.active_turn
+    monkeypatch.setattr(module.Conversation, 'prepare', _ORIGINAL_PREPARE)
+    kick = Mock()
+    monkeypatch.setattr(conversation, 'kick', kick)
+    expand = Mock(side_effect=AssertionError('Failed preparation must not expand input'))
+    monkeypatch.setattr(chat, '_expand_skill_request', expand)
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        reason = 'RuntimeError: fixture initialization failed'
+        sink = runtime.QueueEventSink()
+        driver_task = None
+        if failure == 'driver':
+            async def driver():
+                await release.wait()
+                sink.push({'type': runtime.DRIVER_ERROR, 'message': reason})
+            driver_task = asyncio.create_task(driver())
+        agent = LLMAgent.__new__(LLMAgent)
+        agent._input_controller = c
+        agent._event_sink = SimpleNamespace(emit=Mock())
+        agent.session_log = None if failure == 'driver' else c.log
+        hooks = AsyncMock()
+        agent._hook_runtime = SimpleNamespace(is_empty=False, run_user_prompt_submit=hooks)
+        rt = SimpleNamespace(agent=agent, sink=sink, run_task=driver_task,
+                             input_source=SimpleNamespace(waiting=asyncio.Event()))
+        async def get_runtime(project, session):
+            entered.set()
+            if failure == 'registry':
+                await release.wait()
+                raise RuntimeError('fixture initialization failed')
+            return rt
+        monkeypatch.setattr(runtime.registry, 'get', AsyncMock(side_effect=get_runtime))
+        body = {'session_id': sid, 'input_id': 'failed-steer', 'delivery': 'steer',
+                'expected_turn_id': target, 'message': {'role': 'user', 'content': content}}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                    base_url=str(client.base_url)) as http:
+            task = asyncio.create_task(http.post('/api/chat/inputs', json=body))
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                if transition != 'active':
+                    c.append_message({'role': 'assistant', 'content': 'finished'})
+                    assert c.finish()
+                if transition == 'replaced':
+                    await c.accept('next', {'message': {'role': 'user', 'content': 'next'}},
+                                   AsyncMock(return_value={'prompt': 'next'}))
+                    c.start_next()
+                    c.append_message({'role': 'user', 'content': 'next'})
+                records = list(c.log.records())
+                release.set()
+                reply = await asyncio.wait_for(task, 2)
+                assert reply.status_code == 400 and reply.json()['message'] == reason
+                assert 'failed-steer' not in c.inputs and c._preparing == {}
+                assert c.log.records() == records and c.log.get_errors() == []
+                rows = []
+                assert await agent._consume_steering(rows) is False and rows == []
+                agent._event_sink.emit.assert_not_called()
+                hooks.assert_not_awaited()
+                expand.assert_not_called()
+                kick.assert_not_called()
+                assert not c.has_steering()
+            finally:
+                release.set()
+                task.cancel()
+                await asyncio.gather(task, *([driver_task] if driver_task else []), return_exceptions=True)
+
+    client.portal.call(scenario)
+
+
+def test_active_provider_disabled_rejects_steering_without_retiring_runtime(client, monkeypatch):
+    from app.backends.ms_agent import model_link, runtime, sidecar, tool_settings
+    from app.backends.ms_agent.common import sm_for
+
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    conversation.session = sm_for(conversation.project).update(
+        sid, model_provider='fixture', model='chat', reasoning_efforts={'fixture': {'chat': 'auto'}})
+    c = conversation.controller
+    c.start_next()
+    c.append_message({'role': 'user', 'content': 'hello'})
+    monkeypatch.setattr(module.Conversation, 'prepare', _ORIGINAL_PREPARE)
+    monkeypatch.setattr(model_link, '_load', lambda: {'providers': {'fixture': {'models': ['chat']}}})
+    monkeypatch.setattr(sidecar, '_load', lambda: {'providers': {'fixture': {'enabled': False}}})
+    monkeypatch.setattr(tool_settings, 'ensure_tool_settings', lambda _: None)
+    monkeypatch.setattr(runtime.registry, '_ensure_sweeper', lambda: None)
+
+    async def scenario():
+        lock = asyncio.Lock()
+        await lock.acquire()
+        rt = SimpleNamespace(turn_lock=lock, run_task=Mock(done=lambda: False), touch=Mock(),
+                             agent=SimpleNamespace(context_operation=None), aclose=AsyncMock())
+        monkeypatch.setitem(runtime.registry._runtimes, sid, rt)
+        records = list(c.log.records())
+        import httpx
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
+                                    base_url=str(client.base_url)) as http:
+            reply = await http.post('/api/chat/inputs', json={
+                'session_id': sid, 'input_id': 'disabled-provider', 'delivery': 'steer',
+                'expected_turn_id': c.active_turn, 'message': {'role': 'user', 'content': '/help'}})
+        assert reply.status_code == 400 and 'provider is disabled' in reply.json()['message']
+        assert 'disabled-provider' not in c.inputs and c.log.records() == records
+        assert runtime.registry.peek_exact(sid) is rt and lock.locked()
+        rt.aclose.assert_not_awaited()
+        runtime.registry._runtimes.pop(sid)
+        lock.release()
+
+    client.portal.call(scenario)
+
+
+@pytest.mark.parametrize('delivery, transition', [('steer', 'idle'), ('queue', 'active')])
+def test_failed_preparation_keeps_frozen_queue_delivery(client, monkeypatch, delivery, transition):
+    from app.backends.ms_agent.runtime import registry
+
+    sid = send(client).json()['data']['session_id']
+    c = module.get(sid).controller
+    if transition == 'idle':
+        c.withdraw('one', 1)
+    else:
+        c.start_next()
+        c.append_message({'role': 'user', 'content': 'hello'})
+    target = c.active_turn
+    monkeypatch.setattr(module.Conversation, 'prepare', _ORIGINAL_PREPARE)
+    async def fail(project, session):
+        if transition == 'idle':
+            await c.accept('leader', {'message': {'role': 'user', 'content': 'leader'}},
+                           AsyncMock(return_value={'prompt': 'leader'}))
+            c.start_next()
+            c.append_message({'role': 'user', 'content': 'leader'})
+        else:
+            c.append_message({'role': 'assistant', 'content': 'finished'})
+            c.finish()
+        raise RuntimeError('fixture failure')
+    monkeypatch.setattr(registry, 'get', fail)
+    reply = client.post('/api/chat/inputs', json={
+        'session_id': sid, 'input_id': 'queued-error', 'delivery': delivery,
+        'expected_turn_id': target, 'message': {'role': 'user', 'content': 'hello'}})
+    assert reply.status_code == 200
+    item = c.inputs['queued-error']
+    assert item['delivery'] == 'queue' and item['target_turn_id'] is None
+    assert item['prepared']['initialization_error'] == 'RuntimeError: fixture failure'
+
+
+@pytest.mark.parametrize('hook_action', ['allow', 'deny', 'block'])
+def test_real_steering_preparation_expands_skill_and_runs_hook(client, monkeypatch, hook_action):
+    from app.backends.ms_agent import chat, runtime, session_models
+    from ms_agent.agent.llm_agent import LLMAgent
+    from ms_agent.command import CommandRouter, register_builtin_commands
+    from ms_agent.hooks.events import HookResult
+    from ms_agent.llm.utils import Message
+
+    sid = send(client).json()['data']['session_id']
+    conversation = module.get(sid)
+    c = conversation.controller
+    c.start_next()
+    c.append_message({'role': 'user', 'content': 'hello'})
+    monkeypatch.setattr(module.Conversation, 'prepare', _ORIGINAL_PREPARE)
+    router = CommandRouter()
+    register_builtin_commands(router)
+    hook = AsyncMock(return_value=HookResult(action=hook_action, reason='fixture hook declined'))
+    agent = LLMAgent.__new__(LLMAgent)
+    agent.session_log = c.log
+    agent._get_command_router = lambda: router
+    agent._hook_runtime = SimpleNamespace(is_empty=False, run_user_prompt_submit=hook)
+    agent._event_sink = SimpleNamespace(emit=Mock())
+    agent._attach_memory_recall = AsyncMock()
+    agent.runtime = SimpleNamespace(should_stop=True)
+    rt = SimpleNamespace(agent=agent, run_task=Mock(done=lambda: False),
+                         input_source=SimpleNamespace(waiting=asyncio.Event()))
+    monkeypatch.setattr(runtime.registry, 'get', AsyncMock(return_value=rt))
+    expand = Mock(return_value=('submit', 'expanded fixture prompt',
+                               {'original_text': '/fixture-reader inspect', 'skill_ids': ['fixture-reader']}))
+    monkeypatch.setattr(chat, '_expand_skill_request', expand)
+    monkeypatch.setattr(session_models, 'prepare', lambda *args: (
+        SimpleNamespace(reasoning_efforts={'fixture': {'chat': 'auto'}}),
+        SimpleNamespace(key=('fixture', 'chat'))))
+    before = list(c.log.records())
+    body = {'session_id': sid, 'input_id': 'prepared-steer', 'delivery': 'steer',
+            'expected_turn_id': c.active_turn,
+            'message': {'role': 'user', 'content': '/fixture-reader inspect', 'skills': ['fixture-reader']}}
+    reply = client.post('/api/chat/inputs', json=body)
+    hook.assert_awaited_once_with('expanded fixture prompt')
+    expand.assert_called_once_with(rt, '/fixture-reader inspect', ['fixture-reader'])
+    if hook_action != 'allow':
+        assert reply.status_code == 400 and reply.json()['message'] == 'fixture hook declined'
+        assert c.log.records() == before and 'prepared-steer' not in c.inputs
+        agent._event_sink.emit.assert_not_called()
+        return
+    assert reply.status_code == 200
+    rows = [Message(role='assistant', content='previous response')]
+    assert client.portal.call(agent._consume_steering, rows)
+    assert rows[-1].content == 'expanded fixture prompt' and not agent.runtime.should_stop
+    assert c.inputs['prepared-steer']['state'] == 'delivered'
+    assert c.log.get_all_messages()[-1]['content'] == 'expanded fixture prompt'
+    assert agent._event_sink.emit.call_args.args[0].input_id == 'prepared-steer'
+    records = list(c.log.records())
+    assert client.post('/api/chat/inputs', json=body).status_code == 200
+    assert c.log.records() == records and hook.await_count == 1
+    rejected = client.post('/api/chat/inputs', json={**body, 'input_id': 'admin',
+                                                   'message': {'role': 'user', 'content': '/help'}})
+    assert rejected.status_code == 409 and c.log.records() == records
+    assert hook.await_count == 1
+
+
+@pytest.mark.parametrize('failure', ['registry', 'driver'])
+def test_multiple_initialization_errors_keep_command_identity_on_reload(client, monkeypatch, failure):
+    from app.backends.ms_agent import chat, runtime
+
+    monkeypatch.setattr(module.Conversation, 'prepare', _ORIGINAL_PREPARE)
+    reason = 'RuntimeError: fixture initialization failed'
+    async def fail(project, session):
+        if failure == 'registry':
+            raise RuntimeError('fixture initialization failed')
+        sink = runtime.QueueEventSink()
+        sink.push({'type': runtime.DRIVER_ERROR, 'message': reason})
+        task = asyncio.create_task(asyncio.sleep(0))
+        await task
+        return SimpleNamespace(agent=SimpleNamespace(session_log=None), run_task=task, sink=sink,
+                               input_source=SimpleNamespace(waiting=asyncio.Event()))
+    monkeypatch.setattr(runtime.registry, 'get', fail)
+    monkeypatch.setattr(chat, '_start_turn', AsyncMock(side_effect=AssertionError('Failed input cannot start')))
+    monkeypatch.setattr(chat, '_apply_title', AsyncMock(return_value=None))
+    sid = None
+    turns = []
+    for identity, content in [('ordinary', 'hello'), ('help-one', '/help'), ('help-two', '/help')]:
+        reply = send(client, identity, sid, content)
+        assert reply.status_code == 200
+        sid = reply.json()['data']['session_id']
+        conversation = module.get(sid)
+        c = conversation.controller
+        client.portal.call(conversation._run)
+        errors = c.log.get_errors()
+        assert [e['input_id'] for e in errors] == ['ordinary', 'help-one', 'help-two'][:len(errors)]
+        assert len(errors) == len(turns) + 1 and all(e['message'] == reason for e in errors)
+        turns.append(errors[-1]['turn_id'])
+        assert len(set(turns)) == len(turns)
+        assert [m['content'] for m in c.log.get_all_messages() if m['role'] == 'user'] == ['hello']
+        assert c.inputs[identity]['state'] == 'delivered'
+        chunks = [e['chunk'] for e in conversation.events if e['type'] == 'chunk']
+        assert sum(chunk['type'] == 'input' and chunk['meta']['input_id'] == identity for chunk in chunks) == 1
+        history = client.get(f'/api/sessions/{sid}/messages').json()['data']
+        assert [m['content'] for m in history if m['role'] == 'user'] == ['hello'] + ['/help'] * (len(turns) - 1)
+        assert sum(part['kind'] == 'error' for m in history for part in m.get('parts') or []) == len(turns)
+        records = list(c.log.records())
+        module.conversations.pop(sid)
+        restored = module.get(sid)
+        assert restored.snapshot()['history'] == history
+        assert send(client, identity, sid, content).json()['data']['input']['state'] == 'delivered'
+        client.portal.call(restored._run)
+        assert restored.controller.log.records() == records
 
 
 @pytest.mark.parametrize('startup_error', ['runtime', 'http'])

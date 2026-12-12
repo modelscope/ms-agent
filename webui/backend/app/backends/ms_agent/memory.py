@@ -917,7 +917,13 @@ def put_doc(pid: str, body: MemoryDocUpdate) -> MemoryDoc:
         raise BadRequest(
             f"Memory is too long ({len(text)} of {storage.char_limit} "
             "characters allowed). Shorten it and save again.")
-    if not storage.full_replace(text):
+    from ms_agent.memory.unified.storage.file_storage import MemoryContentConflict
+
+    try:
+        accepted = storage.full_replace(text, expected_content=body.expected_content)
+    except MemoryContentConflict as exc:
+        raise Conflict(str(exc)) from exc
+    if not accepted:
         raise BadRequest("This update was rejected because it failed a safety check.")
     _invalidate_live(proj)
     return MemoryDoc(

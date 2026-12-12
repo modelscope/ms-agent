@@ -1,10 +1,10 @@
 import { Button } from 'antd'
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useLocation } from 'react-router'
 import { ChatBackdrop } from '~/components/chat/ChatBackdrop'
 import { ChatPanel } from '~/components/chat/ChatPanel'
 import type { ChatComposerCtx } from '~/components/chat/ChatPanel'
-import { Composer } from '~/components/common/Composer'
+import { Composer, type ComposerConversation } from '~/components/common/Composer'
 import { SessionRightRail } from '~/components/session/SessionRightRail'
 import { RailDrawer } from '~/components/common/RailDrawer'
 import { StepDetailRail } from '~/components/messages/StepDetailRail'
@@ -18,6 +18,7 @@ import type { AgentMessage } from '~/lib/agentProvider'
 import type { ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import type { ReasoningEffort } from '~/lib/types'
 import { useSessionModel } from '~/lib/sessionModel'
+import { useAgentSettings } from '~/lib/resources'
 import { useMarkSessionRead } from '~/lib/sessionRead'
 import { useRouteLoaderData } from 'react-router'
 import type { loader as appLoader } from '~/layouts/app'
@@ -115,34 +116,49 @@ export function ChatView({
   // via replaceState (no navigation, so this component is NOT remounted). Track
   // that transition here so the view leaves new-chat mode right away: project
   // picker hidden, workspace available — exactly like the session route.
-  const [startedProject, setStartedProject] = useState<Project | null>(null)
-  const [startedSessionId, setStartedSessionId] = useState<string | null>(null)
+  const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
+  const draftConversation = useMemo<ComposerConversation>(() => ({ sessionId: null, projectId: null }),
+    [sessionId, project?.id, pickedProjectId])
+  const currentConversation = useRef<ComposerConversation | null>(draftConversation)
+  useLayoutEffect(function scopeConversation() {
+    currentConversation.current = draftConversation
+    return () => { currentConversation.current = null }
+  }, [draftConversation])
+  const [started, setStarted] = useState<{ conversation: ComposerConversation; project: Project | null } | null>(null)
   const handleSessionStarted = useCallback((sid: string, pid: string) => {
-    setStartedSessionId(sid)
+    if (draftConversation.sessionId && draftConversation.sessionId !== sid) return
+    // Retain the admitted target for submissions even after their view detaches.
+    draftConversation.sessionId = sid
+    draftConversation.projectId = pid
+    if (currentConversation.current !== draftConversation) return
+    setStarted({ conversation: draftConversation, project: null })
     api
       .getProject(pid)
-      .then(setStartedProject)
+      .then(value => {
+        if (currentConversation.current === draftConversation) setStarted({ conversation: draftConversation, project: value })
+      })
       .catch(() => {})
-  }, [])
+  }, [draftConversation])
 
-  const activeProject = project ?? startedProject
-  const activeSessionId = sessionId ?? startedSessionId
+  const activeProject = project ?? (started?.conversation === draftConversation ? started.project : null)
+  const activeSessionId = sessionId ?? draftConversation.sessionId
   const appData = useRouteLoaderData('layouts/app') as
     | Awaited<ReturnType<typeof appLoader>>
     | undefined
   useMarkSessionRead(activeSessionId,
     unread || !!appData?.sessions.find(session => session.id === activeSessionId)?.unread)
+  const { items: agentSettings } = useAgentSettings()
   const modelSelection = useSessionModel(
     activeSessionId,
     sessionId
       ? (initialModelId ?? '')
-      : (appData?.agentSettings.default_model_id ?? ''),
+      : ((agentSettings ?? appData?.agentSettings)?.default_model_id ?? ''),
     true, initialReasoningEfforts
   )
   const isNewChat = activeSessionId === null
   const showWorkspace = activeProject !== null
 
-  const projectId = project?.id ?? null
+  const projectId = project?.id ?? pickedProjectId
   const isLg = useMatchMedia('(min-width: 1280px)')
   const [railOpen, setRailOpen] = useState(false)
   const [railDrawer, setRailDrawer] = useState(false)
@@ -297,65 +313,25 @@ export function ChatView({
     }
   }, [isLg, railOpen, railDrawer])
 
-  // Unified empty state (design spec): left-aligned two-line welcome pinned to
-  // the top of the column over the themed backdrop, with the composer below.
-  // Same layout for both new-chat and detail modes — the only difference
-  // between pages is the workspace button (owned by the detail-mode section).
-  const renderEmpty = (ctx: ChatComposerCtx) => (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden justify-center px-4 sm:px-[24px]">
-      <div
-        className={`mx-auto flex w-full motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)] ease-[cubic-bezier(0.4,0,0.2,1)] ${
-          railOpen
-            ? 'max-w-[900px] xl:w-[calc(100cqw-var(--chat-rail-width)-48px)]'
-            : 'xl:max-w-[900px] xl:w-[calc((100cqw-48px)*0.8)]'
-        } flex-col`}
-      >
-        <ChatBackdrop className="mb-10 w-full">
-          <h1 className="text-3xl font-bold text-msa-text-1 sm:text-4xl">
-            Hi <span className="inline-block">👋</span>
-          </h1>
-          <p className="mt-2 text-2xl font-bold text-msa-text-1 sm:text-3xl">
-            {t.home.welcome}
-          </p>
-        </ChatBackdrop>
-        <Composer
-          draftKey={activeSessionId ?? 'new-chat'}
-          focusOnMount={!!location.state?.focusComposer}
-
-          sessionId={activeSessionId}
-          onContextComplete={ctx.refreshMessages}
-          onContextActivityChange={ctx.onContextActivityChange}
-          modelSelection={modelSelection}
-          modelSelectionDisabled={isNewChat && ctx.loading}
-          project={activeProject}
-          onSubmit={ctx.submit}
-          onError={ctx.onError}
-          loading={ctx.loading}
-          onCancel={ctx.abort}
-          onType={ctx.scrollToBottom}
-          onProjectChange={isNewChat ? ctx.setProjectOverride : undefined}
-          thinking={ctx.thinking}
-          pendingInputs={ctx.pendingInputs}
-          onInputPromoted={ctx.onInputPromoted}
-          turnId={ctx.turnId}
-          onOpenFile={openWorkspaceFile}
-          autoSize={{
-            minRows: 2,
-            maxRows: 6
-          }}
-        />
-      </div>
-    </div>
+  const renderWelcome = () => (
+    <ChatBackdrop className="mb-10 w-full">
+      <h1 className="text-3xl font-bold text-msa-text-1 sm:text-4xl">
+        Hi <span className="inline-block">👋</span>
+      </h1>
+      <p className="mt-2 text-2xl font-bold text-msa-text-1 sm:text-3xl">
+        {t.home.welcome}
+      </p>
+    </ChatBackdrop>
   )
   const renderSender = (ctx: ChatComposerCtx) => (
     <div>
       <Composer
         draftKey={activeSessionId ?? 'new-chat'}
+        draftConversation={draftConversation}
         focusOnMount={!!location.state?.focusComposer}
-
-          sessionId={activeSessionId}
-          onContextComplete={ctx.refreshMessages}
-          onContextActivityChange={ctx.onContextActivityChange}
+        sessionId={activeSessionId}
+        onContextComplete={ctx.refreshMessages}
+        onContextActivityChange={ctx.onContextActivityChange}
         modelSelection={modelSelection}
         modelSelectionDisabled={isNewChat && ctx.loading}
         project={activeProject}
@@ -370,6 +346,7 @@ export function ChatView({
         onInputPromoted={ctx.onInputPromoted}
         turnId={ctx.turnId}
         onOpenFile={openWorkspaceFile}
+        autoSize={{ minRows: ctx.isEmpty ? 2 : 1, maxRows: 6 }}
       />
     </div>
   )
@@ -383,6 +360,7 @@ export function ChatView({
       sessionId={sessionId}
       prepareModel={modelSelection.readySelection}
       projectId={projectId}
+      onProjectChange={setPickedProjectId}
       workspaceOpen={railOpen}
       autoSubmitMessage={prefill}
       autoSubmitFiles={prefillFiles}
@@ -394,23 +372,26 @@ export function ChatView({
       onOpenStep={openStepDetail}
       onOpenFile={openWorkspaceFile}
       onSessionStarted={handleSessionStarted}
-      renderEmpty={renderEmpty}
+      renderWelcome={renderWelcome}
       renderSender={renderSender}
     />
   )
 
-  // Right-rail content: a clicked step's detail takes precedence; otherwise the
-  // file workspace (detail mode only — new chat has no project/workspace).
-  const railBody = detailStep ? (
-    <StepDetailRail step={detailStep} onClose={closeRail} clip={animating} />
-  ) : activeProject ? (
-    <SessionRightRail
-      project={activeProject}
-      active={railOpen || railDrawer}
-      openFile={openFileReq ?? undefined}
-      onClose={closeRail}
-    />
-  ) : null
+  const railBody = (
+    <>
+      <div className={detailStep ? 'hidden' : 'flex h-full min-h-0 flex-col'}>
+        {activeProject && (
+          <SessionRightRail
+            project={activeProject}
+            active={!detailStep && (railOpen || railDrawer)}
+            openFile={openFileReq ?? undefined}
+            onClose={closeRail}
+          />
+        )}
+      </div>
+      {detailStep && <StepDetailRail step={detailStep} onClose={closeRail} clip={animating} />}
+    </>
+  )
 
   // Squeezable rail (≥xl): a right-side card that pushes the chat with a width
   // transition — same behavior as the workspace. The inner content is pinned to

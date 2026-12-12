@@ -1,17 +1,7 @@
-/**
- * Lightweight cross-component event bus.
- *
- * Convention: when a component mutates data that OTHER mounted components
- * display (e.g. workspace files), it dispatches a named event here. Consumers
- * listen via the corresponding `useOn*` hook and refresh their local state.
- * This avoids global stores / prop drilling / React context for infrequent,
- * fire-and-forget sync.
- *
- * Adding a new sync need means adding a `dispatch*` + `useOn*` pair below —
- * keep the event name in the `msa:` namespace and document it at its
- * definition, so this file stays the single registry of cross-component events.
- */
 import { useEffect } from 'react'
+import { invalidateResources, type ResourceChange } from './resources'
+import { invalidateMcpHealth } from './mcpHealth'
+import type { Scope } from './types'
 
 // ─── URL change (history.replaceState bypass) ───────────────────────────────
 
@@ -36,62 +26,71 @@ export function useOnUrlChange(callback: () => void) {
 
 // ─── Workspace files ────────────────────────────────────────────────────────
 
-/** Dispatch after any operation that changes workspace files from OUTSIDE the
- * consuming panel (e.g. NewProjectModal upload, chat-side file creation).
- * Panels that load their own file list (WorkspacePanel, SessionRightRail)
- * listen and re-fetch. `created` optionally carries paths known to exist NOW
- * (e.g. files a streaming turn just wrote) — listeners can merge them
- * optimistically instead of waiting for the refetch, so a freshly written
- * file never flashes as "deleted". */
-export function dispatchWorkspaceChanged(created?: string[]) {
-  if (typeof window !== 'undefined')
-    window.dispatchEvent(
-      new CustomEvent('msa:workspace-changed', { detail: { created } })
-    )
+/** SSE refreshes management writes; created paths can update cards immediately. */
+export function dispatchWorkspaceChanged(created?: string[], projectId?: string, refresh = true) {
+  if (typeof window === 'undefined') return
+  if (refresh) invalidateResources({ kind: 'workspace', scopes: projectId === undefined ? undefined : [`project:${projectId}`] })
+  window.dispatchEvent(
+    new CustomEvent('msa:workspace-changed', { detail: { created, projectId, refresh } })
+  )
 }
 
 /** Re-run `callback` whenever workspace files are changed by another component. */
 export function useOnWorkspaceChanged(
-  callback: (created?: string[]) => void
+  callback: (created?: string[], refresh?: boolean) => void,
+  projectId?: string
 ) {
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const handler = (e: Event) =>
-      callback((e as CustomEvent<{ created?: string[] }>).detail?.created)
+    const handler = (e: Event) => {
+      const change = (e as CustomEvent<{ created?: string[]; projectId?: string; refresh?: boolean }>).detail
+      if (projectId !== undefined && change?.projectId !== undefined && change.projectId !== projectId) return
+      callback(change?.created, change?.refresh)
+    }
     window.addEventListener('msa:workspace-changed', handler)
     return () => window.removeEventListener('msa:workspace-changed', handler)
-  }, [callback])
+  }, [callback, projectId])
 }
 
 // ─── MCP / Skill configuration ─────────────────────────────────────────────
 
 /** Dispatch after adding, removing, or toggling an MCP or Skill. Consumers
  * (e.g. the Composer pill counts) re-fetch their merged lists. */
-export function dispatchMcpSkillChanged() {
-  if (typeof window !== 'undefined')
-    window.dispatchEvent(new Event('msa:mcp-skill-changed'))
+export function dispatchMcpSkillChanged(change: ResourceChange = {}) {
+  if (typeof window === 'undefined') return
+  if (change.kind) invalidateResources(change)
+  else {
+    invalidateResources({ kind: 'mcps', scopes: change.scopes })
+    invalidateResources({ kind: 'skills', scopes: change.scopes })
+  }
+  if (change.kind !== 'skills') invalidateMcpHealth()
+  window.dispatchEvent(new CustomEvent('msa:mcp-skill-changed', { detail: change }))
 }
 
 /** Re-run `callback` whenever MCP/Skill config is changed by another component. */
-export function useOnMcpSkillChanged(callback: () => void) {
+export function useOnMcpSkillChanged(callback: (change: ResourceChange) => void) {
   useEffect(() => {
     if (typeof window === 'undefined') return
-    window.addEventListener('msa:mcp-skill-changed', callback)
-    return () => window.removeEventListener('msa:mcp-skill-changed', callback)
+    const handler = (event: Event) => callback((event as CustomEvent<ResourceChange>).detail ?? {})
+    window.addEventListener('msa:mcp-skill-changed', handler)
+    return () => window.removeEventListener('msa:mcp-skill-changed', handler)
   }, [callback])
 }
 
 // ─── Model catalog (providers / models / default) ──────────────────────────
 
-/** Dispatch after adding, editing, removing or reordering a provider or model,
- * or changing the default model. Consumers that seed the model catalog into
- * their own state (the Composer picker, the Settings → Models page) re-fetch
- * providers + models + agent settings. Fired by the server-event bridge for
- * `/api/models` and `/api/providers`, so an external API call updates the
- * picker the same way an in-tab edit does. */
-export function dispatchModelsChanged() {
-  if (typeof window !== 'undefined')
-    window.dispatchEvent(new Event('msa:models-changed'))
+/** Local CRUD can notify without refreshing; SSE refreshes the shared catalog. */
+export function dispatchModelsChanged(change: { kind?: 'models' | 'providers'; refresh?: boolean } = {}) {
+  if (typeof window === 'undefined') return
+  if (change.refresh !== false) {
+    if (change.kind !== 'models') {
+      invalidateResources({ kind: 'providers' })
+    }
+    invalidateResources({ kind: 'memoryProviders' })
+    invalidateResources({ kind: 'models' })
+    invalidateResources({ kind: 'agentSettings' })
+  }
+  window.dispatchEvent(new Event('msa:models-changed'))
 }
 
 /** Re-run `callback` whenever the model catalog is changed by another component
@@ -174,18 +173,38 @@ export function useOnSessionInputsChanged(callback: (detail: SessionInputsStatus
 /** Dispatch after saving a project's editable settings (instructions, memory
  * model config, name…). Widgets that cache this data re-fetch when they hear it
  * instead of requiring a full page reload. */
-export function dispatchProjectSettingsChanged() {
-  if (typeof window !== 'undefined')
-    window.dispatchEvent(new Event('msa:project-settings-changed'))
+type SettingsKind = 'agentSettings' | 'instructions' | 'memory' | 'profile' | 'project' | 'searchSettings'
+export interface SettingsChange {
+  kind?: SettingsKind
+  scopes?: Scope[]
+  refresh?: boolean
 }
 
-export function useOnProjectSettingsChanged(callback: () => void) {
+export function dispatchProjectSettingsChanged(change: SettingsChange = {}) {
+  if (typeof window === 'undefined') return
+  if (change.refresh !== false) {
+    if (!change.kind || change.kind === 'agentSettings') invalidateResources({ kind: 'agentSettings' })
+    if (!change.kind || change.kind === 'searchSettings') invalidateResources({ kind: 'searchSettings' })
+  }
+  window.dispatchEvent(new CustomEvent('msa:project-settings-changed', { detail: change }))
+}
+
+export function matchesSettingsChange(change: SettingsChange, kinds?: SettingsKind[], scope?: Scope) {
+  return change.refresh !== false && (!change.kind || !kinds || kinds.includes(change.kind))
+    && (!change.scopes || !scope || change.scopes.includes(scope))
+}
+
+export function useOnProjectSettingsChanged(callback: () => void, kinds?: SettingsKind[], scope?: Scope) {
+  const filter = kinds?.join(',')
   useEffect(() => {
     if (typeof window === 'undefined') return
-    window.addEventListener('msa:project-settings-changed', callback)
-    return () =>
-      window.removeEventListener('msa:project-settings-changed', callback)
-  }, [callback])
+    const handler = (event: Event) => {
+      const change = (event as CustomEvent<SettingsChange>).detail ?? {}
+      if (matchesSettingsChange(change, filter?.split(',') as SettingsKind[] | undefined, scope)) callback()
+    }
+    window.addEventListener('msa:project-settings-changed', handler)
+    return () => window.removeEventListener('msa:project-settings-changed', handler)
+  }, [callback, filter, scope])
 }
 
 // ─── Project list (create / rename / delete a project) ─────────────────────

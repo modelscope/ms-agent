@@ -3,10 +3,11 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from ms_agent.utils.file_lock import locked
+from ms_agent.utils.file_lock import file_lock, locked
 from ms_agent.project.store import JSONFileStore
 from ms_agent.project.types import (DEFAULT_PROJECT_ID, Project, _new_id,
                                     _now_iso)
@@ -244,16 +245,56 @@ class ProjectManager:
         self._save_meta(new)
         return new
 
-    @locked(lambda self, *args, **kwargs: self._projects_root)
-    def delete(self, project_id: str) -> None:
+    @contextmanager
+    def skill_lifecycle(self, project_path: str):
+        """Prevent deletion and gate-file recreation during synchronous commits."""
+        from ms_agent.skill.management.models import SkillManagementError
+
+        with file_lock(self._base / 'project-skill-lifecycle'):
+            with file_lock(self._projects_root):
+                project = self.find_by_path(project_path)
+                if project is None:
+                    raise SkillManagementError(
+                        'PROJECT_NOT_FOUND', 'The project no longer exists.')
+            yield project
+
+    @contextmanager
+    def deleting(self, project_id: str):
+        """Admit deletion before project metadata locks or sidecar cleanup."""
+        from ms_agent.config.skills_manager import SkillsConfigManager
+        from ms_agent.skill.management.usage import (managed_skill_trees,
+                                                     scope_skill_trees,
+                                                     skill_mutation, skill_read)
+
         if project_id == DEFAULT_PROJECT_ID:
             raise ValueError('Cannot delete the default project')
-        project = self.get(project_id)
-        if project is None:
-            return
-        project_dir = self._projects_root / project_id
-        if project_dir.exists():
-            shutil.rmtree(project_dir)
+        with file_lock(self._base / 'project-skill-lifecycle'):
+            # Metadata is atomically published; this unlocked lookup only finds
+            # the gates. The deletion transaction locks metadata AFTER admission.
+            project = self.get(project_id)
+            if project is None:
+                yield None
+                return
+            project_dir = self._projects_root / project_id
+            config = SkillsConfigManager(str(self._base))
+            trees = (scope_skill_trees(config, [], project.path)
+                     | scope_skill_trees(config, [], str(project_dir)))
+            # Include managed ancestors when a mounted project's metadata lives
+            # inside another project's skill directory.
+            trees |= managed_skill_trees([project_dir], global_dir=self._base)
+            with skill_read(trees), ExitStack() as stack:
+                for tree in sorted(trees):
+                    stack.enter_context(skill_mutation(tree))
+                with file_lock(self._projects_root):
+                    yield self.get(project_id)
+
+    def delete(self, project_id: str) -> None:
+        with self.deleting(project_id) as project:
+            if project is None:
+                return
+            project_dir = self._projects_root / project_id
+            if project_dir.exists():
+                shutil.rmtree(project_dir)
 
     def get_default_project(self) -> Project:
         project = self.get(DEFAULT_PROJECT_ID)

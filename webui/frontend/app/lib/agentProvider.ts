@@ -106,6 +106,7 @@ export type MessageSegment =
 export interface AgentInput {
   input_id?: string;
   expected_turn_id?: string | null;
+  expected_input_id?: string | null;
   delivery?: 'queue' | 'steer';
   session_id?: string | null;
   model_id?: string;

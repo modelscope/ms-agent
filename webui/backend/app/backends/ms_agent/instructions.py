@@ -23,10 +23,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from contextlib import ExitStack, contextmanager
 
+from ms_agent.skill.management.usage import skill_admission
 from ms_agent.utils.atomic_file import atomic_write_text
 from ms_agent.utils.file_lock import file_lock, locked
 
-from app.backends.errors import BadRequest
+from app.backends.errors import BadRequest, Conflict
 from app.backends.ms_agent.common import home, pm
 from app.backends.ms_agent.settings_store import settings_lock
 from app.schemas.instruction import Instruction, InstructionUpsert
@@ -87,10 +88,14 @@ def _global_read(wf) -> tuple[str, str]:
     return text, user_region
 
 
-@locked(lambda wf, content: Path(home()) / "settings.json")
-@locked(lambda wf, content: Path(home()) / ".prompt-files")
-def _global_write(wf, content: str) -> None:
-    text = wf.read_home_file(_NAME)
+# Admission must precede metadata locks and cover the CAS commit.
+@skill_admission()
+@locked(lambda wf, *args: Path(home()) / "settings.json")
+@locked(lambda wf, *args: Path(home()) / ".prompt-files")
+def _global_write(wf, content: str, expected: str | None) -> None:
+    text, user_region = _global_read(wf)
+    if expected is not None and user_region.strip() != expected:
+        raise Conflict("Instructions changed elsewhere. Your draft is kept.")
     body = content.strip()
     text = wf.set_free_region(text, body + "\n" if body else "")
     wf.write_home_file(_NAME, text)
@@ -123,9 +128,13 @@ def _project_read(pid: str) -> str:
     return content
 
 
+@skill_admission()
 @locked(lambda pid, *args: Path(home()) / "projects")
 @locked(lambda pid, *args: _project_file(pid))
-def _project_write(pid: str, content: str) -> None:
+def _project_write(pid: str, content: str, expected: str | None) -> None:
+    current = _project_read(pid)
+    if expected is not None and current.strip() != expected:
+        raise Conflict("Instructions changed elsewhere. Your draft is kept.")
     path = _project_file(pid)
     body = content.strip()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -150,11 +159,9 @@ def upsert_instruction(scope: str, body: InstructionUpsert) -> Instruction:
     kind, pid = _parse_scope(scope)
     if kind == "global":
         wf = _wf()
-        _global_read(wf)  # run migration first so we never clobber legacy text
-        _global_write(wf, body.content)
+        _global_write(wf, body.content, body.expected_content)
     else:
-        _project_read(pid)
-        _project_write(pid, body.content)
+        _project_write(pid, body.content, body.expected_content)
     return Instruction(
         scope=scope, content=body.content.strip(),
         updated_at=datetime.now(timezone.utc))

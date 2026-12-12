@@ -1,4 +1,4 @@
-import { Pagination, Segmented } from 'antd'
+import { Button, Pagination, Segmented } from 'antd'
 import { App } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
@@ -6,7 +6,7 @@ import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
 import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
 import { MsaButton } from '~/components/common/MsaButton'
 import { api } from '~/lib/api'
-import { dispatchMcpSkillChanged, useOnMcpSkillChanged } from '~/lib/events'
+import { useMcps } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import { useMcpHealth } from '~/lib/mcpHealth'
 import type { Mcp, Project, Scope } from '~/lib/types'
@@ -41,13 +41,15 @@ export function McpTabPanel({ project }: Props) {
       },
       { replace: true }
     )
-  const [items, setItems] = useState<Mcp[] | null>(null)
+  const { items, failed, refreshing, refresh } = useMcps(activeScope)
+  const retry = () => { void refresh().catch(() => {}) }
   const [importing, setImporting] = useState<ImportSource>(null)
   const [editingMcp, setEditingMcp] = useState<Mcp | null>(null)
   const [viaJson, setViaJson] = useState(false)
   const [page, setPage] = useState(1)
 
   const PAGE_SIZE = 10
+  const currentPage = Math.min(page, Math.max(1, Math.ceil((items?.length ?? 0) / PAGE_SIZE)))
 
   // Reachability, same contract as McpsPanel: the verdicts come from the shared
   // `useMcpHealth` cache (this tab and the composer pill mount together, and
@@ -57,7 +59,6 @@ export function McpTabPanel({ project }: Props) {
   const {
     rows: health,
     sweeping,
-    refresh: refreshHealth,
     check: checkHealth
   } = useMcpHealth()
   const [deepChecking, setDeepChecking] = useState<Set<string>>(new Set())
@@ -75,37 +76,19 @@ export function McpTabPanel({ project }: Props) {
       )
   }
 
-  // `fresh` = a mutation just changed the server set, so the cached sweep is
-  // about the wrong one; a plain mount or scope switch reuses it.
-  const refresh = (fresh = false) =>
-    api
-      .listMcps(activeScope)
-      .then((rows) => {
-        setItems(rows)
-        const known = knownIdsRef.current
-        knownIdsRef.current = new Set(rows.map((r) => r.id))
-        void refreshHealth(fresh)
-        if (known)
-          rows
-            .filter(
-              (r) => r.enabled && r.transport === 'stdio' && !known.has(r.id)
-            )
-            .forEach((r) => deepCheck(r.id))
-      })
-      .catch(() => setItems([]))
-
-  const refreshAndNotify = () => {
-    refresh(true)
-    dispatchMcpSkillChanged()
-  }
   useEffect(() => {
-    refresh()
     setPage(1)
+    knownIdsRef.current = null
   }, [activeScope])
-
-  // Refresh when the set changes elsewhere (the other tab, or an external API
-  // call relayed by the server-event bridge). `fresh` re-runs the health sweep.
-  useOnMcpSkillChanged(() => refresh(true))
+  useEffect(() => {
+    if (!items) return
+    const known = knownIdsRef.current
+    knownIdsRef.current = new Set(items.map((row) => row.id))
+    if (known)
+      items
+        .filter((row) => row.enabled && row.transport === 'stdio' && !known.has(row.id))
+        .forEach((row) => deepCheck(row.id))
+  }, [items])
 
   // Reset state when project changes (the scope itself is URL-driven; a
   // cross-project navigation carries no ?scope, which already means global).
@@ -141,6 +124,7 @@ export function McpTabPanel({ project }: Props) {
           <MsaButton
             variant="tonal"
             className="rounded-[12px] text-[13px]"
+            disabled={items === null || failed}
             onClick={() => setViaJson(true)}
           >
             {t.resources.viaJson}
@@ -158,7 +142,27 @@ export function McpTabPanel({ project }: Props) {
 
       {/* Content */}
       <div className="min-h-0 flex-1 overflow-auto overflow-x-hidden">
-        {items === null ? (
+        {failed && items !== null && items.length > 0 && (
+          <div role="alert" className="mb-4 flex items-center justify-between gap-2 text-sm text-msa-text-2">
+            <span>{t.errors.requestFailed}</span>
+            <Button size="small" loading={refreshing} onClick={retry}>
+              {t.skillManagement.retry}
+            </Button>
+          </div>
+        )}
+        {failed && (items === null || items.length === 0) ? (
+          <div role="alert">
+            <EmptyState
+              size="lg"
+              description={t.errors.requestFailed}
+              action={
+                <EmptyStateAction loading={refreshing} onClick={retry}>
+                  {t.skillManagement.retry}
+                </EmptyStateAction>
+              }
+            />
+          </div>
+        ) : items === null ? (
           <CardSkeletonGrid className="grid grid-cols-1 gap-3 md:grid-cols-2" />
         ) : items.length === 0 ? (
           <EmptyState
@@ -174,7 +178,7 @@ export function McpTabPanel({ project }: Props) {
           <>
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {items
-                .slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+                .slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE)
                 .map((m) => (
                   <McpCard
                     key={m.id}
@@ -192,7 +196,6 @@ export function McpTabPanel({ project }: Props) {
                     }
                     onToggle={async (v) => {
                       await api.updateMcp(m.id, { enabled: v })
-                      refreshAndNotify()
                     }}
                     onReconnect={async () => {
                       try {
@@ -219,7 +222,6 @@ export function McpTabPanel({ project }: Props) {
                     onEdit={() => setEditingMcp(m)}
                     onRemove={async () => {
                       await api.deleteMcp(m.id)
-                      refreshAndNotify()
                     }}
                   />
                 ))}
@@ -227,7 +229,7 @@ export function McpTabPanel({ project }: Props) {
             {items.length > PAGE_SIZE && (
               <div className="mt-3 flex justify-end">
                 <Pagination
-                  current={page}
+                  current={currentPage}
                   pageSize={PAGE_SIZE}
                   total={items.length}
                   onChange={setPage}
@@ -244,8 +246,7 @@ export function McpTabPanel({ project }: Props) {
         open={viaJson}
         scope={activeScope}
         scopeBadge={scopeBadge}
-        items={items ?? []}
-        onSaved={refreshAndNotify}
+        items={failed ? null : items}
         onClose={() => setViaJson(false)}
       />
 
@@ -261,7 +262,6 @@ export function McpTabPanel({ project }: Props) {
         onSaved={() => {
           setImporting(null)
           setEditingMcp(null)
-          refreshAndNotify()
         }}
       />
     </div>

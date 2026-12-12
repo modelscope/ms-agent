@@ -1,4 +1,4 @@
-import { Input, Radio } from 'antd'
+import { App, Input, Radio } from 'antd'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   MemoryModelConfig,
@@ -6,7 +6,9 @@ import {
 } from '~/components/project/MemoryModelConfig'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { MsaTextArea } from '~/components/common/MsaTextArea'
-import { api } from '~/lib/api'
+import { api, ApiError, orThrow } from '~/lib/api'
+import { useLoaderData } from 'react-router'
+import { loadResourceSnapshot, useAgentSettings } from '~/lib/resources'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, Profile } from '~/lib/types'
@@ -18,51 +20,201 @@ export function meta({ matches }: Route.MetaArgs) {
   return [{ title: pageTitle(t, t.settings.navPersonalization, t.settings.title) }]
 }
 
+export async function loader() {
+  const [instruction, profile, agentSettings] = await orThrow(Promise.all([
+    api.getInstruction('global'), api.getProfile(), api.getAgentSettings()
+  ]))
+  return { instruction, profile, agentSettings }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader, [{ kind: 'agentSettings', scope: 'global' }])
+}
+
 export default function PersonalizationSettings() {
   const { t } = useT()
-  const [content, setContent] = useState('')
-  const [loaded, setLoaded] = useState(false)
-  const [profile, setProfile] = useState<Profile | null>(null)
-  const [settings, setSettings] = useState<AgentSettings | null>(null)
+  const { modal } = App.useApp()
+  const mounted = useRef(false)
+  const confirmation = useRef<{ destroy: () => void } | null>(null)
+  const instructionPending = useRef(false)
+  const instructionConflicted = useRef(false)
+  const instructionBlur = useRef(false)
+  const [instructionSaving, setInstructionSaving] = useState(false)
+  const initial = useLoaderData<typeof loader>()
+  const settingsResource = useAgentSettings()
+  const [content, setContent] = useState(initial.instruction.content)
+  const instructionBaseline = useRef(initial.instruction.content)
+  const profileBaseline = useRef(initial.profile)
+  const [profile, setProfile] = useState<Profile | null>(initial.profile)
+  const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
   const settingsVersion = useRef(0)
   const pendingWrites = useRef(0)
-  const saveQueue = useRef<Promise<unknown>>(Promise.resolve())
+  const instructionVersion = useRef(0)
+  const savedInstructionVersion = useRef(0)
+  const instructionRevision = useRef(0)
+  const instructionRead = useRef(0)
+  const profileVersions = useRef({ agent_calls_user: 0, description: 0 })
+  const savedProfileVersions = useRef({ agent_calls_user: 0, description: 0 })
+  const profilePending = useRef({ agent_calls_user: false, description: false })
+  const profileBlur = useRef({ agent_calls_user: false, description: false })
+  const [profileSaving, setProfileSaving] = useState({ agent_calls_user: false, description: false })
+  const profileRevision = useRef(0)
+  const profileRead = useRef(0)
 
-  const load = useCallback(() => {
-    api.getInstruction('global').then((r) => {
-      setContent(r.content)
-      setLoaded(true)
-    })
-    api.getProfile().then(setProfile)
-    const version = settingsVersion.current
-    api.getAgentSettings().then((next) => {
-      if (!pendingWrites.current && version === settingsVersion.current) setSettings(next)
-    })
+  const loadInstruction = useCallback(() => {
+    const revision = instructionRevision.current
+    const read = ++instructionRead.current
+    void api.getInstruction('global', { fresh: true }).then((r) => {
+      if (read === instructionRead.current && revision === instructionRevision.current
+        && !instructionPending.current && !confirmation.current
+        && instructionVersion.current === savedInstructionVersion.current) {
+        instructionBaseline.current = r.content
+        setContent(r.content)
+      }
+    }).catch(() => {})
   }, [])
-
-  useEffect(load, [load])
-  // These same globals are edited from the project rail (InstructionsCard,
-  // memory config) and by external API calls, all relayed as a project-settings
-  // change — re-read so this page reflects them without a manual reload.
-  useOnProjectSettingsChanged(load)
+  const loadProfile = useCallback(() => {
+    const revision = profileRevision.current
+    const read = ++profileRead.current
+    void api.getProfile({ fresh: true }).then((next) => {
+      if (read !== profileRead.current || revision !== profileRevision.current) return
+      profileBaseline.current = next
+      setProfile((current) => {
+        const merged = { ...next }
+        for (const field of ['agent_calls_user', 'description'] as const) {
+          if (current && profileVersions.current[field] !== savedProfileVersions.current[field]) {
+            merged[field] = current[field]
+          }
+        }
+        return merged
+      })
+    }).catch(() => {})
+  }, [])
+  useEffect(() => {
+    mounted.current = true
+    loadInstruction()
+    loadProfile()
+    return () => {
+      mounted.current = false
+      confirmation.current?.destroy()
+      confirmation.current = null
+      instructionRead.current++
+      profileRead.current++
+    }
+  }, [loadInstruction, loadProfile])
+  useOnProjectSettingsChanged(loadInstruction, ['instructions'], 'global')
+  useOnProjectSettingsChanged(loadProfile, ['profile'], 'global')
+  useEffect(() => {
+    if (!pendingWrites.current && settingsResource.items) setSettings(settingsResource.items)
+  }, [settingsResource.items])
 
   const saveInstruction = async () => {
-    if (!loaded) return
+    if (!mounted.current || confirmation.current) return
+    if (instructionPending.current) {
+      instructionBlur.current = true
+      return
+    }
+    if (!instructionConflicted.current && content === instructionBaseline.current) {
+      savedInstructionVersion.current = instructionVersion.current
+      return
+    }
+    const version = instructionVersion.current
+    const accept = (next: { content: string }) => {
+      if (!mounted.current) return
+      instructionRevision.current++
+      instructionBaseline.current = next.content
+      instructionConflicted.current = false
+      savedInstructionVersion.current = version
+      if (version === instructionVersion.current) setContent(next.content)
+    }
+    instructionPending.current = true
+    setInstructionSaving(true)
+    instructionRevision.current++
     try {
-      await api.putInstruction('global', content)
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
+      accept(await api.putInstruction('global', content, instructionBaseline.current, { silent: [409] }))
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 409 || !mounted.current) return
+      instructionConflicted.current = true
+      const latest = await api.getInstruction('global', { fresh: true }).catch(() => null)
+      if (!latest || !mounted.current || version !== instructionVersion.current) return
+      confirmation.current = modal.confirm({
+        title: t.widgets.documentConflictTitle,
+        content: t.widgets.documentConflictHint,
+        okText: t.resources.jsonOverwrite,
+        cancelText: t.widgets.cancel,
+        onOk: async () => {
+          if (!mounted.current || version !== instructionVersion.current) return
+          accept(await api.putInstruction('global', content, latest.content))
+        },
+        afterClose: () => { confirmation.current = null }
+      })
+    } finally {
+      instructionPending.current = false
+      if (mounted.current) setInstructionSaving(false)
     }
   }
 
-  const saveProfile = async (patch: Partial<Profile>) => {
+  useEffect(() => {
+    if (instructionSaving || !instructionBlur.current) return
+    instructionBlur.current = false
+    void saveInstruction()
+  }, [instructionSaving, content])
+
+  const saveProfile = async (patch: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>) => {
+    if (!mounted.current) return
+    const changed: typeof patch = {}
+    for (const field of ['agent_calls_user', 'description'] as const) {
+      if (patch[field] === undefined) continue
+      if (profilePending.current[field]) {
+        // Only a real blur may replay this field after its accepted write.
+        profileBlur.current[field] = true
+      } else if (patch[field] !== profileBaseline.current?.[field]) {
+        changed[field] = patch[field]
+      } else {
+        savedProfileVersions.current[field] = profileVersions.current[field]
+      }
+    }
+    if (!Object.keys(changed).length) return
+    const versions = { ...profileVersions.current }
+    for (const field of ['agent_calls_user', 'description'] as const) {
+      if (changed[field] !== undefined) profilePending.current[field] = true
+    }
+    setProfileSaving({ ...profilePending.current })
+    profileRevision.current++
+    const write = api.putProfile(changed)
     try {
-      const next = await api.putProfile(patch)
-      setProfile(next)
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
+      const next = await write
+      if (!mounted.current) return
+      profileRevision.current++
+      profileBaseline.current = next
+      for (const field of ['agent_calls_user', 'description'] as const) {
+        if (changed[field] !== undefined) savedProfileVersions.current[field] = versions[field]
+      }
+      setProfile((current) => {
+        const merged = { ...next }
+        for (const field of ['agent_calls_user', 'description'] as const) {
+          if (current && profileVersions.current[field] !== savedProfileVersions.current[field]) {
+            merged[field] = current[field]
+          }
+        }
+        return merged
+      })
+    } catch {} finally {
+      for (const field of ['agent_calls_user', 'description'] as const) {
+        if (changed[field] !== undefined) profilePending.current[field] = false
+      }
+      if (mounted.current) setProfileSaving({ ...profilePending.current })
     }
   }
+
+  useEffect(() => {
+    if (!profile) return
+    for (const field of ['agent_calls_user', 'description'] as const) {
+      if (profileSaving[field] || !profileBlur.current[field]) continue
+      profileBlur.current[field] = false
+      void saveProfile({ [field]: profile[field] })
+    }
+  }, [profileSaving, profile])
 
   const updateSettings = async (patch: Partial<AgentSettings>) => {
     if (!settings) return
@@ -72,15 +224,14 @@ export default function PersonalizationSettings() {
     const version = ++settingsVersion.current
     pendingWrites.current++
     setSettings((current) => current ? { ...current, ...patch } : current)
-    const write = saveQueue.current.then(() => api.putAgentSettings(patch))
-    saveQueue.current = write.catch(() => {})
+    const write = api.putAgentSettings(patch)
     try {
       const next = await write
       if (version === settingsVersion.current) setSettings(next)
     } catch {
       // API errors surface via the global toast (see root ApiErrorBridge).
       if (version === settingsVersion.current) {
-        const next = await api.getAgentSettings()
+        const next = await api.getAgentSettings({ fresh: true })
         if (version === settingsVersion.current) setSettings(next)
       }
     } finally {
@@ -97,7 +248,15 @@ export default function PersonalizationSettings() {
         </div>
         <MsaTextArea
           value={content}
-          onChange={(e) => setContent(e.target.value)}
+          onChange={(e) => {
+            instructionVersion.current++
+            if (!instructionPending.current && !instructionConflicted.current && !confirmation.current
+              && e.target.value === instructionBaseline.current) {
+              savedInstructionVersion.current = instructionVersion.current
+            }
+            setContent(e.target.value)
+          }}
+          onFocus={() => { instructionBlur.current = false }}
           onBlur={saveInstruction}
           placeholder={t.settings.personalizationDesc}
           autoSize={{ minRows: 8, maxRows: 8 }}
@@ -117,13 +276,13 @@ export default function PersonalizationSettings() {
             <Input
               value={profile?.agent_calls_user ?? ''}
               placeholder={t.profile.callsPlaceholder}
-              onChange={(e) =>
-                setProfile(
-                  profile
-                    ? { ...profile, agent_calls_user: e.target.value }
-                    : null
-                )
-              }
+              onChange={(e) => {
+                profileVersions.current.agent_calls_user++
+                const value = e.target.value
+                if (!profilePending.current.agent_calls_user && value === profileBaseline.current?.agent_calls_user) savedProfileVersions.current.agent_calls_user = profileVersions.current.agent_calls_user
+                setProfile((current) => current ? { ...current, agent_calls_user: value } : current)
+              }}
+              onFocus={() => { profileBlur.current.agent_calls_user = false }}
               onBlur={() =>
                 profile &&
                 saveProfile({ agent_calls_user: profile.agent_calls_user })
@@ -138,11 +297,13 @@ export default function PersonalizationSettings() {
               value={profile?.description ?? ''}
               placeholder={t.profile.descPlaceholder}
               autoSize={{ minRows: 3, maxRows: 8 }}
-              onChange={(e) =>
-                setProfile(
-                  profile ? { ...profile, description: e.target.value } : null
-                )
-              }
+              onChange={(e) => {
+                profileVersions.current.description++
+                const value = e.target.value
+                if (!profilePending.current.description && value === profileBaseline.current?.description) savedProfileVersions.current.description = profileVersions.current.description
+                setProfile((current) => current ? { ...current, description: value } : current)
+              }}
+              onFocus={() => { profileBlur.current.description = false }}
               onBlur={() =>
                 profile && saveProfile({ description: profile.description })
               }
@@ -209,6 +370,7 @@ export default function PersonalizationSettings() {
               </span>
               <Radio.Group
                 value={settings?.default_memory_backend}
+                disabled={!settings?.default_memory_enabled}
                 onChange={(e) =>
                   updateSettings({ default_memory_backend: e.target.value })
                 }
@@ -222,13 +384,10 @@ export default function PersonalizationSettings() {
             </div>
           </div>
 
-          {/* Vector defaults (extraction / embedding / recall) — gated on the
-              default backend: under defaults-only semantics these rows only
-              pre-fill projects created as vector; the modal remains the full
-              per-project surface. */}
-          {settings?.default_memory_backend === 'vector' && settings && (
+          {settings?.default_memory_backend === 'vector' && (
             <MemoryModelConfig
               value={settings as MemoryModelValue}
+              disabled={!settings.default_memory_enabled}
               onChange={(patch) => updateSettings(patch)}
             />
           )}

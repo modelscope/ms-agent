@@ -197,3 +197,72 @@ class TestProjectManager:
         default = pm.get_default_project()
         opened = pm.open_folder(default.path)
         assert opened.id == DEFAULT_PROJECT_ID
+
+
+@pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
+def test_sdk_delete_checks_alias_reader_before_project_metadata(
+        tmp_path, monkeypatch, layout):
+    from contextlib import contextmanager
+    from pathlib import Path
+    import ms_agent.project.manager as module
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.management import SkillManagementError, SkillUseLease
+
+    manager = ProjectManager(str(tmp_path / 'home'))
+    owner = manager.create('owner', init_workspace=False)
+    tree = Path(owner.path) / layout / 'skills'
+    skill = tree / 'sample'
+    skill.mkdir(parents=True)
+    marker = skill / 'SKILL.md'
+    marker.write_text('---\nname: sample\ndescription: Fixture\n---\nBody')
+    alias = tmp_path / 'alias'
+    alias.symlink_to(owner.path, target_is_directory=True)
+    reader = manager.create('alias', path=str(alias), init_workspace=False)
+    config = SkillsConfigManager(str(manager.base_dir))
+    locking_metadata = []
+    lock = module.file_lock
+
+    @contextmanager
+    def observed(resource, *args, **kwargs):
+        if Path(resource) == manager._projects_root:
+            locking_metadata.append(True)
+        with lock(resource, *args, **kwargs):
+            yield
+
+    with SkillUseLease(manager=config, project_path=reader.path):
+        monkeypatch.setattr(module, 'file_lock', observed)
+        with pytest.raises(SkillManagementError) as error:
+            manager.delete(owner.id)
+        assert error.value.code == 'SKILL_BUSY'
+        # No project metadata lock is entered before content admission succeeds.
+        assert locking_metadata == []
+        assert manager.get(owner.id) is not None
+        assert marker.read_text().endswith('Body')
+    manager.delete(owner.id)
+    assert manager.get(owner.id) is None
+    assert not Path(owner.path).exists()
+    assert manager.get(reader.id) is not None
+    assert locking_metadata == [True]
+
+
+def test_sdk_delete_also_protects_skills_in_the_removed_storage_directory(tmp_path):
+    from pathlib import Path
+    from ms_agent.skill.management import SkillManagementError, SkillUseLease
+
+    manager = ProjectManager(str(tmp_path / 'home'))
+    owner = manager.create('managed', init_workspace=False)
+    tree = Path(owner.path) / '.ms_agent/skills'
+    skill = tree / 'sample'
+    skill.mkdir(parents=True)
+    marker = skill / 'SKILL.md'
+    marker.write_text('---\nname: sample\ndescription: Fixture\n---\nBody')
+    # Updating the SDK path field does not move the original managed storage.
+    manager.update(owner.id, path=str(tmp_path / 'mounted'))
+    with SkillUseLease([tree]):
+        with pytest.raises(SkillManagementError) as error:
+            manager.delete(owner.id)
+        assert error.value.code == 'SKILL_BUSY'
+        assert marker.exists()
+        assert manager.get(owner.id) is not None
+    manager.delete(owner.id)
+    assert not marker.exists()

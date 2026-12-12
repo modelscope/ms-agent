@@ -13,12 +13,11 @@ same `publish`/`subscribe` surface.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, AsyncIterator
+from contextlib import contextmanager
+from threading import Lock
+from typing import Any, AsyncIterator, Iterator
 
-# Per-subscriber buffer. Change notices are tiny and rare; this only bounds a
-# subscriber that has stopped reading (a wedged connection) so it cannot grow
-# without limit. On overflow the oldest notice is dropped for the LATEST, since
-# every notice triggers the same "refresh" and the freshest one wins.
+# Overflow must retain a full resync signal for unrelated resource scopes.
 _QUEUE_MAXSIZE = 128
 
 
@@ -26,36 +25,74 @@ class EventBus:
     """Fan out change notices to every live subscriber, in-process."""
 
     def __init__(self, max_queue: int = _QUEUE_MAXSIZE) -> None:
-        self._subscribers: set[asyncio.Queue] = set()
+        self._subscribers: dict[asyncio.Queue, asyncio.AbstractEventLoop] = {}
+        self._lock = Lock()  # Protect the registry, never operate on queues here.
         self._max = max_queue
 
     def publish(self, event: dict[str, Any]) -> None:
-        """Deliver `event` to every subscriber. Never raises or blocks: a full
-        buffer drops its oldest notice so the newest still lands."""
-        for q in list(self._subscribers):
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:
+        """Deliver on each queue's owning loop, including thread-pool mutations."""
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        with self._lock:
+            subscribers = list(self._subscribers.items())
+        for q, loop in subscribers:
+            if loop is current_loop:
+                self._deliver(q, event)
+            else:
+                try:
+                    loop.call_soon_threadsafe(self._deliver, q, event)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+                    # A loop closed after the snapshot cannot consume notices.
+                    self._unregister(q)
+
+    def _deliver(self, q: asyncio.Queue, event: dict[str, Any]) -> None:
+        """No awaits: enqueue/overflow/refill is atomic on the owning loop."""
+        with self._lock:
+            if q not in self._subscribers:
+                return  # A scheduled notice may outlive a disconnected client.
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            # Regenerate the marker on every overflow so it cannot be evicted.
+            while True:
                 try:
                     q.get_nowait()
-                    q.put_nowait(event)
-                except Exception:
-                    pass
+                except asyncio.QueueEmpty:
+                    break
+            q.put_nowait({'path': '/api/events/resync', 'method': 'RESYNC'})
+            if not q.full():  # max_queue=1 can only retain the resync marker.
+                q.put_nowait(event)
+
+    def _unregister(self, q: asyncio.Queue) -> None:
+        with self._lock:
+            self._subscribers.pop(q, None)
+
+    @contextmanager
+    def subscription(self) -> Iterator[asyncio.Queue[dict[str, Any]]]:
+        """Register immediately on entry; release even without consuming a notice."""
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self._max)
+        with self._lock:
+            self._subscribers[q] = loop
+        try:
+            yield q
+        finally:
+            self._unregister(q)
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
-        """Yield notices until the consumer stops iterating (client disconnect
-        cancels the generator, and the `finally` unregisters the queue)."""
-        q: asyncio.Queue = asyncio.Queue(maxsize=self._max)
-        self._subscribers.add(q)
-        try:
+        """Yield notices until closed or cancelled; preserve lazy registration."""
+        with self.subscription() as q:
             while True:
                 yield await q.get()
-        finally:
-            self._subscribers.discard(q)
 
     @property
     def subscriber_count(self) -> int:
-        return len(self._subscribers)
+        with self._lock:
+            return len(self._subscribers)
 
 
 event_bus = EventBus()

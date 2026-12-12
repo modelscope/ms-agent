@@ -193,6 +193,11 @@ class SessionInputController:
                 self.hold('unavailable')
                 raise
 
+    @staticmethod
+    def _validate_steering_preparation(prepared):
+        if 'initialization_error' in prepared:
+            raise ValueError(str(prepared['initialization_error']))
+
     async def accept(self,
                      input_id: str,
                      request: dict,
@@ -224,9 +229,11 @@ class SessionInputController:
             try:
                 self.validate_files(request)
                 prepared = await prepare(request)
-                if mode == 'steer' and target != self.active_turn:
-                    raise InputConflict(
-                        'The target task has ended; submit again')
+                if mode == 'steer':
+                    if target != self.active_turn:
+                        raise InputConflict(
+                            'The target task has ended; submit again')
+                    self._validate_steering_preparation(prepared)
                 held = ('stopped' if self.stopping or
                         hold_generation != self._hold_generation else None)
                 if held is None and mode == 'queue':
@@ -314,6 +321,8 @@ class SessionInputController:
             raise InputConflict('The task is still stopping')
         item = self._editable(input_id, revision)
         self.validate_files(item['request'])
+        if self.active_turn:
+            self._validate_steering_preparation(item['prepared'])
         if self.active_turn and item['prepared'].get('command'):
             raise InputConflict(
                 'Administrative commands are available after the current '
@@ -345,6 +354,8 @@ class SessionInputController:
         self.validate_files(request)
         prepared = await prepare(request)
         item = self._editable(input_id, revision)
+        if self.active_turn and item['delivery'] == 'steer':
+            self._validate_steering_preparation(prepared)
         for key in ('model_id', 'reasoning_effort'):
             if key in item['prepared']:
                 prepared[key] = item['prepared'][key]

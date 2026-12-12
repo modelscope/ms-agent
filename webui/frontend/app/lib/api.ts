@@ -192,6 +192,58 @@ export function registerRequestCookieReader(reader: () => string): void {
   readRequestCookie = reader
 }
 
+export interface ApiChange {
+  path: string
+  scopes?: Scope[]
+}
+
+const changeListeners = new Set<(change: ApiChange) => void>()
+
+export function subscribeApiChanges(listener: (change: ApiChange) => void) {
+  changeListeners.add(listener)
+  return () => { changeListeners.delete(listener) }
+}
+
+export function notifyApiChange(change: ApiChange) {
+  if (typeof window !== 'undefined') changeListeners.forEach((listener) => listener(change))
+}
+
+function notifyMutation(input: RequestInfo, init: RequestInit | undefined, status: number, data: unknown) {
+  if (typeof window === 'undefined' || typeof input !== 'string'
+    || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(init?.method?.toUpperCase() ?? 'GET')) return
+  const [path, query] = input.split('?')
+  if (!/^\/api\/(mcps|skills|models|providers|agent-settings|instructions|profile|search-settings)(\/|$)/.test(path)
+    && !/^\/api\/projects(\/|$)/.test(path)
+    && !/^\/api\/sessions\/[^/]+\/(model|thinking)$/.test(path)) return
+  if (path.startsWith('/api/skills/') && (status === 202 || path.startsWith('/api/skills/operations/'))) return
+  let scopes: Scope[] | undefined
+  if (/^\/api\/(mcps|skills)(\/|$)/.test(path)) {
+    const rows = Array.isArray(data) ? data : [data]
+    if (rows.length && rows.every((row) => row && typeof row.scope === 'string')) {
+      scopes = [...new Set(rows.map((row) => row.scope as Scope))]
+    } else {
+      try {
+        if (typeof init?.body === 'string') {
+          const body = JSON.parse(init.body)
+          if (typeof body.scope === 'string') scopes = [body.scope]
+        }
+        const id = decodeURIComponent(path.split('/')[3] ?? '')
+        const encoded = path.startsWith('/api/mcps/') ? id : id.startsWith('src::') ? id.slice(5) : ''
+        if (encoded) {
+          const decoded = atob(encoded.replace(/-/g, '+').replace(/_/g, '/'))
+          if (decoded.includes('\x1f')) scopes = [decoded.split('\x1f')[0] as Scope]
+        }
+      } catch {
+        // IDs without scope hints require a full resource refresh.
+      }
+    }
+    if (path.startsWith('/api/skills') && scopes?.includes('global')) scopes = undefined
+  } else if (path === '/api/instructions') {
+    scopes = [(new URLSearchParams(query).get('scope') ?? 'global') as Scope]
+  }
+  notifyApiChange({ path, scopes })
+}
+
 async function json<T>(
   input: RequestInfo,
   init?: RequestInit,
@@ -257,9 +309,9 @@ async function json<T>(
       throw err
     }
 
-    if (isEnvelope(body)) return body.data as T
-    // Fallback: bodiless success or a non-enveloped payload.
-    return (body as T) ?? (undefined as T)
+    const data = isEnvelope(body) ? body.data : body ?? undefined
+    notifyMutation(input, init, res.status, data)
+    return data as T
   })()
   if (key) {
     inflightGets.set(key, run)
@@ -296,6 +348,48 @@ const fp = (path: string) =>
  * Stateless REST helpers. The chat stream is owned by AgentChatProvider +
  * useXChat (see app/lib/agentProvider.ts), not this module.
  */
+const mutationWrites = new Map<string, Promise<unknown>>()
+
+/** Snapshot prior accepted mutations without adding a read to their FIFO. */
+export function waitForApiWrites(key: string): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve()
+  return (mutationWrites.get(key) ?? Promise.resolve()).then(() => {}, () => {})
+}
+
+export function enqueueApiWrite<T>(key: string, run: () => Promise<T>): Promise<T> {
+  if (typeof window === 'undefined') return run()
+  const request = (mutationWrites.get(key) ?? Promise.resolve()).catch(() => {}).then(run)
+  mutationWrites.set(key, request)
+  const clear = () => { if (mutationWrites.get(key) === request) mutationWrites.delete(key) }
+  request.then(clear, clear)
+  return request
+}
+const pendingSkillChecks = new Map<string, Promise<SkillOperation>>()
+const recentSkillChecks = new Map<Scope, { at: number; request: Promise<SkillOperation> }>()
+let skillSettings: Promise<{ auto_check: boolean }> | null = null
+
+export function invalidateSkillSettings() { skillSettings = null }
+
+function checkSkillUpdates(scope: Scope, force = false, skill_ids?: string[]) {
+  const key = JSON.stringify([scope, force, skill_ids ? [...skill_ids].sort() : null])
+  const pending = pendingSkillChecks.get(key)
+  if (pending) return pending
+  const recent = recentSkillChecks.get(scope)
+  if (!force && !skill_ids && recent && Date.now() - recent.at < 60_000)
+    return recent.request
+  const request = json<SkillOperation>('/api/skills/update-checks', {
+    method: 'POST', body: JSON.stringify({ scope, force, skill_ids })
+  }, { silent: true })
+  pendingSkillChecks.set(key, request)
+  if (!skill_ids) recentSkillChecks.set(scope, { at: Date.now(), request })
+  const clear = () => { if (pendingSkillChecks.get(key) === request) pendingSkillChecks.delete(key) }
+  request.then(clear, () => {
+    clear()
+    if (recentSkillChecks.get(scope)?.request === request) recentSkillChecks.delete(scope)
+  })
+  return request
+}
+
 export const api = {
   getAuthStatus: (opts?: JsonOpts) => json<AuthStatus>('/api/auth/status', undefined, opts),
   login: (username: string, password: string) => json<null>('/api/auth/login', {
@@ -351,8 +445,8 @@ export const api = {
   getContext: (id: string, opts: ApiCallOpts = { silent: true }) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, opts),
   retryContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/context/retry`, { method: 'POST' }, opts),
   compactContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }, opts),
-  getSession: (id: string, opts?: ApiCallOpts) =>
-    json<Session>(`/api/sessions/${pid(id)}`, {}, opts),
+  getSession: (id: string, opts?: ApiCallOpts & { signal?: AbortSignal }) =>
+    json<Session>(`/api/sessions/${pid(id)}`, { signal: opts?.signal }, opts),
   listSessionMessages: (id: string, opts?: ApiCallOpts) =>
     json<SessionMessage[]>(`/api/sessions/${pid(id)}/messages`, {}, opts),
   getSessionPlan: (id: string, opts?: ApiCallOpts) =>
@@ -409,18 +503,24 @@ export const api = {
     `/api/sessions/${pid(sessionId)}/export${q({ format, detail })}`,
 
   // MCPs
-  listMcps: (scope?: Scope) => json<Mcp[]>(`/api/mcps${q({ scope })}`),
+  listMcps: (scope?: Scope, opts?: ApiCallOpts) =>
+    json<Mcp[]>(`/api/mcps${q({ scope })}`, undefined, opts),
   createMcp: (body: Omit<Mcp, 'id' | 'created_at'>) =>
     json<Mcp>('/api/mcps', { method: 'POST', body: JSON.stringify(body) }),
   /** Replace a scope's servers with exactly `servers`, in this order — one
    * atomic call for the raw-JSON editor, whose document IS the whole scope.
    * Doing it client-side (delete every server, then re-create) lost everything
    * whenever a later create was rejected. */
-  replaceMcps: (scope: Scope, servers: Omit<Mcp, 'id' | 'created_at'>[]) =>
+  replaceMcps: (
+    scope: Scope,
+    servers: Omit<Mcp, 'id' | 'created_at'>[],
+    expected_servers?: Omit<Mcp, 'id' | 'created_at'>[],
+    opts?: ApiCallOpts
+  ) =>
     json<Mcp[]>('/api/mcps', {
       method: 'PUT',
-      body: JSON.stringify({ scope, servers })
-    }),
+      body: JSON.stringify({ scope, servers, expected_servers })
+    }, opts),
   updateMcp: (
     id: string,
     body: Partial<Omit<Mcp, 'id' | 'created_at' | 'scope'>>
@@ -440,22 +540,26 @@ export const api = {
    *  every surface, rather than calling this per mount. */
   reconnectMcp: (id: string) =>
     json<{ scheduled: number; status: 'scheduled' }>(`/api/mcps/${pid(id)}/reconnect`, { method: 'POST' }),
-  listMcpHealth: () => json<McpHealth[]>('/api/mcps/health'),
+  listMcpHealth: (opts?: ApiCallOpts) => json<McpHealth[]>('/api/mcps/health', undefined, opts),
 
   // Skills
   listSkills: (scope?: Scope, opts?: ApiCallOpts) =>
     json<Skill[]>(`/api/skills${q({ scope })}`, undefined, opts),
-  skillManagementSettings: () =>
-    json<{ auto_check: boolean }>(
-      '/api/skills/management-settings',
-      undefined,
-      { silent: true }
-    ),
-  setSkillManagementSettings: (auto_check: boolean) =>
-    json<{ auto_check: boolean }>('/api/skills/management-settings', {
-      method: 'PATCH',
-      body: JSON.stringify({ auto_check })
-    }),
+  skillManagementSettings: () => {
+    if (!skillSettings) {
+      const request = json<{ auto_check: boolean }>('/api/skills/management-settings', undefined, { silent: true, fresh: true })
+      skillSettings = request
+      request.catch(() => { if (skillSettings === request) skillSettings = null })
+    }
+    return skillSettings
+  },
+  setSkillManagementSettings: async (auto_check: boolean) => {
+    const settings = await json<{ auto_check: boolean }>('/api/skills/management-settings', {
+      method: 'PATCH', body: JSON.stringify({ auto_check })
+    })
+    skillSettings = Promise.resolve(settings)
+    return settings
+  },
   inspectSkillSource: (scope: Scope, source: string) =>
     json<SkillOperation<SkillSourcePreview>>(
       '/api/skills/sources/inspect',
@@ -475,12 +579,7 @@ export const api = {
       },
       { silent: true }
     ),
-  checkSkillUpdates: (scope: Scope, force = false, skill_ids?: string[]) =>
-    json<SkillOperation>(
-      '/api/skills/update-checks',
-      { method: 'POST', body: JSON.stringify({ scope, force, skill_ids }) },
-      { silent: true }
-    ),
+  checkSkillUpdates,
   prepareSkillUpdate: (id: string, kind: 'update' | 'restore') =>
     json<SkillOperation<SkillPlan>>(
       `/api/skills/${pid(id)}/${kind}-plans`,
@@ -524,8 +623,8 @@ export const api = {
       undefined,
       { silent: true }
     ),
-  skillOperation: <T = unknown>(id: string) =>
-    json<SkillOperation<T>>(`/api/skills/operations/${pid(id)}`, undefined, {
+  skillOperation: <T = unknown>(id: string, signal?: AbortSignal) =>
+    json<SkillOperation<T>>(`/api/skills/operations/${pid(id)}`, { signal }, {
       silent: true,
       fresh: true
     }),
@@ -583,7 +682,7 @@ export const api = {
     json<void>(`/api/skills/${pid(id)}`, { method: 'DELETE' }),
 
   // Memory — project-scoped items. 400s when the project has memory off.
-  listMemoryProviders: () => json<MemoryProviderOption[]>('/api/memory/providers'),
+  listMemoryProviders: (opts?: ApiCallOpts) => json<MemoryProviderOption[]>('/api/memory/providers', undefined, opts),
   checkMemoryModels: (body: {
     memory_llm_provider_id: string | null
     memory_llm_model: string | null
@@ -628,11 +727,11 @@ export const api = {
   // 400). Same store as the item endpoints above, viewed wholesale.
   getMemoryDoc: (projectId: string, opts?: ApiCallOpts) =>
     json<MemoryDoc>(`/api/projects/${pid(projectId)}/memory/doc`, {}, opts),
-  putMemoryDoc: (projectId: string, content: string) =>
+  putMemoryDoc: (projectId: string, content: string, expectedContent: string, opts?: ApiCallOpts) =>
     json<MemoryDoc>(`/api/projects/${pid(projectId)}/memory/doc`, {
       method: 'PUT',
-      body: JSON.stringify({ content })
-    }),
+      body: JSON.stringify({ content, expected_content: expectedContent })
+    }, opts),
 
   // Workspace files
   listWorkspaceFiles: (projectId: string, opts?: ApiCallOpts) =>
@@ -703,12 +802,12 @@ export const api = {
       },
       opts
     ),
-  putWorkspaceFile: (projectId: string, path: string, content: string) =>
+  putWorkspaceFile: (projectId: string, path: string, content: string, expectedVersion: string) =>
     json<WorkspaceFile>(
       `/api/projects/${pid(projectId)}/workspace/files/${fp(path)}`,
       {
         method: 'PUT',
-        body: JSON.stringify({ content })
+        body: JSON.stringify({ content, expected_version: expectedVersion })
       }
     ),
   // Rename or move a file/folder within the workspace (both paths are
@@ -730,28 +829,28 @@ export const api = {
 
   // Instructions (single blob per scope). Used by the personalization page +
   // the project rail's InstructionsCard.
-  getInstruction: (scope: Scope) =>
-    json<Instruction>(`/api/instructions${q({ scope })}`),
-  putInstruction: (scope: Scope, content: string) =>
-    json<Instruction>(`/api/instructions${q({ scope })}`, {
+  getInstruction: (scope: Scope, opts?: ApiCallOpts) =>
+    json<Instruction>(`/api/instructions${q({ scope })}`, undefined, opts),
+  putInstruction: (scope: Scope, content: string, expectedContent: string, opts?: ApiCallOpts) =>
+    enqueueApiWrite(`instructions:${scope}`, () => json<Instruction>(`/api/instructions${q({ scope })}`, {
       method: 'PUT',
-      body: JSON.stringify({ content })
-    }),
+      body: JSON.stringify({ content, expected_content: expectedContent })
+    }, opts)),
 
   // Profile (global singleton — user.md analogue)
-  getProfile: () => json<Profile>('/api/profile'),
+  getProfile: (opts?: ApiCallOpts) => json<Profile>('/api/profile', undefined, opts),
   putProfile: (
     body: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>
   ) =>
-    json<Profile>('/api/profile', {
+    enqueueApiWrite('profile', () => json<Profile>('/api/profile', {
       method: 'PUT',
       body: JSON.stringify(body)
-    }),
+    })),
 
   // Providers + Models
   getCatalogStatus: () => json<CatalogStatus>('/api/model-catalog'),
   updateCatalog: () => json<CatalogStatus>('/api/model-catalog/update', { method: 'POST' }),
-  listProviders: () => json<Provider[]>('/api/providers'),
+  listProviders: (opts?: ApiCallOpts) => json<Provider[]>('/api/providers', undefined, opts),
   createProvider: (body: {
     id: string
     /** Optional — the server falls back to the id. */
@@ -845,16 +944,16 @@ export const api = {
   retryVision: (id: string) =>
     json<Model>(`/api/models/${pid(id)}/vision/retry`, { method: 'POST' }),
 
-  getAgentSettings: () => json<AgentSettings>('/api/agent-settings'),
+  getAgentSettings: (opts?: ApiCallOpts) => json<AgentSettings>('/api/agent-settings', undefined, opts),
   putAgentSettings: (body: Partial<AgentSettings>, opts?: ApiCallOpts) =>
-    json<AgentSettings>('/api/agent-settings', {
+    enqueueApiWrite('agent-settings', () => json<AgentSettings>('/api/agent-settings', {
       method: 'PUT',
       body: JSON.stringify(body)
-    }, opts),
+    }, opts)),
 
   listSearchProviders: () =>
     json<SearchProvider[]>('/api/search-settings/providers'),
-  getSearchSettings: () => json<SearchSettings>('/api/search-settings'),
+  getSearchSettings: (opts?: ApiCallOpts) => json<SearchSettings>('/api/search-settings', undefined, opts),
   putSearchSettings: (body: SearchSettingsUpdate) =>
     json<SearchSettings>('/api/search-settings', {
       method: 'PUT',

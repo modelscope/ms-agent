@@ -11,10 +11,11 @@ import {
 import { IconButton } from '~/components/common/IconButton'
 import { Sidebar } from '~/components/layout/Sidebar'
 import { api, orThrow } from '~/lib/api'
-import { useOnMcpSkillChanged } from '~/lib/events'
 import { recordLastAppRoute } from '~/lib/lastAppRoute'
 import { useModelChanged } from '~/lib/modelChanged'
 import { PresenceProvider } from '~/lib/presenceContext'
+import { loadResourceSnapshot } from '~/lib/resources'
+import type { Route } from './+types/app'
 import SidebarToggleIcon from '~/assets/icons/sidebar-toggle.svg?react'
 
 const MD = '(min-width: 768px)'
@@ -76,6 +77,12 @@ export async function loader() {
   }
 }
 
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader, (
+    ['providers', 'models', 'agentSettings', 'mcps', 'skills', 'searchSettings'] as const
+  ).map((kind) => ({ kind, scope: 'global' })))
+}
+
 // Moving between sessions re-ran this whole loader — eight backend calls, six of
 // which (providers/models/agentSettings/global MCPs/global skills/search) are
 // GLOBAL config that navigating cannot possibly change. The scan behind
@@ -124,23 +131,8 @@ export default function AppLayout() {
   const [sidebarDrawer, setSidebarDrawer] = useState(false)
   const location = useLocation()
 
-  // Global MCPs/skills come from this loader, and `shouldRevalidate` above
-  // refuses to re-run on a route change — so a mutation has to say so, exactly
-  // like session/model edits already do. Composer refreshes its own state on
-  // this same event, but that only fixes the instance that is mounted: it is
-  // rendered per route (ChatView, ProjectOverviewView), so the next one seeds
-  // from this loader again and would snap back to the pre-edit list.
-  //
-  // `agentSettings` needs the same treatment: opening a session restores the
-  // model it was held with by PUTting the global setting
-  // (`useRestoreSessionModel`), which leaves the snapshot naming a model the
-  // next turn will NOT run on — a pill that disagrees with the backend.
-  //
-  // Passed by reference, not wrapped: the hooks re-register their listeners
-  // whenever the callback identity changes.
   const revalidator = useRevalidator()
   const { revalidate } = revalidator
-  useOnMcpSkillChanged(revalidate)
   useModelChanged(revalidate)
 
   // Every channel above reaches this loader through `revalidate()`, and any of

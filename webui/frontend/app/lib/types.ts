@@ -395,6 +395,7 @@ export interface WorkspaceFile {
   preview?: string | null
   // Full text content, only present on single-file GET (null for binary/folders).
   content?: string | null
+  version?: string | null
   // Best-effort MIME type (from the extension). Used to pick the preview:
   // text -> Monaco, image/video/audio -> media element, else -> unsupported.
   content_type?: string | null
@@ -550,8 +551,8 @@ export interface SearchSettings {
 }
 
 export interface SearchSettingsUpdate {
-  enabled: boolean
-  provider: string
+  enabled?: boolean
+  provider?: string
   /** Omit to keep the stored key, '' to clear it, text to replace it. */
   api_key?: string
 }

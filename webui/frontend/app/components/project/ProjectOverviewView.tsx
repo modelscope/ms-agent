@@ -14,7 +14,7 @@ import {
   Typography
 } from 'antd'
 import type { MenuProps } from 'antd'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useRevalidator, useSearchParams } from 'react-router'
 import { Composer } from '~/components/common/Composer'
 import { IconButton } from '~/components/common/IconButton'
@@ -25,7 +25,8 @@ import { ApiError, api, describeFailure } from '~/lib/api'
 import { conversationMessages, useSessionChat } from '~/lib/sessionChat'
 import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
 import { MessageList } from '~/components/messages/MessageList'
-import { dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
+import { dispatchWorkspaceChanged } from '~/lib/events'
+import { useWorkspaceFiles } from '~/lib/resources'
 import { useSpin } from '~/lib/useSpin'
 import type { AgentInput, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import {
@@ -76,9 +77,15 @@ export function ProjectOverviewView({
   const navigate = useNavigate()
   const revalidator = useRevalidator()
   const [searchParams, setSearchParams] = useSearchParams()
-  const chat = useSessionChat(null)
+  const chat = useSessionChat(null, undefined, project.id)
   const draftKey = `project:${project.id}:new`
-  const navigating = useRef(false)
+  const scope = useMemo(() => ({ navigating: false }), [project.id])
+  const currentScope = useRef<typeof scope | null>(scope)
+  currentScope.current = scope
+  useLayoutEffect(() => {
+    currentScope.current = scope
+    return () => { currentScope.current = null }
+  }, [scope])
   const items = conversationMessages(chat.state, chat.sending, chat.failures)
   const onError = (error: unknown, message?: AgentInput['message']) => {
     chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
@@ -113,11 +120,14 @@ export function ProjectOverviewView({
       project_id: project.id, model_id: modelId, reasoning_effort: reasoningEffort, delivery,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    if (navigating.current) return
-    navigating.current = true
+    if (currentScope.current !== scope || scope.navigating) return
+    scope.navigating = true
     await chat.settled()
+    if (currentScope.current !== scope) return
     await revalidator.revalidate()
+    if (currentScope.current !== scope) return
     await chat.settled()
+    if (currentScope.current !== scope) return
     preserveComposerDraft(draftKey)
     const draft = readComposerDraft(draftKey)
     if (draft) saveComposerDraft(receipt.session_id, draft)
@@ -284,6 +294,7 @@ export function ProjectOverviewView({
                 children: (
                   <WorkspacePanel
                     project={project}
+                    active={activeTab === 'workspace'}
                     onOpenFile={openWorkspaceFile}
                     onNewEntry={startWorkspaceEntry}
                   />
@@ -466,10 +477,12 @@ function RecentChats({
 
 function WorkspacePanel({
   project,
+  active,
   onOpenFile,
   onNewEntry
 }: {
   project: Project
+  active: boolean
   /** Preview a file in the workspace rail drawer. */
   onOpenFile: (path: string) => void
   /** Create an entry in `dir` — opens the same rail, which names it inline. */
@@ -479,7 +492,11 @@ function WorkspacePanel({
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const { t } = useT()
   const { message } = App.useApp()
-  const [files, setFiles] = useState<WorkspaceFile[] | null>(null)
+  const { items, failed, refresh } = useWorkspaceFiles(project.id)
+  useEffect(() => {
+    if (active) void refresh().catch(() => {})
+  }, [active, refresh])
+  const files = items ?? (failed ? [] : null)
   const [refreshing, spin] = useSpin()
   const [currentPath, setCurrentPath] = useState('')
   const [downloadingAll, setDownloadingAll] = useState(false)
@@ -493,19 +510,6 @@ function WorkspacePanel({
       folderInputRef.current.setAttribute('directory', '')
     }
   }, [])
-
-  const loadFiles = () =>
-    api
-      .listWorkspaceFiles(project.id)
-      .then(setFiles)
-      .catch(() => setFiles([]))
-
-  useEffect(() => {
-    loadFiles()
-  }, [project.id])
-
-  // Re-fetch when another component uploads/creates files in this workspace.
-  useOnWorkspaceChanged(loadFiles)
 
   const handleUpload = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return
@@ -522,9 +526,8 @@ function WorkspacePanel({
         .catch(() => {})
     )
     await Promise.all(uploads)
-    // Broadcast: refreshes this table (own listener), the workspace rail and
-    // any chat file cards.
-    dispatchWorkspaceChanged()
+    // SSE provides the authoritative shared-list refresh after management CRUD.
+    dispatchWorkspaceChanged(undefined, project.id, false)
   }
 
   // Zip the whole workspace and download it as `<project>.zip`.
@@ -745,7 +748,7 @@ function WorkspacePanel({
                     />
                   }
                   disabled={refreshing}
-                  onClick={() => spin(loadFiles)}
+                  onClick={() => spin(() => refresh().catch(() => {}))}
                 />
               </Tooltip>
               <Dropdown
@@ -907,7 +910,7 @@ function WorkspacePanel({
                           await api
                             .deleteWorkspaceFile(project.id, record.path)
                             .catch(() => {})
-                          dispatchWorkspaceChanged()
+                          dispatchWorkspaceChanged(undefined, project.id, false)
                         }}
                         okText={t.workspace.delete}
                         cancelText={t.workspace.cancel}
@@ -942,7 +945,7 @@ function WorkspacePanel({
                     />
                   }
                   disabled={refreshing}
-                  onClick={() => spin(loadFiles)}
+                  onClick={() => spin(() => refresh().catch(() => {}))}
                 />
               </Tooltip>
               <Dropdown

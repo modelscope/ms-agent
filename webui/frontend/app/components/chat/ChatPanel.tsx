@@ -34,6 +34,7 @@ export interface ChatComposerCtx {
     delivery?: 'queue' | 'steer'
   ) => Promise<void>
   loading: boolean
+  isEmpty: boolean
   abort: () => void
   /** Update the project context (only meaningful when sessionId is null). */
   setProjectOverride: (projectId: string | null) => void
@@ -50,6 +51,7 @@ interface ChatPanelProps {
   sessionId: string | null
   prepareModel?: () => Promise<{ modelId: string; reasoningEffort?: ReasoningEffort }>
   projectId: string | null
+  onProjectChange?: (projectId: string | null) => void
   /**
    * Whether the workspace rail is open in side-by-side (lg) mode. When true
    * the content column narrows to w-[80%]; otherwise it fills the width
@@ -64,16 +66,7 @@ interface ChatPanelProps {
   /** Fired when a user-attached file card is clicked (host opens the rail and
    * selects that workspace file). */
   onOpenFile?: OnOpenFile
-  /**
-   * Custom composer rendered in place of the default Welcome+Sender empty
-   * state. Receives the session's durable submission callback.
-   */
-  renderEmpty?: (ctx: ChatComposerCtx) => React.ReactNode
-  /**
-   * Custom sender rendered at the bottom in the message-list state. Passing
-   * this also forces the message-list layout — useful when the host wants the
-   * "chat" look even before any messages exist (e.g. session view).
-   */
+  renderWelcome?: (ctx: ChatComposerCtx) => React.ReactNode
   renderSender?: (ctx: ChatComposerCtx) => React.ReactNode
   /**
    * Submit this message exactly once on mount. Used by ProjectOverview to
@@ -139,8 +132,8 @@ function toThinkingTasks(tasks: SessionPlanTask[]): ThinkingTask[] {
 }
 
 export function ChatPanel({
-  sessionId, prepareModel, projectId, workspaceOpen, onOpenStep, onOpenFile,
-  renderEmpty, renderSender, autoSubmitMessage, autoSubmitFiles,
+  sessionId, prepareModel, projectId, onProjectChange, workspaceOpen, onOpenStep, onOpenFile,
+  renderWelcome, renderSender, autoSubmitMessage, autoSubmitFiles,
   autoSubmitSegments, initialMessages, initialPlan, initialArtifacts,
   initialRunning, onSessionStarted
 }: ChatPanelProps) {
@@ -150,14 +143,14 @@ export function ChatPanel({
   revalidateRef.current = revalidator.revalidate
   const hydrated = useHydrated()
   const listRef = useRef<MessageListHandle>(null)
-  const [projectOverride, setProjectOverride] = useState<string | null>(null)
-  const [startedSessionId, setStartedSessionId] = useState<string | null>(null)
-  const announcedSession = useRef(sessionId)
+  const scope = useMemo(() => ({ announcedSession: sessionId }), [sessionId, projectId])
+  const currentScope = useRef(scope)
+  currentScope.current = scope
+  const [started, setStarted] = useState<{ scope: typeof scope; sessionId: string } | null>(null)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  const sid = sessionId ?? startedSessionId
-  const effectiveProject = projectOverride ?? projectId
-  const chat = useSessionChat(sid, initialMessages)
+  const sid = sessionId ?? (started?.scope === scope ? started.sessionId : null)
+  const chat = useSessionChat(sessionId, initialMessages, projectId)
   const { state } = chat
   const onError = useCallback((error: unknown, message?: AgentInput['message']) => {
     chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
@@ -174,15 +167,23 @@ export function ChatPanel({
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [autoFailed, setAutoFailed] = useState(false)
   const refreshPlan = useCallback(() => {
-    if (sid) void api.getSessionPlan(sid).then(setPlan).catch(() => {})
-  }, [sid])
+    if (sid) void api.getSessionPlan(sid).then(value => {
+      if (mounted.current && currentScope.current === scope) setPlan(value)
+    }).catch(() => {})
+  }, [sid, scope])
   const refreshArtifacts = useCallback(() => {
-    if (sid) void api.listArtifacts(sid).then(setArtifacts).catch(() => {})
-  }, [sid])
+    if (sid) void api.listArtifacts(sid).then(value => {
+      if (mounted.current && currentScope.current === scope) setArtifacts(value)
+    }).catch(() => {})
+  }, [sid, scope])
   useEffect(refreshPlan, [refreshPlan])
   useEffect(refreshArtifacts, [refreshArtifacts])
-  useOnWorkspaceChanged(refreshArtifacts)
+  const onWorkspaceChanged = useCallback((_created?: string[], refresh = true) => {
+    if (refresh) refreshArtifacts()
+  }, [refreshArtifacts])
+  useOnWorkspaceChanged(onWorkspaceChanged, projectId ?? undefined)
 
   const latest = [...state.active].reverse().find(item => item.message.role === 'assistant')?.message
   const tasks = [...(latest?.parts ?? [])].reverse().find(part => part.kind === 'tasks')
@@ -200,13 +201,26 @@ export function ChatPanel({
   const fileSignature = filePaths.join('|')
   useEffect(() => {
     if (!fileSignature) return
-    dispatchWorkspaceChanged(fileSignature.split('|'))
+    dispatchWorkspaceChanged(fileSignature.split('|'), projectId ?? undefined)
     const timer = setTimeout(refreshArtifacts, 400)
     return () => clearTimeout(timer)
-  }, [fileSignature, refreshArtifacts])
+  }, [fileSignature, projectId, refreshArtifacts])
 
   const wasRunning = useRef(false)
   const completedHistory = useRef(initialMessages?.length ?? 0)
+  const [renderedScope, setRenderedScope] = useState(scope)
+  if (renderedScope !== scope) {
+    setRenderedScope(scope)
+    setStarted(null)
+    setHasConversation(false)
+    setStopping(false)
+    setContextActivity(null)
+    setPlan(initialPlan ?? null)
+    setArtifacts(initialArtifacts ?? [])
+    setAutoFailed(false)
+    wasRunning.current = false
+    completedHistory.current = initialMessages?.length ?? 0
+  }
   useEffect(() => {
     if (!sid) return
     if (state.running && !wasRunning.current) dispatchSessionStarted(sid)
@@ -215,11 +229,11 @@ export function ChatPanel({
       revalidateRef.current()
       refreshPlan()
       refreshArtifacts()
-      dispatchWorkspaceChanged()
+      dispatchWorkspaceChanged(undefined, projectId ?? undefined)
     }
     wasRunning.current = state.running
     completedHistory.current = state.history.length
-  }, [sid, state.running, state.history.length, refreshPlan, refreshArtifacts])
+  }, [sid, projectId, state.running, state.history.length, refreshPlan, refreshArtifacts])
 
   const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[],
     modelId?: string, reasoningEffort?: ReasoningEffort, delivery?: 'queue' | 'steer') => {
@@ -229,21 +243,25 @@ export function ChatPanel({
     // the active task's model; queued inputs keep their admission-time choice.
     const selection = sid ? undefined : modelId ? { modelId, reasoningEffort } : await prepareModel?.()
     const receipt = await chat.submit({
-      session_id: sid, project_id: effectiveProject, delivery,
+      session_id: sid, project_id: projectId, delivery,
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    if (!mounted.current) return
-    if (!sid && announcedSession.current !== receipt.session_id) {
-      announcedSession.current = receipt.session_id
+    const sessionStarted = !sid && scope.announcedSession !== receipt.session_id
+    if (sessionStarted) {
+      scope.announcedSession = receipt.session_id
+      // Admission binding must survive viewer unmount for later failure recovery.
+      onSessionStarted?.(receipt.session_id, receipt.project_id)
+    }
+    if (!mounted.current || currentScope.current !== scope) return
+    if (sessionStarted) {
       preserveComposerDraft('new-chat')
       const draft = readComposerDraft('new-chat')
       if (draft) saveComposerDraft(receipt.session_id, draft)
-      setStartedSessionId(receipt.session_id)
+      setStarted({ scope, sessionId: receipt.session_id })
       window.history.replaceState(window.history.state, '',
         `/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
       dispatchUrlChange()
-      onSessionStarted?.(receipt.session_id, receipt.project_id)
       revalidator.revalidate()
     }
     refreshPlan()
@@ -254,15 +272,17 @@ export function ChatPanel({
     setStopping(true)
     try { await api.interruptChat(sid, state.turn_id) }
     catch (error) { onError(error) }
-    finally { setStopping(false); chat.refresh() }
+    finally {
+      if (mounted.current && currentScope.current === scope) { setStopping(false); chat.refresh() }
+    }
   }
 
   const autoSent = useRef(false)
-  const [autoFailed, setAutoFailed] = useState(false)
   const submitPrefill = async () => {
-    setAutoFailed(false)
+    if (mounted.current && currentScope.current === scope) setAutoFailed(false)
     try { await handleSubmit(autoSubmitMessage ?? '', autoSubmitFiles, autoSubmitSegments) }
     catch (error) {
+      if (!mounted.current || currentScope.current !== scope) return
       setAutoFailed(true)
       onError(error, { role: 'user', content: autoSubmitSegments?.length ? autoSubmitSegments : autoSubmitMessage ?? '', files: autoSubmitFiles })
     }
@@ -275,29 +295,29 @@ export function ChatPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSubmitMessage, autoSubmitSegments, autoSubmitFiles])
 
+  const isEmpty = !!renderWelcome && !hasConversation && !items.length
+    && !state.pending.length && !loading
+  const [columnMotion, setColumnMotion] = useState({ isEmpty, workspaceOpen, animate: true })
+  if (columnMotion.isEmpty !== isEmpty || columnMotion.workspaceOpen !== workspaceOpen) {
+    setColumnMotion({ isEmpty, workspaceOpen, animate: columnMotion.isEmpty === isEmpty })
+  }
+  const widthTransitionCls = columnMotion.animate
+    ? 'motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)]' : ''
   const ctx: ChatComposerCtx = {
     refreshMessages: chat.refresh, onContextActivityChange: setContextActivity,
-    submit: handleSubmit, onError, loading,
-    abort: () => { void stop() }, setProjectOverride, thinking,
+    submit: handleSubmit, onError, loading, isEmpty,
+    abort: () => { void stop() }, setProjectOverride: onProjectChange ?? (() => {}), thinking,
     pendingInputs: chat.pendingInputs, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
     scrollToBottom: () => listRef.current?.scrollToBottom()
   }
-  // Withdrawing the last queued input must not remount its draft editor.
-  // Keep the empty-state editor mounted until admission, so rejection restores its draft.
-  if (!hasConversation && !state.history.length && !state.active.length && !state.pending.length && !loading && renderEmpty) {
-    return <div className="flex min-h-0 flex-1 flex-col rounded-[16px] bg-msa-fill-0">
-      {items.length > 0 && <div className="flex max-h-[40%] min-h-0 flex-col px-4 pt-4 sm:px-9">
-        <MessageList items={items} onOpenFile={onOpenFile} onError={onError} />
-      </div>}
-      {autoFailed && <div className="px-4 sm:px-9"><Button onClick={() => void submitPrefill()}>{t.home.send}</Button></div>}
-      {renderEmpty(ctx)}
-    </div>
-  }
-  const columnCls = `mx-auto flex w-full max-w-full flex-col motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)] ${workspaceOpen ? 'xl:w-[calc(100cqw-var(--chat-rail-width)-72px)]' : 'xl:w-[calc((100cqw-72px)*0.8)]'}`
+  const columnCls = `mx-auto flex w-full max-w-full flex-col ${widthTransitionCls} ${workspaceOpen ? 'xl:w-[calc(100cqw-var(--chat-rail-width)-72px)]' : 'xl:w-[calc((100cqw-72px)*0.8)]'}`
+  const senderColumnCls = isEmpty
+    ? `mx-auto flex w-full flex-col ${widthTransitionCls} ease-[cubic-bezier(0.4,0,0.2,1)] ${workspaceOpen ? 'max-w-[900px] xl:w-[calc(100cqw-var(--chat-rail-width)-48px)]' : 'xl:max-w-[900px] xl:w-[calc((100cqw-48px)*0.8)]'}`
+    : columnCls
   return (
-    <div className="flex min-h-0 flex-1 flex-col py-[14px]">
-      <div className="relative flex min-h-0 flex-1 flex-col px-4 sm:px-9">
-        {hydrated && <MessageNavRail items={items} listRef={listRef} />}
+    <div className={`flex min-h-0 flex-1 flex-col ${isEmpty ? 'rounded-[16px] bg-msa-fill-0' : 'py-[14px]'}`}>
+      <div className={`relative min-h-0 flex-1 flex-col px-4 sm:px-9 ${isEmpty ? 'hidden' : 'flex'}`}>
+        {hydrated && !isEmpty && <MessageNavRail items={items} listRef={listRef} />}
         <div className={`${columnCls} min-h-0 flex-1`}>
           {hydrated ? <ArtifactDeletedProvider value={artifactDeleted}>
             <MessageList ref={listRef} items={items} sessionId={sid}
@@ -311,8 +331,9 @@ export function ChatPanel({
           </div>}
         </div>
       </div>
-      <div className="px-4 sm:px-9">
-        <div className={columnCls}>
+      <div className={`px-4 ${isEmpty ? 'flex min-h-0 flex-1 flex-col justify-center sm:px-[24px]' : 'shrink-0 sm:px-9'}`}>
+        <div className={senderColumnCls}>
+          {isEmpty && renderWelcome?.(ctx)}
           {chat.connectionError && <p role="status" className="mb-2 text-xs text-msa-text-3">
             {t.followUp.reconnecting}
           </p>}

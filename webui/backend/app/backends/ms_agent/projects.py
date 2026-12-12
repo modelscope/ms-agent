@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from ms_agent.utils.file_lock import locked
+from ms_agent.utils.file_lock import file_lock, locked
 
 from app.backends.errors import BadRequest, NotFound
 from app.backends.ms_agent import sidecar
@@ -64,11 +64,11 @@ def create_project(body: ProjectCreate) -> Project:
     default_enabled, default_backend = _memory_defaults()
     mem_enabled = body.memory_enabled if body.memory_enabled is not None else default_enabled
     mem_backend = body.memory_backend if body.memory_backend is not None else default_backend
+    if not mem_enabled:
+        mem_backend = "file"
 
     if body.local_path:
-        from ms_agent.project.paths import project_key
-
-        existing = manager.get(project_key(str(Path(body.local_path).expanduser().resolve())))
+        existing = manager.find_by_path(body.local_path)
         if existing is not None:
             return project_to_schema(existing)
         # "use an existing folder": path is identity, dedups on reopen.
@@ -89,7 +89,7 @@ def create_project(body: ProjectCreate) -> Project:
         )
     side: dict = {
         "memory_models": _memory_models_from(
-            body, sidecar.get("agent_settings", "memory_models", {}) or {})
+            body, sidecar.get("agent_settings", "memory_models", {}) or {}) if mem_enabled else {}
     }
     if body.description:
         side["description"] = body.description
@@ -193,24 +193,36 @@ def _save_project_update(pid: str, body: ProjectUpdate) -> tuple[Project, bool]:
 
 
 def update_project(pid: str, body: ProjectUpdate) -> Project:
-    saved, memory_changed = _save_project_update(pid, body)
     from app.backends.ms_agent.runtime import registry
 
-    if body.permission_mode is not None:
-        registry.set_project_permission_mode(pid, body.permission_mode)
+    with file_lock(Path(home()) / "projects"):
+        saved, memory_changed = _save_project_update(pid, body)
+        if body.permission_mode is not None:
+            registry.set_project_permission_mode(pid, body.permission_mode)
+    # Runtime creation reads project storage while holding its own async lock.
     if memory_changed:
         registry.discard_project(pid)
     return saved
 
 
-@locked(lambda *args, **kwargs: Path(home()) / "projects")
 def delete_project(pid: str) -> None:
+    from fastapi import HTTPException
+    from ms_agent.skill.management import SkillManagementError
+    from app.backends.ms_agent.skill_index import skill_index
+
     manager = pm()
-    proj = manager.get(pid)
-    if proj is None:
-        raise NotFound("Project not found.")
     if _is_default(pid):
         raise BadRequest("The default project cannot be deleted.")
-    manager.delete(pid)  # removes the project dir incl. its sessions
-    sidecar.drop("projects", pid)
-    sidecar.drop("memory", pid)
+    try:
+        # SDK admission owns lifecycle/content gates BEFORE project metadata.
+        # Keep index and sidecar cleanup in that same deletion transaction.
+        with manager.deleting(pid) as proj:
+            if proj is None:
+                raise NotFound("Project not found.")
+            manager.delete(pid)  # removes the project dir incl. its sessions
+            skill_index.release(f"project:{pid}")
+            skill_index.release(f"runtime:{pid}")
+            sidecar.drop("projects", pid)
+            sidecar.drop("memory", pid)
+    except SkillManagementError as exc:
+        raise HTTPException(409, str(exc)) from exc

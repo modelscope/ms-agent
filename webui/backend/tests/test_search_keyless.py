@@ -134,6 +134,22 @@ def test_reset_leaves_other_providers_keys_alone(home):
     assert resolve_secret(block["exa_api_key"], home=home) == "exa-XYZ"
 
 
+def test_partial_updates_preserve_latest_fields(home):
+    _write_block(home, {"engine": "tavily", "enabled": False, "max_results": 7})
+    search_mod.update_settings(SearchSettingsUpdate(enabled=True))
+    saved = search_mod.update_settings(SearchSettingsUpdate(provider="exa"))
+    assert saved.enabled is True and saved.provider == "exa"
+    saved = search_mod.update_settings(SearchSettingsUpdate(api_key="fixture-key"))
+    assert saved.enabled is True and saved.provider == "exa" and saved.has_key
+    block = search_mod._block(json.loads((home / "settings.json").read_text()))
+    assert block["max_results"] == 7
+
+
+def test_partial_updates_use_empty_home_defaults(home):
+    saved = search_mod.update_settings(SearchSettingsUpdate(api_key="fixture-key"))
+    assert saved.enabled is True and saved.provider == "tavily" and saved.has_key
+
+
 def test_reset_lands_on_not_configured_even_with_an_env_key(home, monkeypatch):
     """The reset used to leave the tag on "configured" whenever the environment
     also carried a key, which read as a failed reset. Now what the page reports

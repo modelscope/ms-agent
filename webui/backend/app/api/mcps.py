@@ -43,7 +43,8 @@ async def replace_mcps(body: McpReplace) -> list[Mcp]:
 
     from app.backends.ms_agent import mcp_health
 
-    result = await asyncio.to_thread(mcps.replace_mcps, body.scope, body.servers)
+    result = await asyncio.to_thread(
+        mcps.replace_mcps, body.scope, body.servers, body.expected_servers)
     mcp_health.invalidate_cache()
     return result
 

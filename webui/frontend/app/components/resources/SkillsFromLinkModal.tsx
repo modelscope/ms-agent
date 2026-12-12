@@ -2,7 +2,6 @@ import { App, Button, Checkbox, Input, Modal, Radio, Select } from 'antd'
 import { MsaButton } from '~/components/common/MsaButton'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '~/lib/api'
-import { dispatchMcpSkillChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import {
   isCancelled,
@@ -178,7 +177,6 @@ export function SkillsFromLinkModal({
         )
         onImported()
       } else {
-        dispatchMcpSkillChanged()
         setError(
           s.partial
             .replace('{success}', String(succeeded))

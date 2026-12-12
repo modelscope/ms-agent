@@ -989,3 +989,153 @@ async def test_edit_and_withdraw_queued_items_preserve_identity_in_the_next_turn
     assert [(row['input_id'], row['content']) for row in rows] == [
         ('first', 'first'), ('edited', 'updated')]
     assert [row['turn_id'] for row in rows] == [first_turn, edited_turn]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [None, '', 'RuntimeError: preparation failed'])
+async def test_failed_preparation_cannot_be_promoted_into_healthy_turn(tmp_path, error):
+    c = controller(tmp_path)
+    await accept(c, 'task')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'healthy', 'steer', turn)
+    request = {'message': {'content': 'queued'}}
+
+    async def failed(request):
+        return {**await prepare(request), 'initialization_error': error}
+
+    await c.accept('queued', request, failed)
+    before, records = c.pending(), c.log.records()
+    notifications = []
+    c.on_change = lambda: notifications.append(c.pending())
+    with pytest.raises(ValueError) as rejected:
+        c.promote('queued', 1, turn)
+    assert str(rejected.value) == str(error)
+    assert c.pending() == before and c.log.records() == records
+    assert not notifications and c.active_turn == turn and not c.stopping
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['healthy']
+    deliver(c, batch[0])
+    # The failed queued item remains editable; a successful retry can steer.
+    edited = await c.edit('queued', 1, request, prepare)
+    promoted = c.promote('queued', edited['revision'], turn)
+    assert 'initialization_error' not in promoted['prepared']
+    deliver(c, c.take_steering()[0])
+    assert c.finish() and c.pending() == []
+    assert controller(tmp_path).inputs['queued']['state'] == 'delivered'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('delivery', ['steer', 'queue', 'idle-steer'])
+async def test_failed_preparation_rejection_preserves_queue_admission_semantics(tmp_path, delivery):
+    c = controller(tmp_path)
+    if delivery != 'idle-steer':
+        await accept(c, 'task')
+        deliver(c, c.start_next())
+    turn = c.active_turn
+    request = {'message': {'content': 'retry'}}
+
+    async def failed(request):
+        return {**await prepare(request), 'initialization_error': 'preparation failed'}
+
+    if delivery == 'steer':
+        records = c.log.records()
+        with pytest.raises(ValueError, match='preparation failed'):
+            await c.accept('retry', request, failed, 'steer', turn)
+        assert c.log.records() == records and 'retry' not in c.inputs
+        assert not c._preparing and not c.stopping and c.active_turn == turn
+        receipt = await c.accept('retry', request, prepare, 'steer', turn)
+        assert receipt['revision'] == 1
+        deliver(c, c.take_steering()[0])
+    else:
+        receipt = await c.accept('retry', request, failed,
+                                 'steer' if delivery == 'idle-steer' else 'queue', turn)
+        assert receipt['delivery'] == 'queue'
+        assert receipt['prepared']['initialization_error'] == 'preparation failed'
+        assert (await c.accept('retry', request, prepare)) == receipt
+        if turn:
+            assert c.take_steering() == [] and c.finish()
+        # Idle promotion must retain the failed result for the independent turn.
+        promoted = c.promote('retry', 1, None)
+        assert promoted['prepared'] == receipt['prepared']
+        assert c.start_next()['input_id'] == 'retry'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('delivery', ['steer', 'queue', 'idle-steer'])
+async def test_edit_failed_preparation_preserves_healthy_steering_and_queue_retry(tmp_path, delivery):
+    c = controller(tmp_path)
+    if delivery != 'idle-steer':
+        await accept(c, 'task')
+        deliver(c, c.start_next())
+    turn = c.active_turn
+    request = {'message': {'content': 'original'}}
+
+    async def original(request):
+        return {**await prepare(request), 'model_id': 'selected', 'reasoning_effort': 'high'}
+
+    await c.accept('edited', request, original,
+                   'steer' if delivery != 'queue' else 'queue', turn)
+    before, records = c.pending(), c.log.records()
+    notifications = []
+    c.on_change = lambda: notifications.append(c.pending())
+    changed = {'message': {'content': 'replacement'}}
+
+    async def failed(request):
+        return {**await prepare(request), 'initialization_error': 'preparation failed',
+                'model_id': 'different', 'reasoning_effort': 'low'}
+
+    if delivery == 'steer':
+        with pytest.raises(ValueError, match='preparation failed'):
+            await c.edit('edited', 1, changed, failed)
+        assert c.pending() == before and c.log.records() == records and not notifications
+        assert c.active_turn == turn and not c.stopping
+        item = c.take_steering()[0]
+        assert item['prepared'] == before[0]['prepared']
+        deliver(c, item)
+        assert c.finish()
+    else:
+        failed_edit = await c.edit('edited', 1, changed, failed)
+        assert failed_edit['revision'] == 2 and failed_edit['delivery'] == 'queue'
+        assert failed_edit['prepared']['initialization_error'] == 'preparation failed'
+        assert failed_edit['prepared']['model_id'] == 'selected'
+        assert failed_edit['prepared']['reasoning_effort'] == 'high'
+        retry = await c.edit('edited', 2, changed, prepare)
+        assert retry['revision'] == 3 and 'initialization_error' not in retry['prepared']
+        assert retry['prepared']['model_id'] == 'selected'
+        if turn:
+            assert c.take_steering() == [] and c.finish()
+        deliver(c, c.start_next())
+        assert c.finish()
+    assert controller(tmp_path).inputs['edited']['state'] == 'delivered'
+
+
+@pytest.mark.asyncio
+async def test_edit_rechecks_steering_mode_after_async_preparation(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'task')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'queued')
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def failed(request):
+        entered.set()
+        await release.wait()
+        return {'prompt': 'replacement', 'initialization_error': 'preparation failed'}
+
+    editing = asyncio.create_task(c.edit('queued', 1, {'message': {'content': 'replacement'}}, failed))
+    try:
+        await entered.wait()
+        c.promote('queued', 1, turn)
+        before, records = c.pending(), c.log.records()
+        release.set()
+        # Promotion changes the revision while prepare is suspended; the edit
+        # must not overwrite that committed steering input.
+        with pytest.raises(InputConflict):
+            await editing
+        assert c.pending() == before and c.log.records() == records
+        assert c.active_turn == turn and not c.stopping
+    finally:
+        release.set()
+        await asyncio.gather(editing, return_exceptions=True)
