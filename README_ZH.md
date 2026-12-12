@@ -235,6 +235,8 @@ https://github.com/user-attachments/assets/43b3c1cc-555a-4184-b1dd-66e0a21e7a12
 > [!IMPORTANT]
 > WebUI 需要 **Python 3.12+**、**Node.js 22.22.0+** 和 **pnpm 10.17.1**。
 
+**Windows PowerShell 用户：**请按[完整的 Windows 安装与使用指南](docs/zh/get-started/windows.md)操作，无需修改 PowerShell 执行策略。下方命令使用 macOS/Linux shell 语法。
+
 先用 `python3 --version` 和 `node --version` 确认版本，环境安装方法见[快速开始](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/get-started/quick-start.md#准备-python-环境)。确认 Python 为 3.12+ 后，创建并激活虚拟环境；已有环境可直接激活：
 
 ```bash

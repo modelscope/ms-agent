@@ -199,7 +199,13 @@ def _fake_trace(frontend):
     closure = frontend / 'build-runtime/node_modules'
     (closure / '.pnpm/antd@6/node_modules/antd').mkdir(parents=True)
     (closure / '.pnpm/antd@6/node_modules/antd/index.js').write_text('// SSR')
-    (closure / 'antd').symlink_to('.pnpm/antd@6/node_modules/antd')
+    try:
+        (closure / 'antd').symlink_to(
+            '.pnpm/antd@6/node_modules/antd', target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows symlinks require Developer Mode or privilege')
+        raise
     (frontend / 'build-runtime/server.js').write_text('// entry')
 
 

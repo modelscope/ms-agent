@@ -17,6 +17,8 @@ follow a task and continue the conversation. [中文说明](README_ZH.md)
 
 ## Quick start
 
+**Windows PowerShell:** use the [complete Windows guide](../docs/en/get-started/windows.md) for installation, first use, MCP paths, restart and source development. Commands below otherwise use macOS/Linux syntax.
+
 Install MS-Agent 1.7.0 from PyPI and start the WebUI with the following steps. For development, see [Run from source and develop](#run-from-source-and-develop).
 
 ### 1. Prepare the environment

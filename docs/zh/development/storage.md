@@ -1,5 +1,7 @@
 # 存储布局
 
+安装包的前端运行缓存由 `MS_AGENT_WEBUI_CACHE` 控制，Windows 默认在 `%LOCALAPPDATA%\ms-agent\webui`，Linux 默认在 `~/.cache/ms-agent/webui`，独立于 `MS_AGENT_HOME`。Windows 完整路径与重启方式见 [Windows 指南](../get-started/windows.md)。
+
 工作目录保存用户产物，应用home保存全局设置和管理信息；源码构建缓存是第三类数据。备份或排障前先区分它们。
 
 ## 目录职责

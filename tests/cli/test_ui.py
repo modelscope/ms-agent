@@ -6,6 +6,53 @@ import pytest
 from ms_agent.cli import ui
 
 
+def test_posix_launcher_keeps_exec_handover(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(ui, 'IS_WINDOWS', False)
+    monkeypatch.setattr(ui.os, 'chdir', Mock())
+    execute = Mock()
+    monkeypatch.setattr(ui.os, 'execve', execute)
+    python = tmp_path / 'bin/python'
+    ui._exec_launcher(python, tmp_path, ['--no-open'], installed=True)
+    assert execute.call_count == 1
+    executable, args, env = execute.call_args.args
+    assert executable == str(python)
+    assert args == [str(python), '-m', 'app.launcher', '--no-open']
+    assert env['MS_AGENT_WEBUI_INSTALLED'] == '1'
+
+
+@pytest.mark.parametrize('outcome', ['success', 'failure', 'interrupt', 'waiting'])
+def test_windows_launcher_waits_and_cleans_up(monkeypatch, outcome):
+    from contextlib import nullcontext
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'webui/backend'))
+    from app import processes
+    process = Mock()
+    process.wait.side_effect = ([KeyboardInterrupt(), 0] if outcome == 'interrupt'
+                                else [ui.subprocess.TimeoutExpired('launcher', .25), 0] if outcome == 'waiting'
+                                else [7 if outcome == 'failure' else 0])
+    process.poll.return_value = 0
+    spawn, terminate = Mock(return_value=process), Mock()
+    monkeypatch.setattr(processes, '_spawn', spawn)
+    monkeypatch.setattr(processes, '_terminate_process_tree', terminate)
+    monkeypatch.setattr(processes, 'interruptible', nullcontext)
+    monkeypatch.setattr(ui, 'IS_WINDOWS', True)
+    monkeypatch.setattr(ui.os, 'chdir', lambda _: None)
+    monkeypatch.setattr(ui.os, 'execve', Mock(side_effect=AssertionError('Windows exec detaches')))
+    if outcome == 'failure':
+        with pytest.raises(SystemExit) as exc:
+            ui._exec_launcher(Path('python.exe'), Path('/webui'), [], installed=True)
+        assert exc.value.code == 7
+    else:
+        ui._exec_launcher(Path('python.exe'), Path('/webui'), [], installed=True)
+    spawn.assert_called_once()
+    assert terminate.call_count == (1 if outcome == 'interrupt' else 0)
+    assert process.wait.call_count == (2 if outcome in ('interrupt', 'waiting') else 1)
+
+
 def _frontend_package_json():
     import json
     from pathlib import Path

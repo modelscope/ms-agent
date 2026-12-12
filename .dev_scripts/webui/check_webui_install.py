@@ -31,6 +31,34 @@ def ports_closed(ports):
 
 
 def child_pid(parent, marker):
+    if os.name == 'nt':
+        query = (
+            'Get-CimInstance Win32_Process '
+            '| Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress'
+        )
+        raw = subprocess.check_output(
+            ['powershell.exe', '-NoProfile', '-Command', query], text=True)
+        rows = json.loads(raw or '[]')
+        rows = rows if isinstance(rows, list) else [rows]
+        descendants = {parent}
+        for _ in rows:
+            children = {
+                r['ProcessId']
+                for r in rows if r['ParentProcessId'] in descendants
+            }
+            if children <= descendants:
+                break
+            descendants |= children
+        matches = [
+            r for r in rows if r['ProcessId'] in descendants and marker in (
+                r.get('CommandLine') or '')
+        ]
+        # Target the real interpreter, rather than its Windows venv redirector.
+        parents = {r['ParentProcessId'] for r in matches}
+        for row in matches:
+            if row['ProcessId'] not in parents:
+                return row['ProcessId']
+        raise AssertionError('Child process not found: ' + marker)
     listing = subprocess.check_output(['ps', '-eo', 'pid,ppid,args'],
                                       text=True)
     for line in listing.splitlines()[1:]:
@@ -81,7 +109,7 @@ def check_unbuffered_proxy(frontend, env, log_path):
             stdout=log,
             stderr=subprocess.STDOUT)
         try:
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 90
             while True:
                 try:
                     with socket.create_connection(('127.0.0.1', port),
@@ -109,8 +137,8 @@ def check_unbuffered_proxy(frontend, env, log_path):
 
 
 def run_preparation(command, cwd, env, log, timeout=600):
-    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=log,
-                               stderr=subprocess.STDOUT)
+    process = subprocess.Popen(
+        command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT)
     try:
         code = process.wait(timeout=timeout)
         if code:
@@ -129,8 +157,15 @@ def run_preparation(command, cwd, env, log, timeout=600):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--logs', type=Path, required=True)
+    parser.add_argument(
+        '--work-dir',
+        type=Path,
+        help=
+        'Writable parent for temporary test data; use a short path on Windows')
     args = parser.parse_args()
     args.logs.mkdir(parents=True, exist_ok=True)
+    if args.work_dir:
+        args.work_dir.mkdir(parents=True, exist_ok=True)
     # The image shares these locked dependencies with the full SDK CLI.
     importlib.import_module('ms_agent.agent_hub')
     # Document conversion remains available without optional Python/Notebook tools.
@@ -146,8 +181,7 @@ def main():
     }
     modes = {p: p.stat().st_mode for p in bundled.rglob('*')}
     modes[bundled] = bundled.stat().st_mode
-    with tempfile.TemporaryDirectory(
-            prefix='ms-agent-installed-smoke-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='msa-', dir=args.work_dir) as tmp:
         root = Path(tmp)
         env = {
             **os.environ, 'HOME': str(root / 'home'),
@@ -162,8 +196,9 @@ def main():
             sys.executable, '-m', 'ms_agent.cli.cli', 'ui', '--no-browser'
         ]
         try:
-            for path in modes:
-                path.chmod(0o555 if path.is_dir() else 0o444)
+            if os.name != 'nt':
+                for path in modes:
+                    path.chmod(0o555 if path.is_dir() else 0o444)
             with (args.logs / 'installed-prepare.log').open('w') as log:
                 run_preparation(command + ['--prepare-only'], root, env, log)
             stamps = list(
@@ -190,7 +225,9 @@ def main():
                         cwd=root,
                         env=env,
                         stdout=log,
-                        stderr=subprocess.STDOUT)
+                        stderr=subprocess.STDOUT,
+                        creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP
+                                       if os.name == 'nt' else 0))
                     try:
                         smoke.ready(base, timeout=90)
                         assert process.poll() is None
@@ -203,14 +240,27 @@ def main():
                         if scenario in ('backend', 'frontend'):
                             marker = '_run_api' if scenario == 'backend' else 'server.js'
                             os.kill(
-                                child_pid(process.pid, marker), signal.SIGKILL)
+                                child_pid(process.pid, marker), signal.SIGTERM
+                                if os.name == 'nt' else signal.SIGKILL)
                             assert process.wait(timeout=20) != 0
                         else:
-                            process.send_signal(signal.SIGTERM)
+                            process.send_signal(
+                                signal.CTRL_BREAK_EVENT if os.name ==
+                                'nt' else signal.SIGTERM)
                             assert process.wait(timeout=20) == 0
                     finally:
                         if process.poll() is None:
-                            process.terminate()
+                            if os.name == 'nt':
+                                kill_command = [
+                                    'taskkill', '/PID',
+                                    str(process.pid), '/T', '/F'
+                                ]
+                                subprocess.run(
+                                    kill_command,
+                                    capture_output=True,
+                                    timeout=15)
+                            else:
+                                process.terminate()
                             process.wait(timeout=20)
                 ports_closed((public, api))
             # Explicit occupied ports must fail before dependencies or children.
@@ -235,16 +285,25 @@ def main():
             }
             assert before == after, 'Startup wrote inside the installed bundle'
         finally:
-            for path, mode in modes.items():
-                path.chmod(mode)
+            if os.name != 'nt':
+                for path, mode in modes.items():
+                    path.chmod(mode)
     print(
         json.dumps({
-            'installed_wheel': 'passed',
-            'read_only_bundle': 'passed',
-            'cache_reuse': 'passed',
-            'crud_sse_restart': 'passed',
-            'skills_watcher_restart': 'passed',
-            'signal_and_child_failure': 'passed'
+            'installed_wheel':
+            'passed',
+            'bundle_unchanged':
+            'passed',
+            'read_only_bundle':
+            'not_checked_on_windows' if os.name == 'nt' else 'passed',
+            'cache_reuse':
+            'passed',
+            'crud_sse_restart':
+            'passed',
+            'skills_watcher_restart':
+            'passed',
+            'signal_and_child_failure':
+            'passed'
         }))
 
 

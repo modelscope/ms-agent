@@ -1,5 +1,7 @@
 # Skills and MCP
 
+For Windows executable paths and arguments containing spaces, use separate `command` and `args` fields in the JSON editor. See the [Windows MCP example](../get-started/windows.md#4-configure-a-windows-mcp-server).
+
 Skills provide task knowledge; MCP connects external tools. Importing a skill does not establish its required service connections, and connecting a server does not enable every skill.
 
 ## Use a skill

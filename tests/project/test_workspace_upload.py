@@ -47,7 +47,12 @@ def test_zip_download_skips_external_symlink(tmp_path):
     ws_dir = tmp_path / 'ws'
     ws = Workspace(str(ws_dir))
     ws.write_file('safe.txt', 'ok')
-    (ws_dir / 'leak.txt').symlink_to(secret)  # escapes the workspace
+    try:
+        (ws_dir / 'leak.txt').symlink_to(secret)  # escapes the workspace
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows symlinks require Developer Mode or privilege')
+        raise
 
     data = ws.zip_download('.')
     with zipfile.ZipFile(io.BytesIO(data)) as zf:

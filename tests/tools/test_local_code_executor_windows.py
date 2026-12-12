@@ -20,6 +20,9 @@ class _FakeProcess:
     async def communicate(self):
         return b'', b''
 
+    async def close(self):
+        pass
+
 
 def _run_shell(command: str):
     """Run one command with the subprocess stubbed, returning what the shell
@@ -39,8 +42,7 @@ def _run_shell(command: str):
         return _FakeProcess()
 
     with mock.patch(
-            'ms_agent.tools.code.local_code_executor.asyncio.'
-            'create_subprocess_shell',
+            'ms_agent.tools.code.local_code_executor.start_shell',
             new=_fake_exec):
         asyncio.run(tool.shell_executor(command=command))
     return seen['cmd']
@@ -206,4 +208,4 @@ def test_plugin_tools_are_available_without_an_explicit_shell_env():
             'PATH': '/opt/service/bin:/usr/bin',
             'MS_AGENT_SHELL_PATH': '/usr/local/bin:/usr/bin'}, clear=True):
         env = tool._build_env('shell_env')
-    assert env['PATH'] == '/plugin/bin:/usr/local/bin:/usr/bin'
+    assert env['PATH'] == '/plugin/bin' + os.pathsep + '/usr/local/bin:/usr/bin'

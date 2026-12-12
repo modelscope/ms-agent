@@ -1,5 +1,7 @@
 # 快速开始
 
+Windows PowerShell 用户请阅读 [Windows 安装与使用 WebUI](windows.md)，其中提供安装、首次使用、重启和源码开发的完整命令。
+
 本页介绍 MS-Agent 1.7.0 的 PyPI 安装与首次使用，选择 WebUI 或终端路径即可。Python 应用开发者可先完成终端安装，再阅读 [Python SDK](python-sdk.md)。
 
 ## 选择入口与环境

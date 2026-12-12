@@ -1,5 +1,7 @@
 # WebUI workspace
 
+Windows users can start with the [PowerShell installation and usage guide](../get-started/windows.md), including local folder paths and stop/restart instructions.
+
 The WebUI brings conversations, tool activity, and project files into one workspace. Install and configure a model through {ref}`Quick start <webui>`, then use this guide for everyday work.
 
 ## Start and continue a conversation

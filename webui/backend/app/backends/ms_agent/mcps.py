@@ -7,7 +7,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import shlex
+import subprocess
 from datetime import datetime, timezone
 
 from app.backends.errors import BadRequest, Conflict, NotFound
@@ -49,7 +51,8 @@ def _endpoint(entry: dict) -> tuple[str, str]:
     """(transport, endpoint) from a structured SDK server dict."""
     if entry.get("command"):
         parts = [entry["command"], *(entry.get("args") or [])]
-        return "stdio", shlex.join(str(p) for p in parts)
+        parts = [str(p) for p in parts]
+        return "stdio", (subprocess.list2cmdline(parts) if os.name == "nt" else shlex.join(parts))
     transport = entry.get("transport") or "sse"
     if transport not in ("http", "sse", "streamable_http"):
         transport = "sse"
@@ -58,9 +61,37 @@ def _endpoint(entry: dict) -> tuple[str, str]:
     return transport, entry.get("url", "")
 
 
-def _server(transport: str, endpoint: str, env: dict | None = None, headers: dict | None = None) -> dict:
+def _split_command(endpoint: str) -> list[str]:
+    if os.name != "nt":
+        try:
+            return shlex.split(endpoint)
+        except ValueError as exc:
+            raise BadRequest(str(exc)) from exc
+    # Native Windows quoting preserves backslashes in executable/argument paths.
+    import ctypes
+    from ctypes import wintypes
+
+    shell = ctypes.WinDLL("shell32", use_last_error=True)
+    shell.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    shell.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    if not endpoint.strip():
+        return []
+    count = ctypes.c_int()
+    argv = shell.CommandLineToArgvW(endpoint.strip(), ctypes.byref(count))
+    if not argv:
+        raise BadRequest("Invalid Windows command line.")
+    try:
+        return [argv[i] for i in range(count.value)]
+    finally:
+        kernel.LocalFree(argv)
+
+
+def _server(transport: str, endpoint: str, env: dict | None = None, headers: dict | None = None,
+            command: str | None = None, args: list[str] | None = None) -> dict:
     if transport == "stdio":
-        parts = shlex.split(endpoint)
+        parts = [command, *(args or [])] if command is not None else _split_command(endpoint)
         if not parts:
             raise BadRequest("The command cannot be empty.")
         server = {"command": parts[0], "args": parts[1:]}
@@ -84,6 +115,8 @@ def _to_schema(scope: str, name: str, entry: dict) -> Mcp:
         description=desc,
         transport=transport,
         endpoint=endpoint,
+        command=entry.get("command"),
+        args=entry.get("args") or [],
         enabled=entry.get("enabled", True),
         scope=scope,
         env=entry.get("env") or {},
@@ -226,7 +259,7 @@ def create_mcp(body: McpCreate) -> Mcp:
         mm, sdk_scope = _mm_for(body.scope)
         if _live(mm, body.name, sdk_scope) is not None:
             raise Conflict("An MCP server with this name already exists here.")
-        server = _server(body.transport, body.endpoint, body.env, body.headers)
+        server = _server(body.transport, body.endpoint, body.env, body.headers, body.command, body.args)
         server["enabled"] = body.enabled
         if body.startup_timeout is not None:
             server["startup_timeout"] = body.startup_timeout
@@ -269,13 +302,15 @@ def _update_mcp_locked(mcp_id: str, body: McpUpdate) -> Mcp:
     env = body.env if body.env is not None else cur.get("env")
     headers = body.headers if body.headers is not None else cur.get("headers")
     enabled = body.enabled if body.enabled is not None else cur.get("enabled", True)
+    command = cur.get("command") if body.endpoint is None and transport == cur_transport else None
+    args = cur.get("args") if command is not None else None
 
     if new_name == name and transport == cur_transport:
         # In-place merge: it keeps the entry where it sits in mcp.json and keeps
         # its original meta.added_at. The remove+add below moves the key to the
         # END of the file and lets the SDK restamp added_at — which is why simply
         # toggling a server used to reshuffle the list.
-        patch = _server(transport, endpoint, env, headers)
+        patch = _server(transport, endpoint, env, headers, command, args)
         patch["enabled"] = enabled
         if "startup_timeout" in body.model_fields_set:
             patch["startup_timeout"] = body.startup_timeout
@@ -290,7 +325,7 @@ def _update_mcp_locked(mcp_id: str, body: McpUpdate) -> Mcp:
         # wholesale — merging would leave the previous transport's keys behind
         # (a stale `url` after switching to stdio). `meta` is carried over so
         # added_at still says when the server was ADDED.
-        server = _server(transport, endpoint, env, headers)
+        server = _server(transport, endpoint, env, headers, command, args)
         server["enabled"] = enabled
         budget = body.startup_timeout if "startup_timeout" in body.model_fields_set else cur.get("startup_timeout")
         if budget is not None:
@@ -338,7 +373,7 @@ def replace_mcps(scope: str, bodies: list[McpCreate]) -> list[Mcp]:
             if body.name in seen:
                 raise Conflict(f"Duplicate MCP server name: {body.name}")
             seen.add(body.name)
-            server = _server(body.transport, body.endpoint, body.env, body.headers)
+            server = _server(body.transport, body.endpoint, body.env, body.headers, body.command, body.args)
             server["enabled"] = body.enabled
             if body.startup_timeout is not None:
                 server["startup_timeout"] = body.startup_timeout

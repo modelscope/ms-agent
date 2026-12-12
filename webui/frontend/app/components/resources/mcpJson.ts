@@ -38,9 +38,11 @@ export function toMcpServers(items: Mcp[]): McpServersFile {
     if (m.description) entry.description = m.description
     if (m.startup_timeout != null) entry.startup_timeout = m.startup_timeout
     if (m.transport === 'stdio') {
-      const parts = m.endpoint.split(/\s+/).filter(Boolean)
+      // The API supplies the original argv: never tokenize paths with spaces.
+      // Older/mock APIs only expose a simple endpoint string.
+      const parts = m.command != null ? [m.command, ...(m.args ?? [])] : m.endpoint.split(/\s+/).filter(Boolean)
       entry.command = parts[0] ?? ''
-      if (parts.length > 1) entry.args = parts.slice(1)
+      entry.args = parts.slice(1)
       if (m.env && Object.keys(m.env).length > 0) entry.env = m.env
     } else {
       entry.type = m.transport === 'sse' ? 'sse' : 'streamable_http'
@@ -58,6 +60,8 @@ export interface ParsedMcp {
   description: string
   transport: McpTransport
   endpoint: string
+  command?: string
+  args?: string[]
   enabled: boolean
   env?: Record<string, string>
   headers?: Record<string, string>
@@ -107,6 +111,8 @@ export function fromMcpServers(text: string): ParsedMcp[] {
         description: cfg.description ?? '',
         transport: 'stdio',
         endpoint,
+        command: cfg.command ?? '',
+        args: cfg.args ?? [],
         enabled
       }
       if (cfg.env && Object.keys(cfg.env).length > 0) item.env = cfg.env

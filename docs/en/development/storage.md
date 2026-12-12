@@ -13,6 +13,7 @@ The workspace holds user artifacts; application home holds global settings and m
 | `$MS_AGENT_HOME/projects/<key>` | SDK sessions grouped by workspace; interfaces can specify finer layouts |
 | `webui/backend/.venv` | Source WebUI backend dependencies |
 | `webui/frontend/node_modules`, `build` | Frontend dependencies and generated output, not project backups |
+| `MS_AGENT_WEBUI_CACHE`, default `%LOCALAPPDATA%\ms-agent\webui` on Windows, `~/.cache/ms-agent/webui` on Linux | Installed-package frontend runtime cache; independent of `MS_AGENT_HOME` |
 
 Project keys derive from absolute workspace paths. Moving a directory can change default session lookup. Do not infer every WebUI SessionManager record from one directory pattern.
 

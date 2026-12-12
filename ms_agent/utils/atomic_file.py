@@ -10,9 +10,49 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from contextlib import suppress
+import threading
+import time
+import weakref
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from typing import Any, Union
+
+_IS_WINDOWS = os.name == 'nt'
+_replace_locks = weakref.WeakValueDictionary()
+_replace_locks_guard = threading.Lock()
+
+
+def _replace_lock(destination):
+    if not _IS_WINDOWS:
+        return nullcontext()
+    key = os.path.normcase(os.path.abspath(destination))
+    with _replace_locks_guard:
+        lock = _replace_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _replace_locks[key] = lock
+        return lock
+
+
+def _replace(source, destination) -> None:
+    # Concurrent MoveFileEx calls against one destination can deny each other.
+    with _replace_lock(destination):
+        _replace_retry(source, destination)
+
+
+def _replace_retry(source, destination) -> None:
+    # Windows readers (including file watchers) can briefly deny a rename.
+    # Retry sharing/access violations only; permanent failures still surface.
+    for attempt in range(7):
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as exc:
+            if (not _IS_WINDOWS
+                    or getattr(exc, 'winerror', None) not in (5, 32, 33)
+                    or attempt == 6):
+                raise
+            time.sleep(0.01 * 2**attempt)
 
 
 def atomic_write_bytes(path: Union[str, Path], data: bytes) -> None:
@@ -24,7 +64,7 @@ def atomic_write_bytes(path: Union[str, Path], data: bytes) -> None:
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp)
@@ -54,7 +94,7 @@ def atomic_write_text(path: Union[str, Path],
                 f.flush()
                 os.fsync(f.fileno())
         # replace(), not rename(): rename() fails on Windows if path exists.
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp)

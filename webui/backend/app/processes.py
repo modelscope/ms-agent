@@ -30,7 +30,7 @@ def interruptible():
         raise KeyboardInterrupt
 
     try:
-        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
             sig = getattr(signal, name, None)
             if sig is not None:
                 previous[sig] = signal.getsignal(sig)

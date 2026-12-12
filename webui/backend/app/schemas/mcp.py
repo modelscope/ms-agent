@@ -13,6 +13,8 @@ class Mcp(BaseModel):
     description: str = ""
     transport: Transport = "stdio"
     endpoint: str
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
     enabled: bool = True
     scope: str  # 'global' | 'project:<id>'
     # Structured connection extras (round-tripped by the ms_agent backend):
@@ -28,6 +30,8 @@ class McpCreate(BaseModel):
     description: str = ""
     transport: Transport = "stdio"
     endpoint: str = Field(min_length=1)
+    command: str | None = Field(default=None, min_length=1)
+    args: list[str] = Field(default_factory=list)
     enabled: bool = True
     scope: str
     env: dict = Field(default_factory=dict)
