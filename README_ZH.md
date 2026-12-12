@@ -49,7 +49,7 @@
 
 | Discord | 微信群 |
 | :---: | :---: |
-| <img src="https://raw.githubusercontent.com/modelscope/ms-agent/release/1.7/asset/discord_qr.jpg" width="200" alt="Discord 社区二维码"> | <img src="https://raw.githubusercontent.com/modelscope/ms-agent/release/1.7/asset/ms-agent.jpg" width="200" alt="微信群二维码"> |
+| <img src="https://raw.githubusercontent.com/modelscope/ms-agent/release/1.7/asset/discord_qr.jpg" width="200" alt="Discord 社区二维码"> | <img src="https://raw.githubusercontent.com/modelscope/ms-agent/main/asset/ms-agent.jpg" width="200" alt="微信群二维码"> |
 
 </details>
 
