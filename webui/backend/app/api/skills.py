@@ -90,7 +90,7 @@ def get_plan_diff(plan_id: str, item_id: str, path: str):
 async def apply_plan(plan_id: str, body: SkillPlanApply):
     from app.backends.ms_agent import skill_management as management
     return management.submit_apply(plan_id, body.local_changes_policy,
-                                    body.request_id, body.acknowledge_risk)
+                                    body.request_id)
 
 
 @router.get("/operations/{operation_id}")

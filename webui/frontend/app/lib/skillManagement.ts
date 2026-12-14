@@ -32,11 +32,11 @@ export function skillErrorText(
     PACKAGE_TOO_LARGE: text.tooLarge,
     INVALID_PACKAGE: text.invalid,
     NAME_CONFLICT: text.nameConflict,
+    NAME_MISMATCH: text.nameMismatch,
     ALREADY_INSTALLED: text.alreadyInstalled,
     SOURCE_CONFLICT: text.sourceConflict,
     LOCAL_MODIFIED: text.overwriteNotice,
     BASELINE_UNKNOWN: text.unknownBaseline,
-    SAFETY_REVIEW_REQUIRED: text.safetyReview,
     INTERRUPTED: text.interrupted
   }
   return labels[code] || text.failed

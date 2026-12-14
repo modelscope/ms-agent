@@ -18,11 +18,7 @@ import type {
   SkillPlan,
   SkillSourcePreview
 } from '~/lib/types'
-import {
-  requiresSkillReview,
-  SkillSafetyReview,
-  SkillSourceDetails
-} from './SkillSourceDetails'
+import { SkillSourceDetails } from './SkillSourceDetails'
 
 export function SkillsFromLinkModal({
   open,
@@ -52,7 +48,6 @@ export function SkillsFromLinkModal({
   const [selected, setSelected] = useState<string[]>([])
   const [plan, setPlan] = useState<SkillPlan | null>(null)
   const [results, setResults] = useState<SkillItemResult[]>([])
-  const [reviewed, setReviewed] = useState(false)
   const [phase, setPhase] = useState<
     'resolving' | 'preparing' | 'applying' | null
   >(null)
@@ -72,7 +67,6 @@ export function SkillsFromLinkModal({
     setPlan(null)
     setSelected([])
     setResults([])
-    setReviewed(false)
     setPhase(null)
     setApplyStatus(null)
     setError('')
@@ -109,7 +103,6 @@ export function SkillsFromLinkModal({
       setPreview(next)
       setPlan(null)
       setResults([])
-      setReviewed(false)
       setSelected(
         next.candidates.length === 1 &&
           !next.candidates[0].error &&
@@ -145,13 +138,11 @@ export function SkillsFromLinkModal({
         ))
       if (current !== attempt.current) return
       setPlan(prepared)
-      if (requiresSkillReview(prepared) && !reviewed) return
       setPhase('applying')
       setApplyStatus('queued')
       setResults((previous) => previous.filter((r) => r.status === 'succeeded'))
       const applied = await operation.run(
-        () =>
-          api.applySkillPlan(prepared.id, crypto.randomUUID(), 'abort', reviewed),
+        () => api.applySkillPlan(prepared.id, crypto.randomUUID()),
         (progress) => {
           if (current !== attempt.current) return
           setApplyStatus(progress.status)
@@ -223,7 +214,6 @@ export function SkillsFromLinkModal({
     setSelected(ids)
     setPlan(null)
     setResults([])
-    setReviewed(false)
   }
   const close = async () => {
     attempt.current++
@@ -252,11 +242,7 @@ export function SkillsFromLinkModal({
           <MsaButton
             variant="primary"
             loading={busy}
-            disabled={
-              preview
-                ? !remaining || (requiresSkillReview(plan) && !reviewed)
-                : !source.trim()
-            }
+            disabled={preview ? !remaining : !source.trim()}
             onClick={preview ? install : inspect}
           >
             {phase === 'applying'
@@ -486,13 +472,6 @@ export function SkillsFromLinkModal({
               <SkillSourceDetails source={preview.source} />
             )}
           </>
-        )}
-        {plan && (
-          <SkillSafetyReview
-            plan={plan}
-            checked={reviewed}
-            onChange={setReviewed}
-          />
         )}
         {error && (
           <p role="alert" className="mt-4 text-sm text-msa-deco-red">

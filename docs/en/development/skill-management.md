@@ -20,13 +20,13 @@ The SDK owns installation, updates, and restore; WebUI provides interaction and 
 
 ## Installation data flow
 
-`inspect_source()` resolves and downloads a source into a candidate snapshot. `prepare_install()` fixes the selection, checks conflicts, and scans files. `apply_plan()` validates and commits each item, invalidates indexes, and emits resource events.
+`inspect_source()` resolves and downloads a source into a candidate snapshot. `prepare_install()` fixes the selection, checks conflicts, and validates the package. `apply_plan()` validates and commits each item, invalidates indexes, and emits resource events.
 
 `prepare_update()`, `prepare_restore()`, and `prepare_link()` produce plans for the same apply path. `installations(scope)` returns persistent installation IDs; `diff(plan_id, item_id, path)` reads file changes on demand.
 
 ## Consistency and execution boundaries
 
-- **Plans:** bind scope, candidate commit, local content, and installation generation for 30 minutes. Apply validates them again and returns `PLAN_STALE` on drift. `local_changes_policy="abort"` is the default; use `"replace"` only after confirmation. Risk review requires `acknowledge_risk=True`, otherwise apply returns `SAFETY_REVIEW_REQUIRED`.
+- **Plans:** bind scope, candidate commit, local content, and installation generation for 30 minutes. Apply validates them again and returns `PLAN_STALE` on drift. `local_changes_policy="abort"` is the default; use `"replace"` only after confirmation.
 - **Commits:** stage on the same filesystem, back up, rename, and save records. Batches commit per item; retries reuse successful receipts. Unchanged content preserves the backup. Cancellation waits for an in-progress commit to finish or recover. Hosts call `recover(scope)` at startup and `aclose()` at shutdown.
 - **Execution:** SDK/WebUI use `SkillUseLease` to block replacement or deletion in active scopes with `SKILL_BUSY`; short read locks protect discovery and reads. Consecutive queues and steering retain the lease until completion or stopping. Other hosts can use `SkillUseLease([manager.tree(scope)])`; direct editor writes bypass it.
 
@@ -46,7 +46,7 @@ Files live in `<MS_AGENT_HOME>/skills` or project `.ms_agent/skills`. Sibling `s
 
 ## Inputs, credentials, and resource limits
 
-Reject source URLs with credentials or query parameters, escaping archive paths, links, device files, and duplicate entries. Send `MODELSCOPE_API_KEY` only to trusted ModelScope APIs, never to redirected download hosts or into records/errors. Installation executes no scripts; static scanning is not a runtime sandbox.
+Reject source URLs with credentials or query parameters, escaping archive paths, links, device files, and duplicate entries. Send `MODELSCOPE_API_KEY` only to trusted ModelScope APIs, never to redirected download hosts or into records/errors. Installation executes no scripts and does not run safety scans. The legacy `acknowledge_risk` argument is accepted but ignored; saved plans may retain a `safety` field. Runtime scanning remains controlled by the existing Skill safety configuration.
 
 Downloads: 64 MiB. Extraction: 128 MiB / 5,000 entries. Collections: 100 entries/candidates, four concurrent resolutions, 256 MiB retained content, and 30/240-second listing/member timeouts. Text diffs: 256 KiB / 2,000 lines per file.
 
@@ -68,7 +68,7 @@ async def main():
             scope, "https://github.com/anthropics/skills/tree/main/skills/pdf")
         plan = await manager.prepare_install(
             scope, preview.id, [preview.candidates[0].id])
-        # The host presents provenance, file changes, and plan.items[].safety.
+        # The host presents provenance and file changes.
         results = await manager.apply_plan(plan.id, request_id=uuid.uuid4().hex)
         for item in results:
             print(item.status, item.error)
@@ -80,7 +80,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Before applying a plan, the host presents provenance, file changes, and scan findings and obtains the relevant confirmations.
+Before applying a plan, the host presents provenance and file changes and obtains any required replacement confirmation.
 
 ## HTTP API
 

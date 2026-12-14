@@ -87,7 +87,9 @@ class SkillLinkPlan(BaseModel):
 class SkillPlanApply(BaseModel):
     local_changes_policy: Literal["abort", "replace"] = "abort"
     request_id: str = Field(min_length=1, max_length=128)
-    acknowledge_risk: bool = False
+    acknowledge_risk: bool = Field(
+        default=False, deprecated=True, description="Legacy field; ignored."
+    )
 
 
 class SkillManagementSettings(BaseModel):

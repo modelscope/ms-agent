@@ -5,11 +5,11 @@ Manage skills from Settings or a project's Skills panel. Installation downloads 
 ## WebUI workflow
 
 1. Choose **Add skill → Install from link** and enter a GitHub repository/subdirectory or ModelScope Skill/collection URL.
-2. Choose global or project storage and select skills. Review any static scan findings before installing. Choose one candidate per conflicting name; installed skills cannot be overwritten here.
+2. Choose global or project storage and select skills. Choose one candidate per conflicting name; installed skills cannot be overwritten here.
 3. Click **Check for updates**, open an item in **Updates**, and review its file changes before confirming.
 4. To revert, select **Restore previous version** in the details menu. Only the latest pre-replacement files are retained, including local edits.
 
-**Local changes** require explicit replacement confirmation. Previously imported managed skills support **Link source**: identical content only adds provenance; different content requires confirmed backup and replacement. External directories are not upgraded in place.
+**Local changes** require explicit replacement confirmation. Previously imported managed skills support **Link source** when their names match: identical content only adds provenance; different content still allows **Replace and link**, which backs up the original files. Names come from `SKILL.md`'s `name`, falling back to the directory name; comparison trims surrounding whitespace and is case-sensitive. External directories are not upgraded in place.
 
 Updates are blocked while tasks or queued turns are running. Update after completion or stopping, then continue the same conversation: the model receives an internal notice on its next turn. Retained queued messages also use the new version when resumed. Detecting an available update alone does not notify the model.
 

@@ -271,15 +271,6 @@ export interface SkillPlanItem {
     new_size: number
     binary: boolean
   }[]
-  safety?: {
-    risk_level: string
-    findings: {
-      category: string
-      severity: string
-      description: string
-      evidence: string
-    }[]
-  } | null
 }
 
 export interface SkillPlan {

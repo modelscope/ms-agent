@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { waitSkillOperation, SkillOperationError } from '../app/lib/skillManagement'
+import { waitSkillOperation, SkillOperationError, skillErrorText } from '../app/lib/skillManagement'
+import en from '../app/lib/locales/en.json'
+import zh from '../app/lib/locales/zh.json'
 import type { SkillItemResult, SkillOperation } from '../app/lib/types'
 
 // Exercise the real API decoder and polling lifecycle with controlled HTTP
@@ -105,6 +107,21 @@ try {
     (error: unknown) => error instanceof SkillOperationError && error.detail.code === 'PLAN_STALE'
   )
   console.log('PASS cancellation and operation errors remain distinct from item failures')
+
+  await assert.rejects(
+    waitSkillOperation(operation({
+      status: 'failed', error: { code: 'NAME_MISMATCH', message: 'Names differ' }
+    }), new AbortController().signal),
+    (error: unknown) => {
+      assert.ok(error instanceof SkillOperationError)
+      for (const locale of [en, zh]) {
+        assert.equal(skillErrorText(error, locale.skillManagement),
+          locale.skillManagement.nameMismatch)
+      }
+      return true
+    }
+  )
+  console.log('PASS source name mismatch is displayed in both languages')
 } finally {
   clearTimeout(timeout)
   globalThis.fetch = originalFetch
