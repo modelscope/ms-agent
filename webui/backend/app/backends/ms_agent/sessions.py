@@ -549,7 +549,7 @@ def _attached_files(project,
                     ) -> list[SessionFile]:
     from ms_agent.project.workspace import Workspace
 
-    workspace = Workspace(project.path)
+    workspace = Workspace(project.path, create=False)
     deliveries = deliveries or {}
     out: list[SessionFile] = []
     for p in paths:

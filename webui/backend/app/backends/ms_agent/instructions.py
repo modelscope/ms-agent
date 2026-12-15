@@ -21,11 +21,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from contextlib import ExitStack, contextmanager
 
-from ms_agent.skill.management.usage import skill_admission
 from ms_agent.utils.atomic_file import atomic_write_text
-from ms_agent.utils.file_lock import file_lock, locked
+from ms_agent.utils.file_lock import locked
 
 from app.backends.errors import BadRequest, Conflict
 from app.backends.ms_agent.common import home, pm
@@ -88,8 +86,6 @@ def _global_read(wf) -> tuple[str, str]:
     return text, user_region
 
 
-# Admission must precede metadata locks and cover the CAS commit.
-@skill_admission()
 @locked(lambda wf, *args: Path(home()) / "settings.json")
 @locked(lambda wf, *args: Path(home()) / ".prompt-files")
 def _global_write(wf, content: str, expected: str | None) -> None:
@@ -128,7 +124,6 @@ def _project_read(pid: str) -> str:
     return content
 
 
-@skill_admission()
 @locked(lambda pid, *args: Path(home()) / "projects")
 @locked(lambda pid, *args: _project_file(pid))
 def _project_write(pid: str, content: str, expected: str | None) -> None:

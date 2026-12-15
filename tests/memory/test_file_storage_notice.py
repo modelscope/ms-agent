@@ -146,11 +146,7 @@ EXPECTED_CONTENT = {
 
 @pytest.fixture
 def async_file_backend(tmp_path, monkeypatch):
-    from ms_agent.skill.management import usage
-
     monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
-    monkeypatch.setattr(usage, '_admission_directory',
-                        lambda: tmp_path / 'admission')
     backend = FileBasedBackend(MemoryConfig(
         base_dir=str(tmp_path / 'workspace'), char_limit=20))
     backend._file_storage.full_replace('original\n')
@@ -168,8 +164,6 @@ async def _mutate_memory(backend, operation):
 @pytest.mark.parametrize('operation', ASYNC_MUTATIONS)
 async def test_cancelled_memory_mutations_join_their_filesystem_transaction(
         async_file_backend, monkeypatch, operation):
-    from ms_agent.skill.management import usage
-
     backend = async_file_backend
     storage = backend._file_storage
     entered, release, finished = Event(), Event(), Event()
@@ -203,6 +197,5 @@ async def test_cancelled_memory_mutations_join_their_filesystem_transaction(
         assert expected.strip() in snapshot
     else:
         assert not snapshot
-    with usage.skill_admission(), lock_mod.file_lock(
-            storage.memory_path, timeout=0):
+    with lock_mod.file_lock(storage.memory_path, timeout=0):
         pass

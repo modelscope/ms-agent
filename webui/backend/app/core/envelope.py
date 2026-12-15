@@ -103,6 +103,21 @@ async def _broadcast_change(request: Request, status: int,
     elif path == '/api/instructions':
         event['scopes'] = [request.query_params.get('scope', 'global')]
     event_bus.publish(event)
+    pid = request.path_params.get("project_id")
+    if pid and path.startswith(f"/api/projects/{pid}/workspace/files"):
+        # Notify other tabs when a raw edit or folder move affects the
+        # document displayed by the memory panel. Use the resolved upload
+        # destination, including any server-side collision suffix.
+        paths = [request.path_params.get("file_path")]
+        if isinstance(data, dict):
+            paths.append(data.get("path"))
+        if request.method == "POST" and path.endswith("/files/move"):
+            paths.append((await request.json()).get("src"))
+        memory = ".ms_agent/memory/memory.md"
+        if any(p and (memory == p.casefold() or memory.startswith(p.casefold().rstrip("/") + "/"))
+               for p in paths):
+            event_bus.publish({"path": f"/api/projects/{pid}/memory/doc",
+                               "method": request.method})
 
 
 class EnvelopeRoute(APIRoute):

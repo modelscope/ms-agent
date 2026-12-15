@@ -4,6 +4,7 @@ Guards the upload regression where files were persisted empty and binary
 content was corrupted by UTF-8 coercion. Uses the real on-disk SDK workspace
 (conftest isolates MS_AGENT_HOME), no LLM/network needed.
 """
+import errno
 import hashlib
 import io
 import os
@@ -14,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.backends.errors import BadRequest, Conflict, NotFound
@@ -51,7 +52,7 @@ def test_upload_text_roundtrips_content_and_type():
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX directory permissions')
 @pytest.mark.parametrize('binary', [False, True])
-def test_read_only_workspace_preview_reuses_shared_lock(tmp_path, monkeypatch, binary):
+def test_read_only_workspace_preview_needs_no_lock_file(tmp_path, monkeypatch, binary):
     if os.geteuid() == 0:
         pytest.skip('root can write read-only directories')
     root = tmp_path / 'workspace'
@@ -59,17 +60,13 @@ def test_read_only_workspace_preview_reuses_shared_lock(tmp_path, monkeypatch, b
     name, data = ('a.png', _PNG) if binary else ('a.txt', b'original\r\ntext')
     (root / name).write_bytes(data)
     monkeypatch.setattr(workspace, '_project_path', lambda _pid: str(root))
-    # Initialize the shared resource while writable, as cooperating writes do.
-    with workspace._ws('readonly').write_lock():
-        pass
-    lock_files = list((root / '.locks').iterdir())
     root.chmod(0o555)
     try:
         preview = workspace.get_file('readonly', name)
         assert preview.version == hashlib.sha256(data).hexdigest()
         assert preview.size == len(data)
         assert preview.content is None if binary else preview.content == data.decode()
-        assert list((root / '.locks').iterdir()) == lock_files
+        assert not (root / '.locks').exists()
         with workspace.raw_file('readonly', name)[0] as source:
             assert source.read() == data
     finally:
@@ -813,12 +810,13 @@ def test_write_failure_is_atomic_and_retryable(monkeypatch, operation, failure):
         return workspace.save_upload(pid, target.name, b"replacement")
 
     def fail(*args, **kwargs):
-        raise OSError("disk full")
+        raise OSError(errno.ENOSPC, "disk full")
 
     with monkeypatch.context() as patch:
         patch.setattr(os, failure, fail)
-        with pytest.raises(NotFound if operation == "edit" else BadRequest):
+        with pytest.raises(HTTPException) as exc:
             save()
+        assert exc.value.status_code == 507
     if operation == "create":
         assert not target.exists()
     else:
@@ -862,12 +860,13 @@ def test_atomic_write_refuses_read_only_target(operation):
     target.chmod(0o444)
     before = target.stat()
     try:
-        with pytest.raises(NotFound if operation == "update" else BadRequest):
+        with pytest.raises(HTTPException) as exc:
             if operation == "update":
                 workspace.update_file(pid, "a.txt", WorkspaceFileUpdate(
                     content="replacement", expected_version=version))
             else:
                 workspace.save_upload(pid, "a.txt", b"replacement")
+        assert exc.value.status_code == 403
         assert target.read_bytes() == b"original"
         after = target.stat()
         assert (after.st_ino, after.st_mode, after.st_mtime_ns) == (

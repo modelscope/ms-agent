@@ -19,9 +19,10 @@ class FileEntry:
 class Workspace:
     """Project workspace file operations. All paths are validated against traversal."""
 
-    def __init__(self, workspace_root: str | Path) -> None:
+    def __init__(self, workspace_root: str | Path, *, create: bool = True) -> None:
         self._root = Path(workspace_root).resolve()
-        self._root.mkdir(parents=True, exist_ok=True)
+        if create:
+            self._root.mkdir(parents=True, exist_ok=True)
 
     @property
     def root(self) -> Path:
@@ -63,14 +64,15 @@ class Workspace:
     @contextmanager
     def write_lock(self):
         """Serialize cooperating writes with version checks on a stable resource."""
-        from ms_agent.skill.management.usage import skill_admission
         from ms_agent.utils.file_lock import file_lock
-        with skill_admission(), file_lock(self._root, directory=True):
+        with file_lock(self._root, directory=True):
             yield
 
     @contextmanager
     def mutation_lock(self, *rel_paths: str):
         """Acquire affected managed Skill gates before the workspace lock."""
+        from ms_agent.project.paths import local_internal_dir, memory_dir
+        from ms_agent.utils.file_lock import file_lock
         from ms_agent.skill.management.usage import (managed_skill_state_aliases,
                                                      managed_skill_trees,
                                                      skill_admission,
@@ -98,7 +100,10 @@ class Workspace:
                               or tree.is_relative_to(target) for target in targets)}
         trees.update(tree for tree, _ in alias_gates)
         with ExitStack() as stack:
-            stack.enter_context(skill_admission())
+            # Directory replacement can remove an alias while its first lease
+            # is being registered. Ordinary file I/O needs only the local gates.
+            if alias_gates or any(target.is_dir() for target in targets):
+                stack.enter_context(skill_admission())
             for tree in sorted(trees):
                 stack.enter_context(skill_mutation(tree))
             stack.enter_context(self.write_lock())
@@ -110,6 +115,13 @@ class Workspace:
                        for tree, state in latest_aliases - state_aliases):
                     from ms_agent.skill.management.models import SkillManagementError
                     raise SkillManagementError('SKILL_BUSY', 'Task running. Try again later.')
+            # Editors outside Workspace use pathname locks for these files.
+            # Coordinate replacement of a file or one of its parent folders.
+            for resource in (local_internal_dir(self.root) / 'AGENTS.md',
+                             memory_dir(self.root) / 'MEMORY.md'):
+                if (any(resource.is_relative_to(t) for t in targets)
+                        and resource.parent.is_dir()):
+                    stack.enter_context(file_lock(resource))
             yield latest_aliases
 
     def write_file(self, rel_path: str, content: str) -> None:

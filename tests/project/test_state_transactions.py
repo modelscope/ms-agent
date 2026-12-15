@@ -172,7 +172,7 @@ def test_workspace_root_aliases_exclude_other_processes(
         # Reentry through an alias must also use the same thread lock identity.
         with file_lock(root, timeout=0, directory=True):
             pass
-    assert len(list((root / '.locks').glob('*.lock'))) == 1
+    assert not (root / '.locks').exists()
     assert not (root.parent / '.locks').exists()
     assert Workspace(root).list_dir()[0].name == 'file.txt'
 

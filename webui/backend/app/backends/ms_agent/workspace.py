@@ -8,6 +8,7 @@ subtrees (the ``snapshots`` git store, transient ``locks``, Skill lease state)
 stay hidden, along with the top-level ``sessions`` dir (session logs)."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import os
@@ -21,6 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from uuid import uuid4
+
+from fastapi import HTTPException
 
 from app.backends.errors import BadRequest, Conflict, NotFound
 from app.backends.ms_agent.common import pm
@@ -98,7 +101,9 @@ def _ws(pid: str):
     # a workspace root/ancestor that has since been replaced with a link.
     if root != root.resolve():
         raise BadRequest("Symbolic link workspace paths are not allowed.")
-    ws = Workspace(root)
+    if not root.is_dir():
+        raise NotFound("Project folder is unavailable.")
+    ws = Workspace(root, create=False)
     if ws.root != root:
         raise BadRequest("Workspace path changed during access.")
     return ws
@@ -139,8 +144,16 @@ def _write_lock(ws, *paths):
         try:
             with (Workspace.mutation_lock(ws, *paths) if paths else ws.write_lock()):
                 yield
-        except PermissionError as error:
-            raise NotFound("File not found.") from error
+        except OSError as error:
+            if error.errno in (errno.ENOSPC, getattr(errno, 'EDQUOT', -1)):
+                raise HTTPException(507, "Not enough disk space.") from error
+            if isinstance(error, PermissionError) or error.errno == errno.EROFS:
+                raise HTTPException(403, "Permission denied.") from error
+            if isinstance(error, (FileNotFoundError, NotADirectoryError)):
+                raise NotFound("File not found.") from error
+            if error.errno == getattr(errno, 'ELOOP', -1):
+                raise BadRequest("Symbolic link paths are not allowed.") from error
+            raise
     except SkillManagementError as error:
         if error.code == "SKILL_BUSY":
             raise Conflict(str(error)) from error
@@ -340,22 +353,19 @@ def get_file(pid: str, path: str) -> WorkspaceFile:
 
 def _get_file_locked(ws, pid: str, path: str) -> WorkspaceFile:
     target = _safe(ws, path)
-    try:
-        metadata = _stat(ws.root, target)
-        if stat.S_ISDIR(metadata.st_mode):
-            entry = _entry(pid, ws.root, target, metadata)
-            entry.size = _dir_size(ws.root, target)
-            return entry
-        with _open_file(ws.root, target) as src:
-            if is_binary_ext(path):
-                version = hashlib.file_digest(src, "sha256").hexdigest()
-                data = None
-            else:
-                data = src.read()
-                version = hashlib.sha256(data).hexdigest()
-            entry = _entry(pid, ws.root, target, os.fstat(src.fileno()))
-    except OSError:
-        raise NotFound("File not found.") from None
+    metadata = _stat(ws.root, target)
+    if stat.S_ISDIR(metadata.st_mode):
+        entry = _entry(pid, ws.root, target, metadata)
+        entry.size = _dir_size(ws.root, target)
+        return entry
+    with _open_file(ws.root, target) as src:
+        if is_binary_ext(path):
+            version = hashlib.file_digest(src, "sha256").hexdigest()
+            data = None
+        else:
+            data = src.read()
+            version = hashlib.sha256(data).hexdigest()
+        entry = _entry(pid, ws.root, target, os.fstat(src.fileno()))
     entry.version = version
     # Digest and complete text come from the SAME bytes, including CRLFs.
     if data is not None:
@@ -463,15 +473,12 @@ def update_file(pid: str, path: str, body: WorkspaceFileUpdate) -> WorkspaceFile
     # No unlock between compare and write; noncooperating writers are not covered.
     with _write_lock(ws, path):
         target = _safe(ws, path)
-        try:
-            with _open_file(ws.root, target) as source:
-                original = os.fstat(source.fileno())
-            data = body.content.encode("utf-8")
-            metadata = _atomic_write(ws.root, target, data, original,
-                                     expected_digest=body.expected_version)
-            entry = _entry(pid, ws.root, target, metadata)
-        except OSError:
-            raise NotFound("File not found.") from None
+        with _open_file(ws.root, target) as source:
+            original = os.fstat(source.fileno())
+        data = body.content.encode("utf-8")
+        metadata = _atomic_write(ws.root, target, data, original,
+                                 expected_digest=body.expected_version)
+        entry = _entry(pid, ws.root, target, metadata)
         entry.version = hashlib.sha256(data).hexdigest()
         return entry
 
@@ -717,22 +724,19 @@ def save_upload(pid: str, rel: str, data: bytes, dedup: bool = False) -> Workspa
         if is_dir:
             raise Conflict("A folder already exists at this path.")
         target, reuse = _dedup_target(ws.root, base, data) if dedup else (base, False)
-        try:
-            if reuse:
-                with _open_file(ws.root, target) as source:
-                    if source.read() != data:
-                        raise Conflict("Upload destination changed during access.")
-                    return _entry(pid, ws.root, target, os.fstat(source.fileno()))
-            original = None
-            if not dedup:
-                try:
-                    original = _stat(ws.root, target)
-                except FileNotFoundError:
-                    pass
-            metadata = _atomic_write(ws.root, target, data, original)
-            return _entry(pid, ws.root, target, metadata)
-        except OSError:
-            raise BadRequest("Unable to write file safely.") from None
+        if reuse:
+            with _open_file(ws.root, target) as source:
+                if source.read() != data:
+                    raise Conflict("Upload destination changed during access.")
+                return _entry(pid, ws.root, target, os.fstat(source.fileno()))
+        original = None
+        if not dedup:
+            try:
+                original = _stat(ws.root, target)
+            except FileNotFoundError:
+                pass
+        metadata = _atomic_write(ws.root, target, data, original)
+        return _entry(pid, ws.root, target, metadata)
 
 
 def raw_file(pid: str, path: str) -> tuple[BinaryIO, str]:
