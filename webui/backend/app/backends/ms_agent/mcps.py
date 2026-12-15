@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
+import logging
 import shlex
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
+from pathlib import Path
 
 from app.backends.errors import BadRequest, Conflict, NotFound
 from app.backends.ms_agent import sidecar
@@ -42,6 +43,8 @@ def _mm_for(scope: str):
         proj = pm().get(pid)
         if proj is None:
             raise BadRequest("Project not found.")
+        if not Path(proj.path).is_dir():
+            raise BadRequest("Project folder is unavailable.")
         return MCPConfigManager(global_root=home(), project_root=proj.path), "project"
     raise BadRequest("Invalid MCP location.")
 
@@ -149,26 +152,31 @@ def _live(mm, name: str, sdk_scope: str) -> dict | None:
     return entry
 
 
+def _all_scopes():
+    """A disconnected mount must not hide other projects or global servers."""
+    from ms_agent.config import MCPConfigManager
+
+    yield "global", MCPConfigManager(global_root=home()).list("global")
+    for project in pm().list():
+        manager = MCPConfigManager(global_root=home(), project_root=project.path)
+        try:
+            entries = manager.list("project")
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            logging.getLogger(__name__).warning("Skipping unavailable MCP project %s", project.id)
+            continue
+        yield f"project:{project.id}", entries
+
+
 def list_mcps(scope: str | None = None) -> list[Mcp]:
-    out: list[Mcp] = []
     if scope:
         mm, sdk_scope = _mm_for(scope)
-        for name, entry in (mm.list(sdk_scope) or {}).items():
-            if _is_tombstone(entry):
-                continue
-            out.append(_to_schema(scope, name, entry))
+        scopes = [(scope, mm.list(sdk_scope))]
     else:
-        from ms_agent.config import MCPConfigManager
-
-        gm = MCPConfigManager(global_root=home())
-        for name, entry in (gm.list("global") or {}).items():
-            out.append(_to_schema("global", name, entry))
-        for proj in pm().list():
-            pmm = MCPConfigManager(global_root=home(), project_root=proj.path)
-            for name, entry in (pmm.list("project") or {}).items():
-                if _is_tombstone(entry):
-                    continue
-                out.append(_to_schema(f"project:{proj.id}", name, entry))
+        scopes = _all_scopes()
+    out = [_to_schema(location, name, entry)
+           for location, entries in scopes
+           for name, entry in (entries or {}).items()
+           if not _is_tombstone(entry)]
     # NO re-sorting: the order IS the order of mcp.json, which is what the user
     # controls by editing/reordering that file. Sorting by created_at made the
     # list depend on a timestamp the SDK rewrites on edit, so toggling a server
@@ -178,21 +186,10 @@ def list_mcps(scope: str | None = None) -> list[Mcp]:
 
 def _enabled_entries() -> list[tuple[str, str, str, dict]]:
     """(id, name, scope, server_entry) for every ENABLED MCP across scopes."""
-    from ms_agent.config import MCPConfigManager
-
-    out: list[tuple[str, str, str, dict]] = []
-    gm = MCPConfigManager(global_root=home())
-    for name, entry in (gm.list("global") or {}).items():
-        if entry.get("enabled", True):
-            out.append((_encode_id("global", name), name, "global", entry))
-    for proj in pm().list():
-        pmm = MCPConfigManager(global_root=home(), project_root=proj.path)
-        for name, entry in (pmm.list("project") or {}).items():
-            if entry.get("enabled", True):
-                out.append(
-                    (_encode_id(f"project:{proj.id}", name), name, f"project:{proj.id}", entry)
-                )
-    return out
+    return [(_encode_id(scope, name), name, scope, entry)
+            for scope, entries in _all_scopes()
+            for name, entry in (entries or {}).items()
+            if entry.get("enabled", True) and not _is_tombstone(entry)]
 
 
 def _health_row(mid, name, scope, result):

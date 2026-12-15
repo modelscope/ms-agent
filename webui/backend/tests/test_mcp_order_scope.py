@@ -49,6 +49,20 @@ def _names(scope="global"):
     return [m.name for m in mcps.list_mcps(scope)]
 
 
+def test_offline_mount_does_not_hide_mcps_or_get_recreated(tmp_path, two_global_mcps):
+    folder = tmp_path / 'external'
+    folder.mkdir()
+    mounted = P.create_project(ProjectCreate(name='external', local_path=str(folder)))
+    folder.rename(tmp_path / 'moved')
+    try:
+        names = {m.name for m in two_global_mcps}
+        assert names <= set(_names(None))
+        assert names <= {entry[1] for entry in mcps._enabled_entries()}
+    finally:
+        P.delete_project(mounted.id)
+    assert not folder.exists()
+
+
 def test_toggling_keeps_list_order_and_added_at(two_global_mcps):
     first, second = two_global_mcps
     before = _names()
@@ -396,9 +410,9 @@ def test_workspace_mcp_edit_serializes_with_replace_and_conflicts(project, monke
         assert proceed.wait(5)
         return real_atomic(*args, **kwargs)
 
-    def observed_transaction(self):
+    def observed_transaction(self, *args):
         attempted.set()
-        return real_transaction(self)
+        return real_transaction(self, *args)
 
     monkeypatch.setattr(workspace, '_atomic_write', paused_atomic)
     monkeypatch.setattr(MCPConfigManager, 'transaction_lock', observed_transaction)

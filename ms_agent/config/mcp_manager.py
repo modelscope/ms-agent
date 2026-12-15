@@ -49,16 +49,17 @@ class MCPConfigManager:
         return project_internal_file(self.project_root, 'mcp.json')
 
     @contextmanager
-    def transaction_lock(self):
-        # Workspace content precedes settings and project config, for reads as
-        # well as writes. Raw Workspace edits must serialize with SDK snapshots.
+    def transaction_lock(self, scope: MCPScope = 'merged'):
+        # Mutations default to the full transaction. Single-scope readers only
+        # wait for writers of that scope, in the same workspace-first order.
+        project = self.project_root is not None and scope != 'global'
         with ExitStack() as stack:
-            if self.project_root is not None:
-                stack.enter_context(
-                    file_lock(self.project_root, directory=True))
-            stack.enter_context(file_lock(self.global_settings_path))
-            stack.enter_context(file_lock(self.global_mcp_path))
-            if self.project_root is not None:
+            if project:
+                stack.enter_context(file_lock(self.project_root, directory=True))
+            if scope != 'project':
+                stack.enter_context(file_lock(self.global_settings_path))
+                stack.enter_context(file_lock(self.global_mcp_path))
+            if project and scope != 'project':
                 stack.enter_context(file_lock(self.project_mcp_path))
             yield
 
@@ -162,7 +163,7 @@ class MCPConfigManager:
     # ── CRUD ───────────────────────────────────────────────────────────
 
     def list(self, scope: MCPScope = 'merged') -> Dict[str, Dict[str, Any]]:
-        with self.transaction_lock():
+        with self.transaction_lock(scope):
             if scope == 'global':
                 return self._normalize_scope(
                     self._load_scope_raw('global'), source='global')
