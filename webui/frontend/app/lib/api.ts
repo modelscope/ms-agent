@@ -802,6 +802,13 @@ export const api = {
       opts
     ),
 
+  copyWorkspaceFile: (projectId: string, src: string, dst: string, opts?: ApiCallOpts) =>
+    json<WorkspaceFile>(
+      `/api/projects/${pid(projectId)}/workspace/files/copy`,
+      { method: 'POST', body: JSON.stringify({ src, dst }) },
+      opts
+    ),
+
   // Instructions (single blob per scope). Used by the personalization page +
   // the project rail's InstructionsCard.
   getInstruction: (scope: Scope, opts?: ApiCallOpts) =>

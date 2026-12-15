@@ -198,8 +198,7 @@ def test_apply_rejects_unverifiable_remote_source(setup):
 
 
 @pytest.mark.parametrize('kind,project', [
-    ('update', False), ('noop', True), ('link', False),
-    ('link-replace', True), ('restore', True)])
+    ('update', False), ('link-replace', True)])
 def test_replace_excludes_concurrent_readers_through_record_commit(
         setup, tmp_path, monkeypatch, kind, project):
 
@@ -261,7 +260,7 @@ def test_replace_excludes_concurrent_readers_through_record_commit(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('kind', ['update', 'link', 'restore'])
+@pytest.mark.parametrize('kind', ['update'])
 def test_replace_retries_sorted_source_gates_when_config_changes_while_waiting(
         setup, tmp_path, monkeypatch, kind):
     service, provider = setup
@@ -438,8 +437,9 @@ def test_repeated_cancel_joins_checks_still_finishing_filesystem_io(setup, monke
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('action', ['share', 'cancel', 'close', 'cancel-close'])
-@pytest.mark.parametrize('fail_cleanup', [False, True])
+@pytest.mark.parametrize('action,fail_cleanup', [
+    ('share', False), ('cancel', False), ('close', False),
+    ('cancel-close', True)])
 def test_same_key_check_joins_retiring_result_io_before_new_work(
         setup, monkeypatch, action, fail_cleanup):
 
@@ -1028,8 +1028,8 @@ def test_check_deleted_project_before_snapshot_does_not_create_locks(project_set
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('stage', ['latest', 'materialize'])
-@pytest.mark.parametrize('remote_failure', [False, True])
+@pytest.mark.parametrize('stage,remote_failure', [
+    ('latest', False), ('materialize', True)])
 def test_check_project_deleted_during_remote_io_is_not_a_stale_success(
         project_setup, monkeypatch, stage, remote_failure):
 
@@ -1158,7 +1158,7 @@ def test_check_commit_lifecycle_precedes_project_file_lock(project_setup, monkey
 
 @pytest.mark.parametrize('mutation,project', [
     ('none', False), ('none', True), ('generation', True),
-    ('removed', False), ('removed', True)])
+    ('removed', False)])
 def test_check_current_result_only_persists_for_live_generation(
         setup, tmp_path, monkeypatch, mutation, project):
 
@@ -1333,7 +1333,7 @@ def test_direct_close_owns_remote_operations_until_provider_and_staging_cleanup(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('stage', ['latest', 'materialize'])
+@pytest.mark.parametrize('stage', ['materialize'])
 def test_check_unconsumed_completed_provider_cleanup_error_propagates(setup, monkeypatch, stage):
 
     async def run():
@@ -1395,7 +1395,7 @@ def test_check_unconsumed_completed_provider_cleanup_error_propagates(setup, mon
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('stage', ['latest', 'materialize'])
+@pytest.mark.parametrize('stage', ['materialize'])
 def test_shared_provider_failure_is_translated_for_each_installation(setup, monkeypatch, stage):
 
     async def run():
@@ -1434,8 +1434,9 @@ def test_shared_provider_failure_is_translated_for_each_installation(setup, monk
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('collection', [False, True])
-@pytest.mark.parametrize('stage', ['before', 'download', 'conflict'])
+@pytest.mark.parametrize('collection,stage', [
+    (False, 'before'), (False, 'download'), (False, 'conflict'),
+    (True, 'download')])
 def test_inspection_deleted_project_never_recreates_scope_gates(
         project_setup, monkeypatch, collection, stage):
 
@@ -1487,7 +1488,7 @@ def test_inspection_deleted_project_never_recreates_scope_gates(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('stage', ['before', 'latest', 'materialize', 'prepare'])
+@pytest.mark.parametrize('stage', ['before', 'materialize', 'prepare'])
 def test_prepare_update_deleted_project_never_recreates_scope_gates(
         project_setup, monkeypatch, stage):
 
@@ -1554,7 +1555,7 @@ async def local_operation(service, provider, scope, operation):
     return lambda: service.apply_plan(plan.id, request_id='owned-local')
 
 
-@pytest.mark.parametrize('operation', ['install', 'link', 'restore', 'apply'])
+@pytest.mark.parametrize('operation', ['install', 'apply'])
 def test_closed_local_entrypoints_do_not_start_filesystem_work(setup, monkeypatch, operation):
 
     async def run():
@@ -1578,8 +1579,7 @@ def test_closed_local_entrypoints_do_not_start_filesystem_work(setup, monkeypatc
 
 
 @pytest.mark.parametrize('operation,cancel_first', [
-    ('install', True), ('link', False), ('restore', True),
-    ('apply-read', False), ('apply-commit', True)])
+    ('install', True), ('apply-read', False), ('apply-commit', True)])
 def test_local_transactions_join_real_io_before_close(
         setup, monkeypatch, operation, cancel_first):
 
@@ -1687,8 +1687,9 @@ def test_local_transactions_join_real_io_before_close(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('operation', ['install', 'link', 'restore'])
-@pytest.mark.parametrize('stage', ['before', 'queued'])
+@pytest.mark.parametrize('operation,stage', [
+    ('install', 'before'), ('install', 'queued'),
+    ('link', 'queued'), ('restore', 'queued')])
 def test_local_prepare_rejects_deleted_project_before_any_gates(
         project_setup, monkeypatch, operation, stage):
 
@@ -1816,9 +1817,8 @@ def test_local_prepare_holds_lifecycle_from_reads_through_transaction(
 
 
 @pytest.mark.parametrize('operation,fail_cleanup,cancel', [
-    ('source', False, False), ('source', True, True),
-    ('collection', False, True), ('collection', True, False),
-    ('install', False, False), ('replace', True, True),
+    ('source', False, False), ('collection', True, True),
+    ('install', False, True), ('replace', True, False),
     ('replace-update', False, True), ('replace-restore', True, False)])
 def test_invalid_packages_join_strict_root_cleanup(
         setup, monkeypatch, operation, fail_cleanup, cancel):

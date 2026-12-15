@@ -32,58 +32,45 @@ export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
   return loadResourceSnapshot(serverLoader, [{ kind: 'agentSettings', scope: 'global' }])
 }
 
+const PROFILE_FIELDS = ['agent_calls_user', 'description'] as const
+
 export default function PersonalizationSettings() {
   const { t } = useT()
   const { modal } = App.useApp()
   const mounted = useRef(false)
   const confirmation = useRef<{ destroy: () => void } | null>(null)
   const instructionPending = useRef(false)
-  const instructionConflicted = useRef(false)
-  const instructionBlur = useRef(false)
   const [instructionSaving, setInstructionSaving] = useState(false)
   const initial = useLoaderData<typeof loader>()
   const settingsResource = useAgentSettings()
   const [content, setContent] = useState(initial.instruction.content)
   const instructionBaseline = useRef(initial.instruction.content)
+  const draftRef = useRef(initial.instruction.content)
   const profileBaseline = useRef(initial.profile)
   const [profile, setProfile] = useState<Profile | null>(initial.profile)
   const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
   const settingsVersion = useRef(0)
   const pendingWrites = useRef(0)
-  const instructionVersion = useRef(0)
-  const savedInstructionVersion = useRef(0)
-  const instructionRevision = useRef(0)
-  const instructionRead = useRef(0)
-  const profileVersions = useRef({ agent_calls_user: 0, description: 0 })
-  const savedProfileVersions = useRef({ agent_calls_user: 0, description: 0 })
   const profilePending = useRef({ agent_calls_user: false, description: false })
-  const profileBlur = useRef({ agent_calls_user: false, description: false })
-  const [profileSaving, setProfileSaving] = useState({ agent_calls_user: false, description: false })
-  const profileRevision = useRef(0)
-  const profileRead = useRef(0)
 
   const loadInstruction = useCallback(() => {
-    const revision = instructionRevision.current
-    const read = ++instructionRead.current
     void api.getInstruction('global', { fresh: true }).then((r) => {
-      if (read === instructionRead.current && revision === instructionRevision.current
-        && !instructionPending.current && !confirmation.current
-        && instructionVersion.current === savedInstructionVersion.current) {
-        instructionBaseline.current = r.content
-        setContent(r.content)
-      }
+      if (!mounted.current || instructionPending.current || confirmation.current) return
+      if (draftRef.current !== instructionBaseline.current) return
+      instructionBaseline.current = r.content
+      draftRef.current = r.content
+      setContent(r.content)
     }).catch(() => {})
   }, [])
   const loadProfile = useCallback(() => {
-    const revision = profileRevision.current
-    const read = ++profileRead.current
     void api.getProfile({ fresh: true }).then((next) => {
-      if (read !== profileRead.current || revision !== profileRevision.current) return
+      if (!mounted.current) return
+      const previous = profileBaseline.current
       profileBaseline.current = next
       setProfile((current) => {
         const merged = { ...next }
-        for (const field of ['agent_calls_user', 'description'] as const) {
-          if (current && profileVersions.current[field] !== savedProfileVersions.current[field]) {
+        for (const field of PROFILE_FIELDS) {
+          if (current && (profilePending.current[field] || current[field] !== previous?.[field])) {
             merged[field] = current[field]
           }
         }
@@ -99,8 +86,6 @@ export default function PersonalizationSettings() {
       mounted.current = false
       confirmation.current?.destroy()
       confirmation.current = null
-      instructionRead.current++
-      profileRead.current++
     }
   }, [loadInstruction, loadProfile])
   useOnProjectSettingsChanged(loadInstruction, ['instructions'], 'global')
@@ -110,29 +95,17 @@ export default function PersonalizationSettings() {
   }, [settingsResource.items])
 
   const saveInstruction = async () => {
-    if (!mounted.current || confirmation.current) return
-    if (instructionPending.current) {
-      instructionBlur.current = true
-      return
-    }
-    if (!instructionConflicted.current && content === instructionBaseline.current) {
-      savedInstructionVersion.current = instructionVersion.current
-      return
-    }
-    const version = instructionVersion.current
-    const accept = (next: { content: string }) => {
-      if (!mounted.current) return
-      instructionRevision.current++
-      instructionBaseline.current = next.content
-      instructionConflicted.current = false
-      savedInstructionVersion.current = version
-      if (version === instructionVersion.current) setContent(next.content)
-    }
+    if (!mounted.current || instructionPending.current || confirmation.current) return
+    const draft = draftRef.current
+    if (draft === instructionBaseline.current) return
     instructionPending.current = true
     setInstructionSaving(true)
-    instructionRevision.current++
+    const accept = (next: { content: string }) => {
+      if (!mounted.current) return
+      instructionBaseline.current = next.content
+    }
     try {
-      accept(await api.putInstruction('global', content, instructionBaseline.current, { silent: [409] }))
+      accept(await api.putInstruction('global', draft, instructionBaseline.current, { silent: [409] }))
     } catch (error) {
       await confirmDocumentOverwrite({
         error,
@@ -140,12 +113,11 @@ export default function PersonalizationSettings() {
         modal,
         confirmation,
         isCurrent: () => mounted.current,
-        draftUnchanged: () => version === instructionVersion.current,
+        draftUnchanged: () => draftRef.current === draft,
         fetchLatest: () => api.getInstruction('global', { fresh: true }),
         overwrite: async (latestContent) => {
-          accept(await api.putInstruction('global', content, latestContent))
-        },
-        onConflict: () => { instructionConflicted.current = true }
+          accept(await api.putInstruction('global', draft, latestContent))
+        }
       })
     } finally {
       instructionPending.current = false
@@ -153,67 +125,38 @@ export default function PersonalizationSettings() {
     }
   }
 
-  useEffect(() => {
-    if (instructionSaving || !instructionBlur.current) return
-    instructionBlur.current = false
-    void saveInstruction()
-  }, [instructionSaving, content])
-
   const saveProfile = async (patch: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>) => {
     if (!mounted.current) return
     const changed: typeof patch = {}
-    for (const field of ['agent_calls_user', 'description'] as const) {
+    for (const field of PROFILE_FIELDS) {
       if (patch[field] === undefined) continue
-      if (profilePending.current[field]) {
-        // Only a real blur may replay this field after its accepted write.
-        profileBlur.current[field] = true
-      } else if (patch[field] !== profileBaseline.current?.[field]) {
+      if (!profilePending.current[field] && patch[field] !== profileBaseline.current?.[field]) {
         changed[field] = patch[field]
-      } else {
-        savedProfileVersions.current[field] = profileVersions.current[field]
       }
     }
     if (!Object.keys(changed).length) return
-    const versions = { ...profileVersions.current }
-    for (const field of ['agent_calls_user', 'description'] as const) {
+    for (const field of PROFILE_FIELDS) {
       if (changed[field] !== undefined) profilePending.current[field] = true
     }
-    setProfileSaving({ ...profilePending.current })
-    profileRevision.current++
-    const write = api.putProfile(changed)
     try {
-      const next = await write
+      const next = await api.putProfile(changed)
       if (!mounted.current) return
-      profileRevision.current++
       profileBaseline.current = next
-      for (const field of ['agent_calls_user', 'description'] as const) {
-        if (changed[field] !== undefined) savedProfileVersions.current[field] = versions[field]
-      }
       setProfile((current) => {
         const merged = { ...next }
-        for (const field of ['agent_calls_user', 'description'] as const) {
-          if (current && profileVersions.current[field] !== savedProfileVersions.current[field]) {
+        for (const field of PROFILE_FIELDS) {
+          if (current && current[field] !== (changed[field] ?? next[field])) {
             merged[field] = current[field]
           }
         }
         return merged
       })
     } catch {} finally {
-      for (const field of ['agent_calls_user', 'description'] as const) {
+      for (const field of PROFILE_FIELDS) {
         if (changed[field] !== undefined) profilePending.current[field] = false
       }
-      if (mounted.current) setProfileSaving({ ...profilePending.current })
     }
   }
-
-  useEffect(() => {
-    if (!profile) return
-    for (const field of ['agent_calls_user', 'description'] as const) {
-      if (profileSaving[field] || !profileBlur.current[field]) continue
-      profileBlur.current[field] = false
-      void saveProfile({ [field]: profile[field] })
-    }
-  }, [profileSaving, profile])
 
   const updateSettings = async (patch: Partial<AgentSettings>) => {
     if (!settings) return
@@ -248,14 +191,9 @@ export default function PersonalizationSettings() {
         <MsaTextArea
           value={content}
           onChange={(e) => {
-            instructionVersion.current++
-            if (!instructionPending.current && !instructionConflicted.current && !confirmation.current
-              && e.target.value === instructionBaseline.current) {
-              savedInstructionVersion.current = instructionVersion.current
-            }
+            draftRef.current = e.target.value
             setContent(e.target.value)
           }}
-          onFocus={() => { instructionBlur.current = false }}
           onBlur={saveInstruction}
           placeholder={t.settings.personalizationDesc}
           autoSize={{ minRows: 8, maxRows: 8 }}
@@ -276,12 +214,9 @@ export default function PersonalizationSettings() {
               value={profile?.agent_calls_user ?? ''}
               placeholder={t.profile.callsPlaceholder}
               onChange={(e) => {
-                profileVersions.current.agent_calls_user++
                 const value = e.target.value
-                if (!profilePending.current.agent_calls_user && value === profileBaseline.current?.agent_calls_user) savedProfileVersions.current.agent_calls_user = profileVersions.current.agent_calls_user
                 setProfile((current) => current ? { ...current, agent_calls_user: value } : current)
               }}
-              onFocus={() => { profileBlur.current.agent_calls_user = false }}
               onBlur={() =>
                 profile &&
                 saveProfile({ agent_calls_user: profile.agent_calls_user })
@@ -297,12 +232,9 @@ export default function PersonalizationSettings() {
               placeholder={t.profile.descPlaceholder}
               autoSize={{ minRows: 3, maxRows: 8 }}
               onChange={(e) => {
-                profileVersions.current.description++
                 const value = e.target.value
-                if (!profilePending.current.description && value === profileBaseline.current?.description) savedProfileVersions.current.description = profileVersions.current.description
                 setProfile((current) => current ? { ...current, description: value } : current)
               }}
-              onFocus={() => { profileBlur.current.description = false }}
               onBlur={() =>
                 profile && saveProfile({ description: profile.description })
               }
@@ -328,7 +260,7 @@ export default function PersonalizationSettings() {
                   ? 'border-msa-purple-5 bg-msa-fill-2'
                   : `border-msa-line-1 bg-transparent ${settings ? 'hover:border-msa-line-3 hover:bg-msa-fill-2' : ''}`
               }`}
-              classNames={{ icon: 'mt-0.5 self-start!', label: 'min-w-0 flex-1' }}
+              classNames={{ icon: 'mt-0.5 self-start!', label: 'min-w-0 flex-1!' }}
             >
               <span className="block leading-5">{t.followUp[mode]}</span>
               <span className="mt-1 block text-xs leading-relaxed text-msa-text-3">

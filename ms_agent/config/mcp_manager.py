@@ -128,47 +128,23 @@ class MCPConfigManager:
 
     @contextmanager
     def _rollback_files(self, paths):
-        # Preallocate rollback bytes so ENOSPC after publication remains reversible.
-        with ExitStack() as cleanup:
-            backups = {}
-            retained = set()
-
-            def remove_backup(backup):
-                if backup not in retained:
-                    backup.unlink(missing_ok=True)
-
-            for value in dict.fromkeys(paths):
-                path = Path(value)
-                if not path.exists():
-                    backups[path] = None
-                    continue
-                fd, name = tempfile.mkstemp(dir=path.parent,
-                                           prefix=f'.{path.name}.rollback-')
-                backup = Path(name)
-                cleanup.callback(remove_backup, backup)
-                with os.fdopen(fd, 'wb') as stream:
-                    stream.write(path.read_bytes())
-                backup.chmod(path.stat().st_mode & 0o777)
-                backups[path] = backup
-            try:
-                yield
-            except BaseException as error:
-                failures = []
-                for path, backup in reversed(list(backups.items())):
-                    try:
-                        if backup is None:
-                            path.unlink(missing_ok=True)
-                        elif (not path.exists()
-                              or path.read_bytes() != backup.read_bytes()):
-                            os.replace(backup, path)
-                    except OSError as rollback_error:
-                        if backup is not None:
-                            retained.add(backup)
-                        failures.append(rollback_error)
-                if failures:
-                    raise RuntimeError('MCP commit and rollback failed; '
-                                       'configuration recovery is required') from error
-                raise
+        backups = {}
+        for value in dict.fromkeys(paths):
+            path = Path(value)
+            backups[path] = path.read_bytes() if path.exists() else None
+        try:
+            yield
+        except BaseException:
+            for path, backup in reversed(list(backups.items())):
+                if backup is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != backup:
+                    fd, name = tempfile.mkstemp(dir=path.parent,
+                                              prefix=f'.{path.name}.rollback-')
+                    with os.fdopen(fd, 'wb') as stream:
+                        stream.write(backup)
+                    os.replace(name, path)
+            raise
 
     def _normalize_scope(
         self,

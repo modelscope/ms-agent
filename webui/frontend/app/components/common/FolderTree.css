@@ -1,5 +1,38 @@
 .folder-tree .ant-tree-treenode {
     align-items: center;
+    user-select: none;
+}
+
+.ft-drag-ghost {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 1100;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 260px;
+    padding: 4px 10px;
+    border: 1px solid var(--msa-line-2);
+    border-radius: 8px;
+    background: var(--msa-bg-1);
+    box-shadow: var(--msa-shadow-s);
+    color: var(--msa-text-1);
+    font-size: 13px;
+    line-height: 20px;
+    pointer-events: none;
+}
+
+.ft-drag-ghost svg {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+}
+
+.ft-drag-ghost span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* The row highlight is painted once, across the whole treenode, from the
@@ -41,4 +74,28 @@
    so it doesn't reserve blank width before the in-title icon. */
 .folder-tree .ant-tree-iconEle:empty {
     display: none !important;
+}
+
+.folder-tree .ft-drop-target,
+.ft-drop-root {
+    background: var(--msa-fill-4);
+}
+
+.folder-tree .ft-drop-target {
+    border-radius: 0;
+    box-shadow: 0 2px 0 var(--msa-fill-4), 0 -2px 0 var(--msa-fill-4);
+}
+
+.folder-tree .ft-cut .ant-tree-title {
+    opacity: 0.5;
+}
+
+.folder-tree .ant-tree-drop-indicator,
+.folder-tree .drop-target::after {
+    display: none !important;
+}
+
+.ft-container:focus-visible {
+    outline: 1px solid var(--msa-line-2);
+    outline-offset: -1px;
 }

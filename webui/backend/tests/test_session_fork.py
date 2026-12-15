@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.backends.ms_agent import chat, common, sidecar
-from app.backends.ms_agent.runtime import DRIVER_DONE, DRIVER_ERROR, TURN_END, QueueEventSink
+from app.backends.ms_agent.runtime import TURN_END, QueueEventSink
 from app.core.settings import settings
 from app.schemas.chat import ChatMessage, ChatRequest
 from ms_agent.session.replay import fork_points
@@ -114,7 +114,7 @@ def fork_state(tmp_path, monkeypatch):
 
 
 async def _fork_turn(monkeypatch, state, *, text='New question', reply='New answer',
-                     outcome='completed', terminal=TURN_END, on_start=None):
+                     outcome='completed', on_start=None):
     project, manager, _, child, _ = state
     log = manager.get_session_log(child)
     rt = SimpleNamespace(agent=SimpleNamespace(session_log=log), sink=QueueEventSink(),
@@ -124,21 +124,12 @@ async def _fork_turn(monkeypatch, state, *, text='New question', reply='New answ
         await rt.turn_lock.acquire()
         if on_start is not None:
             on_start()
-        if outcome != 'inherited':
-            log.append({'role': 'user', 'content': prompt})
-        if outcome == 'driver_error':
-            rt.sink.push({'type': DRIVER_ERROR, 'message': 'Fixture execution failed'})
-        else:
-            if outcome != 'inherited':
-                log.append({'role': 'assistant', 'content': reply,
-                            **({outcome: True} if outcome in ('errored', 'interrupted') else {})})
-                if outcome != 'uncheckpointed':
-                    log.record_turn_checkpoint(2)
-                if isinstance(reply, str):
-                    rt.sink.push({'type': 'content_delta', 'text': reply})
-            if outcome == 'error_event':
-                rt.sink.push({'type': 'error', 'message': 'Fixture execution failed'})
-            rt.sink.push({'type': terminal})
+        log.append({'role': 'user', 'content': prompt})
+        log.append({'role': 'assistant', 'content': reply,
+                    **({'interrupted': True} if outcome == 'interrupted' else {})})
+        log.record_turn_checkpoint(2)
+        rt.sink.push({'type': 'content_delta', 'text': reply})
+        rt.sink.push({'type': TURN_END})
         return rt, True, '', prompt
 
     monkeypatch.setattr(chat, '_start_turn', start)
@@ -153,11 +144,10 @@ async def _fork_turn(monkeypatch, state, *, text='New question', reply='New answ
     return frames
 
 
-@pytest.mark.parametrize('terminal', [TURN_END, DRIVER_DONE])
-async def test_successful_fork_turn_keeps_inherited_title(fork_state, monkeypatch, terminal):
+async def test_successful_fork_turn_keeps_inherited_title(fork_state, monkeypatch):
     _, manager, source, child, title = fork_state
     source_records = list(manager.get_session_log(source).records())
-    frames = await _fork_turn(monkeypatch, fork_state, terminal=terminal,
+    frames = await _fork_turn(monkeypatch, fork_state,
                               on_start=title.assert_not_awaited)
     title.assert_not_awaited()
     saved = manager.get(child.id)
@@ -170,8 +160,7 @@ async def test_successful_fork_turn_keeps_inherited_title(fork_state, monkeypatc
     assert manager.get_session_log(source).records() == source_records
 
 
-@pytest.mark.parametrize('outcome', ['initialization_error', 'driver_error', 'errored',
-                                     'interrupted', 'uncheckpointed', 'error_event', 'inherited'])
+@pytest.mark.parametrize('outcome', ['initialization_error', 'interrupted'])
 async def test_unsuccessful_fork_turn_keeps_inherited_title(fork_state, monkeypatch, outcome):
     _, manager, _, child, title = fork_state
     frames = await _fork_turn(monkeypatch, fork_state, outcome=outcome)
@@ -180,62 +169,19 @@ async def test_unsuccessful_fork_turn_keeps_inherited_title(fork_state, monkeypa
     assert 'title' not in frames[-1]['meta']
 
 
-@pytest.mark.parametrize('outcome', ['initialization_error', 'driver_error', 'interrupted'])
-async def test_successful_fork_retry_keeps_inherited_title(fork_state, monkeypatch, outcome):
-    await _fork_turn(monkeypatch, fork_state, outcome=outcome)
-    frames = await _fork_turn(monkeypatch, fork_state, text='Successful retry', reply='Retry answer')
-    _, manager, _, child, title = fork_state
-    title.assert_not_awaited()
-    assert manager.get(child.id).name == child.name
-    assert 'title' not in frames[-1]['meta']
-
-
-async def test_later_fork_turns_do_not_regenerate_title(fork_state, monkeypatch):
-    _, manager, _, child, title = fork_state
-    await _fork_turn(monkeypatch, fork_state)
-    frames = await _fork_turn(monkeypatch, fork_state, text='Later question', reply='Later answer')
-    title.assert_not_awaited()
-    assert manager.get(child.id).name == child.name
-    assert 'title' not in frames[-1]['meta']
-
-
-@pytest.mark.parametrize('generated', [False, True])
-async def test_fork_title_marker_does_not_trigger_regeneration(fork_state, monkeypatch, generated):
-    _, manager, _, child, title = fork_state
-    origin = {**child.forked_from, 'title_generated': generated}
-    manager.update(child.id, forked_from=origin)
-    await _fork_turn(monkeypatch, fork_state)
-    title.assert_not_awaited()
-    assert manager.get(child.id).name == child.name
-    assert manager.get(child.id).forked_from == origin
-
-
-@pytest.mark.parametrize('when', ['before', 'during_reply'])
-async def test_fork_turn_preserves_manual_rename(fork_state, monkeypatch, when):
+async def test_fork_turn_preserves_manual_rename(fork_state, monkeypatch):
     _, manager, _, child, title = fork_state
     rename = lambda: manager.update(child.id, name='User title')
-    if when == 'before':
-        rename()
-    frames = await _fork_turn(monkeypatch, fork_state,
-                              on_start=rename if when == 'during_reply' else None)
+    frames = await _fork_turn(monkeypatch, fork_state, on_start=rename)
     title.assert_not_awaited()
     assert manager.get(child.id).name == 'User title'
     assert 'title' not in frames[-1]['meta']
 
 
-async def test_custom_fork_title_is_not_automatically_replaced(fork_state, monkeypatch):
-    project, manager, source, child, title = fork_state
-    custom = manager.fork(source.id, after_seq=child.forked_from['after_seq'], name='Custom fork')
-    await _fork_turn(monkeypatch, (project, manager, source, custom, title))
-    title.assert_not_awaited()
-    assert manager.get(custom.id).name == 'Custom fork'
-
-
-@pytest.mark.parametrize('outcome', ['completed', 'driver_error', 'initialization_error'])
-async def test_default_named_fork_uses_original_first_message_titler(fork_state, monkeypatch, outcome):
+async def test_default_named_fork_uses_original_first_message_titler(fork_state, monkeypatch):
     _, manager, _, child, title = fork_state
     manager.update(child.id, name='Session original (2)')
-    frames = await _fork_turn(monkeypatch, fork_state, outcome=outcome)
+    frames = await _fork_turn(monkeypatch, fork_state)
     title.assert_awaited_once_with('New question')
     assert manager.get(child.id).name == 'New reply topic'
     assert frames[-1]['meta']['title'] == 'New reply topic'

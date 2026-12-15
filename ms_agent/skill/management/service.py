@@ -286,7 +286,6 @@ class SkillManagementService:
         return await self._run_owned(self._inspect_source, scope, source)
 
     async def _inspect_source(self, scope, source):
-        await complete_io(self.validate_scope, scope)
         await complete_io(self.cleanup)
         resolved = await self.provider.resolve(source)
         identity = _id()

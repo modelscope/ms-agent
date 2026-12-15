@@ -127,12 +127,7 @@ export function conversationMessages(state: ChatState, sending: readonly AgentIn
   return items
 }
 
-export function acknowledgeInput(state: ChatState, input: PendingInput, cursor?: string): ChatState {
-  if (state.cursor && cursor) {
-    const [epoch, sequence] = state.cursor.split(':')
-    const [receiptEpoch, receiptSequence] = cursor.split(':')
-    if (epoch !== receiptEpoch || Number(receiptSequence) <= Number(sequence)) return state
-  }
+export function acknowledgeInput(state: ChatState, input: PendingInput): ChatState {
   if (input.state !== 'pending' || state.pending.some(item => item.input_id === input.input_id)
     || [...state.history, ...state.active].some(item => item.id === input.input_id)) return state
   return { ...state, pending: [...state.pending, input] }
@@ -302,8 +297,8 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
   const [failures, setFailures] = useState<ChatMessageItem[]>([])
   const reportFailure = useCallback((text: string, message?: AgentInput['message']) => {
     const id = crypto.randomUUID()
-    if (alive.current && currentScope.current === scope) setFailures(previous => currentScope.current === scope ? [...previous,
-      ...failureMessages(text, message).map(item => ({ ...item, id: `${id}-${item.id}` }))] : previous)
+    if (alive.current && currentScope.current === scope) setFailures(previous => [...previous,
+      ...failureMessages(text, message).map(item => ({ ...item, id: `${id}-${item.id}` }))])
   }, [scope])
   const [connectionError, setConnectionError] = useState(false)
   const stateRef = useRef(state)
@@ -329,7 +324,7 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
       scope.createdProject = receipt.project_id
       synchronizedSession.current = receipt.session_id
       setCreatedSessionId(receipt.session_id)
-      setState(previous => currentScope.current === scope ? acknowledgeInput(previous, receipt.input, receipt.cursor) : previous)
+      setState(previous => acknowledgeInput(previous, receipt.input))
     }
   }), [scope])
 
@@ -414,13 +409,13 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
   const submit = useCallback((request: AgentInput): Promise<InputReceipt> => {
     if (!alive.current || currentScope.current !== scope)
       return Promise.reject(new ApiError(errorsRef.current.requestFailed, 409, 409))
-    setState(previous => currentScope.current === scope ? { ...previous, failure: undefined } : previous)
+    setState(previous => ({ ...previous, failure: undefined }))
     return submitter.submit(request)
   }, [submitter, scope])
 
   const onInputPromoted = useCallback((input: PendingInput) => {
     if (alive.current && currentScope.current === scope)
-      setState(previous => currentScope.current === scope ? acknowledgePromotion(previous, input) : previous)
+      setState(previous => acknowledgePromotion(previous, input))
   }, [scope])
 
   return { state, sessionId: sid, pendingInputs: conversationPendingInputs(state, sending), submit, sending,

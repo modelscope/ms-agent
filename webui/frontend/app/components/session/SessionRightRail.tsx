@@ -300,13 +300,11 @@ export function SessionRightRail({
   const selectionScope = useRef({})
   const mounted = useRef(false)
   const lifetime = useRef({})
-  const fileDialogs = useRef(new Set<{ destroy: () => void }>())
   const reloadDialog = useRef<{ destroy: () => void } | null>(null)
   const dismissFileDialogs = () => {
     reloadRequest.current++
     overwritePrompt.current = null
-    for (const dialog of fileDialogs.current) dialog.destroy()
-    fileDialogs.current.clear()
+    reloadDialog.current?.destroy()
     reloadDialog.current = null
   }
   const putSelectedFile = (path: string | null) => {
@@ -824,13 +822,18 @@ export function SessionRightRail({
   }
 
   const moveEntry = async (src: string, dest: string) => {
+    const scope = scopeRef.current
     try {
-      await api.moveWorkspaceFile(project.id, src, dest)
-      remapSelected(src, dest)
-      remapStash(src, dest)
+      const result = await api.moveWorkspaceFile(project.id, src, dest)
+      remapSelected(src, result.path)
+      remapStash(src, result.path)
       dispatchWorkspaceChanged(undefined, project.id, false)
+      if (scopeRef.current !== scope) return []
+      setFilter('')
+      return [{ src, dest: result.path }]
     } catch {
       message.error(t.workspace.moveFailed)
+      return []
     }
   }
 
@@ -850,6 +853,7 @@ export function SessionRightRail({
 
   const deleteEntry = (path: string, isDir: boolean) =>
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.workspace.deleteConfirm
         .replace('{type}', isDir ? t.workspace.folderLabel : t.workspace.fileLabel)
         .replace('{name}', () => baseName(path)),
@@ -921,6 +925,7 @@ export function SessionRightRail({
 
   const deleteMany = (items: { path: string; isDir: boolean }[]) => {
     return modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.workspace.deleteManyConfirm.replace('{count}', String(items.length)),
       okText: t.workspace.delete,
       okButtonProps: { danger: true },
@@ -969,15 +974,45 @@ export function SessionRightRail({
   }
 
   const moveMany = async (moves: { src: string; dest: string }[]) => {
-    if (moves.length === 0) return
+    const scope = scopeRef.current
     const results = await Promise.allSettled(
       moves.map((m) => api.moveWorkspaceFile(project.id, m.src, m.dest))
     )
-    const moved = moves.filter((_, i) => results[i].status === 'fulfilled')
+    const moved = results.flatMap((result, i) => result.status === 'fulfilled'
+      ? [{ src: moves[i].src, dest: result.value.path }] : [])
     for (const m of moved) remapSelected(m.src, m.dest)
     for (const m of moved) remapStash(m.src, m.dest)
     if (moved.length > 0) dispatchWorkspaceChanged(undefined, project.id, false)
     if (moved.length !== moves.length) message.error(t.workspace.moveFailed)
+    if (scopeRef.current !== scope) return []
+    if (moved.length) setFilter('')
+    return moved
+  }
+
+  const pasteEntries = async (transfers: { src: string; dest: string }[], cut: boolean) => {
+    const scope = scopeRef.current
+    const results = await Promise.allSettled(transfers.map(({ src, dest }) => cut
+      ? api.moveWorkspaceFile(project.id, src, dest, { silent: true })
+      : api.copyWorkspaceFile(project.id, src, dest, { silent: true })
+    ))
+    const completed: { src: string; dest: string }[] = []
+    const created: string[] = []
+    results.forEach((result, i) => {
+      if (result.status !== 'fulfilled') return
+      const { src } = transfers[i]
+      const dest = result.value.path
+      completed.push({ src, dest })
+      created.push(dest)
+      if (cut) {
+        remapSelected(src, dest)
+        remapStash(src, dest)
+      }
+    })
+    if (created.length) dispatchWorkspaceChanged(created, project.id, false)
+    if (completed.length !== transfers.length) message.error(t.workspace.pasteFailed)
+    if (scopeRef.current !== scope) return []
+    if (completed.length) setFilter('')
+    return completed
   }
 
   const treeActions: FolderTreeActions = {
@@ -994,7 +1029,8 @@ export function SessionRightRail({
     onDeleteMany: deleteMany,
     onDownloadMany: downloadMany,
     onCopyPaths: copyPaths,
-    onMoveMany: moveMany
+    onMoveMany: moveMany,
+    onPaste: pasteEntries
   }
 
   // An external request (e.g. clicking a file card in a chat bubble) opens the
@@ -1143,10 +1179,10 @@ export function SessionRightRail({
     overwritePrompt.current = prompt
     const releasePrompt = () => {
       if (overwritePrompt.current === prompt) overwritePrompt.current = null
-      fileDialogs.current.delete(dialog)
       dialog.destroy()
     }
     const dialog = modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.workspace.overwriteConfirm,
       content: <>{t.workspace.saveConflict}<br />{path}</>,
       okText: t.workspace.overwrite,
@@ -1187,7 +1223,6 @@ export function SessionRightRail({
         }
       }
     })
-    fileDialogs.current.add(dialog)
   }
 
   const reloadOpenFile = () => {
@@ -1199,15 +1234,14 @@ export function SessionRightRail({
       scopeRef.current === scope && selectedFileRef.current === path && selectionScope.current === selection
     if (!path) return
     reloadDialog.current?.destroy()
-    if (reloadDialog.current) fileDialogs.current.delete(reloadDialog.current)
     const request = ++reloadRequest.current
     const release = () => {
       if (reloadRequest.current === request) reloadRequest.current++
       if (reloadDialog.current === dialog) reloadDialog.current = null
-      fileDialogs.current.delete(dialog)
       dialog.destroy()
     }
     const dialog = modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.workspace.reloadConfirm,
       content: path,
       okText: t.workspace.reload,
@@ -1256,7 +1290,6 @@ export function SessionRightRail({
       }
     })
     reloadDialog.current = dialog
-    fileDialogs.current.add(dialog)
   }
 
   // ---- Unsaved buffers vs. closing the rail ----
@@ -1462,6 +1495,7 @@ export function SessionRightRail({
                   <DeferredSkeleton rows={6} />
                 ) : (
                   <FolderTree
+                    key={project.id}
                     treeData={treeData}
                     selectedKey={selectedFile ? `file:${selectedFile}` : ''}
                     dirtyKeys={dirtyKeys}

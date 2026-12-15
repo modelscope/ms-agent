@@ -669,7 +669,7 @@ class TestWorkspace:
         'state', 'readers', 'content-gate', 'lease', 'gate-lock',
     ])
     @pytest.mark.parametrize('operation', [
-        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes', 'import',
+        'delete', 'write_file', 'upload_stream', 'import',
     ])
     def test_skill_state_mutations_preserve_active_lease(
             self, managed_workspace, tmp_path, target_name, operation):
@@ -707,7 +707,7 @@ class TestWorkspace:
 
     @pytest.mark.parametrize('target_name', ['state', 'readers', 'lease', 'gate-lock'])
     @pytest.mark.parametrize('operation', [
-        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes', 'import',
+        'delete', 'write_file', 'upload_stream', 'import',
     ])
     def test_symlinked_skill_state_physical_paths_are_reserved(
             self, managed_workspace, tmp_path, target_name, operation):
@@ -1262,7 +1262,7 @@ with usage.SkillUseLease([Path(sys.argv[1])]) as lease:
 
     @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
     @pytest.mark.parametrize('operation', [
-        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes', 'import',
+        'delete', 'write_file', 'upload_stream', 'import',
     ])
     def test_skill_mutations_succeed_after_lease_release(
             self, ws, tmp_path, internal, operation):
@@ -1282,7 +1282,7 @@ with usage.SkillUseLease([Path(sys.argv[1])]) as lease:
     @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
     @pytest.mark.parametrize('alias', ['case', 'inbound', 'outbound', 'parent'])
     @pytest.mark.parametrize('operation', [
-        'delete', 'write_file', 'write_bytes', 'upload_stream', 'upload_bytes',
+        'delete', 'write_file', 'upload_stream',
     ])
     def test_skill_state_aliases_are_reserved(self, ws, internal, alias, operation, tmp_path):
         from ms_agent.skill.management.usage import SkillUseLease

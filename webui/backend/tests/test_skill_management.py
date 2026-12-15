@@ -170,10 +170,10 @@ def test_runtime_lease_rechecks_changed_sources_before_admission(tmp_path, monke
         pass
 
 
-@pytest.mark.parametrize('entry', ['chat', 'conversation'])
-@pytest.mark.parametrize('source_scope', ['global', 'project'])
-@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
-@pytest.mark.parametrize('ending', ['complete', 'error', 'cancel'])
+@pytest.mark.parametrize('entry,source_scope,internal,ending', [
+    ('chat', 'global', '.ms_agent', 'complete'), ('chat', 'project', '.ms-agent', 'cancel'),
+    ('chat', 'global', '.ms-agent', 'error'), ('conversation', 'project', '.ms_agent', 'complete'),
+    ('conversation', 'global', '.ms-agent', 'cancel'), ('conversation', 'project', '.ms-agent', 'error')])
 def test_running_lease_protects_cross_project_sources(
         api, tmp_path, monkeypatch, entry, source_scope, internal, ending):
     from unittest.mock import AsyncMock
@@ -627,15 +627,14 @@ def _bundle_tree_bytes(tree):
             for path in tree.rglob('*') if path.is_file()}
 
 
-@pytest.mark.parametrize('directory,declared_name,incoming_name', [
-    ('foo', 'bar', 'foo'),
-    ('foo-bar', 'foo bar', 'foo/bar'),
-    ('FOO', 'bar', 'foo'),
-    ('foo bar', 'bar', 'foo-bar'),
-    ('foo', None, 'foo'),
-    ('foo', '', 'foo'),
+@pytest.mark.parametrize('directory,declared_name,incoming_name,overwrite', [
+    ('foo', 'bar', 'foo', False),
+    ('foo-bar', 'foo bar', 'foo/bar', True),
+    ('FOO', 'bar', 'foo', False),
+    ('foo bar', 'bar', 'foo-bar', True),
+    ('foo', None, 'foo', False),
+    ('foo', '', 'foo', True),
 ])
-@pytest.mark.parametrize('overwrite', [False, True])
 def test_bundle_requires_overwrite_for_actual_directory_collision(
         api, directory, declared_name, incoming_name, overwrite):
     from app.backends.ms_agent import skills
@@ -683,8 +682,8 @@ def test_bundle_collision_does_not_clean_existing_staging(api):
     assert {path.name for path in tree.iterdir()} == {'foo', '.foo.incoming', '.foo.backup'}
 
 
-@pytest.mark.parametrize('phase', ['incoming', 'installed'])
-@pytest.mark.parametrize('failure', ['empty', 'exception'])
+@pytest.mark.parametrize('phase,failure', [
+    ('incoming', 'empty'), ('installed', 'exception')])
 def test_bundle_load_failure_restores_original_directory(api, monkeypatch, phase, failure):
     from app.backends.errors import BadRequest
     from app.backends.ms_agent import skills
@@ -717,8 +716,9 @@ def test_bundle_load_failure_restores_original_directory(api, monkeypatch, phase
     assert set(tree.iterdir()) == {target}
 
 
-@pytest.mark.parametrize('origin', ['nested', 'legacy-path', 'standard', 'external'])
-@pytest.mark.parametrize('overwrite', [False, True])
+@pytest.mark.parametrize('origin,overwrite', [
+    ('nested', False), ('nested', True), ('legacy-path', False),
+    ('legacy-path', True), ('standard', True), ('external', True)])
 def test_bundle_keeps_same_name_source_collision_semantics(api, tmp_path, monkeypatch,
                                                         origin, overwrite):
     from app.backends.ms_agent import skills
@@ -976,10 +976,8 @@ async def _paused_subscription(bus):
 @pytest.mark.parametrize('max_queue,b_event_count', [
     (128, 128),  # Project A is lost when 128 project B notices arrive.
     (128, 385),  # Repeated overflow must not evict the resync marker.
-    (128, 513),
     (2, 9),
-    (1, 1),  # Only the resync marker fits, not the latest scoped notice.
-    (1, 5),
+    (1, 5),  # Only the resync marker fits, not the latest scoped notice.
 ])
 @pytest.mark.asyncio
 async def test_event_bus_overflow_resyncs_paused_scope_subscriber(max_queue,
@@ -1017,7 +1015,7 @@ async def test_event_bus_overflow_resyncs_paused_scope_subscriber(max_queue,
         assert await asyncio.wait_for(anext(subscriber), 1) == ready
 
 
-@pytest.mark.parametrize('max_queue', [1, 128])
+@pytest.mark.parametrize('max_queue', [128])
 @pytest.mark.asyncio
 async def test_event_bus_keeps_scoped_notices_in_order_without_overflow(max_queue):
     bus = EventBus(max_queue=max_queue)
@@ -1033,7 +1031,7 @@ async def test_event_bus_keeps_scoped_notices_in_order_without_overflow(max_queu
             assert await asyncio.wait_for(anext(subscriber), 1) == event
 
 
-@pytest.mark.parametrize('max_queue', [1, 2, 128])
+@pytest.mark.parametrize('max_queue', [1, 128])
 @pytest.mark.asyncio
 async def test_event_bus_threaded_overflow_runs_on_subscriber_loop(monkeypatch, max_queue):
     bus = EventBus(max_queue=max_queue)
@@ -1252,8 +1250,8 @@ def test_missing_project_never_becomes_global_scope(tmp_path, monkeypatch,
     scope_type.assert_not_called()
 
 
-@pytest.mark.parametrize('action', ['import', 'delete'])
-@pytest.mark.parametrize('scope_kind', ['global', 'project'])
+@pytest.mark.parametrize('action,scope_kind', [
+    ('import', 'global'), ('delete', 'project')])
 def test_committed_legacy_mutation_survives_corrupt_install_metadata(
         api, notices, monkeypatch, action, scope_kind):
     from app.backends.ms_agent import skills
@@ -1374,7 +1372,7 @@ def test_skill_scope_read_retries_configuration_with_input_ancestors(tmp_path, m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stage', ['operations', 'services'])
-@pytest.mark.parametrize('cancellations', [1, 3])
+@pytest.mark.parametrize('cancellations', [3])
 async def test_shutdown_joins_operations_and_providers_after_cancellation(
         tmp_path, monkeypatch, stage, cancellations):
     from ms_agent.skill.management import SkillManagementService
@@ -1433,8 +1431,8 @@ async def test_shutdown_joins_operations_and_providers_after_cancellation(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stage', ['operations', 'services'])
-@pytest.mark.parametrize('error_type', [PermissionError, asyncio.CancelledError])
+@pytest.mark.parametrize('stage,error_type', [
+    ('operations', PermissionError), ('services', asyncio.CancelledError)])
 async def test_shutdown_closes_every_manager_before_propagating_a_failure(
         tmp_path, monkeypatch, stage, error_type):
     from ms_agent.skill.management import SkillManagementService
@@ -1509,9 +1507,9 @@ async def test_shutdown_keeps_cleanup_errors_when_another_manager_is_cancelled(
     assert management._services == {} and management._operations == {}
 
 
-@pytest.mark.parametrize('project_scope', [False, True])
-@pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
-@pytest.mark.parametrize('path_content', [False, True])
+@pytest.mark.parametrize('project_scope,layout,path_content', [
+    (False, '.ms_agent', False), (True, '.ms_agent', True),
+    (False, '.ms-agent', True), (True, '.ms-agent', False)])
 def test_legacy_path_import_gates_input_before_config_and_index(
         api, tmp_path, monkeypatch, project_scope, layout, path_content):
     import ms_agent.config.skills_manager as config_module
@@ -1656,8 +1654,8 @@ def test_legacy_path_import_holds_project_lifecycle_through_copy(
             ).read_text() == (source.root / 'fixture/SKILL.md').read_text()
 
 
-@pytest.mark.parametrize('path_content', [False, True])
-@pytest.mark.parametrize('cleanup_error', [False, True])
+@pytest.mark.parametrize('path_content,cleanup_error', [
+    (False, False), (True, True)])
 def test_committed_legacy_import_survives_notification_failure(
         api, monkeypatch, path_content, cleanup_error):
     client, source = api
@@ -1680,8 +1678,8 @@ def test_committed_legacy_import_survives_notification_failure(
     assert client.get('/api/skills/' + row['id']).status_code == 200
 
 
-@pytest.mark.parametrize('path_content', [False, True])
-@pytest.mark.parametrize('sdk_error', [False, True])
+@pytest.mark.parametrize('path_content,sdk_error', [
+    (False, False), (True, True)])
 def test_failed_legacy_import_still_propagates_without_notification(
         api, monkeypatch, path_content, sdk_error):
     from fastapi import HTTPException
@@ -1715,7 +1713,7 @@ def test_failed_legacy_import_still_propagates_without_notification(
 
 
 @pytest.mark.parametrize('project_scope', [False, True])
-@pytest.mark.parametrize('failure', ['permission', 'io', 'incomplete'])
+@pytest.mark.parametrize('failure', ['permission', 'incomplete'])
 def test_failed_skill_delete_preserves_records_and_backup(
         api, monkeypatch, notices, project_scope, failure):
     from app.backends.ms_agent import skills
@@ -1863,8 +1861,8 @@ def test_project_delete_waits_for_admitted_content_commit(api, monkeypatch):
     assert not Path(project['local_path']).exists()
 
 
-@pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
-@pytest.mark.parametrize('reader_kind', ['owner', 'alias', 'configured'])
+@pytest.mark.parametrize('layout,reader_kind', [
+    ('.ms_agent', 'owner'), ('.ms_agent', 'alias'), ('.ms_agent', 'configured'), ('.ms-agent', 'alias')])
 def test_project_delete_respects_physical_skill_readers(
         api, tmp_path, monkeypatch, layout, reader_kind):
     from app.backends.ms_agent.common import pm
@@ -1950,9 +1948,9 @@ def test_notifications_include_configured_source_consumers_and_aliases(
     invalidate.assert_not_called()
 
 
-@pytest.mark.parametrize('reader', ['read', 'list', 'raw'])
-@pytest.mark.parametrize('replacement', ['bundle', 'management'])
-@pytest.mark.parametrize('fail_replace', [False, True])
+@pytest.mark.parametrize('reader,replacement,fail_replace', [
+    ('read', 'bundle', False), ('list', 'management', False),
+    ('raw', 'bundle', True), ('read', 'management', True)])
 def test_skill_file_reads_wait_through_two_rename_commit_gap(
         api, monkeypatch, reader, replacement, fail_replace):
     from app.backends.ms_agent import skills

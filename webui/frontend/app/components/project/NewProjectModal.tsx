@@ -76,7 +76,6 @@ export function NewProjectModal({
   const instructionConfirmation = useRef<{ destroy: () => void } | null>(null)
   const cancelInstructionConfirmation = useRef<(() => void) | null>(null)
   const instructionEdited = useRef(false)
-  const memoryEdited = useRef({ enabled: false, backend: false, models: false })
   const [instructionStatus, setInstructionStatus] = useState<'loading' | 'loaded' | 'failed'>('loading')
   const projectRef = useRef(project)
   projectRef.current = project
@@ -86,7 +85,6 @@ export function NewProjectModal({
     instructionRead.current = false
     instructionBaseline.current = project ? null : ''
     instructionEdited.current = false
-    memoryEdited.current = { enabled: false, backend: false, models: false }
     if (open && !project) {
       // A new create form must not inherit memory state from the last lifetime.
       setMemoryEnabled(true)
@@ -177,9 +175,9 @@ export function NewProjectModal({
         : refreshSettings()
       defaults.then((s) => {
         if (!active || revision !== formRevision.current || pendingSubmit.current !== null || retainedProject.current) return
-        if (!memoryEdited.current.enabled) setMemoryEnabled(s.default_memory_enabled)
-        if (!memoryEdited.current.backend) setMemoryBackend(s.default_memory_backend ?? 'file')
-        if (!memoryEdited.current.models) setMemoryModels({
+        setMemoryEnabled(s.default_memory_enabled)
+        setMemoryBackend(s.default_memory_backend ?? 'file')
+        setMemoryModels({
           memory_llm_provider_id: s.memory_llm_provider_id ?? null,
           memory_llm_model: s.memory_llm_model ?? null,
           memory_embed_mode: s.memory_embed_mode ?? 'provider',
@@ -269,6 +267,7 @@ export function NewProjectModal({
               const cancel = () => resolve(false)
               cancelInstructionConfirmation.current = cancel
               const dialog = modal.confirm({
+                focusable: { autoFocusButton: 'cancel' },
                 title: t.widgets.documentConflictTitle,
                 content: t.widgets.documentConflictHint,
                 okText: t.resources.jsonOverwrite,
@@ -315,14 +314,6 @@ export function NewProjectModal({
     }
   }
 
-  const guardPendingEdit = (event: React.SyntheticEvent) => {
-    if (pendingSubmit.current === null) return
-    // Keep keyboard navigation to Cancel and the modal's Escape dismissal.
-    if ('key' in event && (event.key === 'Escape' || event.key === 'Tab')) return
-    event.preventDefault()
-    event.stopPropagation()
-  }
-
   return (
     <Modal
       open={open}
@@ -345,12 +336,6 @@ export function NewProjectModal({
         layout="vertical"
         disabled={submitting}
         className="!mt-4"
-        // The ref closes the event window before the disabled render commits.
-        onClickCapture={guardPendingEdit}
-        onKeyDownCapture={guardPendingEdit}
-        onBeforeInputCapture={guardPendingEdit}
-        onPasteCapture={guardPendingEdit}
-        onChangeCapture={guardPendingEdit}
         onValuesChange={(changed) => {
           if (pendingSubmit.current !== null) return
           if ('instructions' in changed) instructionEdited.current = true
@@ -549,7 +534,6 @@ export function NewProjectModal({
               {t.newProject.memoryDesc}
             </span>
             <MsaSwitch checked={memoryEnabled} disabled={submitting} onChange={(enabled) => {
-              memoryEdited.current.enabled = true
               setMemoryEnabled(enabled)
               setMemoryErrors({})
             }} />
@@ -566,7 +550,6 @@ export function NewProjectModal({
                   disabled={backendLocked || submitting}
                   onChange={(e) => {
                     if (backendLocked || retainedProject.current?.memory_backend_locked) return
-                    memoryEdited.current.backend = true
                     setMemoryBackend(e.target.value)
                     setMemoryErrors({})
                   }}
@@ -586,8 +569,7 @@ export function NewProjectModal({
                     value={memoryModels}
                     errors={memoryErrors}
                     disabled={submitting}
-                    onChange={(patch, source) => {
-                      if (source !== 'normalize') memoryEdited.current.models = true
+                    onChange={(patch) => {
                       setMemoryModels((cur) => ({ ...cur, ...patch }))
                       setMemoryErrors({})
                     }}

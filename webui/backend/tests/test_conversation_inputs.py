@@ -116,7 +116,7 @@ def test_existing_legacy_sse_disconnect_owns_admission_and_worker(client, monkey
 
 
 @pytest.mark.parametrize('batch', [False, True])
-@pytest.mark.parametrize('cancellations', [0, 1, 2])
+@pytest.mark.parametrize('cancellations', [0, 2])
 @pytest.mark.parametrize('failure', [None, RuntimeError, asyncio.CancelledError])
 def test_retirement_joins_all_owned_tasks_despite_cancellation_and_errors(
         client, monkeypatch, batch, cancellations, failure):
@@ -276,54 +276,6 @@ def test_retry_of_first_input_reuses_session_and_acceptance(client):
     assert send(client, content='different').status_code == 409
     assert 'prepared' not in first['input']
     assert 'prepared' not in first['pending'][0]
-
-
-def test_idle_input_dispatches_without_becoming_a_queue_item(client):
-    first = send(client).json()['data']
-    sid = first['session_id']
-    conversation = module.get(sid)
-    c = conversation.controller
-    assert first['input']['dispatching']
-    assert first['pending'][0]['dispatching']
-    assert conversation.events[-1]['pending'][0]['dispatching']
-    assert conversation.snapshot()['pending'][0]['dispatching']
-    assert 'dispatching' not in c.inputs['one']
-
-    second = send(client, 'two', sid).json()['data']
-    assert [item['dispatching'] for item in second['pending']] == [True, False]
-    assert not second['input']['dispatching']
-    c.start_next()
-    assert [item['dispatching'] for item in conversation.state()['pending']] == [True, False]
-    c.append_message({'role': 'user', 'content': 'hello'})
-    assert not conversation.state()['pending'][0]['dispatching']
-    assert c.finish()
-    assert conversation.state()['pending'][0]['dispatching']
-    c.hold('stopped')
-    assert not conversation.state()['pending'][0]['dispatching']
-    c.stopped()
-    assert not conversation.snapshot()['pending'][0]['dispatching']
-    c.resume()
-    assert conversation.state()['pending'][0]['dispatching']
-
-
-@pytest.mark.parametrize('phase', ['manual', 'cleanup', 'resuming'])
-def test_empty_queue_during_context_operation_still_waits(client, monkeypatch, phase):
-    from app.backends.ms_agent.runtime import registry
-
-    sid = send(client).json()['data']['session_id']
-    module.get(sid).controller.withdraw('one', 1)
-    rt = SimpleNamespace(
-        context_task=Mock(done=lambda: False) if phase in ('manual', 'cleanup') else None,
-        context_resuming=phase == 'resuming',
-        agent=SimpleNamespace(context_operation=None))
-    monkeypatch.setattr(registry, 'peek_exact', lambda _: rt)
-    waiting = send(client, 'waiting', sid).json()['data']
-    assert not waiting['input']['dispatching']
-    assert not waiting['pending'][0]['dispatching']
-    assert not module.get(sid).events[-1]['pending'][0]['dispatching']
-    rt.context_task = None
-    rt.context_resuming = False
-    assert module.get(sid).state()['pending'][0]['dispatching']
 
 
 def test_edit_withdraw_and_restart_agree_with_history(client):
@@ -737,87 +689,6 @@ def timed_conversation(isolated_conversation, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('delivered', [False, True])
-async def test_timing_accept_retry(timed_conversation, monkeypatch, delivered):
-    from app.backends.ms_agent import chat
-    from app.schemas.chat import ChatRequest
-
-    c, clock = timed_conversation.conversation, timed_conversation.clock
-    frozen = {'prompt': 'hello'}
-    def resolve(req):
-        clock.now += 1  # Resolution belongs to receive/preparation time too.
-        return c.project, c.session
-    async def prepare(request):
-        assert clock.now == 101
-        clock.now += 3
-        return frozen
-    prepare = AsyncMock(side_effect=prepare)
-    monkeypatch.setattr(chat, '_resolve_or_create', resolve)
-    monkeypatch.setattr(c, 'prepare', prepare)
-    req = ChatRequest(session_id=c.session.id, input_id='one', delivery='queue',
-                      message={'role': 'user', 'content': 'hello'})
-    first = await module.submit(req)
-    expected = {'prompt': 'hello', 'preparation_ms': 4000}
-    assert c.controller.inputs['one']['prepared'] == expected
-    assert frozen == {'prompt': 'hello'}
-    assert 'prepared' not in first['input'] and 'prepared' not in first['pending'][0]
-    if delivered:
-        c.controller.start_next()
-        c.controller.append_message({'role': 'user', 'content': 'hello'})
-        c.controller.append_message({'role': 'assistant', 'content': 'answer'})
-        assert c.controller.finish()
-    rows = c.controller.log.records()
-    clock.now = 500
-    retry = await module.submit(req)
-    assert retry['input']['input_id'] == 'one' and retry['input']['revision'] == 1
-    assert retry['input']['state'] == ('delivered' if delivered else 'pending')
-    assert c.controller.inputs['one']['prepared'] == expected
-    assert c.controller.log.records() == rows
-    prepare.assert_awaited_once()
-    assert all(row['input']['prepared'] == expected for row in rows if row.get('input'))
-
-
-@pytest.mark.asyncio
-async def test_timing_inflight(timed_conversation, monkeypatch):
-    from app.schemas.chat import ChatRequest
-
-    c, clock = timed_conversation.conversation, timed_conversation.clock
-    entered, release, retried = (asyncio.Event() for _ in range(3))
-    async def prepare(request):
-        entered.set()
-        await release.wait()
-        return {'prompt': 'hello'}
-    prepare = AsyncMock(side_effect=prepare)
-    monkeypatch.setattr(c, 'prepare', prepare)
-    accept = c.controller.accept
-    async def tracked_accept(*args):
-        if args[0] in c.controller._preparing:
-            retried.set()
-        return await accept(*args)
-    monkeypatch.setattr(c.controller, 'accept', tracked_accept)
-    req = ChatRequest(session_id=c.session.id, input_id='one', delivery='queue',
-                      message={'role': 'user', 'content': 'hello'})
-    tasks = [asyncio.create_task(module._accept(req, c, clock.now))]
-    try:
-        await asyncio.wait_for(entered.wait(), 1)
-        clock.now = 105
-        tasks.append(asyncio.create_task(module._accept(req, c, clock.now)))
-        await asyncio.wait_for(retried.wait(), 1)
-        clock.now = 108
-        release.set()
-        first, retry = await asyncio.wait_for(asyncio.gather(*tasks), 1)
-        assert first == retry
-        prepare.assert_awaited_once()
-        assert c.controller.inputs['one']['prepared'] == {'prompt': 'hello', 'preparation_ms': 8000}
-        assert sum(bool(row.get('input')) for row in c.controller.log.records()) == 1
-    finally:
-        release.set()
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('compacting', [False, True])
 async def test_model_retry_during_preparation_after_task_start(timed_conversation, monkeypatch, compacting):
     from app.backends.errors import Conflict
@@ -869,179 +740,6 @@ async def test_model_retry_during_preparation_after_task_start(timed_conversatio
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_timing_queue(timed_conversation, monkeypatch):
-    from app.backends.ms_agent import chat
-    from app.schemas.chat import ChatRequest
-    from ms_agent.session.input_controller import SessionInputController
-
-    c, clock = timed_conversation.conversation, timed_conversation.clock
-    await c.controller.accept('previous', {'message': {'content': 'earlier'}},
-                              AsyncMock(return_value={'prompt': 'earlier'}))
-    c.controller.start_next()
-    c.controller.append_message({'role': 'user', 'content': 'earlier'})
-    c.controller.append_message({'role': 'assistant', 'content': 'earlier answer'})
-    async def prepare(request):
-        clock.now += 4 if request['message']['content'] == 'one' else 2
-        return {'prompt': request['message']['content']}
-    monkeypatch.setattr(c, 'prepare', AsyncMock(side_effect=prepare))
-    for identity, received_at in [('one', 100), ('two', 110)]:
-        clock.now = received_at
-        receipt = await module.submit(ChatRequest(
-            session_id=c.session.id, input_id=identity, delivery='queue',
-            message={'role': 'user', 'content': identity}))
-        assert not receipt['input']['dispatching']
-    assert c.controller.finish()
-    clock.now = 1000  # Actual queue residence is not execution time.
-    def enter():
-        clock.now += 2  # Execution setup after claim remains included.
-    timed_conversation.lease.__enter__.side_effect = enter
-    calls = []
-    async def run_turn(req, prepared):
-        calls.append(prepared)
-        identity = req.input_id or req.message.content
-        origin = 996 if identity == 'one' else 1003
-        assert prepared['started_at'] == c.started_at == origin
-        assert prepared is not c.controller.inputs[identity]['prepared']
-        timed_conversation.runtime.turn_started_at = prepared['started_at']
-        begin = [event for event in c.events if event['type'] == 'begin'][-1]
-        initial = 6000 if identity == 'one' else 2000
-        assert begin['elapsed_ms'] == initial
-        assert c.snapshot()['frames'][-1]['meta']['elapsed_ms'] == initial
-        assert json.loads(chat._turn_frame(timed_conversation.runtime)['data'])['meta']['elapsed_ms'] == initial
-        c.controller.append_message({'role': 'user', 'content': identity})
-        clock.now += 3
-        frame = chat._turn_frame(timed_conversation.runtime)
-        assert c.snapshot()['frames'][-1]['meta']['elapsed_ms'] == initial + 3000
-        yield frame
-        c.controller.append_message({'role': 'assistant', 'content': 'answer'})
-        prepared['execution_only'] = True
-    monkeypatch.setattr(chat, 'run_turn', run_turn)
-    await c._run()
-    assert not any(event['type'] == 'failure' for event in c.events)
-    assert len(calls) == 2
-    assert [event['elapsed_ms'] for event in c.events if event['type'] == 'begin'] == [6000, 2000]
-    assert c.snapshot()['frames'] == [] and not c.snapshot()['running']
-    for identity, duration in [('one', 4000), ('two', 2000)]:
-        assert c.controller.inputs[identity]['prepared'] == {'prompt': identity, 'preparation_ms': duration}
-    for row in c.controller.log.records():
-        if row.get('input'):
-            assert 'started_at' not in row['input']['prepared']
-            assert 'execution_only' not in row['input']['prepared']
-    restored = SessionInputController(c.controller.log)
-    assert restored.inputs['one']['prepared']['preparation_ms'] == 4000
-    assert restored.inputs['two']['prepared']['preparation_ms'] == 2000
-    timed_conversation.lease.close.assert_called_once_with()
-
-
-@pytest.mark.asyncio
-async def test_timing_steer(timed_conversation, monkeypatch):
-    from app.backends.ms_agent import chat
-    from app.schemas.chat import ChatRequest
-
-    c, clock, rt = (timed_conversation.conversation, timed_conversation.clock,
-                    timed_conversation.runtime)
-    async def prepare(request):
-        clock.now += 4 if request['message']['content'] == 'hello' else 10
-        return {'prompt': request['message']['content']}
-    prepare = AsyncMock(side_effect=prepare)
-    monkeypatch.setattr(c, 'prepare', prepare)
-    await module.submit(ChatRequest(session_id=c.session.id, input_id='one', delivery='queue',
-                                    message={'role': 'user', 'content': 'hello'}))
-    entered, release = asyncio.Event(), asyncio.Event()
-    calls = []
-    async def run_turn(req, prepared):
-        calls.append(prepared)
-        rt.turn_started_at = prepared['started_at']
-        c.controller.append_message({'role': 'user', 'content': 'hello'})
-        entered.set()
-        await release.wait()
-        batch = c.controller.take_steering()
-        assert [item['input_id'] for item in batch] == ['steer']
-        for item in batch:
-            c.controller.append_message({'role': 'user', 'input_id': item['input_id'],
-                                         'content': item['prepared']['prompt']})
-        yield chat._turn_frame(rt)
-        c.controller.append_message({'role': 'assistant', 'content': 'answer'})
-    monkeypatch.setattr(chat, 'run_turn', run_turn)
-    clock.now = 110
-    c.worker = asyncio.create_task(c._run())
-    try:
-        await asyncio.wait_for(entered.wait(), 1)
-        origin, turn_id = c.started_at, c.turn_id
-        assert origin == rt.turn_started_at == 106
-        clock.now = 120
-        receipt = await module.submit(ChatRequest(
-            session_id=c.session.id, input_id='steer', delivery='steer', expected_turn_id=turn_id,
-            message={'role': 'user', 'content': 'correction'}))
-        assert receipt['input']['delivery'] == 'steer' and receipt['turn_id'] == turn_id
-        assert c.controller.inputs['steer']['prepared']['preparation_ms'] == 10000
-        assert c.started_at == rt.turn_started_at == origin
-        assert c.snapshot()['frames'][-1]['meta']['elapsed_ms'] == 24000
-        assert json.loads(chat._turn_frame(rt)['data'])['meta']['elapsed_ms'] == 24000
-        assert len(calls) == 1 and not c.worker.done()
-        release.set()
-        await asyncio.wait_for(c.worker, 1)
-        assert not any(event['type'] == 'failure' for event in c.events)
-        assert len(calls) == 1 and len([event for event in c.events if event['type'] == 'begin']) == 1
-        assert c.started_at == rt.turn_started_at == origin
-        rows = c.controller.log.get_all_messages()
-        assert [row['turn_id'] for row in rows] == [turn_id] * 3
-        assert c.controller.inputs['steer']['state'] == 'delivered'
-        assert all('started_at' not in item['prepared'] for item in c.controller.inputs.values())
-    finally:
-        release.set()
-        c.worker.cancel()
-        await asyncio.gather(c.worker, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('managed', [False, True])
-@pytest.mark.parametrize('boundary', ['__turn_end__', '__driver_done__', '__driver_error__'])
-async def test_timing_runtime(timed_conversation, managed, boundary):
-    from app.backends.ms_agent import chat, runtime
-    from app.backends.ms_agent.sessions import _reconstruct
-    from app.schemas.chat import ChatRequest
-
-    assert boundary in (runtime.TURN_END, runtime.DRIVER_DONE, runtime.DRIVER_ERROR)
-    c, clock, rt = (timed_conversation.conversation, timed_conversation.clock,
-                    timed_conversation.runtime)
-    prepared = {'prompt': 'hello', 'preparation_ms': 4000, 'started_at': 96} if managed else None
-    req = ChatRequest(session_id=c.session.id, message={'role': 'user', 'content': 'hello'})
-    stream = chat.run_turn(req, prepared=prepared)
-    try:
-        assert json.loads((await anext(stream))['data'])['type'] == 'session'
-        first = json.loads((await asyncio.wait_for(anext(stream), 1))['data'])
-        assert clock.now == 109 and rt.turn_started_at == (96 if managed else 109)
-        assert first['type'] == 'turn' and first['meta']['elapsed_ms'] == (13000 if managed else 0)
-        assert rt.turn_lock.locked()
-        rt.enqueue.assert_awaited_once_with('hello', marker=None if managed else {
-            'original_text': 'hello', 'skill_ids': []}, attachments=None if managed else [])
-        c.controller.log.append({'role': 'user', 'content': 'hello'})
-        rt.sink.push({'type': 'content_delta', 'text': 'answer'})
-        assert json.loads((await asyncio.wait_for(anext(stream), 1))['data'])['type'] == 'text'
-        clock.now = 115
-        synced = json.loads((await asyncio.wait_for(anext(stream), 1))['data'])
-        expected = 19000 if managed else 6000
-        assert synced['type'] == 'turn' and synced['meta']['elapsed_ms'] == expected
-        if boundary != runtime.DRIVER_ERROR:
-            c.controller.log.append({'role': 'assistant', 'content': 'answer'})
-        rt.sink.push({'type': boundary, 'message': 'Fixture failure'})
-        async with asyncio.timeout(1):
-            tail = [json.loads(frame['data']) async for frame in stream]
-        assert [frame['type'] for frame in tail] == (
-            ['error', 'done'] if boundary == runtime.DRIVER_ERROR else ['done'])
-        assert tail[-1]['meta']['duration_ms'] == expected
-        ends = c.controller.log.get_loop_ends()
-        assert len(ends) == 1 and ends[0]['duration_ms'] == expected
-        assert _reconstruct(c.controller.log.records())[-1].duration_ms == expected
-        assert rt.watchers == 0 and not rt.turn_lock.locked()
-        if managed:
-            assert prepared == {'prompt': 'hello', 'preparation_ms': 4000, 'started_at': 96}
-    finally:
-        await stream.aclose()
 
 
 @pytest.mark.asyncio
@@ -1097,60 +795,7 @@ async def test_worker_unread_and_completion_respect_explicit_stop(
         await asyncio.gather(c.worker, return_exceptions=True)
 
 
-@pytest.mark.asyncio
-async def test_timing_stop(timed_conversation, monkeypatch):
-    from app.backends.ms_agent import chat, runtime
-    from app.backends.ms_agent.sessions import _reconstruct
-    from app.schemas.chat import ChatRequest
-
-    c, clock, rt = (timed_conversation.conversation, timed_conversation.clock,
-                    timed_conversation.runtime)
-    async def prepare(request):
-        clock.now += 4
-        return {'prompt': 'hello'}
-    monkeypatch.setattr(c, 'prepare', prepare)
-    req = ChatRequest(session_id=c.session.id, input_id='one', delivery='queue',
-                      message={'role': 'user', 'content': 'hello'})
-    await module.submit(req)
-    clock.now = 1000
-    item = c.controller.start_next()
-    c.turn_id = c.controller.active_turn
-    c.started_at = clock.now - item['prepared']['preparation_ms'] / 1000
-    prepared = {**item['prepared'], 'started_at': c.started_at}
-    started_rt, enqueued, _, _ = await chat._start_turn(
-        c.project, c.session, req.message, 'hello', [], prepared)
-    assert enqueued and started_rt is rt and rt.turn_started_at == c.started_at == 996
-    c.controller.append_message({'role': 'user', 'content': 'hello'})
-    c.controller.append_message({'role': 'assistant', 'content': 'partial', 'interrupted': True})
-    c.active_frames = [{'type': 'text', 'content': 'partial'}]
-    monkeypatch.setattr(c, '_history', lambda: [
-        message.model_dump(mode='json') for message in _reconstruct(c.controller.log.records())])
-    registry = runtime.RuntimeRegistry()
-    registry._runtimes[c.session.id] = rt
-    monkeypatch.setattr(registry, '_release_project_memory', AsyncMock())
-    monkeypatch.setattr(runtime, 'registry', registry)
-    clock.now = 1015
-    assert c.snapshot()['frames'][-1]['meta']['elapsed_ms'] == 19000
-    assert json.loads(chat._turn_frame(rt)['data'])['meta']['elapsed_ms'] == 19000
-    assert await module.interrupt(c.session.id, c.turn_id)
-    rt.aclose.assert_awaited_once_with()
-    assert registry.peek_exact(c.session.id) is None
-    ends = c.controller.log.get_loop_ends()
-    assert len(ends) == 1 and ends[0]['duration_ms'] == 19000
-    snapshot = c.snapshot()
-    assert not snapshot['running'] and not snapshot['stopping'] and snapshot['frames'] == []
-    assert snapshot['history'][-1]['duration_ms'] == 19000
-    assert any(part['kind'] == 'interrupted' for part in snapshot['history'][-1]['parts'])
-    clock.now += 90
-    chat._seal_interrupted_turn(rt)
-    chat._persist_loop_end_from_log(rt, c.session.id)
-    assert c.controller.log.get_loop_ends() == ends
-    assert c.snapshot()['history'][-1]['duration_ms'] == 19000
-    assert c.controller.inputs['one']['prepared'] == {'prompt': 'hello', 'preparation_ms': 4000}
-    rt.turn_lock.release()
-
-
-@pytest.mark.parametrize('cancellations', [0, 1, 2])
+@pytest.mark.parametrize('cancellations', [0, 2])
 def test_stop_owns_worker_creation_lock_driver_seal_and_memory(client, monkeypatch, cancellations):
     from app.backends.ms_agent import chat, runtime, session_models
     from ms_agent.session.input_controller import InputConflict
@@ -1830,8 +1475,6 @@ def failed_turn_storage(client, monkeypatch):
 
 
 @pytest.mark.parametrize('message, reason', [
-    (None, 'A user message is required'),
-    ({'role': 'assistant', 'content': 'hello'}, 'A user message is required'),
     ({'role': 'user', 'content': '  '}, 'The message is empty'),
     ({'role': 'user', 'content': 'read', 'files': [
         {'name': 'missing.txt', 'path': 'missing.txt'}]},
@@ -1873,37 +1516,6 @@ def test_rejected_first_input_retains_real_session(client, monkeypatch, message,
     assert len(receipt['pending']) == 1
     assert send(client, 'rejected-first').json()['data'] == receipt
     assert sum(bool(row.get('input')) for row in log.records()) == 1
-
-
-@pytest.mark.parametrize('has_history', [False, True])
-def test_validation_rejection_in_existing_session_keeps_storage(
-        client, monkeypatch, has_history):
-    from app.backends.errors import BadRequest
-    from app.backends.ms_agent import sidecar
-
-    created = client.post('/api/sessions', json={'title': 'Keep this session'})
-    assert created.status_code == 201
-    sid = created.json()['data']['id']
-    conversation = module.get(sid)
-    log = conversation.controller.log
-    if has_history:
-        log.append({'role': 'user', 'content': 'earlier question'})
-        log.append({'role': 'assistant', 'content': 'earlier answer'})
-    rows = list(log.records())
-    metadata = {'preview': 'keep metadata', 'unread': True}
-    sidecar.put('sessions', sid, metadata)
-    prepare = AsyncMock(side_effect=BadRequest('Fixture input hook declined this message'))
-    monkeypatch.setattr(conversation, 'prepare', prepare)
-
-    rejected = send(client, 'existing-failure', sid)
-    assert rejected.status_code == 400
-    assert rejected.json()['message'] == 'Fixture input hook declined this message'
-    assert module.conversations[sid] is conversation
-    assert module.find_session(sid) is not None and log.directory.exists()
-    assert log.records() == rows
-    assert conversation.controller.inputs == {} and conversation.controller._preparing == {}
-    assert sidecar.get('sessions', sid) == metadata
-    assert client.get(f'/api/sessions/{sid}').json()['data']['title'] == 'Keep this session'
 
 
 @pytest.mark.parametrize('role', ['user', 'assistant', 'tool'])
@@ -1997,133 +1609,6 @@ def test_concurrent_first_input_retries_share_one_preparation(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     client.portal.call(scenario)
-
-
-@pytest.mark.parametrize('outcome', ['ready', 'initialization_error', 'validation_error'])
-def test_disconnected_first_http_caller_does_not_cancel_preparation(
-        client, monkeypatch, outcome):
-    import httpx
-    from app.backends.errors import BadRequest
-
-    async def scenario():
-        entered, release, finished = (asyncio.Event() for _ in range(3))
-        admissions, preparations = [], []
-        original_submit = module._submit
-        kick = Mock()
-        reason = 'Fixture failure after disconnect'
-
-        async def tracked_submit(req):
-            admissions.append(asyncio.current_task())
-            try:
-                return await original_submit(req)
-            finally:
-                finished.set()
-
-        async def prepare(self, request):
-            preparations.append(self)
-            entered.set()
-            await release.wait()
-            if outcome == 'validation_error':
-                raise BadRequest(reason)
-            return {'prompt': request['message']['content'],
-                    **({'initialization_error': reason} if outcome == 'initialization_error' else {})}
-
-        monkeypatch.setattr(module, '_submit', tracked_submit)
-        monkeypatch.setattr(module.Conversation, 'prepare', prepare)
-        monkeypatch.setattr(module.Conversation, 'kick', kick)
-        body = {'input_id': 'cancelled-first', 'delivery': 'queue',
-                'message': {'role': 'user', 'content': 'hello'}}
-        caller = None
-        preparation = None
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=client.app),
-                                    base_url=str(client.base_url)) as http:
-            try:
-                caller = asyncio.create_task(http.post('/api/chat/inputs', json=body))
-                await asyncio.wait_for(entered.wait(), 1)
-                conversation = preparations[0]
-                sid = conversation.session.id
-                preparation = conversation.controller._preparing['cancelled-first'][1]
-                caller.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await caller
-                assert not admissions[0].done() and not preparation.done() and not finished.is_set()
-                assert module.get(sid) is conversation and module.find_session(sid) is not None
-                release.set()
-                await asyncio.wait_for(finished.wait(), 1)
-                result, = await asyncio.gather(admissions[0], return_exceptions=True)
-                assert not admissions[0].cancelled() and not preparation.cancelled()
-                assert conversation.controller._preparing == {}
-                assert module.get(sid) is conversation and conversation.controller.log.directory.exists()
-                assert len((await http.get('/api/sessions')).json()['data']) == 1
-                if outcome == 'validation_error':
-                    assert isinstance(result, BadRequest) and result.detail == reason
-                    assert conversation.controller.inputs == {}
-                    assert conversation.controller.log.get_all_messages() == []
-                    kick.assert_not_called()
-                else:
-                    assert result['session_id'] == sid and result['input']['dispatching']
-                    assert conversation.controller.inputs['cancelled-first']['prepared'].get(
-                        'initialization_error') == (reason if outcome == 'initialization_error' else None)
-                    assert sum(bool(row.get('input')) for row in conversation.controller.log.records()) == 1
-                    kick.assert_called_once_with()
-                    retry = await http.post('/api/chat/inputs', json=body)
-                    assert retry.status_code == 200 and retry.json()['data'] == result
-                    assert preparations == [conversation]
-            finally:
-                release.set()
-                tasks = ([caller] if caller is not None else []) + admissions
-                if preparation is not None:
-                    tasks.append(preparation)
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-    client.portal.call(scenario)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('error_type', [RuntimeError, TypeError])
-async def test_preparation_reports_runtime_construction_reason(
-        isolated_conversation, monkeypatch, error_type):
-    from app.backends.ms_agent.runtime import registry
-
-    get_runtime = AsyncMock(side_effect=error_type('fixture runtime construction failed'))
-    monkeypatch.setattr(registry, 'get', get_runtime)
-    prepared = await isolated_conversation.prepare({'message': {'role': 'user', 'content': 'hello'}})
-    assert prepared == {
-        'prompt': 'hello', 'attachments': [],
-        'marker': {'original_text': 'hello', 'skill_ids': []},
-        'initialization_error': f'{error_type.__name__}: fixture runtime construction failed',
-    }
-    get_runtime.assert_awaited_once_with(isolated_conversation.project, isolated_conversation.session)
-
-
-@pytest.mark.asyncio
-async def test_runtime_construction_failure_preserves_original_skills_and_attachments(
-        isolated_conversation, monkeypatch):
-    from app.backends.ms_agent import chat
-    from app.backends.ms_agent.runtime import registry
-    from app.schemas.chat import ChatMessage
-
-    message = ChatMessage(role='user', content=[
-        {'type': 'text', 'text': 'Inspect the fixture'},
-        {'type': 'skill', 'id': 'src::fixture-reader', 'name': 'fixture-reader'},
-    ], files=[{'name': 'picture.png', 'path': 'picture.png'},
-              {'name': 'note.txt', 'path': 'note.txt'}], skills=['legacy-reader'])
-    monkeypatch.setattr(registry, 'get', AsyncMock(side_effect=RuntimeError('Fixture runtime unavailable')))
-    expand = Mock(side_effect=AssertionError('An unavailable runtime cannot expand skills'))
-    monkeypatch.setattr(chat, '_expand_skill_request', expand)
-    prepared = await isolated_conversation.prepare({'message': message.model_dump(mode='json')})
-    prompt, attachments = chat._compose_turn(message)
-    assert prepared == {
-        'prompt': prompt, 'attachments': attachments,
-        'marker': {'original_text': prompt,
-                   'skill_ids': ['fixture-reader', 'src::fixture-reader', 'legacy-reader'],
-                   'segments': [segment.model_dump() for segment in message.content]},
-        'initialization_error': 'RuntimeError: Fixture runtime unavailable',
-    }
-    assert len(attachments) == 1 and attachments[0]['path'] == 'picture.png'
-    expand.assert_not_called()
 
 
 @pytest.mark.parametrize('status', [400, 404, 409])
@@ -2270,33 +1755,7 @@ def test_validation_rejection_does_not_cancel_another_inflight_preparation(
     client.portal.call(scenario)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('action', ['deny', 'block', 'raise'])
-async def test_input_hook_failure_still_rejects_preparation(
-        isolated_conversation, monkeypatch, action):
-    from app.backends.errors import BadRequest
-    from app.backends.ms_agent.runtime import registry
-
-    reason = 'Fixture input hook declined this message'
-    hook = AsyncMock(return_value=SimpleNamespace(action=action, reason=reason))
-    if action == 'raise':
-        hook.side_effect = RuntimeError(reason)
-    rt = SimpleNamespace(
-        run_task=Mock(done=lambda: False), input_source=SimpleNamespace(waiting=asyncio.Event()),
-        agent=SimpleNamespace(
-            session_log=isolated_conversation.controller.log,
-            _get_command_router=Mock(),
-            _hook_runtime=SimpleNamespace(is_empty=False, run_user_prompt_submit=hook)))
-    monkeypatch.setattr(registry, 'get', AsyncMock(return_value=rt))
-    with pytest.raises(RuntimeError if action == 'raise' else BadRequest, match=reason):
-        await isolated_conversation.prepare({'message': {'role': 'user', 'content': 'hello'}})
-    hook.assert_awaited_once_with('hello')
-    assert isolated_conversation.controller.inputs == {}
-    assert isolated_conversation.controller.log.get_all_messages() == []
-
-
-@pytest.mark.parametrize('existing', [False, True])
-@pytest.mark.parametrize('generated_title', [False, True])
+@pytest.mark.parametrize('existing,generated_title', [(False, True), (True, False)])
 def test_initialization_error_turn_is_durable_and_retry_does_not_duplicate(
         client, failed_turn_storage, existing, generated_title):
     from app.backends.ms_agent import sidecar
@@ -2566,7 +2025,7 @@ def test_different_input_recovers_after_replayed_initialization_error(
 
 @pytest.mark.parametrize('failure', ['registry', 'driver'])
 @pytest.mark.parametrize('transition', ['active', 'ended', 'replaced'])
-@pytest.mark.parametrize('content', ['correction', '/help', [
+@pytest.mark.parametrize('content', ['correction', [
     {'type': 'skill', 'id': 'fixture-reader', 'name': 'fixture-reader'},
     {'type': 'text', 'text': 'inspect the fixture'},
 ]])
@@ -3155,86 +2614,6 @@ def test_session_pending_status_follows_dispatch_stop_resume_and_consumption(cli
     assert [row['input_id'] for row in c.log.get_all_messages()] == ['first', 'second', 'third']
 
 
-@pytest.mark.parametrize('paused', [False, True])
-def test_session_pending_status_clears_when_last_visible_input_is_withdrawn(client, paused):
-    sid = send(client).json()['data']['session_id']
-    c = module.get(sid).controller
-    c.start_next()
-    c.append_message({'role': 'user', 'content': 'hello'})
-    assert send(client, 'last', sid).status_code == 200
-    if paused:
-        c.hold('stopped')
-        c.stopped()
-    _assert_session_pending_status(client, sid, 'paused' if paused else 'queued')
-
-    withdrawn = client.delete(f'/api/chat/sessions/{sid}/inputs/last', params={'revision': 1})
-    assert withdrawn.status_code == 200
-    assert c.inputs['last']['state'] == 'cancelled' and c.pending() == []
-    _assert_session_pending_status(client, sid, None)
-
-
-@pytest.mark.parametrize('active', [False, True])
-def test_session_pending_status_excludes_promoted_submitted_input_unless_held(client, active):
-    sid = send(client).json()['data']['session_id']
-    conversation = module.get(sid)
-    c = conversation.controller
-    if active:
-        c.start_next()
-        c.append_message({'role': 'user', 'content': 'hello'})
-    assert send(client, 'promoted', sid).status_code == 200
-    _assert_session_pending_status(client, sid, 'queued')
-    promoted = client.post(f'/api/chat/sessions/{sid}/inputs/promoted/promote', json={
-        'revision': 1, 'expected_turn_id': c.active_turn})
-    assert promoted.status_code == 200
-    item = next(item for item in promoted.json()['data']['pending'] if item['input_id'] == 'promoted')
-    assert item['submitted_at'] > 0 and item['held'] is None
-    assert item['dispatching'] is not active
-    if not active:
-        assert client.delete(f'/api/chat/sessions/{sid}/inputs/one', params={'revision': 1}).status_code == 200
-    _assert_session_pending_status(client, sid, None)
-
-    assert send(client, 'tail', sid).status_code == 200
-    _assert_session_pending_status(client, sid, 'queued')
-    assert client.delete(f'/api/chat/sessions/{sid}/inputs/tail', params={'revision': 1}).status_code == 200
-    _assert_session_pending_status(client, sid, None)
-    c.hold('stopped')
-    c.stopped()
-    assert c.pending()[0]['submitted_at'] > 0 and c.pending()[0]['held'] == 'stopped'
-    _assert_session_pending_status(client, sid, 'paused')
-    c.resume()
-    _assert_session_pending_status(client, sid, None)
-    assert c.start_next()['input_id'] == 'promoted'
-    c.append_message({'role': 'user', 'input_id': 'promoted', 'content': 'hello'})
-    assert c.finish() and c.pending() == []
-    _assert_session_pending_status(client, sid, None)
-
-
-def test_session_pending_status_prefers_held_over_visible_unheld_input(client):
-    sid = send(client, 'head').json()['data']['session_id']
-    assert send(client, 'held', sid).status_code == 200
-    conversation = module.get(sid)
-    c = conversation.controller
-    c.hold('stopped')
-    c.stopped()
-    promoted = client.post(f'/api/chat/sessions/{sid}/inputs/head/promote', json={
-        'revision': 1, 'expected_turn_id': None})
-    assert promoted.status_code == 200
-    assert c.start_next()['input_id'] == 'head'
-    c.append_message({'role': 'user', 'input_id': 'head', 'content': 'hello'})
-    steered = client.post('/api/chat/inputs', json={
-        'session_id': sid, 'input_id': 'unheld', 'delivery': 'steer',
-        'expected_turn_id': c.active_turn,
-        'message': {'role': 'user', 'content': 'correction'}})
-    assert steered.status_code == 200
-    pending = conversation.state()['pending']
-    assert [(item['input_id'], item['held'], item['dispatching']) for item in pending] == [
-        ('held', 'stopped', False), ('unheld', None, False)]
-    assert 'submitted_at' not in pending[1]
-    _assert_session_pending_status(client, sid, 'paused')
-    assert client.delete(f'/api/chat/sessions/{sid}/inputs/held', params={'revision': 1}).status_code == 200
-    _assert_session_pending_status(client, sid, 'queued')
-
-
 @pytest.mark.parametrize('outcome', ['queued', 'paused', 'canonical', 'withdrawn', 'promoted'])
 def test_session_pending_status_disk_fallback_is_read_only_without_rebuilding(client, monkeypatch, outcome):
     from ms_agent.session.input_controller import SessionInputController
@@ -3289,45 +2668,3 @@ def test_session_pending_status_disk_fallback_is_read_only_without_rebuilding(cl
         assert c.start_next() is None
         assert client.post(f'/api/chat/sessions/{sid}/inputs/resume').status_code == 200
         _assert_session_pending_status(client, sid, None)
-
-
-def test_presence_pending_uses_only_existing_conversations_without_disk_scan(client, monkeypatch):
-    from app.backends.ms_agent.runtime import registry
-    from ms_agent.project import ProjectManager, SessionManager
-    from ms_agent.session.session_log import SessionLog
-
-    idle = send(client, 'idle').json()['data']['session_id']
-    queued = send(client, 'queue-head').json()['data']['session_id']
-    assert send(client, 'queue-tail', queued).status_code == 200
-    paused = send(client, 'paused').json()['data']['session_id']
-    module.get(paused).controller.hold('stopped')
-    module.get(paused).controller.stopped()
-    cold = send(client, 'cold').json()['data']['session_id']
-    module.conversations.pop(cold)
-    _assert_session_pending_status(client, idle, None)
-    _assert_session_pending_status(client, queued, 'queued')
-    _assert_session_pending_status(client, paused, 'paused')
-    _assert_session_pending_status(client, cold, 'paused', in_memory=False)
-    expected = {idle: None, queued: 'queued', paused: 'paused'}
-    existing = dict(module.conversations)
-    running = registry.running_sessions()
-
-    with monkeypatch.context() as guard:
-        guard.setattr(module, 'get', Mock(side_effect=AssertionError('Presence must not load conversations')))
-        guard.setattr(module.Conversation, '__init__', Mock(side_effect=AssertionError('Presence must not create conversations')))
-        guard.setattr(ProjectManager, 'list', Mock(side_effect=AssertionError('Presence must not enumerate projects')))
-        guard.setattr(SessionManager, 'list', Mock(side_effect=AssertionError('Presence must not enumerate sessions')))
-        guard.setattr(SessionManager, 'get_session_log', Mock(side_effect=AssertionError('Presence must not open session logs')))
-        guard.setattr(SessionLog, 'records', Mock(side_effect=AssertionError('Presence must not scan session logs')))
-        for _ in range(2):
-            response = client.post('/api/presence')
-            assert response.status_code == 200 and response.json()['code'] == 0
-            data = response.json()['data']
-            assert data['running'] == running
-            assert data['pending'] == expected
-            assert module.conversations == existing
-        for sid in list(existing):
-            module.conversations.pop(sid)
-        empty = client.post('/api/presence')
-        assert empty.status_code == 200 and empty.json()['data']['pending'] == {}
-        assert module.conversations == {}

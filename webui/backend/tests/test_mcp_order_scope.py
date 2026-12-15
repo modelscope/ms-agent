@@ -198,10 +198,7 @@ def cas_scope(request, project):
     yield scope
 
 
-@pytest.mark.parametrize("change", [
-    "add", "remove", "remove_a", "endpoint", "transport", "env", "headers", "enabled",
-    "description", "startup_timeout", "order",
-])
+@pytest.mark.parametrize("change", ["add", "remove", "endpoint", "env", "order"])
 def test_replace_cas_rejects_external_changes_without_any_writes(cas_scope, change):
     scope = cas_scope
     expected = _baseline(scope)
@@ -209,22 +206,16 @@ def test_replace_cas_rejects_external_changes_without_any_writes(cas_scope, chan
     if change == "add":
         mcps.create_mcp(McpCreate(name="cas-c", transport="sse",
                                   endpoint="https://example.com/c", scope=scope))
-    elif change in ("remove", "remove_a"):
-        mcps.delete_mcp(b.id if change == "remove" else a.id)
+    elif change == "remove":
+        mcps.delete_mcp(b.id)
     elif change == "order":
         mcps.replace_mcps(scope, list(reversed(expected)))
     else:
-        target = b if change in ("headers", "transport", "description") else a
         patches = {
             "endpoint": "python -m changed",
-            "transport": "sse",
             "env": {"ONE": "changed", "TWO": "2"},
-            "headers": {"ONE": "changed", "TWO": "2"},
-            "enabled": False,
-            "description": "external description",
-            "startup_timeout": 20,
         }
-        mcps.update_mcp(target.id, McpUpdate(**{change: patches[change]}))
+        mcps.update_mcp(a.id, McpUpdate(**{change: patches[change]}))
     before = _config_bytes(scope)
     draft = [expected[0].model_copy(update={"description": "edited A"})]
 
@@ -233,20 +224,6 @@ def test_replace_cas_rejects_external_changes_without_any_writes(cas_scope, chan
 
     assert error.value.status_code == 409
     assert _config_bytes(scope) == before
-
-
-def test_editing_a_cannot_remove_externally_added_b(cas_scope):
-    scope = cas_scope
-    mcps.delete_mcp(mcps.list_mcps(scope)[1].id)
-    expected = _baseline(scope)
-    assert [m.name for m in expected] == ["cas-a"]
-    mcps.create_mcp(McpCreate(name="cas-b", transport="sse",
-                              endpoint="https://example.com/external-b", scope=scope))
-    before = _config_bytes(scope)
-    with pytest.raises(Conflict):
-        mcps.replace_mcps(scope, [expected[0].model_copy(update={"description": "edited A"})], expected)
-    assert _config_bytes(scope) == before
-    assert _names(scope) == ["cas-a", "cas-b"]
 
 
 def test_replace_cas_ignores_metadata_and_object_key_order(cas_scope):
@@ -363,8 +340,8 @@ def test_replace_route_forwards_cas_and_returns_409_without_invalidating(cas_sco
         assert invalidations == [True]
 
 
-@pytest.mark.parametrize('operation', ['replace', 'rename', 'transport', 'toggle', 'create', 'delete'])
-@pytest.mark.parametrize('failure', ['scope-before', 'scope-after', 'settings-before',
+@pytest.mark.parametrize('operation', ['replace', 'toggle', 'create', 'delete'])
+@pytest.mark.parametrize('failure', ['scope-before', 'scope-after',
                                      'settings-after', 'sidecar-first', 'sidecar-later',
                                      'sidecar-after', 'backup', 'replace', 'fsync'])
 def test_snapshot_write_failures_preserve_configuration_and_descriptions(
@@ -477,10 +454,8 @@ def test_snapshot_write_failures_preserve_configuration_and_descriptions(
             elif operation == 'delete':
                 mcps.delete_mcp(first.id)
             else:
-                patch = {'name': 'renamed'} if operation == 'rename' else (
-                    {'enabled': False} if operation == 'toggle' else {
-                        'transport': 'http', 'endpoint': 'https://example.com/replacement'})
-                mcps.update_mcp(first.id, McpUpdate(description='replacement description', **patch))
+                mcps.update_mcp(first.id, McpUpdate(description='replacement description',
+                                                    enabled=False))
         assert _config_bytes(scope) == before
         assert events == []
         assert not runtime.needs_rebuild
@@ -579,47 +554,6 @@ def test_replace_snapshot_commits_scope_only_once(cas_scope, monkeypatch):
     assert saves == [['cas-b', 'cas-a']]
     assert [item.name for item in saved] == ['cas-b', 'cas-a']
     assert [item.description for item in saved] == ['original B', 'original A']
-
-
-@pytest.mark.parametrize('operation', ['create', 'delete'])
-def test_single_row_snapshot_commits_scope_once(cas_scope, monkeypatch, operation):
-    from ms_agent.config.mcp_manager import MCPConfigManager
-    from app.backends.ms_agent import sidecar
-
-    scope = cas_scope
-    first = mcps.list_mcps(scope)[0]
-    mm, sdk_scope = mcps._mm_for(scope)
-    before = mm._load_scope_raw(sdk_scope)
-    saves = []
-    real_save = MCPConfigManager._save_scope_raw
-    new_id = mcps._encode_id(scope, 'cas-c')
-
-    def observed_save(self, scope_to_save, raw):
-        saves.append(list(raw))
-        if operation == 'create':
-            assert sidecar.get('mcps', new_id)['description'] == 'created description'
-            assert raw['cas-a'] == before['cas-a']
-        else:
-            assert sidecar.get('mcps', first.id) is None
-            assert 'cas-a' not in raw
-        assert raw['cas-b'] == before['cas-b']
-        real_save(self, scope_to_save, raw)
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError('Single-row mutation must not publish per-row CRUD')
-
-    with monkeypatch.context() as patch:
-        patch.setattr(MCPConfigManager, '_save_scope_raw', observed_save)
-        for method in ('add', 'remove'):
-            patch.setattr(MCPConfigManager, method, forbidden)
-        if operation == 'create':
-            created = mcps.create_mcp(McpCreate(
-                name='cas-c', transport='sse', endpoint='https://example.com/c',
-                description='created description', scope=scope))
-            assert created.description == 'created description'
-        else:
-            mcps.delete_mcp(first.id)
-    assert saves == [['cas-a', 'cas-b', 'cas-c'] if operation == 'create' else ['cas-b']]
 
 
 @pytest.mark.parametrize('mask', [

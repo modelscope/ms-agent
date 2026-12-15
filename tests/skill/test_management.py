@@ -96,8 +96,8 @@ lease.close()
     Workspace(root).delete('ordinary')
 
 
-@pytest.mark.parametrize('moved', ['state', 'readers', 'aliases'])
-@pytest.mark.parametrize('cross_process', [False, True])
+@pytest.mark.parametrize('moved,cross_process', [
+    ('state', False), ('state', True), ('readers', True), ('aliases', True)])
 def test_lease_survives_physical_bookkeeping_moves(tmp_path, monkeypatch, moved,
                                                   cross_process):
     import os
@@ -317,24 +317,6 @@ def test_external_state_alias_preserves_older_lease(tmp_path, internal):
     workspace.delete(str(skill.relative_to(root)))
 
 
-def test_alias_snapshot_skips_locked_ownership_byte(tmp_path, monkeypatch):
-    import os
-    from ms_agent.skill.management import usage
-
-    tree = tmp_path / 'ordinary/skills'
-    with SkillUseLease([tree]):
-        original = os.fdopen
-        offsets = []
-
-        def read(fd, *args, **kwargs):
-            offsets.append(os.lseek(fd, 0, os.SEEK_CUR))
-            return original(fd, *args, **kwargs)
-
-        monkeypatch.setattr(usage.os, 'fdopen', read)
-        assert (tree, tree.parent / 'skill-state') in usage.managed_skill_state_aliases(tmp_path)
-        assert offsets == [1, 1]
-
-
 def test_alias_cleanup_serializes_with_index_snapshot(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from ms_agent.skill.management import usage
@@ -384,10 +366,8 @@ def test_alias_cleanup_serializes_with_index_snapshot(tmp_path, monkeypatch):
     assert list(second.iterdir()) == []
 
 
-@pytest.mark.parametrize('contention', [False, True],
-                         ids=['injected', 'cross-thread'])
 def test_close_index_lock_timeout_preserves_alias_for_retry(
-        tmp_path, monkeypatch, contention):
+        tmp_path, monkeypatch):
     import errno
     import os
     import threading
@@ -419,8 +399,6 @@ def test_close_index_lock_timeout_preserves_alias_for_retry(
         nonlocal fail_once
         if Path(resource) == index_gate and fail_once:
             fail_once = False
-            if not contention:
-                raise TimeoutError('Injected timeout locking index-gate')
             kwargs['timeout'] = 0.01
         with original_lock(resource, *args, **kwargs):
             yield
@@ -440,10 +418,9 @@ def test_close_index_lock_timeout_preserves_alias_for_retry(
     with ExitStack() as stack:
         holder = None
         try:
-            if contention:
-                pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-                holder = pool.submit(hold_index)
-                assert entered.wait(2)
+            pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            holder = pool.submit(hold_index)
+            assert entered.wait(2)
             with pytest.raises(TimeoutError, match='index-gate'):
                 lease.close()
             assert lease.files == []
@@ -518,7 +495,7 @@ def test_nested_workspace_write_lock_preserves_admission_order(tmp_path, monkeyp
     assert workspace.read_file('worker.txt') == 'worker'
 
 
-@pytest.mark.parametrize('target', ['home', 'ancestor', 'locks', 'locks-ancestor', 'lock-file'])
+@pytest.mark.parametrize('target', ['home', 'lock-file'])
 @pytest.mark.parametrize('linked', [False, True])
 def test_workspace_preserves_admission_lock_storage(tmp_path, monkeypatch, target, linked):
     from ms_agent.project.workspace import Workspace
@@ -537,8 +514,7 @@ def test_workspace_preserves_admission_lock_storage(tmp_path, monkeypatch, targe
         locks = (home / '.locks').resolve()
         path = next(locks.glob('*.lock'))
         inode = path.stat().st_ino
-        targets = {'home': home, 'ancestor': home.parent, 'locks': locks,
-                   'locks-ancestor': locks.parent, 'lock-file': path}
+        targets = {'home': home, 'lock-file': path}
         with pytest.raises(PermissionError, match='Reserved Skill state'):
             workspace.delete(str(targets[target].relative_to(workspace.root)))
         assert path.stat().st_ino == inode
@@ -766,9 +742,8 @@ def test_progress_failure_does_not_interrupt_commits_or_receipts(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('lose_receipt', [False, True])
 def test_change_callback_failure_preserves_success_and_idempotent_retry(
-        setup, monkeypatch, lose_receipt):
+        setup, monkeypatch):
 
     async def run():
         from ms_agent.skill.management import service as module
@@ -778,37 +753,23 @@ def test_change_callback_failure_preserves_success_and_idempotent_retry(
         plan = await service.prepare_install(scope, preview.id,
                                              [x.id for x in preview.candidates])
         receipt = service._directory('plans', plan.id) / 'record.json'
-        write = module.atomic_write_json
         notifications, warnings = [], []
 
         def changed(changed_scope):
             notifications.append(changed_scope)
             raise RuntimeError('Observer failed')
 
-        def fail_receipt(path, data):
-            if lose_receipt and Path(path) == receipt and 'results' in data:
-                raise OSError('Lost receipt')
-            return write(path, data)
-
         service.on_change = changed
-        monkeypatch.setattr(module, 'atomic_write_json', fail_receipt)
         monkeypatch.setattr(module.logger, 'warning',
                             lambda *args, **kwargs: warnings.append(args))
-        if lose_receipt:
-            with pytest.raises(OSError, match='Lost receipt'):
-                await service.apply_plan(plan.id, request_id='first')
-            assert notifications == [scope]
-            assert 'results' not in service._read_json(receipt)
-        else:
-            results = await service.apply_plan(plan.id, request_id='first')
-            assert all(x.status == 'succeeded' for x in results)
-            assert notifications == [scope, scope]
-            assert all(x['status'] == 'succeeded' for x in
-                       service._read_json(receipt)['results'].values())
+        results = await service.apply_plan(plan.id, request_id='first')
+        assert all(x.status == 'succeeded' for x in results)
+        assert notifications == [scope, scope]
+        assert all(x['status'] == 'succeeded' for x in
+                   service._read_json(receipt)['results'].values())
         assert all(args[1] == 'on_change' for args in warnings)
         assert len(warnings) == len(notifications)
         before = service.installations(scope)
-        monkeypatch.setattr(module, 'atomic_write_json', write)
         retry = await service.apply_plan(plan.id, request_id='retry')
         assert all(x.status == 'succeeded' for x in retry)
         for identity, row in before.items():

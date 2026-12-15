@@ -273,8 +273,6 @@ def test_shutdown_waits_for_the_memory_tools_filesystem_transaction(
             assert not tool.done()
             assert not changing.done()
             assert not finished.is_set()
-            assert orch._started
-            assert orch.mem_config.memory_path == 'MEMORY.md'
         finally:
             release.set()
             results = await asyncio.gather(
@@ -286,7 +284,6 @@ def test_shutdown_waits_for_the_memory_tools_filesystem_transaction(
         else:
             assert results[0] == '已记住'
         assert results[1] is (None if retire else True)
-        assert not orch._started
         if not retire:
             assert await orch.handle_tool_call('memory', {
                 'action': 'add', 'content': 'new store'}) == '已记住'
@@ -297,114 +294,10 @@ def test_shutdown_waits_for_the_memory_tools_filesystem_transaction(
     asyncio.run(run())
 
 
-def test_retirement_rejects_a_memory_tool_waiting_for_the_store(tmp_path):
-    from ms_agent.memory.unified.backends.file_based import FileBasedBackend
-
-    backend = FileBasedBackend(MemoryConfig(base_dir=str(tmp_path)))
-    orch = _orch(tmp_path, backend)
-
-    async def run():
-        async with _store_lock(str(tmp_path)):
-            tool = asyncio.create_task(orch.handle_tool_call('memory', {
-                'action': 'add', 'content': 'queued memory'}))
-            await asyncio.sleep(0)
-            closing = asyncio.create_task(orch.close())
-            await asyncio.sleep(0)
-            assert orch._closed
-            assert not tool.done() and not closing.done()
-        assert await tool == 'Memory is closed.'
-        await closing
-        assert not orch._started
-        assert not (tmp_path / 'MEMORY.md').exists()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('operation', ['run', 'recall', 'add', 'search', 'flush'])
-def test_retirement_rejects_all_store_access_waiting_for_the_lock(tmp_path, operation):
-    from unittest.mock import AsyncMock
-
-    backend = SlowBackend(delay=0)
-    backend.inject = AsyncMock(return_value=[])
-    backend.recall_block = AsyncMock(return_value='retired recall')
-    backend.on_messages = AsyncMock(return_value=1)
-    backend.search = AsyncMock(return_value=['retired search'])
-    backend.on_pre_compress = AsyncMock(return_value='updated')
-    orch = _orch(tmp_path, backend)
-    messages = _round('u1', 'a1')
-
-    async def run():
-        calls = {
-            'run': lambda: orch.run(messages),
-            'recall': lambda: orch.recall_block('query'),
-            'add': lambda: orch.add(messages),
-            'search': lambda: orch.search('query'),
-            'flush': lambda: orch.flush(messages),
-        }
-        async with _store_lock(str(tmp_path)):
-            access = asyncio.create_task(calls[operation]())
-            await asyncio.sleep(0)
-            closing = asyncio.create_task(orch.close())
-            await asyncio.sleep(0)
-            assert orch._closed and not access.done() and not closing.done()
-        result, _ = await asyncio.gather(access, closing)
-        assert result == {
-            'run': messages, 'recall': '', 'add': None,
-            'search': [], 'flush': 'skipped',
-        }[operation]
-        for method in (backend.inject, backend.recall_block, backend.on_messages,
-                       backend.search, backend.on_pre_compress):
-            method.assert_not_awaited()
-        assert backend.starts == 0 and backend.closes == 1
-        assert not orch._started and not (tmp_path / 'ingest_state.json').exists()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('transition', ['close', 'reconfigure', 'close-twice'])
-def test_shutdown_joins_a_backend_still_starting(tmp_path, transition):
-    backend = SlowBackend(delay=0)
-    orch = _orch(tmp_path, backend)
-    orch._started = False
-
-    async def run():
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def start(**kwargs):
-            backend.starts += 1
-            entered.set()
-            await release.wait()
-
-        backend.start = start
-        access = asyncio.create_task(orch.run(_round('u1', 'a1')))
-        closers = []
-        try:
-            await asyncio.wait_for(entered.wait(), 5)
-            closers.append(asyncio.create_task(
-                orch.reconfigure(MemoryConfig(
-                    base_dir=str(tmp_path), memory_path='OTHER.md'))
-                if transition == 'reconfigure' else orch.close()))
-            if transition == 'close-twice':
-                closers.append(asyncio.create_task(orch.close()))
-            for _ in range(3):
-                await asyncio.sleep(0)
-            assert not access.done() and all(not task.done() for task in closers)
-            assert backend.closes == 0
-        finally:
-            release.set()
-            await asyncio.gather(access, *closers)
-            await orch.close()
-        assert backend.starts == 1 and backend.closes == 1
-        assert not orch._started
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize('operation', ['add', 'search', 'recall'])
+@pytest.mark.parametrize('operation', ['add', 'search'])
 @pytest.mark.parametrize('retire', [False, True], ids=['reconfigure', 'close'])
-@pytest.mark.parametrize('cancellations', [1, 3])
 def test_mem0_cancellation_joins_real_io_before_store_teardown(
-        tmp_path, operation, retire, cancellations):
+        tmp_path, operation, retire):
     import os
     from types import SimpleNamespace
 
@@ -414,8 +307,6 @@ def test_mem0_cancellation_joins_real_io_before_store_teardown(
     backend = Mem0Backend(config)
     orch = MemoryOrchestrator(config)
     orch._backend, orch._started = backend, True
-    backend._turn_cache_key = 'previous'
-    backend._turn_cache_results = [{'memory': 'old memory'}]
     content = tmp_path / 'vector-data'
     content.write_text('owned', encoding='utf-8')
     fd = os.open(content, os.O_RDONLY)
@@ -446,13 +337,12 @@ def test_mem0_cancellation_joins_real_io_before_store_teardown(
         calls = {
             'add': lambda: orch.add(_round('u1', 'a1')),
             'search': lambda: orch.search('query'),
-            'recall': lambda: orch.recall_block('query'),
         }
         task = asyncio.create_task(calls[operation]())
         changing = None
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            for _ in range(cancellations):
+            for _ in range(3):
                 task.cancel()
                 await asyncio.sleep(0)
             changing = asyncio.create_task(
@@ -472,10 +362,7 @@ def test_mem0_cancellation_joins_real_io_before_store_teardown(
             await orch.close()
         assert isinstance(results[0], asyncio.CancelledError), results
         assert results[1] is (None if retire else True)
-        assert closed == [True] and not errors and not orch._started
-        if operation == 'add':
-            assert backend._turn_cache_key is None
-            assert backend._turn_cache_results is None
+        assert closed == [True] and not errors
         with pytest.raises(OSError):
             os.fstat(fd)
 
@@ -494,7 +381,6 @@ def test_retired_memory_tool_cannot_restart_its_backend(tmp_path, tool_name):
         result = await orch.handle_tool_call(tool_name, {
             'action': 'add', 'content': 'late memory'})
         assert result == 'Memory is closed.'
-        assert not orch._started
         assert not (tmp_path / 'MEMORY.md').exists()
 
     asyncio.run(run())

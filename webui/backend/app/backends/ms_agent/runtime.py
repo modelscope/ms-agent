@@ -928,12 +928,8 @@ class RuntimeRegistry:
         if loop is None or loop.is_closed():
             return 0
         try:
-            coroutine = self._discard_project(project_id)
-            try:
-                future = asyncio.run_coroutine_threadsafe(coroutine, loop)
-            except BaseException:
-                coroutine.close()
-                raise
+            future = asyncio.run_coroutine_threadsafe(
+                self._discard_project(project_id), loop)
             return future.result(timeout=20)
         except Exception:  # noqa: BLE001 - persistence already succeeded
             logger.warning("discarding runtimes for project %s failed",
@@ -1131,13 +1127,10 @@ class RuntimeRegistry:
     async def _discard_session(self, session_id: str) -> None:
         from app.backends.ms_agent.conversations import discard
 
-        async def cleanup():
-            try:
-                await discard(session_id)
-            finally:
-                await self.close(session_id)
-
-        await self._complete_cleanup(cleanup())
+        try:
+            await discard(session_id)
+        finally:
+            await self.close(session_id)
 
     async def close_all(self) -> None:
         from app.backends.ms_agent.conversations import close_all

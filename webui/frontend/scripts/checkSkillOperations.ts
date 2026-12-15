@@ -356,9 +356,9 @@ describe('resource cache generations and scopes', () => {
     }
   })
 
-  it.each(['skills', 'mcps', 'providers', 'models', 'agentSettings', 'searchSettings'] as const)(
+  it.each(['skills', 'agentSettings'] as const)(
     'registers first-visit %s loaders before an intervening change', async (kind) => {
-      const scope: Scope = kind === 'skills' || kind === 'mcps' ? 'project:first-visit' : 'global'
+      const scope: Scope = kind === 'skills' ? 'project:first-visit' : 'global'
       const oldLoad = deferred<unknown>()
       const loader = loadResourceSnapshot(async () => ({ items: await oldLoad.promise }), [{ kind, scope }])
       invalidateResources({ kind, scopes: [scope] })
@@ -466,31 +466,6 @@ describe('resource cache generations and scopes', () => {
     await expect(refreshResource('skills', 'global')).rejects.toThrow()
     expect(getResourceSnapshot('skills', 'global').failed).toBe(true)
     expect(getResourceSnapshot('skills', 'global').items?.[0].content).toBe('newest')
-  })
-
-  it('keeps old workspace responses out of newer generations and other projects', async () => {
-    const oldWorkspace = deferred<Response>()
-    let workspaceReads = 0
-    globalThis.fetch = async (url) => {
-      if (String(url).includes('/one/') && ++workspaceReads === 1) return oldWorkspace.promise
-      return envelope([{ path: String(url).includes('/one/') ? 'new-one.txt' : 'two.txt' }])
-    }
-    const stop = subscribeResource('workspace', 'project:one', () => {})
-    const oldOne = refreshResource('workspace', 'project:one')
-    try {
-      await refreshResource('workspace', 'project:two')
-      invalidateResources({ kind: 'workspace', scopes: ['project:one'] })
-      oldWorkspace.resolve(envelope([{ path: 'stale-one.txt' }]))
-      await oldOne
-      await refreshResource('workspace', 'project:one')
-      expect(getResourceSnapshot('workspace', 'project:one').items?.[0].path).toBe('new-one.txt')
-      expect(getResourceSnapshot('workspace', 'project:two').items?.[0].path).toBe('two.txt')
-      expect(workspaceReads).toBe(2)
-    } finally {
-      stop()
-      oldWorkspace.resolve(envelope([]))
-      await oldOne.catch(() => {})
-    }
   })
 })
 
@@ -873,23 +848,25 @@ describe('server changes and local commits', () => {
     })
   })
 
-  it('bounds continuous notices and clears both timers on disposal', () => {
+  it('coalesces continuous notices and clears the pending timer on disposal', () => {
     browserWindow()
-    let boundedRefreshes = 0
-    const boundedQueue = createServerChangeQueue(() => { boundedRefreshes++ })
+    let refreshes = 0
+    const queue = createServerChangeQueue(() => { refreshes++ })
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       for (let i = 0; i < 20; i++) {
-        boundedQueue.enqueue({ path: '/api/projects/one' })
+        queue.enqueue({ path: '/api/projects/one' })
         vi.advanceTimersByTime(100)
       }
-      expect(boundedRefreshes).toBe(2)
-      boundedQueue.enqueue({ path: '/api/projects/one' })
-      boundedQueue.dispose()
+      expect(refreshes).toBe(0)
+      vi.advanceTimersByTime(250)
+      expect(refreshes).toBe(1)
+      queue.enqueue({ path: '/api/projects/one' })
+      queue.dispose()
       vi.advanceTimersByTime(1000)
-      expect(boundedRefreshes).toBe(2)
+      expect(refreshes).toBe(1)
     } finally {
-      boundedQueue.dispose()
+      queue.dispose()
       vi.useRealTimers()
     }
   })

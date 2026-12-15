@@ -173,7 +173,6 @@ class Conversation:
             if self.retirement is not None:
                 raise Conflict('The conversation is closing')
             return prepared
-
         try:
             return await self.controller.edit(input_id, revision, request, prepare)
         finally:
@@ -416,8 +415,6 @@ async def _submit(req):
     started_at = time.monotonic()
     from app.backends.ms_agent.chat import _resolve_or_create
 
-    if _closing:
-        raise Conflict('Conversations are closing')
     _, session = _resolve_or_create(req)
     conversation = get(session.id)
     task = asyncio.current_task()

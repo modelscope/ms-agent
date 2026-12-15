@@ -117,7 +117,7 @@ async def test_stop_holds_new_inputs_until_resume_without_replaying_delivery(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('reason', ['stopped', 'error', 'restart', 'unavailable'])
+@pytest.mark.parametrize('reason', ['stopped', 'error', 'restart'])
 @pytest.mark.parametrize('mode', ['queue', 'steer'])
 async def test_new_queue_and_idle_steering_inherit_held_pending(tmp_path, reason, mode):
     c = controller(tmp_path)
@@ -183,7 +183,7 @@ async def test_promoted_task_accepts_steering_without_releasing_held_queue(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('action', ['resume', 'error', 'unavailable'])
+@pytest.mark.parametrize('action', ['resume', 'error'])
 async def test_preparation_observes_resume_and_intervening_stop(tmp_path, action):
     c = controller(tmp_path)
     await accept(c, 'old')

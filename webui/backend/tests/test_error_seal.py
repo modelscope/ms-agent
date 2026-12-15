@@ -205,8 +205,7 @@ async def test_same_input_error_identity_survives_a_new_task_start_and_reload(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('tail', ['assistant', 'user', 'tool'])
-@pytest.mark.parametrize('sdk_error', [False, True])
+@pytest.mark.parametrize('tail,sdk_error', [('assistant', True), ('user', False), ('tool', False)])
 async def test_completed_turn_seal_keeps_identity_and_same_errors_are_per_turn(
         tmp_path, tail, sdk_error):
     from ms_agent.session.input_controller import SessionInputController

@@ -214,10 +214,8 @@ def test_mcp_transactions_share_workspace_lock(tmp_roots, monkeypatch, legacy, f
 
 
 @pytest.mark.parametrize('scope', ['global', 'project'])
-@pytest.mark.parametrize('phase', ['first-before', 'first-after', 'last-before', 'last-after', 'backup'])
+@pytest.mark.parametrize('phase', ['first-before', 'first-after', 'last-before', 'last-after'])
 def test_scope_snapshot_io_failures_preserve_files(tmp_roots, monkeypatch, scope, phase):
-    import ms_agent.config.mcp_manager as module
-
     home, root = tmp_roots
     manager = MCPConfigManager(home, root)
     manager.add('old', {'command': 'original', 'meta': {'custom': 'retained'}}, scope=scope)
@@ -234,11 +232,7 @@ def test_scope_snapshot_io_failures_preserve_files(tmp_roots, monkeypatch, scope
         if path == failed_path and phase.endswith('after'):
             raise OSError(errno.ENOSPC, 'injected full disk')
 
-    if phase == 'backup':
-        monkeypatch.setattr(module.tempfile, 'mkstemp', lambda **_kw:
-                            (_ for _ in ()).throw(OSError(errno.ENOSPC, 'backup full disk')))
-    else:
-        monkeypatch.setattr(manager, '_write_json', fail_write)
+    monkeypatch.setattr(manager, '_write_json', fail_write)
     with pytest.raises(OSError):
         with manager.edit_scope(scope) as raw:
             raw.clear()

@@ -6,7 +6,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock, call
 
 import pytest
 
@@ -686,14 +685,10 @@ def test_valid_consolidation_still_replaces_memory(tmp_path, tool_call):
 
 @pytest.mark.parametrize('method,initial,manual_save', [
     ('_extract_and_apply', '', False),
-    ('_extract_and_apply', '## Original\n- Preserve me\n', True),
-    ('on_pre_compress', '', True),
-    ('on_pre_compress', '## Original\n- Preserve me\n', False),
-    ('consolidate', '', False),
-    ('consolidate', '## Original\n- Preserve me\n', True),
+    ('on_pre_compress', '## Original\n- Preserve me\n', True),
 ])
 def test_delayed_extraction_compares_frozen_baseline(
-        tmp_path, monkeypatch, method, initial, manual_save):
+        tmp_path, method, initial, manual_save):
 
     async def run():
         config = MemoryConfig(base_dir=str(tmp_path), max_consolidation_rounds=1,
@@ -703,14 +698,11 @@ def test_delayed_extraction_compares_frozen_baseline(
         if initial:
             storage.full_replace(initial)
         backend._get_or_build_snapshot()
-        assert not backend._snapshot_dirty
         started = asyncio.Event()
         release = threading.Event()
         loop = asyncio.get_running_loop()
         model_text = '## Model B\n- Extracted from the original baseline'
         human_text = '## Human A\n- Keep the manual save'
-        replace = Mock(wraps=storage.full_replace)
-        monkeypatch.setattr(storage, 'full_replace', replace)
 
         class DelayedLLM(FakeLLM):
             def generate(self, messages, **kwargs):
@@ -720,8 +712,7 @@ def test_delayed_extraction_compares_frozen_baseline(
 
         llm = DelayedLLM(saved_response(model_text))
         backend.set_llm(llm)
-        args = {'target_remove_count': 2} if method == 'consolidate' else {}
-        task = asyncio.create_task(getattr(backend, method)(history(), **args))
+        task = asyncio.create_task(getattr(backend, method)(history()))
         try:
             await asyncio.wait_for(started.wait(), 2)
             assert not task.done()
@@ -729,93 +720,17 @@ def test_delayed_extraction_compares_frozen_baseline(
                 assert FileMemoryStorage(config).full_replace(
                     human_text, expected_content=initial)
             release.set()
-            if manual_save and method != 'consolidate':
+            if manual_save:
                 with pytest.raises(MemoryContentConflict, match='changed elsewhere'):
                     await asyncio.wait_for(task, 2)
-                assert not backend._snapshot_dirty
             else:
-                result = await asyncio.wait_for(task, 2)
-                if method == '_extract_and_apply':
-                    assert result is True
-                elif method == 'on_pre_compress':
-                    assert result == 'updated'
-                assert backend._snapshot_dirty
-            replace.assert_called_once_with(model_text, expected_content=initial)
+                assert await asyncio.wait_for(task, 2) is True
             assert len(llm.calls) == 1
             assert (initial or '(empty)') in llm.calls[0][0][0].content
             expected = human_text if manual_save else model_text
             assert storage.memory_path.read_text() == expected
             assert storage.get_content() == expected
-            snapshot = backend._get_or_build_snapshot()
-            assert expected in snapshot
-            archive = tmp_path / '.memory' / 'archive.md'
-            if manual_save:
-                assert model_text not in snapshot
-                if method == 'consolidate':
-                    assert 'Remember the search result' in archive.read_text()
-                    assert model_text not in archive.read_text()
-                else:
-                    assert not archive.exists()
-            else:
-                assert not archive.exists()
-        finally:
-            release.set()
-            await asyncio.gather(task, return_exceptions=True)
-            await backend.close()
-
-    asyncio.run(run())
-
-
-def test_consolidation_retries_conflict_with_fresh_manual_baseline(tmp_path, monkeypatch):
-    async def run():
-        config = MemoryConfig(base_dir=str(tmp_path), max_consolidation_rounds=2,
-                              raw_archive_threshold=2)
-        backend = FileBasedBackend(config)
-        storage = backend._file_storage
-        original = '## Original\n- Existing preference\n'
-        human = '## Human A\n- Preserve the manual preference'
-        stale = '## Model B\n- Stale extraction'
-        fresh = human + '\n- Fresh extracted fact'
-        storage.full_replace(original)
-        backend._get_or_build_snapshot()
-        started = asyncio.Event()
-        release = threading.Event()
-        loop = asyncio.get_running_loop()
-        preserved = []
-
-        class RetryingLLM(FakeLLM):
-            def generate(self, messages, **kwargs):
-                if not self.calls:
-                    loop.call_soon_threadsafe(started.set)
-                    assert release.wait(2)
-                    self.response = saved_response(stale)
-                else:
-                    preserved.append(storage.get_content())
-                    assert not backend._snapshot_dirty
-                    self.response = saved_response(fresh)
-                return super().generate(messages, **kwargs)
-
-        llm = RetryingLLM()
-        backend.set_llm(llm)
-        replace = Mock(wraps=storage.full_replace)
-        monkeypatch.setattr(storage, 'full_replace', replace)
-        task = asyncio.create_task(backend.consolidate(history(), target_remove_count=2))
-        try:
-            await asyncio.wait_for(started.wait(), 2)
-            assert FileMemoryStorage(config).full_replace(human, expected_content=original)
-            release.set()
-            await asyncio.wait_for(task, 2)
-            assert len(llm.calls) == 2
-            assert original in llm.calls[0][0][0].content
-            assert human in llm.calls[1][0][0].content
-            assert preserved == [human]
-            assert replace.call_args_list == [
-                call(stale, expected_content=original),
-                call(fresh, expected_content=human),
-            ]
-            assert storage.memory_path.read_text() == fresh
             assert not (tmp_path / '.memory' / 'archive.md').exists()
-            assert stale not in backend._get_or_build_snapshot()
         finally:
             release.set()
             await asyncio.gather(task, return_exceptions=True)

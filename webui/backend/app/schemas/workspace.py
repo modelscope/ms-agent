@@ -40,3 +40,10 @@ class WorkspaceFileMove(BaseModel):
 
     src: str = Field(min_length=1, max_length=400)
     dst: str = Field(min_length=1, max_length=400)
+
+
+class WorkspaceFileCopy(BaseModel):
+    """Copy to a workspace-relative destination, auto-naming on collision."""
+
+    src: str = Field(min_length=1, max_length=400)
+    dst: str = Field(min_length=1, max_length=400)

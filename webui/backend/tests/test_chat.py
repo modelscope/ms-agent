@@ -863,6 +863,8 @@ def test_changed_files_in_rows_includes_plan_write():
             ]
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c1", "c2", "c3"))
     assert changed_files_in_rows(rows) == ["plan.md", "a.md"]
 
 
@@ -940,6 +942,8 @@ def test_changed_files_excludes_out_of_workspace_and_custom_plan(tmp_path):
             ]
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c1", "c3", "c4", "c5"))
     got = changed_files_in_rows(rows, ws)
     assert "report.txt" in got
     assert "roadmap_plan.md" not in got  # custom-named plan, by tool report
@@ -3394,6 +3398,8 @@ def test_list_artifacts_ledger_from_session_log(monkeypatch, tmp_path):
             2
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c1", "c2", "c3", "c4", "c5"))
     (tmp_path / "a.md").write_text("z")  # 1 byte
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "b.txt").write_text("yy")  # 2 bytes
@@ -3481,6 +3487,8 @@ def test_list_artifacts_excludes_plan_and_out_of_workspace(
             3
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c2", "c3", "c4"))
     (tmp_path / "out.txt").write_text("x")
     (tmp_path / "my_plan.md").write_text(
         "# plan")  # exists, but is a plan file
@@ -3494,6 +3502,114 @@ def test_list_artifacts_excludes_plan_and_out_of_workspace(
     arts = sessions.list_artifacts("sid-1")
     paths = [a.path for a in arts]
     assert paths == ["out.txt"]  # only the genuine deliverable
+
+
+@pytest.mark.parametrize("tool_name", [
+    "file_system---write_file", "file_system---edit_file",
+])
+@pytest.mark.parametrize("result", [
+    pytest.param(None, id="pending"),
+    pytest.param({"content": "Tool call denied", "is_error": True}, id="denied"),
+    pytest.param({"content": "[Interrupted: tool execution was cancelled]",
+                  "is_error": True}, id="cancelled"),
+    pytest.param({"content": "", "is_error": True}, id="empty-error"),
+    pytest.param({"content": "Skipped", "execution_status": "skipped"}, id="skipped"),
+    pytest.param({"content": "ok", "execution_status": "completed"}, id="completed"),
+])
+@pytest.mark.parametrize("exists", [False, True])
+def test_file_summaries_require_completed_tool_results(
+        monkeypatch, tmp_path, tool_name, result, exists):
+    from app.backends.ms_agent import sessions
+
+    rows = [
+        {"role": "user", "content": "make a preview", "seq": 0},
+        {"role": "assistant", "tool_calls": [{
+            "id": "write", "tool_name": tool_name,
+            "arguments": '{"path": "preview.md", "content": "draft"}',
+        }], "seq": 1},
+    ]
+    if result is not None:
+        rows.append({"role": "tool", "tool_call_id": "write", "seq": 2, **result})
+    rows.append({"role": "assistant", "content": "done", "seq": 3})
+    rows.append({"role": "tool", "tool_call_id": "write", "content": "ok",
+                 "_source": "compaction", "seq": 4})
+    if exists:
+        (tmp_path / "preview.md").write_text("pre-existing content")
+    project = type("P", (), {"path": str(tmp_path)})()
+    sm = type("SM", (),
+              {"get_session_log": staticmethod(lambda s: _FakeLog(rows))})()
+    monkeypatch.setattr(sessions, "find_session", lambda sid:
+                        (project, _FakeSession(), sm))
+
+    expected = ["preview.md"] if result and not result.get("is_error") \
+        and result.get("execution_status", "completed") == "completed" else []
+    assert sessions.changed_files_in_rows(rows, str(tmp_path)) == expected
+    assert sessions._reconstruct(rows, project)[1].changed_files == expected
+    assert [a.path for a in sessions.list_artifacts("sid-1")] == expected
+
+
+def test_file_summaries_keep_completed_writes_in_cancelled_round(
+        monkeypatch, tmp_path):
+    from app.backends.ms_agent import sessions
+    from ms_agent.agent.llm_agent import build_partial_round_records
+
+    rows = [{"role": "user", "content": "make files", "seq": 0}]
+    partial = build_partial_round_records([
+        {"role": "assistant", "tool_calls": [
+            {"id": "saved", "tool_name": "file_system---write_file",
+             "arguments": '{"path": "saved.md", "content": "saved"}'},
+            {"id": "pending", "tool_name": "file_system---write_file",
+             "arguments": '{"path": "pending.md", "content": "pending"}'},
+        ]},
+        {"role": "tool", "tool_call_id": "saved", "content": "ok"},
+    ])
+    rows.extend({**row, "seq": i} for i, row in enumerate(partial, 1))
+    (tmp_path / "saved.md").write_text("saved")
+    project = type("P", (), {"path": str(tmp_path)})()
+    sm = type("SM", (),
+              {"get_session_log": staticmethod(lambda s: _FakeLog(rows))})()
+    monkeypatch.setattr(sessions, "find_session", lambda sid:
+                        (project, _FakeSession(), sm))
+
+    assert sessions.changed_files_in_rows(rows, str(tmp_path)) == ["saved.md"]
+    assert sessions._reconstruct(rows, project)[1].changed_files == ["saved.md"]
+    artifacts = sessions.list_artifacts("sid-1")
+    assert [(a.path, a.deleted) for a in artifacts] == [("saved.md", False)]
+    (tmp_path / "saved.md").unlink()
+    assert [(a.path, a.deleted) for a in sessions.list_artifacts("sid-1")] == [
+        ("saved.md", True),
+    ]
+
+
+def test_file_summaries_dedupe_by_successful_write_order(monkeypatch, tmp_path):
+    from app.backends.ms_agent import sessions
+
+    rows = [{"role": "user", "content": "make files", "seq": 0}]
+    for i, (path, failed) in enumerate([
+        ("retry.md", True), ("first.md", False),
+        ("retry.md", False), ("first.md", True),
+    ]):
+        call_id = str(i)
+        rows.extend([
+            {"role": "assistant", "tool_calls": [{
+                "id": call_id, "tool_name": "file_system---write_file",
+                "arguments": {"path": path, "content": "draft"},
+            }], "seq": i * 2 + 1},
+            {"role": "tool", "tool_call_id": call_id,
+             "content": "denied" if failed else "ok", "is_error": failed,
+             "seq": i * 2 + 2},
+        ])
+    rows.append({"role": "assistant", "content": "done", "seq": 9})
+    project = type("P", (), {"path": str(tmp_path)})()
+    sm = type("SM", (),
+              {"get_session_log": staticmethod(lambda s: _FakeLog(rows))})()
+    monkeypatch.setattr(sessions, "find_session", lambda sid:
+                        (project, _FakeSession(), sm))
+
+    expected = ["first.md", "retry.md"]
+    assert sessions.changed_files_in_rows(rows, str(tmp_path)) == expected
+    assert sessions._reconstruct(rows, project)[1].changed_files == expected
+    assert [a.path for a in sessions.list_artifacts("sid-1")] == expected
 
 
 class _FakeSkill:

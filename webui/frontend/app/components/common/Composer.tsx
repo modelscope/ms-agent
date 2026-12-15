@@ -1,4 +1,4 @@
-import { draftFromMessage, takeComposerDraft, transferComposerDraft, saveComposerDraft, registerComposer, shouldRestoreSubmittedDraft, type ComposerDraft } from '~/lib/composerDraft'
+import { draftFromMessage, takeComposerDraft, transferComposerDraft, saveComposerDraft, registerComposer, type ComposerDraft } from '~/lib/composerDraft'
 import { PendingInputs } from '~/components/chat/PendingInputs'
 import type { PendingInput } from '~/lib/sessionChat'
 import { App, Button, Dropdown, Tooltip, Typography } from 'antd'
@@ -9,6 +9,7 @@ import type { loader as appLoader } from '~/layouts/app'
 import { taskStatusIcon } from '~/components/messages/TaskPlan'
 import IconFolder from '~/assets/icons/folder.svg?react'
 import IconTask from '~/assets/icons/task.svg?react'
+import TaskPausedIcon from '~/assets/icons/task-paused.svg?react'
 import { NewProjectModal } from '~/components/project/NewProjectModal'
 import { PillButton } from './PillButton'
 import { api } from '~/lib/api'
@@ -58,7 +59,6 @@ const EMPTY_PENDING: PendingInput[] = []
 
 type ProjectAttachedFile = AttachedFile & {
   projectId?: string | null
-  needsReupload?: boolean
   sourceFile?: File
 }
 
@@ -86,6 +86,7 @@ export interface ThinkingState {
    * gates the running spinner / "executing task" caption so a stale
    * plan-file "running" row doesn't animate during an unrelated turn. */
   planActive?: boolean
+  planInterrupted?: boolean
   files?: ThinkingFile[]
 }
 
@@ -220,46 +221,14 @@ export function Composer({
   const [thinkingExpanded, setThinkingExpanded] = useState(false)
   const thinkingTriggerRef = useRef<HTMLButtonElement>(null)
   const thinkingCloseRef = useRef<HTMLButtonElement>(null)
-  const thinkingTasksRef = useRef<HTMLDivElement>(null)
-  const thinkingFilesRef = useRef<HTMLDivElement>(null)
-  useLayoutEffect(() => {
-    if (!thinkingExpanded) return
-    const lists = [thinkingTasksRef.current, thinkingFilesRef.current].filter(list => list !== null)
-    const measure = () => {
-      for (const list of lists) {
-        const fourth = list.children[3]
-        if (!fourth) {
-          list.style.removeProperty('max-height')
-          continue
-        }
-        const row = fourth.getBoundingClientRect()
-        const padding = list === thinkingTasksRef.current
-          ? parseFloat(getComputedStyle(fourth.lastElementChild!).paddingBottom)
-          : 0
-        const height = row.top - list.getBoundingClientRect().top + list.scrollTop + (row.height - padding) / 2
-          + parseFloat(getComputedStyle(list).borderBottomWidth)
-        list.style.maxHeight = `${height}px`
-      }
-    }
-    const observer = new ResizeObserver(measure)
-    for (const list of lists) {
-      observer.observe(list)
-      for (const row of Array.from(list.children).slice(0, 4)) observer.observe(row)
-    }
-    measure()
-    return () => observer.disconnect()
-  }, [thinkingExpanded, thinking?.tasks, thinking?.files])
-  const previousThinkingExpanded = useRef(false)
+  const thinkingFocusTarget = useRef<'close' | 'trigger' | null>(null)
   useEffect(() => {
-    if (thinkingExpanded) thinkingCloseRef.current?.focus({ preventScroll: true })
-    else if (previousThinkingExpanded.current) thinkingTriggerRef.current?.focus({ preventScroll: true })
-    previousThinkingExpanded.current = thinkingExpanded
+    const target = thinkingFocusTarget.current
+    thinkingFocusTarget.current = null
+    if (target === 'close') thinkingCloseRef.current?.focus({ preventScroll: true })
+    else if (target === 'trigger') thinkingTriggerRef.current?.focus({ preventScroll: true })
   }, [thinkingExpanded])
   const [draftDelivery, setDraftDelivery] = useState<'queue' | undefined>()
-  const hasPendingInputs = pendingInputs.some(item => (!item.dispatching && item.submitted_at === undefined) || item.held)
-  useEffect(() => {
-    if (hasPendingInputs) setThinkingExpanded(false)
-  }, [hasPendingInputs])
   // Drives the project-picker caret flip (antd Dropdown owns the panel).
   const [projectMenuOpen, setProjectMenuOpen] = useState(false)
   // Project-level authorization mode selector (ask / auto / full-access).
@@ -363,9 +332,8 @@ export function Composer({
       }
     : null
   const submitting = useRef(false)
-  const draftRevision = useRef(0)
   const submissionKey = draftKey ?? sessionId
-  const submissionScope = useRef({ key: submissionKey, initialKey: submissionKey, projectId: effectiveProjectId, conversation: draftConversation, revision: 0 })
+  const submissionScope = useRef({ key: submissionKey, initialKey: submissionKey, projectId: effectiveProjectId, conversation: draftConversation })
   // Only an explicit admission binding preserves ownership across a draft-key change.
   useLayoutEffect(function scopeSubmissions() {
     const previous = submissionScope.current
@@ -373,13 +341,8 @@ export function Composer({
       (previous.key === submissionKey || (previous.key === 'new-chat' && !!draftConversation?.sessionId &&
         submissionKey === draftConversation.sessionId && draftConversation.projectId === effectiveProjectId))
     if (sameConversation) previous.key = submissionKey
-    else submissionScope.current = { key: submissionKey, initialKey: submissionKey, projectId: effectiveProjectId, conversation: draftConversation, revision: 0 }
+    else submissionScope.current = { key: submissionKey, initialKey: submissionKey, projectId: effectiveProjectId, conversation: draftConversation }
   }, [submissionKey, effectiveProjectId, draftConversation])
-  // Key migration is not an input edit and must not invalidate a failed send's revision.
-  const reviseDraft = useCallback(() => {
-    draftRevision.current++
-    return ++submissionScope.current.revision
-  }, [])
   const [preparing, setPreparing] = useState(false)
   const { items: globalMcpItems } = useMcps('global')
   const { items: globalSkillItems } = useSkills('global')
@@ -480,13 +443,7 @@ export function Composer({
   }, [preparing])
 
   const draftSnapshot = useRef<ComposerDraft>({ text: draft, slots: [], skills: pickedSkills, files, delivery: draftDelivery })
-  const draftScope = useRef<object | null>(null)
-  const [renderedDraftScope, setRenderedDraftScope] = useState<object | null>(null)
   useLayoutEffect(function switchComposerDraft() {
-    const scope = {}
-    draftScope.current = scope
-    setRenderedDraftScope(scope)
-    draftRevision.current++
     submitting.current = false
     setPreparing(false)
     focusAfterEdit.current = false
@@ -506,7 +463,7 @@ export function Composer({
     setSuggestOpen(false)
     suggestOpenRef.current = false
     const save = (allowPending = false) => {
-      if (draftScope.current !== scope || (submitting.current && !allowPending)) return false
+      if (submitting.current && !allowPending) return false
       if (draftKey) saveComposerDraft(draftKey, draftSnapshot.current)
       return true
     }
@@ -514,11 +471,7 @@ export function Composer({
     return () => {
       // Pending uploads retain their sourceFile bytes in this tab-local snapshot.
       // Save the outgoing key before the next setup replaces the editor state.
-      if (draftScope.current === scope) {
-        if (draftKey) saveComposerDraft(draftKey, draftSnapshot.current)
-        draftScope.current = null
-        draftRevision.current++
-      }
+      if (draftKey) saveComposerDraft(draftKey, draftSnapshot.current)
       unregister?.()
     }
   }, [draftKey, restoreSenderSlots])
@@ -526,14 +479,11 @@ export function Composer({
     if (focusOnMount) senderRef.current?.focus()
   }, [draftKey, focusOnMount])
   useLayoutEffect(function captureComposerDraft() {
-    // The switch commit still rendered the old state. Do not stamp it over the
-    // restored snapshot (or let its attachment effect start requests below).
-    if (renderedDraftScope !== draftScope.current) return
     draftSnapshot.current = {
       text: draft, skills: pickedSkills, files, delivery: draftDelivery,
       slots: senderRef.current?.getValue()?.slotConfig ?? []
     }
-  }, [draft, pickedSkills, files, draftDelivery, renderedDraftScope])
+  }, [draft, pickedSkills, files, draftDelivery])
 
   // ---- Slash-command suggestion panel ----
   const [suggestOpen, setSuggestOpen] = useState(false)
@@ -604,7 +554,6 @@ export function Composer({
 
   const selectSuggestion = useCallback(
     (item: { id: string; name: string; value: string }) => {
-      reviseDraft()
       // Replace the trailing `/query` the user was typing with an inline tag
       // pill, in place (Sender is permanently in slot mode — no remount, the
       // rest of the draft is untouched). Each insertion gets a unique slot
@@ -632,7 +581,7 @@ export function Composer({
       ])
       closeSuggestions()
     },
-    [draft, closeSuggestions, reviseDraft]
+    [draft, closeSuggestions]
   )
 
   const handleSuggestionKeyDown = useCallback(
@@ -706,33 +655,27 @@ export function Composer({
 
   const MAX_FILES = 10
 
-  // A fresh scope identity invalidates old callbacks even on A -> B -> A.
-  const uploadScope = useRef({ projectId: effectiveProjectId })
-  const uploadRequests = useRef(new Map<string, object>())
-  useLayoutEffect(function scopeAttachmentUploads() {
-    if (uploadScope.current.projectId !== effectiveProjectId) draftRevision.current++
-    uploadScope.current = { projectId: effectiveProjectId }
-    uploadRequests.current.clear()
-    return () => { uploadRequests.current.clear() }
-  }, [effectiveProjectId, draftKey])
+  // Attachments belong to the project they were picked in; switching projects
+  // drops them instead of migrating bytes into another workspace.
+  const uploadProject = useRef(effectiveProjectId)
+  useEffect(() => {
+    if (uploadProject.current === effectiveProjectId) return
+    uploadProject.current = effectiveProjectId
+    setFiles([])
+  }, [effectiveProjectId])
 
   // Upload one attached file to <project>/user_files/ immediately on selection,
   // then stamp the real (deduped) path + raw URL the backend returns. Failures
   // flip the card to an 'error' state that the user can retry.
   const uploadOne = useCallback(
     async (att: ProjectAttachedFile) => {
-      const scope = uploadScope.current
-      if (!renderedDraftScope || draftScope.current !== renderedDraftScope) return
-      const request = {}
-      uploadRequests.current.set(att.id, request)
-      const isCurrent = () => draftScope.current === renderedDraftScope &&
-        uploadScope.current === scope && uploadRequests.current.get(att.id) === request
-      setFiles((prev) => isCurrent() ? prev.map((f) => f.id === att.id ? {
-        ...f, projectId: effectiveProjectId, path: undefined, url: undefined,
-        needsReupload: !!att.needsReupload || att.projectId !== effectiveProjectId,
-        status: effectiveProjectId && att.sourceFile ? 'uploading' : 'error'
-      } : f) : prev)
-      if (!effectiveProjectId || !att.sourceFile) return
+      if (!effectiveProjectId || !att.sourceFile) {
+        setFiles((prev) => prev.map((f) => f.id === att.id ? { ...f, status: 'error' } : f))
+        return
+      }
+      setFiles((prev) => prev.map((f) => f.id === att.id ? {
+        ...f, projectId: effectiveProjectId, path: undefined, url: undefined, status: 'uploading'
+      } : f))
       try {
         const res = await api.uploadWorkspaceFile(
           effectiveProjectId,
@@ -741,36 +684,22 @@ export function Composer({
           { dedup: true, silent: true }
         )
         const url = api.workspaceFileRawUrl(effectiveProjectId, res.path)
-        setFiles((prev) => isCurrent() ? prev.map((f) =>
-          f.id === att.id ? { ...f, status: 'done', needsReupload: false, path: res.path, url } : f
-        ) : prev)
+        setFiles((prev) => prev.map((f) =>
+          f.id === att.id ? { ...f, status: 'done', path: res.path, url } : f
+        ))
         // The upload landed a new file in the workspace (user_files/…) — tell
         // the workspace panel / file tree so it shows up without a manual
         // refresh. Pass the real deduped path as an optimistic "exists" hint.
         dispatchWorkspaceChanged([res.path], effectiveProjectId, false)
       } catch (error) {
-        if (!isCurrent()) return
-        setFiles((prev) => isCurrent() ? prev.map((f) =>
+        setFiles((prev) => prev.map((f) =>
           f.id === att.id ? { ...f, status: 'error' } : f
-        ) : prev)
+        ))
         onError(error)
       }
     },
-    [effectiveProjectId, onError, renderedDraftScope]
+    [effectiveProjectId, onError]
   )
-
-  useEffect(function moveAttachmentsToProject() {
-    if (!renderedDraftScope || renderedDraftScope !== draftScope.current) return
-    const moved = files.filter((file) => file.projectId !== effectiveProjectId ||
-      (file.status === 'uploading' && !uploadRequests.current.has(file.id)))
-    if (moved.length === 0) return
-    // Restored references have no source bytes to upload into another workspace.
-    const dropped = new Set(moved.filter((file) => !file.sourceFile).map((file) => file.id))
-    if (dropped.size > 0) setFiles((prev) => prev.filter((file) => !dropped.has(file.id)))
-    for (const file of moved) {
-      if (file.sourceFile) void uploadOne(file)
-    }
-  }, [files, effectiveProjectId, uploadOne, renderedDraftScope])
 
   // Pressing Enter with no usable model has nothing to hover, so the tooltip is
   // opened programmatically for a moment. Hover keeps working on its own
@@ -782,8 +711,8 @@ export function Composer({
     return () => clearTimeout(timer)
   }, [modelHintOpen])
 
-  // Block Enter and Send in the switch render, before migration starts as well.
-  const hasUploading = files.some((f) => f.status === 'uploading' || f.needsReupload || f.projectId !== effectiveProjectId)
+  // Block Enter and Send while an upload is in flight.
+  const hasUploading = files.some((f) => f.status === 'uploading')
   const hasReadyFiles = files.some((f) => f.status === 'done' && f.projectId === effectiveProjectId)
   // Keep one action in a fixed position. Uploading attachments also count as
   // draft content, so an unavailable Send never unexpectedly becomes Stop.
@@ -881,10 +810,7 @@ export function Composer({
   }
 
   const editPendingInput = async (item: PendingInput) => {
-    if (submitting.current || !senderRef.current || !item.revision ||
-      !renderedDraftScope || draftScope.current !== renderedDraftScope) return
-    reviseDraft()
-    const editedRevision = draftRevision.current
+    if (submitting.current || !senderRef.current || !item.revision) return
     const originalKey = draftKey ?? sessionId!
     const withdrawn = draftFromMessage(item.request.message)
     withdrawn.files = withdrawn.files.map((file) => ({ ...file, projectId: effectiveProjectId }))
@@ -895,10 +821,8 @@ export function Composer({
       transferComposerDraft(originalKey, withdrawn)
       // Only UI restoration belongs to this component lifetime. The durable
       // handoff above is required even if this editor has left its scope.
-      if (!modelsMounted.current || draftScope.current !== renderedDraftScope ||
-        !shouldRestoreSubmittedDraft(editedRevision, draftRevision.current) || !senderRef.current) return
+      if (!modelsMounted.current || !senderRef.current) return
       const restored = takeComposerDraft(originalKey)!
-      uploadRequests.current.clear()
       restoreSenderSlots(restored.slots)
       setDraft(restored.text)
       setPickedSkills(restored.skills)
@@ -908,7 +832,7 @@ export function Composer({
       closeSuggestions()
       focusAfterEdit.current = true
     } finally {
-      if (modelsMounted.current && draftScope.current === renderedDraftScope) {
+      if (modelsMounted.current) {
         submitting.current = false
         setPreparing(false)
       }
@@ -916,8 +840,7 @@ export function Composer({
   }
 
   const handleSubmit = async (value: string) => {
-    if (submitting.current || modelWritePending.current ||
-      !renderedDraftScope || draftScope.current !== renderedDraftScope) return
+    if (submitting.current || modelWritePending.current) return
     const text = value.trim()
     if (hasUploading) return
     // Enter reaches here without passing the button's disabled state, so the
@@ -963,7 +886,6 @@ export function Composer({
     submitting.current = true
     setDraft('')
     setFiles([])
-    uploadRequests.current.clear()
     setPickedSkills([])
     setDraftDelivery(undefined)
     senderRef.current?.clear()
@@ -971,13 +893,12 @@ export function Composer({
     draftSnapshot.current = emptyDraft
     if (originalKey) saveComposerDraft(originalKey, emptyDraft)
     closeSuggestions()
-    const submittedRevision = reviseDraft()
     submitting.current = false
     const originalScope = submissionScope.current
     const recoveryKey = () => originalKey === 'new-chat' && originalScope.conversation?.sessionId &&
       originalScope.conversation.projectId === originalScope.projectId
       ? originalScope.conversation.sessionId : originalKey
-    const isCurrent = () => modelsMounted.current && !!draftScope.current && submissionScope.current === originalScope
+    const isCurrent = () => modelsMounted.current && submissionScope.current === originalScope
     let recovered = false
     const recover = () => {
       if (recovered) return
@@ -985,15 +906,13 @@ export function Composer({
       // Admission rebinds this conversation, never the session reached by navigation.
       const key = recoveryKey()
       if (key) transferComposerDraft(key, sentDraft)
-      if (!isCurrent() || !shouldRestoreSubmittedDraft(submittedRevision, originalScope.revision) ||
-        !senderRef.current || key !== submissionScope.current.key) return
-      const restored = key ? takeComposerDraft(key)! : sentDraft
-      restoreSenderSlots(restored.slots)
-      setDraft(restored.text)
-      setFiles(restored.files)
-      setPickedSkills(restored.skills)
-      setDraftDelivery(restored.delivery)
-      draftSnapshot.current = restored
+      if (!isCurrent() || !senderRef.current) return
+      restoreSenderSlots(sentDraft.slots)
+      setDraft(sentDraft.text)
+      setFiles(sentDraft.files)
+      setPickedSkills(sentDraft.skills)
+      setDraftDelivery(sentDraft.delivery)
+      draftSnapshot.current = sentDraft
       senderRef.current.focus()
     }
     try {
@@ -1054,12 +973,11 @@ export function Composer({
       const added = list.slice(0, remaining).map((file) => ({
         ...fileToAttached(file), projectId: effectiveProjectId, sourceFile: file
       }))
-      reviseDraft()
       setFiles((prev) => [...prev, ...added])
       // Upload each immediately so the real link exists before send.
       added.forEach((att) => void uploadOne(att))
     },
-    [files.length, effectiveProjectId, uploadOne, message, t, reviseDraft]
+    [files.length, effectiveProjectId, uploadOne, message, t]
   )
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1070,8 +988,6 @@ export function Composer({
   const isMaxFiles = files.length >= MAX_FILES
 
   const removeFile = (id: string) => {
-    reviseDraft()
-    uploadRequests.current.delete(id)
     setFiles((prev) => prev.filter((f) => f.id !== id))
   }
 
@@ -1082,9 +998,6 @@ export function Composer({
   const backspaceRemovesFile =
     draft === '' && pickedSkills.length === 0 && files.length > 0
   const removeLastFile = () => {
-    reviseDraft()
-    const last = files.at(-1)
-    if (last) uploadRequests.current.delete(last.id)
     setFiles((prev) => prev.slice(0, -1))
   }
 
@@ -1138,16 +1051,18 @@ export function Composer({
   // activity: the plan file keeps its last "in_progress" row across turns
   // (interrupted or unrelated ones), and animating it on every send reads as
   // phantom activity.
-  const planLive = loading && (thinking?.planActive ?? false)
+  const planInterrupted = thinking?.planInterrupted ?? false
+  const planLive = !!(loading && thinking?.planActive && !planInterrupted)
   const runningTask = planLive
     ? thinking?.tasks.find((t) => t.status === 'running')
     : undefined
   const taskHeading = <span className="flex shrink-0 items-center gap-1">
     <span className={`flex h-5.5 w-5.5 items-center justify-center ${planLive ? 'msa-agent-working' : ''}`}>
-      <IconTask className="h-5.5 w-5.5" />
+      {planInterrupted ? <TaskPausedIcon className="h-5.5 w-5.5 text-msa-text-3" /> : <IconTask className="h-5.5 w-5.5" />}
     </span>
     <span className="text-sm font-medium text-msa-text-1">{t.home.thinkingTasks}</span>
     <span className="rounded-md bg-msa-bg-1/80 px-1.5 py-0.5 text-xs text-msa-text-3">{doneCount}/{totalCount}</span>
+    {planInterrupted && <span className="text-xs text-msa-text-3">{t.chat.turnInterrupted}</span>}
   </span>
   const fileHeading = <span className="flex shrink-0 items-center gap-1">
     <IconFolder className="h-5.5 w-5.5" />
@@ -1165,6 +1080,7 @@ export function Composer({
         className={`relative flex flex-col rounded-3xl ${
           thinking ? 'composer-thinking-wrapper p-5 gap-3' : 'p-[3px]'
         }`}
+        data-interrupted={planInterrupted}
       >
         {/* Ambient motion while a task is ACTUALLY running this turn (same
             planActive gate as the spinner). Fades in/out via opacity transition
@@ -1193,8 +1109,11 @@ export function Composer({
                   ref={thinkingTriggerRef}
                   type="button"
                   aria-expanded={thinkingExpanded}
-                  onClick={() => setThinkingExpanded(true)}
-                  className="flex w-full cursor-pointer items-center gap-4 rounded-lg border-none bg-transparent px-0 py-1 text-left"
+                  onClick={event => {
+                    thinkingFocusTarget.current = event.detail === 0 ? 'close' : null
+                    setThinkingExpanded(true)
+                  }}
+                  className="composer-thinking-control flex w-full cursor-pointer items-center gap-4 rounded-lg border-none bg-transparent px-0 py-1 text-left"
                 >
                   {totalCount > 0 && taskHeading}
                   {!!thinking.files?.length && fileHeading}
@@ -1210,28 +1129,37 @@ export function Composer({
               data-expanded={thinkingExpanded}
               aria-hidden={!thinkingExpanded}
               inert={!thinkingExpanded}
-              onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setThinkingExpanded(false) } }}
+              onKeyDown={event => {
+                if (event.key === 'Escape') {
+                  event.stopPropagation()
+                  thinkingFocusTarget.current = 'trigger'
+                  setThinkingExpanded(false)
+                }
+              }}
               className="composer-thinking-details">
               <div className="min-h-0 overflow-hidden">
                 <div className="relative">
                   <IconButton ref={thinkingCloseRef} size="sm" aria-label={t.nav.collapse}
-                    className="absolute right-0 top-0 text-msa-text-3" icon={<CloseIcon className="h-4 w-4" />}
-                    onClick={() => setThinkingExpanded(false)} />
+                    className="composer-thinking-control absolute right-0 top-0 text-msa-text-3" icon={<CloseIcon className="h-4 w-4" />}
+                    onClick={event => {
+                      thinkingFocusTarget.current = event.detail === 0 ? 'trigger' : null
+                      setThinkingExpanded(false)
+                    }} />
                   {totalCount > 0 && <section className="flex flex-col gap-3">
                     <div className="min-h-6 pr-8">{taskHeading}</div>
-                    <div ref={thinkingTasksRef} className="composer-thinking-tasks overflow-y-auto overscroll-contain rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
+                    <div className="composer-thinking-tasks max-h-60 overflow-y-auto overscroll-contain rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
                       {thinking.tasks.map((task, index) => <div key={task.id} className="flex gap-2 text-sm">
                         <div className="flex flex-col items-center self-stretch">
                           <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">{taskStatusIcon(task.status, planLive)}</span>
                           {index < totalCount - 1 && <span className="w-0 flex-1 border-0 border-l border-dashed border-msa-line-2" />}
                         </div>
-                        <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${index < totalCount - 1 ? 'pb-4' : ''} ${task.status === 'done' || task.status === 'running' ? 'text-msa-text-1' : 'text-msa-text-3'}`}>{task.label}</span>
+                        <span className={`min-w-0 flex-1 whitespace-pre-wrap break-words ${index < totalCount - 1 ? 'pb-4' : ''} ${task.status === 'done' || task.status === 'running' ? 'text-msa-text-1' : 'text-msa-text-3'}`}>{task.label}{planInterrupted && task.status === 'running' && <span className="ml-2 text-xs text-msa-text-3">{t.chat.turnInterrupted}</span>}</span>
                       </div>)}
                     </div>
                   </section>}
                   {!!thinking.files?.length && <section className={`flex flex-col gap-3 ${totalCount > 0 ? 'mt-4' : ''}`}>
                     <div className="min-h-6 pr-8">{fileHeading}</div>
-                    <div ref={thinkingFilesRef} className="composer-thinking-files flex flex-col gap-3 overflow-y-auto overscroll-contain rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
+                    <div className="composer-thinking-files flex max-h-60 flex-col gap-3 overflow-y-auto overscroll-contain rounded-3xl border border-msa-line-1 bg-msa-bg-1/80 p-4">
                       {thinking.files.map(file => {
                         const clickable = !file.deleted && !!file.path && !!onOpenFile
                         const content = <>
@@ -1323,7 +1251,6 @@ export function Composer({
                   slotConfig={ALWAYS_SLOT_MODE}
                   onChange={(v, _e, slotCfg) => {
                     if (restoringSender.current) return
-                    reviseDraft()
                     setDraft(v)
                     // Backspacing a pill away cancels that pick — keep only
                     // entries whose slot key survived in the editable area.

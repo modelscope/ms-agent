@@ -467,7 +467,12 @@ export function ModelEditModal({
         <Form.Item
           label={t.modelsAdmin.contextLabel}
           name="context_limit"
-          rules={[{ type: 'number', min: 1024, max: modelLimit ?? 100_000_000 }]}
+          rules={[{
+            type: 'number', min: 1024, max: modelLimit ?? 100_000_000,
+            message: t.modelsAdmin.contextRangeError
+              .replace('{min}', formatTokens(1024))
+              .replace('{max}', formatTokens(modelLimit ?? 100_000_000))
+          }]}
           extra={
             <div className="text-[11px]">
               <div className="mt-1 flex flex-wrap gap-x-3">
@@ -483,11 +488,12 @@ export function ModelEditModal({
             </div>
           }
         >
+          {/* InputNumber min/max suppress out-of-range changes before Form can validate them. */}
           <InputNumber
             aria-label={t.modelsAdmin.contextLabel}
             className="!w-full"
-            min={1024}
-            max={modelLimit ?? 100_000_000}
+            aria-valuemin={1024}
+            aria-valuemax={modelLimit ?? 100_000_000}
             precision={0}
             changeOnBlur={false}
             placeholder={t.modelsAdmin.contextDefault}

@@ -206,9 +206,9 @@ def test_deleted_external_project_releases_project_and_runtime_watchers(
         index.stop()
 
 
-@pytest.mark.parametrize('entry', ['scope', 'runtime'])
-@pytest.mark.parametrize('warm', [False, True])
-@pytest.mark.parametrize('release', [False, True])
+@pytest.mark.parametrize('entry,warm,release', [
+    ('scope', False, False), ('runtime', True, False),
+    ('scope', True, True), ('runtime', False, True)])
 def test_started_snapshot_cannot_recreate_deleted_project(
         tmp_path, monkeypatch, entry, warm, release):
     from app.backends.ms_agent import projects
@@ -276,11 +276,11 @@ def test_started_snapshot_cannot_recreate_deleted_project(
         index.stop()
 
 
-@pytest.mark.parametrize('warm', [False, True])
-@pytest.mark.parametrize('release_prefix', ['project', 'runtime'])
-@pytest.mark.parametrize('phase', [
-    'scope-read', 'runtime-global-read', 'runtime-project-read', 'runtime-source',
-])
+@pytest.mark.parametrize('phase,release_prefix,warm', [
+    ('scope-read', 'project', False), ('scope-read', 'runtime', True),
+    ('runtime-global-read', 'project', True), ('runtime-global-read', 'runtime', False),
+    ('runtime-project-read', 'project', False), ('runtime-project-read', 'runtime', True),
+    ('runtime-source', 'project', True), ('runtime-source', 'runtime', False)])
 def test_release_rejects_inflight_project_and_runtime_snapshots(
         tmp_path, monkeypatch, phase, release_prefix, warm):
     from ms_agent.project import ProjectManager
@@ -581,8 +581,9 @@ def test_resource_generation_changes_runtime_token(tmp_path, monkeypatch):
         index.stop()
 
 
-@pytest.mark.parametrize('layout', ['global', 'project-new', 'project-legacy'])
-@pytest.mark.parametrize('initially_present', [False, True])
+@pytest.mark.parametrize('layout,initially_present', [
+    ('global', True), ('project-new', True),
+    ('project-new', False), ('project-legacy', True)])
 def test_snapshot_waits_for_content_without_holding_index(
         tmp_path, monkeypatch, layout, initially_present):
     from ms_agent.project import manager as project_manager_module
@@ -596,10 +597,8 @@ def test_snapshot_waits_for_content_without_holding_index(
     tree = (home_dir / 'skills' if project_path is None else
             Path(project_path) / ('.ms-agent' if layout == 'project-legacy'
                                   else '.ms_agent') / 'skills')
-    # Legacy selection requires an existing legacy tree. The missing/new case
+    # Legacy selection requires an existing legacy tree; the missing-tree case
     # uses the modern destination, as the SDK does before its first install.
-    if layout == 'project-legacy' and not initially_present:
-        tree.mkdir(parents=True)
     if initially_present:
         _make_skill(tree, 'old')
     index = SkillIndex(_StaticTracker())

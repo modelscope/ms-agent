@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useT } from '~/lib/i18n'
 import { useCollapseTransition } from './useCollapseTransition'
 import TaskIcon from '~/assets/icons/task.svg?react'
+import TaskPausedIcon from '~/assets/icons/task-paused.svg?react'
 import ArrowDownIcon from '~/assets/icons/arrow-down.svg?react'
 
 /** Format elapsed seconds as "Ns" (< 60s) or "Nm Ns" (per the design). */
@@ -22,12 +23,12 @@ function formatDuration(seconds: number): string {
  *   assistant text becomes the summary) the header flips to "processed Ns",
  *   becomes a collapsible accordion (collapsed by default) and its content is
  *   wrapped in a bordered card; the summary renders after it, outside.
- * - An interrupted turn never gets a summary, so it keeps the flat
- *   "processing" presentation with its frozen elapsed time.
+ * - An interrupted turn keeps its partial content visible without a summary.
  */
 export function TurnProcess({
   done,
   live,
+  interrupted = false,
   startedAt,
   durationMs,
   children
@@ -36,6 +37,7 @@ export function TurnProcess({
   done: boolean
   /** Turn still streaming → tick the counter. */
   live: boolean
+  interrupted?: boolean
   /** Epoch ms of the turn's first frame (live counter base). */
   startedAt?: number
   /** Server-reported loop duration; preferred once done. */
@@ -56,18 +58,18 @@ export function TurnProcess({
     startedAt != null ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) : null
   )
   useEffect(() => {
-    if (!live || startedAt == null) return
+    if (!live || interrupted || startedAt == null) return
     const tick = () =>
       setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)))
     tick()
     const id = setInterval(tick, 1000)
     return () => clearInterval(id)
-  }, [live, startedAt])
+  }, [live, interrupted, startedAt])
 
   // Do not invent elapsed time before the server supplies a turn origin.
   const reported =
     durationMs != null && durationMs > 0 ? Math.floor(durationMs / 1000) : null
-  const shown = reported ?? (live && startedAt != null ? elapsed : null)
+  const shown = reported ?? (live && !interrupted && startedAt != null ? elapsed : null)
   const timing = shown != null ? ` ${formatDuration(shown)}` : ''
 
   return (
@@ -80,16 +82,15 @@ export function TurnProcess({
       >
         {!done && (
           <span
-            className={`flex h-5 w-5 shrink-0 items-center justify-center ${live ? 'msa-agent-working' : ''}`}
+            className={`flex h-5 w-5 shrink-0 items-center justify-center ${live && !interrupted ? 'msa-agent-working' : ''}`}
           >
-            <TaskIcon className="h-5 w-5" />
+            {interrupted ? <TaskPausedIcon className="h-5 w-5" /> : <TaskIcon className="h-5 w-5" />}
           </span>
         )}
         <span>
-          {done ? t.chat.processed : t.chat.processing}
+          {interrupted ? t.chat.turnInterrupted : done ? t.chat.processed : t.chat.processing}
           {timing}
-          {/* Interrupted turns keep "processing" without the live ellipsis. */}
-          {!done && live ? ' ...' : ''}
+          {!done && live && !interrupted ? ' ...' : ''}
         </span>
         {done && (
           <ArrowDownIcon

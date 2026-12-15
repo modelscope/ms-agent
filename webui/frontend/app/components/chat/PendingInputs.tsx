@@ -84,7 +84,6 @@ export function PendingInputs({
   const listRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const rowPositions = useRef(new Map<string, number>())
-  const rowAnimations = useRef(new Map<string, Animation>())
   const reorderable =
     inputs.length > 1 && !pendingInputs.some((item) => !item.revision)
   useLayoutEffect(
@@ -95,40 +94,20 @@ export function PendingInputs({
         '(prefers-reduced-motion: reduce)'
       ).matches
       const nextPositions = new Map<string, number>()
-      const rows = [
-        ...(list?.querySelectorAll<HTMLElement>('.pi-row') ?? [])
-      ].map((row) => ({
-        row,
-        id: row.dataset.inputId!,
-        top: row.offsetTop,
-        translation: rowAnimations.current.has(row.dataset.inputId!)
-          ? new DOMMatrixReadOnly(getComputedStyle(row).transform).m42
-          : 0
-      }))
-      for (const { row, id, top, translation } of rows) {
+      const animations: Animation[] = []
+      for (const row of list?.querySelectorAll<HTMLElement>('.pi-row') ?? []) {
+        const id = row.dataset.inputId!
+        const top = row.offsetTop
         const previousTop = rowPositions.current.get(id)
         nextPositions.set(id, top)
-        if (previousTop === top && !reducedMotion) continue
-        rowAnimations.current.get(id)?.cancel()
-        rowAnimations.current.delete(id)
-        if (reducedMotion || previousTop === undefined) continue
-        const animation = row.animate(
-          [
-            { transform: `translateY(${previousTop + translation - top}px)` },
-            { transform: 'translateY(0)' }
-          ],
-          { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
-        )
-        rowAnimations.current.set(id, animation)
-        animation.onfinish = () => {
-          if (rowAnimations.current.get(id) === animation)
-            rowAnimations.current.delete(id)
-        }
-      }
-      for (const [id, animation] of rowAnimations.current) {
-        if (!nextPositions.has(id)) {
-          animation.cancel()
-          rowAnimations.current.delete(id)
+        if (!reducedMotion && previousTop !== undefined && previousTop !== top) {
+          animations.push(row.animate(
+            [
+              { transform: `translateY(${previousTop - top}px)` },
+              { transform: 'translateY(0)' }
+            ],
+            { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
+          ))
         }
       }
       rowPositions.current = nextPositions
@@ -151,14 +130,9 @@ export function PendingInputs({
         setDragPoint(null)
         setDragPreview(null)
       }
+      return () => animations.forEach((animation) => animation.cancel())
     },
     [displayedInputs, inputs, visibleInputs, reorderable, dragPreview, disabled, compact]
-  )
-  useLayoutEffect(
-    () => () => {
-      rowAnimations.current.forEach((animation) => animation.cancel())
-    },
-    []
   )
   const held = visibleInputs.some((item) => item.held)
   const locked = disabled || busy || !sessionId || !inputs.length
@@ -297,9 +271,10 @@ export function PendingInputs({
       open={inputs.length > 0}
       animateOnMount={hydrated}
       onClosed={() => setExitInputs([])}
+      className={compact ? '-mb-6' : '-mb-3'}
     >
     <section
-      className={`pi-panel mx-3 rounded-t-3xl border border-b-0 border-msa-line-1 bg-msa-bg-1 px-4 pb-6 pt-2 text-sm ${compact ? '-mb-6' : '-mb-3'}`}
+      className="pi-panel mx-3 rounded-t-3xl border border-b-0 border-msa-line-1 bg-msa-bg-1 px-4 pb-6 pt-2 text-sm"
       aria-label={t.followUp.pendingTitle}
     >
       <div className="mb-2 flex min-h-6 flex-wrap items-center justify-between gap-2 text-sm text-msa-text-3">

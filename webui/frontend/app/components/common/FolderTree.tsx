@@ -24,10 +24,37 @@ function parseKey(key: string): { isDir: boolean; path: string } {
   const isDir = key.startsWith('dir:')
   return { isDir, path: key.slice(key.indexOf(':') + 1) }
 }
+export function treeEntries(keys: string[]) {
+  const entries = [...new Set(keys)].filter((key) => key !== DRAFT_KEY).map(parseKey)
+  return entries.filter((entry) => !entries.some((parent) =>
+    parent.isDir && entry.path.startsWith(`${parent.path}/`)
+  ))
+}
+
+export function treeDestination(key: string) {
+  const { path, isDir } = parseKey(key)
+  return isDir ? path : parentDir(path)
+}
+
+export function treeTransfers(keys: string[], dir: string, cut = true) {
+  return treeEntries(keys).flatMap(({ path: src, isDir }) => {
+    if (isDir && (dir === src || dir.startsWith(`${src}/`))) return []
+    const dest = dir ? `${dir}/${baseName(src)}` : baseName(src)
+    return cut && dest === src ? [] : [{ src, dest }]
+  })
+}
+
 const baseName = (p: string) => p.split('/').pop() ?? p
 const parentDir = (p: string) => {
   const i = p.lastIndexOf('/')
   return i === -1 ? '' : p.slice(0, i)
+}
+
+function ancestorKeys(keys: string[]) {
+  return keys.flatMap((key) => {
+    const parts = parseKey(key).path.split('/').slice(0, -1)
+    return parts.map((_, i) => `dir:${parts.slice(0, i + 1).join('/')}`)
+  })
 }
 
 /** File-management actions surfaced by the right-click menu and drag & drop.
@@ -46,7 +73,7 @@ export interface FolderTreeActions {
   onCopyPath: (path: string) => void
   onDownload: (path: string) => void
   /** Move/rename `src` to `dest` (both workspace-relative). */
-  onMove: (src: string, dest: string) => void
+  onMove: (src: string, dest: string) => Promise<{ src: string; dest: string }[]>
   /** Native OS files dropped onto a folder node (`dir` '' = workspace root). */
   onUploadTo: (dir: string, files: DroppedFile[]) => void
   /** Batch delete a multi-selection. */
@@ -56,7 +83,8 @@ export interface FolderTreeActions {
   /** Copy several workspace paths (newline-joined) to the clipboard. */
   onCopyPaths: (paths: string[]) => void
   /** Batch move a multi-selection into a folder. */
-  onMoveMany: (moves: { src: string; dest: string }[]) => void
+  onMoveMany: (moves: { src: string; dest: string }[]) => Promise<{ src: string; dest: string }[]>
+  onPaste: (transfers: { src: string; dest: string }[], cut: boolean) => Promise<{ src: string; dest: string }[]>
 }
 
 interface FolderTreeProps {
@@ -192,8 +220,69 @@ export function FolderTree({
   const { t } = useT()
   const [expandedKeys, setExpandedKeys] = useState<string[]>([])
   const [autoExpandParent, setAutoExpandParent] = useState(true)
-  // Folder key currently under a native file drag, for drop highlighting.
   const [dropDir, setDropDir] = useState<string | null>(null)
+  const dragKeys = useRef<string[]>([])
+  const pointerDrag = useRef<{
+    id: number; startX: number; startY: number; x: number; y: number
+    keys: string[]; row: HTMLElement; scroll: HTMLElement | null
+    ghost: HTMLElement | null; frame: number | null; time: number
+    hoverDir: string | null; hoverTimer: ReturnType<typeof setTimeout> | null
+  } | null>(null)
+  const suppressDragClick = useRef(false)
+  const [clipboard, setClipboard] = useState<{ keys: string[]; cut: boolean } | null>(null)
+  const [pasting, setPasting] = useState(false)
+  const pastePending = useRef(false)
+  const containerRef = useRef<HTMLDivElement>(null)
+  const transferredKeys = useRef<string[]>([])
+  const scrollKey = useRef<string | null>(null)
+
+  const selectTransferred = (completed: { src: string; dest: string }[], sources: string[]) => {
+    if (!completed.length) return
+    const directories = new Set(treeEntries(sources).filter((entry) => entry.isDir).map((entry) => entry.path))
+    const keys = completed.map(({ src, dest }) => `${directories.has(src) ? 'dir' : 'file'}:${dest}`)
+    transferredKeys.current = keys
+    scrollKey.current = keys[0]
+    setSelectedKeys(keys)
+    anchorKey.current = keys[0]
+    setExpandedKeys((prev) => [...new Set([...prev, ...ancestorKeys(keys)])])
+    setAutoExpandParent(true)
+  }
+
+  const pasteInto = async (dir: string) => {
+    if (!actions || !clipboard || pastePending.current) return
+    const transfers = treeTransfers(clipboard.keys, dir, clipboard.cut)
+    if (!transfers.length) return
+    pastePending.current = true
+    setPasting(true)
+    try {
+      const completed = await actions.onPaste(transfers, clipboard.cut)
+      selectTransferred(completed, clipboard.keys)
+      if (clipboard.cut) setClipboard((current) => {
+        if (current !== clipboard) return current
+        const keys = current.keys.filter((key) => !completed.some(({ src }) => src === parseKey(key).path))
+        return keys.length ? { ...current, keys } : null
+      })
+    } finally {
+      pastePending.current = false
+      setPasting(false)
+    }
+  }
+
+  const copyEntries = (keys: string[], cut: boolean) => setClipboard({
+    keys: treeEntries(keys).map(({ path, isDir }) => `${isDir ? 'dir' : 'file'}:${path}`), cut
+  })
+
+  const pasteItem = (dir: string) => ({
+    key: 'pasteFiles',
+    label: t.workspace.paste,
+    disabled: pasting || !clipboard || !treeTransfers(clipboard.keys, dir, clipboard.cut).length,
+    onClick: () => { void pasteInto(dir) }
+  })
+  const clipboardItems = (keys: string[], dir: string): NonNullable<MenuProps['items']> => [
+    { key: 'copyFiles', label: t.workspace.copy, onClick: () => copyEntries(keys, false) },
+    { key: 'cutFiles', label: t.workspace.cut, onClick: () => copyEntries(keys, true) },
+    pasteItem(dir)
+  ]
   // Multi-selection (Ctrl/Cmd/Shift-click). The externally opened file
   // (`selectedKey`) seeds it; plain single clicks open a file, modified clicks
   // just grow the selection for batch operations.
@@ -211,6 +300,11 @@ export function FolderTree({
   // opens a file (updating `selectedKey`) and collapses the selection to it;
   // modified clicks don't change `selectedKey`, so the multi-selection sticks.
   useEffect(() => {
+    // Moving an open file must not replace the completed batch selection.
+    if (transferredKeys.current.some((key) => key === selectedKey ||
+      key.startsWith('dir:') && selectedKey.startsWith(`file:${parseKey(key).path}/`))) return
+    transferredKeys.current = []
+    scrollKey.current = null
     setSelectedKeys(selectedKey ? [selectedKey] : [])
     anchorKey.current = selectedKey || null
   }, [selectedKey])
@@ -243,21 +337,23 @@ export function FolderTree({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q, dirSig, defaultExpandAll])
 
-  // Collapsed-by-default mode: reveal the path of the externally opened file
-  // (merge its ancestor dirs into the expansion, keeping user-opened folders).
   useEffect(() => {
-    if (defaultExpandAll || !selectedKey.startsWith('file:')) return
-    const path = selectedKey.slice('file:'.length)
-    const parts = path.split('/').slice(0, -1)
-    if (parts.length === 0) return
-    const ancestors: string[] = []
-    for (let i = 1; i <= parts.length; i++) {
-      ancestors.push(`dir:${parts.slice(0, i).join('/')}`)
-    }
+    if (defaultExpandAll || q) return
+    const keys = transferredKeys.current.length ? transferredKeys.current : selectedKey ? [selectedKey] : []
+    const ancestors = ancestorKeys(keys)
+    if (!ancestors.length) return
     setExpandedKeys((prev) => [...new Set([...prev, ...ancestors])])
     setAutoExpandParent(true)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedKey, defaultExpandAll, dirSig])
+  }, [selectedKey, q, defaultExpandAll, dirSig])
+
+  useEffect(() => {
+    if (!scrollKey.current) return
+    const title = Array.from(containerRef.current?.querySelectorAll<HTMLElement>('[data-ft-key]') ?? [])
+      .find((element) => element.dataset.ftKey === scrollKey.current)
+    if (!title) return
+    title.closest('.ant-tree-treenode')?.scrollIntoView({ block: 'nearest' })
+    scrollKey.current = null
+  }, [treeData, expandedKeys, selectedKeys])
 
   const menuItems = (
     isDir: boolean,
@@ -284,6 +380,7 @@ export function FolderTree({
         label: `${t.workspace.copyPath} (${n})`,
         onClick: () => actions.onCopyPaths(picked.map((p) => p.path))
       })
+      items.push(...clipboardItems(selectedKeys, treeDestination(key)))
       items.push({ type: 'divider' })
       items.push({
         key: 'deleteMany',
@@ -328,6 +425,7 @@ export function FolderTree({
         onClick: () => actions.onDownload(path)
       })
     }
+    items.push(...clipboardItems([key], treeDestination(key)))
     items.push({
       key: 'rename',
       label: t.workspace.rename,
@@ -350,7 +448,7 @@ export function FolderTree({
 
   // Native OS file drag handlers, attached per title. Gated on `types` carrying
   // 'Files' so they never interfere with antd's internal node dragging.
-  const fileDragProps = (dir: string, key: string) =>
+  const fileDragProps = (dir: string) =>
     actions
       ? {
           onDragOver: (e: React.DragEvent) => {
@@ -358,11 +456,12 @@ export function FolderTree({
             e.preventDefault()
             e.stopPropagation()
             e.dataTransfer.dropEffect = 'copy'
-            if (dropDir !== key) setDropDir(key)
+            if (dropDir !== dir) setDropDir(dir)
           },
           onDragLeave: (e: React.DragEvent) => {
             if (!e.dataTransfer.types.includes('Files')) return
-            setDropDir((k) => (k === key ? null : k))
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null))
+              setDropDir((current) => current === dir ? null : current)
           },
           onDrop: async (e: React.DragEvent) => {
             if (!e.dataTransfer.types.includes('Files')) return
@@ -405,13 +504,19 @@ export function FolderTree({
         ) : (
           <span
             title={path}
+            data-ft-key={key}
             className="flex w-full items-center gap-2"
             // Right-clicking a node that isn't part of the current selection
             // collapses the selection onto it, so the menu acts on that node.
-            onContextMenu={() => {
-              if (!selectedKeys.includes(key)) setSelectedKeys([key])
+            onContextMenu={(e) => {
+              e.stopPropagation()
+              if (!selectedKeys.includes(key)) {
+                transferredKeys.current = []
+                scrollKey.current = null
+                setSelectedKeys([key])
+              }
             }}
-            {...fileDragProps(uploadDir, key)}
+            {...fileDragProps(uploadDir)}
           >
             {iconFor(title, isDir)}
             {/* Before the name, not after it: pinned to the right edge the dot sits
@@ -425,13 +530,14 @@ export function FolderTree({
             </span>
           </span>
         )
-        const highlighted = renaming
-          ? '' // no selection highlight while editing the name inline
-          : selectedKeys.includes(key)
-            ? 'bg-msa-fill-4'
-            : dropDir === key
-              ? 'bg-msa-fill-4 ring-1 ring-inset ring-msa-line-2'
-              : 'hover:bg-msa-fill-4'
+        const dropTarget = dropDir !== null && (dropDir === '' || path === dropDir || path.startsWith(`${dropDir}/`))
+        const cut = clipboard?.cut && clipboard.keys.some((source) => {
+          const entry = parseKey(source)
+          return path === entry.path || entry.isDir && path.startsWith(`${entry.path}/`)
+        })
+        const highlighted = renaming ? '' : dropTarget
+          ? 'ft-drop-target'
+          : selectedKeys.includes(key) ? 'bg-msa-fill-4' : 'hover:bg-msa-fill-4'
         return {
           ...node,
           // While renaming, drop the context-menu wrapper so right-click and
@@ -453,13 +559,13 @@ export function FolderTree({
             ) : (
               titleEl
             ),
-          className: `rounded-lg ${highlighted}`,
+          className: `rounded-lg ${highlighted} ${cut ? 'ft-cut' : ''}`,
           children: node.children ? decorate(node.children) : undefined
         }
       })
     return decorate(data)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, selectedKeys, dropDir, q, actions, renamingKey, dirtyKeys])
+  }, [data, selectedKeys, dropDir, q, actions, renamingKey, dirtyKeys, clipboard, pasting, t])
 
   // The row being named. Built outside `decorate` because it is not an entry
   // yet: it takes no context menu, no drag handlers and no selection highlight,
@@ -541,6 +647,8 @@ export function FolderTree({
       suppressSelectUntil.current = 0
       return
     }
+    transferredKeys.current = []
+    scrollKey.current = null
     const ne = info.nativeEvent as MouseEvent | undefined
     const clicked = String(info.node.key)
     const shift = !!ne && ne.shiftKey
@@ -577,100 +685,223 @@ export function FolderTree({
     setAutoExpandParent(false)
   }
 
-  // Replace the browser's default drag ghost (a loose snapshot of the whole
-  // tree row, with stray padding/whitespace) with a compact icon+name pill.
-  const onDragStart: TreeProps['onDragStart'] = (info) => {
-    const dt = info.event.dataTransfer
-    const row = (info.event.target as HTMLElement | null)?.closest?.(
-      '.ant-tree-treenode'
-    ) as HTMLElement | null
-    if (!dt || !dt.setDragImage || !row) return
-    const iconEl = row.querySelector(
-      '.ant-tree-title img'
-    ) as HTMLImageElement | null
-    const name = row.querySelector('.ant-tree-title')?.textContent ?? ''
-    // Dragging any node of a multi-selection moves the whole set: show a count.
-    const dragKey = String(info.node.key)
-    const multi = selectedKeys.length > 1 && selectedKeys.includes(dragKey)
-    const ghost = document.createElement('div')
-    ghost.style.cssText =
-      'position:fixed;top:-1000px;left:-1000px;display:inline-flex;align-items:center;gap:8px;max-width:260px;padding:4px 10px;border-radius:8px;background:var(--msa-bg-1);border:1px solid var(--msa-line-2);box-shadow:var(--msa-shadow-s);font-size:13px;line-height:20px;color:var(--msa-text-1);white-space:nowrap;overflow:hidden'
-    if (!multi && iconEl) {
-      const i = iconEl.cloneNode(true) as HTMLImageElement
-      i.style.cssText = 'width:14px;height:14px;flex:0 0 auto'
-      ghost.appendChild(i)
+  const stopPointerDrag = () => {
+    const drag = pointerDrag.current
+    pointerDrag.current = null
+    if (drag && drag.frame !== null) cancelAnimationFrame(drag.frame)
+    if (drag && drag.hoverTimer !== null) clearTimeout(drag.hoverTimer)
+    drag?.ghost?.remove()
+    if (drag && containerRef.current?.hasPointerCapture(drag.id)) containerRef.current.releasePointerCapture(drag.id)
+    dragKeys.current = []
+    setDropDir(null)
+  }
+
+  useEffect(() => () => {
+    const drag = pointerDrag.current
+    pointerDrag.current = null
+    dragKeys.current = []
+    if (drag && drag.frame !== null) cancelAnimationFrame(drag.frame)
+    if (drag && drag.hoverTimer !== null) clearTimeout(drag.hoverTimer)
+    drag?.ghost?.remove()
+  }, [])
+
+  const pointerDestination = (x: number, y: number) => {
+    const element = document.elementFromPoint(x, y)
+    if (!element || !containerRef.current?.contains(element)) return null
+    const key = element.closest('.ant-tree-treenode')?.querySelector<HTMLElement>('[data-ft-key]')?.dataset.ftKey
+    return key ? treeDestination(key) : ''
+  }
+
+  const updatePointerDrag = () => {
+    const drag = pointerDrag.current
+    if (!drag?.ghost) return
+    drag.ghost.style.transform = `translate(${drag.x + 12}px, ${drag.y + 16}px)`
+    const dir = pointerDestination(drag.x, drag.y)
+    const target = dir !== null && treeTransfers(dragKeys.current, dir).length ? dir : null
+    setDropDir(target)
+    if (target !== drag.hoverDir) {
+      drag.hoverDir = target
+      if (drag.hoverTimer !== null) clearTimeout(drag.hoverTimer)
+      drag.hoverTimer = null
+      if (target && !expandedKeys.includes(`dir:${target}`)) {
+        drag.hoverTimer = setTimeout(() => {
+          drag.hoverTimer = null
+          setExpandedKeys((prev) => prev.includes(`dir:${target}`) ? prev : [...prev, `dir:${target}`])
+        }, 800)
+      }
     }
-    const label = document.createElement('span')
-    label.textContent = multi
-      ? `${selectedKeys.length} ${t.workspace.selectedItems}`
-      : name
-    label.style.cssText = 'overflow:hidden;text-overflow:ellipsis'
-    ghost.appendChild(label)
-    document.body.appendChild(ghost)
-    dt.setDragImage(ghost, 12, 16)
-    // Remove once the browser has snapshotted it for the drag image.
-    setTimeout(() => ghost.remove(), 0)
+  }
+
+  const scrollPointerDrag = (time: number) => {
+    const drag = pointerDrag.current
+    if (!drag?.ghost) return
+    const rect = drag.scroll?.getBoundingClientRect()
+    if (rect && drag.x >= rect.left && drag.x <= rect.right && drag.y >= rect.top && drag.y <= rect.bottom) {
+      const edge = Math.min(40, rect.height / 3)
+      const speed = drag.y < rect.top + edge ? -(rect.top + edge - drag.y) / edge
+        : drag.y > rect.bottom - edge ? (drag.y - rect.bottom + edge) / edge : 0
+      const elapsed = drag.time ? Math.min(32, time - drag.time) : 16
+      if (speed) drag.scroll!.scrollTop += speed * elapsed * 0.75
+    }
+    drag.time = time
+    updatePointerDrag()
+    drag.frame = requestAnimationFrame(scrollPointerDrag)
+  }
+
+  const startPointerDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const element = e.target as HTMLElement
+    if (!e.currentTarget.contains(element)) return
+    suppressDragClick.current = false
+    if (!actions || renamingKey || e.button !== 0 || e.pointerType === 'touch') return
+    if (element.closest('input, textarea, [contenteditable], .ant-tree-switcher')) return
+    const row = element.closest<HTMLElement>('.ant-tree-treenode')
+    const key = row?.querySelector<HTMLElement>('[data-ft-key]')?.dataset.ftKey
+    if (!row || !key) return
+    let scroll = containerRef.current?.parentElement ?? null
+    while (scroll && !/(auto|scroll)/.test(getComputedStyle(scroll).overflowY)) scroll = scroll.parentElement
+    pointerDrag.current = {
+      id: e.pointerId, startX: e.clientX, startY: e.clientY, x: e.clientX, y: e.clientY,
+      keys: selectedKeys.includes(key) ? selectedKeys : [key], row, scroll,
+      ghost: null, frame: null, time: 0, hoverDir: null, hoverTimer: null
+    }
+  }
+
+  const movePointerDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = pointerDrag.current
+    if (!drag || drag.id !== e.pointerId) return
+    drag.x = e.clientX
+    drag.y = e.clientY
+    if (!drag.ghost) {
+      if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 6) return
+      // Native HTML drag suppresses wheel input; pointer capture keeps scrolling available.
+      e.currentTarget.setPointerCapture(e.pointerId)
+      dragKeys.current = drag.keys
+      setSelectedKeys(drag.keys)
+      const ghost = document.createElement('div')
+      ghost.className = 'ft-drag-ghost'
+      const icon = drag.row.querySelector('.ant-tree-title svg')
+      if (drag.keys.length === 1 && icon) ghost.appendChild(icon.cloneNode(true))
+      const label = document.createElement('span')
+      label.textContent = drag.keys.length > 1 ? `${drag.keys.length} ${t.workspace.selectedItems}`
+        : drag.row.querySelector('.ant-tree-title')?.textContent ?? ''
+      ghost.appendChild(label)
+      document.body.appendChild(ghost)
+      drag.ghost = ghost
+      drag.frame = requestAnimationFrame(scrollPointerDrag)
+    }
+    e.preventDefault()
+    updatePointerDrag()
   }
 
   // Internal drag-to-move: drop onto a folder moves into it; drop onto/next to
   // a file targets that file's parent dir. Dragging a node of a multi-selection
   // moves the whole set. Guards against no-ops and moving a folder into its own
   // subtree.
-  const onDrop: TreeProps['onDrop'] = (info) => {
+  const dropInto = async (dir: string) => {
+    setDropDir(null)
+    const keys = dragKeys.current
+    dragKeys.current = []
     if (!actions) return
-    const target = parseKey(String(info.node.key))
-    const destDir =
-      !info.dropToGap && target.isDir ? target.path : parentDir(target.path)
-    const dragKey = String(info.dragNode.key)
-    const sources =
-      selectedKeys.length > 1 && selectedKeys.includes(dragKey)
-        ? selectedKeys.map(parseKey)
-        : [parseKey(dragKey)]
-    const moves: { src: string; dest: string }[] = []
-    for (const { path: src, isDir: srcIsDir } of sources) {
-      const dest = destDir ? `${destDir}/${baseName(src)}` : baseName(src)
-      if (dest === src) continue
-      if (srcIsDir && dest.startsWith(`${src}/`)) continue
-      moves.push({ src, dest })
-    }
+    const moves = treeTransfers(keys, dir)
     if (moves.length === 0) return
-    if (moves.length === 1) actions.onMove(moves[0].src, moves[0].dest)
-    else actions.onMoveMany(moves)
+    const completed = moves.length === 1
+      ? await actions.onMove(moves[0].src, moves[0].dest)
+      : await actions.onMoveMany(moves)
+    selectTransferred(completed, keys)
   }
 
-  return q && styledData.length === 0 && !draft ? (
-    <div className="px-3 py-6 text-center text-xs text-msa-text-3">
-      {t.workspace.noSearchResults}
-    </div>
-  ) : (
+  return (
     <div
-      // F2 or Enter starts an inline rename of the single selected node
-      // (editor-style). Enter is ignored while a rename input is already
-      // open — that keystroke belongs to the input (it commits the name) —
-      // and while a search box or any other field has focus.
-      // Capture phase: antd Tree also acts on Enter (it re-selects the node,
-      // which would open the file preview), so the rename shortcut has to
-      // claim the keystroke before the Tree sees it.
-      onKeyDownCapture={(e) => {
-        if (!actions || renamingKey || selectedKeys.length !== 1) return
-        if (e.key !== 'F2' && e.key !== 'Enter') return
-        const el = e.target as HTMLElement | null
-        if (
-          el &&
-          (el.tagName === 'INPUT' ||
-            el.tagName === 'TEXTAREA' ||
-            el.isContentEditable)
-        )
-          return
+      ref={containerRef}
+      tabIndex={actions ? 0 : undefined}
+      className={`ft-container min-h-full outline-none ${dropDir === '' ? 'ft-drop-root' : ''}`}
+      onMouseDown={(e) => {
+        const el = e.target as HTMLElement
+        // Portal menu events bubble through React, but do not belong to the tree.
+        if (!e.currentTarget.contains(el)) return
+        if (el.closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return
+        if (el.closest('.ant-tree-treenode')) {
+          e.currentTarget.querySelector<HTMLElement>('[role="tree"]')?.focus()
+        } else {
+          e.currentTarget.focus()
+          transferredKeys.current = []
+          scrollKey.current = null
+          setSelectedKeys([])
+        }
+      }}
+      onDragLeaveCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropDir(null)
+      }}
+      onPointerDownCapture={startPointerDrag}
+      onPointerMoveCapture={movePointerDrag}
+      onPointerUpCapture={(e) => {
+        const drag = pointerDrag.current
+        if (!drag || drag.id !== e.pointerId) return
+        if (drag.ghost) {
+          e.preventDefault()
+          e.stopPropagation()
+          suppressDragClick.current = true
+          const dir = pointerDestination(e.clientX, e.clientY)
+          if (dir !== null) void dropInto(dir)
+        }
+        stopPointerDrag()
+      }}
+      onPointerCancel={() => { suppressDragClick.current = !!pointerDrag.current?.ghost; stopPointerDrag() }}
+      onLostPointerCapture={() => { if (pointerDrag.current) { suppressDragClick.current = true; stopPointerDrag() } }}
+      onPointerLeave={() => { if (!pointerDrag.current?.ghost) stopPointerDrag() }}
+      onClickCapture={(e) => {
+        if (!suppressDragClick.current) return
+        suppressDragClick.current = false
         e.preventDefault()
         e.stopPropagation()
-        setRenamingKey(selectedKeys[0])
+      }}
+      onDragStartCapture={(e) => e.preventDefault()}
+      onKeyDownCapture={(e) => {
+        if (!e.currentTarget.contains(e.target as Node)) return
+        if (!actions || renamingKey || (e.target as HTMLElement).closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return
+        const key = e.key.toLowerCase()
+        const deleteShortcut = !e.ctrlKey && !e.altKey && !e.shiftKey && (
+          /Mac/i.test(navigator.platform)
+            ? key === 'backspace' && e.metaKey
+            : key === 'delete' && !e.metaKey
+        )
+        if (pointerDrag.current?.ghost) {
+          if (key === 'escape') {
+            e.preventDefault()
+            e.stopPropagation()
+            suppressDragClick.current = true
+            stopPointerDrag()
+          }
+          return
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && ['c', 'x', 'v'].includes(key)) {
+          if (key !== 'v' && !selectedKeys.length) return
+          e.preventDefault()
+          e.stopPropagation()
+          if (key === 'v') void pasteInto(selectedKeys.length ? treeDestination(selectedKeys[selectedKeys.length - 1]) : '')
+          else copyEntries(selectedKeys, key === 'x')
+        } else if (key === 'escape' && clipboard?.cut) {
+          e.preventDefault()
+          e.stopPropagation()
+          setClipboard(null)
+        } else if (selectedKeys.length && deleteShortcut) {
+          e.preventDefault()
+          e.stopPropagation()
+          if (e.repeat) return
+          const picked = treeEntries(selectedKeys)
+          if (picked.length === 1) actions.onDelete(picked[0].path, picked[0].isDir)
+          else if (picked.length > 1) actions.onDeleteMany(picked)
+        } else if (selectedKeys.length === 1 && (e.key === 'F2' || e.key === 'Enter') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+          e.preventDefault()
+          e.stopPropagation()
+          setRenamingKey(selectedKeys[0])
+        }
       }}
     >
-      <Tree
+      {q && styledData.length === 0 && !draft ? <div className="px-3 py-6 text-center text-xs text-msa-text-3">{t.workspace.noSearchResults}</div> : <Tree
         multiple
         blockNode
-        draggable={actions ? { icon: false } : false}
+        draggable={false}
         selectedKeys={selectedKeys}
         treeData={dataWithDraft}
         expandedKeys={expandedKeys}
@@ -679,15 +910,13 @@ export function FolderTree({
           setExpandedKeys(keys.map(String))
           setAutoExpandParent(false)
         }}
-        onDrop={onDrop}
-        onDragStart={actions ? onDragStart : undefined}
         className={className}
         rootClassName="folder-tree"
         classNames={{
           itemSwitcher: 'before:hidden'
         }}
         onSelect={handleTreeSelect}
-      />
+      />}
     </div>
   )
 }

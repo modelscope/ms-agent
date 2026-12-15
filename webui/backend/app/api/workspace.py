@@ -7,7 +7,6 @@ folder in it).
 
 import os
 from functools import partial
-from secrets import token_hex
 from typing import BinaryIO
 from urllib.parse import quote
 
@@ -21,6 +20,7 @@ from app.core.envelope import EnvelopeRoute
 from app.core.filetypes import raw_headers
 from app.schemas.workspace import (
     WorkspaceFile,
+    WorkspaceFileCopy,
     WorkspaceFileCreate,
     WorkspaceFileMove,
     WorkspaceFileUpdate,
@@ -55,6 +55,14 @@ def move_file(project_id: str, body: WorkspaceFileMove) -> WorkspaceFile:
     return workspace.move_file(project_id, body.src, body.dst)
 
 
+@router.post("/files/copy")
+def copy_file(project_id: str, body: WorkspaceFileCopy) -> WorkspaceFile:
+    """Copy a file or visible folder tree without overwriting existing content."""
+    from app.backends.ms_agent import workspace
+
+    return workspace.copy_file(project_id, body.src, body.dst)
+
+
 class _RawFileResponse(FileResponse):
     """Keep the secured inode while reusing FileResponse's range parsing."""
 
@@ -70,17 +78,16 @@ class _RawFileResponse(FileResponse):
         finally:
             self.source.close()
 
-    async def _send_bytes(self, send: Send, start: int, end: int, *, multipart: bool = False) -> None:
+    async def _send_bytes(self, send: Send, start: int, end: int) -> None:
         if start == end:
-            await send({"type": "http.response.body", "body": b"", "more_body": multipart})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
         await self._file.seek(start)
         while start < end:
             chunk = await self._file.read(min(self.chunk_size, end - start))
             start += len(chunk)
             more = bool(chunk) and start < end
-            await send({"type": "http.response.body", "body": chunk,
-                        "more_body": multipart or more})
+            await send({"type": "http.response.body", "body": chunk, "more_body": more})
             if not chunk:
                 return
 
@@ -105,21 +112,7 @@ class _RawFileResponse(FileResponse):
 
     async def _handle_multiple_ranges(self, send: Send, ranges: list[tuple[int, int]],
                                       file_size: int, send_header_only: bool) -> None:
-        boundary = token_hex(13)
-        length, header = self.generate_multipart(ranges, boundary, file_size, self.headers["content-type"])
-        headers = MutableHeaders(raw=list(self.raw_headers))
-        headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
-        headers["content-length"] = str(length)
-        await send({"type": "http.response.start", "status": 206, "headers": headers.raw})
-        if send_header_only:
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
-            return
-        for start, end in ranges:
-            await send({"type": "http.response.body", "body": header(start, end), "more_body": True})
-            await self._send_bytes(send, start, end, multipart=True)
-            await send({"type": "http.response.body", "body": b"\r\n", "more_body": True})
-        await send({"type": "http.response.body", "body": f"--{boundary}--".encode("latin-1"),
-                    "more_body": False})
+        await self._handle_simple(send, send_header_only, False)
 
 
 @router.get("/raw/{file_path:path}")

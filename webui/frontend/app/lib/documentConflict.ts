@@ -31,6 +31,7 @@ export async function confirmDocumentOverwrite({
   if (!latest || !isCurrent() || !draftUnchanged()) return
   onLatest?.(latest.content)
   confirmation.current = modal.confirm({
+    focusable: { autoFocusButton: 'cancel' },
     title: t.widgets.documentConflictTitle,
     content: t.widgets.documentConflictHint,
     okText: t.resources.jsonOverwrite,

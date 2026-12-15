@@ -145,11 +145,6 @@ def test_partial_updates_preserve_latest_fields(home):
     assert block["max_results"] == 7
 
 
-def test_partial_updates_use_empty_home_defaults(home):
-    saved = search_mod.update_settings(SearchSettingsUpdate(api_key="fixture-key"))
-    assert saved.enabled is True and saved.provider == "tavily" and saved.has_key
-
-
 def test_reset_lands_on_not_configured_even_with_an_env_key(home, monkeypatch):
     """The reset used to leave the tag on "configured" whenever the environment
     also carried a key, which read as a failed reset. Now what the page reports

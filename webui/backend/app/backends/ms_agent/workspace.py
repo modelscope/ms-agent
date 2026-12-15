@@ -8,20 +8,17 @@ subtrees (the ``snapshots`` git store, transient ``locks``, Skill lease state)
 stay hidden, along with the top-level ``sessions`` dir (session logs)."""
 from __future__ import annotations
 
-import errno
 import hashlib
 import io
 import os
 import shutil
 import stat
-import sys
 import time
 import zipfile
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
-from functools import lru_cache
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 from uuid import uuid4
 
@@ -85,331 +82,6 @@ _ARCHIVE_CHUNK = 64 * 1024
 # work.
 _ARCHIVE_LEVEL = 1
 
-_SECURE_DIR_FD = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
-                  and os.open in os.supports_dir_fd)
-_WINDOWS = os.name == "nt"
-_REPARSE_POINT = 0x400
-_WIN_DIRECTORY = 0x10
-
-
-class _WindowsIO:
-    """Deny ancestor replacement and validate reparse points before truncation."""
-
-    def __init__(self):
-        import ctypes
-        import msvcrt
-        from ctypes import wintypes
-
-        class FileInfo(ctypes.Structure):
-            _fields_ = [
-                ("attributes", wintypes.DWORD),
-                ("creation", wintypes.FILETIME),
-                ("access", wintypes.FILETIME),
-                ("write", wintypes.FILETIME),
-                ("volume", wintypes.DWORD),
-                ("size_high", wintypes.DWORD),
-                ("size_low", wintypes.DWORD),
-                ("links", wintypes.DWORD),
-                ("index_high", wintypes.DWORD),
-                ("index_low", wintypes.DWORD),
-            ]
-
-        self.ctypes, self.msvcrt, self.FileInfo = ctypes, msvcrt, FileInfo
-        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        signatures = {
-            "CreateFileW": ([wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                             wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
-                             wintypes.HANDLE], wintypes.HANDLE),
-            "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
-            "GetFileInformationByHandle": ([wintypes.HANDLE,
-                                             ctypes.POINTER(FileInfo)], wintypes.BOOL),
-            "GetFileType": ([wintypes.HANDLE], wintypes.DWORD),
-            "GetFinalPathNameByHandleW": ([wintypes.HANDLE, wintypes.LPWSTR,
-                                           wintypes.DWORD, wintypes.DWORD], wintypes.DWORD),
-            "ReplaceFileW": ([wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
-                              wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID], wintypes.BOOL),
-        }
-        for name, (args, result) in signatures.items():
-            function = getattr(self.kernel, name)
-            function.argtypes, function.restype = args, result
-
-    def close(self, handle):
-        if not self.kernel.CloseHandle(handle):
-            raise self.ctypes.WinError(self.ctypes.get_last_error())
-
-    def open(self, path, *, directory=None, read=False, writable=False,
-             create=False, exclusive=False):
-        access = 0x80000000 if read or writable else 0x80  # READ / READ_ATTRIBUTES
-        if writable:
-            access |= 0x40000000  # GENERIC_WRITE
-        disposition = 1 if exclusive else (4 if create else 3)
-        # Directory pins must also block in-place reparse-point changes.
-        share = 0x1 | 0x2 if directory is False else 0x1
-        handle = self.kernel.CreateFileW(
-            str(path), access, share, None, disposition,
-            0x00200000 | 0x02000000, None)  # OPEN_REPARSE_POINT | BACKUP_SEMANTICS
-        if handle == self.ctypes.c_void_p(-1).value:
-            raise self.ctypes.WinError(self.ctypes.get_last_error())
-        try:
-            metadata = self.stat(handle)
-            if directory is True and not stat.S_ISDIR(metadata.st_mode):
-                raise BadRequest("Not a folder.")
-            if directory is False and not stat.S_ISREG(metadata.st_mode):
-                raise NotFound("File not found.")
-            return handle
-        except BaseException:
-            self.close(handle)
-            raise
-
-    def stat(self, handle):
-        info = self.FileInfo()
-        if not self.kernel.GetFileInformationByHandle(handle, self.ctypes.byref(info)):
-            raise self.ctypes.WinError(self.ctypes.get_last_error())
-        if info.attributes & _REPARSE_POINT:
-            raise BadRequest("Reparse point paths are not allowed.")
-        if self.kernel.GetFileType(handle) != 1:  # FILE_TYPE_DISK
-            raise NotFound("File not found.")
-
-        def nanoseconds(value):
-            ticks = (value.dwHighDateTime << 32) | value.dwLowDateTime
-            return (ticks - 11644473600 * 10**7) * 100
-
-        access, write, creation = (nanoseconds(value) for value in
-                                   (info.access, info.write, info.creation))
-        mode = stat.S_IFDIR if info.attributes & _WIN_DIRECTORY else stat.S_IFREG
-        return os.stat_result((mode | 0o666,
-                               (info.index_high << 32) | info.index_low,
-                               info.volume, info.links, 0, 0,
-                               (info.size_high << 32) | info.size_low,
-                               access / 10**9, write / 10**9, creation / 10**9),
-                              {"st_atime_ns": access, "st_mtime_ns": write,
-                               "st_ctime_ns": creation})
-
-    def final_path(self, handle):
-        length = self.kernel.GetFinalPathNameByHandleW(handle, None, 0, 0)
-        if not length:
-            raise self.ctypes.WinError(self.ctypes.get_last_error())
-        buffer = self.ctypes.create_unicode_buffer(length + 1)
-        size = self.kernel.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
-        if not size or size >= len(buffer):
-            raise self.ctypes.WinError(self.ctypes.get_last_error())
-        value = buffer.value
-        if value.startswith("\\\\?\\UNC\\"):
-            value = "\\\\" + value[8:]
-        elif value.startswith("\\\\?\\"):
-            value = value[4:]
-        return Path(value)
-
-    def replace(self, source, destination):
-        # Unlike MoveFileExW, ReplaceFileW preserves the destination's security descriptor.
-        if not self.kernel.ReplaceFileW(str(destination), str(source), None, 0, None, None):
-            raise self.ctypes.WinError(self.ctypes.get_last_error())
-
-    def to_fd(self, handle, *, writable):
-        # Success transfers ownership to the CRT; failure leaves it with us.
-        return self.msvcrt.open_osfhandle(
-            handle, os.O_BINARY | (os.O_RDWR if writable else os.O_RDONLY))
-
-
-@lru_cache(maxsize=1)
-def _windows_io():
-    return _WindowsIO()
-
-
-def _windows_rel(rel: str) -> None:
-    """Reject Win32 aliases, ADS, device names and non-relative namespaces."""
-    path = PureWindowsPath(rel)
-    if path.anchor or ".." in path.parts:
-        raise BadRequest("Invalid file path.")
-    devices = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
-    devices.update(f"{prefix}{digit}" for prefix in ("COM", "LPT")
-                   for digit in "123456789¹²³")
-    for part in rel.replace("\\", "/").split("/"):
-        if (part not in ("", ".") and (part.endswith((".", " "))
-                or any(ord(c) < 32 or c in '<>:"|?*' for c in part)
-                or part.split(".")[0].rstrip(" ").upper() in devices)):
-            raise BadRequest("Invalid file path.")
-
-
-def _win_check_path(api, root: Path, target: Path, handle, *, hidden=True):
-    # Reject 8.3 aliases that could expose hidden framework state.
-    actual = api.final_path(handle)
-    if actual != target:
-        raise BadRequest("Workspace path changed during access.")
-    if hidden:
-        try:
-            relative = actual.relative_to(root)
-        except ValueError:
-            return  # An ancestor above the workspace, still held and validated.
-        if _hidden(relative):
-            raise NotFound("File not found.")
-
-
-@contextmanager
-def _win_handle(api, root: Path, target: Path, *, directory=None, hidden=True):
-    handle = api.open(target, directory=directory)
-    try:
-        _win_check_path(api, root, target, handle, hidden=hidden)
-        yield handle, api.stat(handle)
-    finally:
-        api.close(handle)
-
-
-@contextmanager
-def _win_parent(root: Path, target: Path, *, create=False):
-    """Pin the drive/share root through target.parent; keep EVERY handle."""
-    _safe_path(root, str(target.relative_to(root)))
-    api = _windows_io()
-    with ExitStack() as pins:
-        current = Path(target.anchor)
-        pins.enter_context(_win_handle(api, root, current, directory=True))
-        for part in target.parent.parts[1:]:
-            current /= part
-            if create and root in current.parents:
-                try:
-                    os.mkdir(current)
-                except FileExistsError:
-                    pass
-            pins.enter_context(_win_handle(api, root, current, directory=True))
-        yield api
-
-
-@contextmanager
-def _win_directory(root: Path, target: Path):
-    with _win_parent(root, target) as api:
-        with _win_handle(api, root, target, directory=True):
-            yield api
-
-
-class _WindowsFile(io.BufferedIOBase):
-    """A binary stream owns both the CRT fd and its pinned ancestor chain."""
-
-    def __init__(self, source, pins):
-        self._source, self._pins = source, pins
-
-    def read(self, size=-1):
-        return self._source.read(size)
-
-    def read1(self, size=-1):
-        return self._source.read1(size)
-
-    def readinto(self, buffer):
-        return self._source.readinto(buffer)
-
-    def write(self, data):
-        return self._source.write(data)
-
-    def seek(self, offset, whence=0):
-        return self._source.seek(offset, whence)
-
-    def tell(self):
-        return self._source.tell()
-
-    def truncate(self, size=None):
-        return self._source.truncate(size)
-
-    def fileno(self):
-        return self._source.fileno()
-
-    def readable(self):
-        return self._source.readable()
-
-    def writable(self):
-        return self._source.writable()
-
-    def seekable(self):
-        return self._source.seekable()
-
-    def flush(self):
-        if not self._source.closed:
-            self._source.flush()
-
-    def close(self):
-        if self.closed:
-            return
-        try:
-            super().close()
-        finally:
-            try:
-                self._source.close()
-            finally:
-                self._pins.close()
-
-
-def _win_open_file(root: Path, target: Path, mode: str, *, exclusive: bool):
-    pins = ExitStack()
-    try:
-        api = pins.enter_context(_win_parent(root, target, create=mode == "wb"))
-        handle = api.open(target, directory=False, read=True,
-                          writable=mode != "rb", create=mode == "wb",
-                          exclusive=exclusive)
-        try:
-            _win_check_path(api, root, target, handle)
-            fd = api.to_fd(handle, writable=mode != "rb")
-        except BaseException:
-            api.close(handle)
-            raise
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise NotFound("File not found.")
-            if mode == "wb":
-                os.ftruncate(fd, 0)
-            source = os.fdopen(fd, mode)
-        except BaseException:
-            os.close(fd)
-            raise
-        return _WindowsFile(source, pins)
-    except BaseException:
-        pins.close()
-        raise
-
-
-def _win_walk(root: Path, start: Path):
-    def walk(api, directory):
-        with os.scandir(directory) as scan:
-            names = sorted(entry.name for entry in scan)
-        for name in names:
-            target = directory / name
-            try:
-                _safe_path(root, str(target.relative_to(root)))
-                with _win_handle(api, root, target) as (_, metadata):
-                    yield target, metadata
-                    if stat.S_ISDIR(metadata.st_mode):
-                        yield from walk(api, target)
-            except (OSError, BadRequest, NotFound):
-                continue
-
-    try:
-        with _win_directory(root, start) as api:
-            yield from walk(api, start)
-    except (OSError, BadRequest, NotFound):
-        return
-
-
-def _win_remove(api, root: Path, target: Path, *, child=False):
-    if child:
-        # Unlink/rmdir remove nested links themselves without following them.
-        metadata = os.lstat(target)
-        attributes = getattr(metadata, "st_file_attributes", 0)
-        if attributes & _REPARSE_POINT or stat.S_ISLNK(metadata.st_mode):
-            if attributes & _WIN_DIRECTORY:
-                os.rmdir(target)
-            else:
-                os.unlink(target)
-            return
-    with _win_handle(api, root, target, hidden=not child) as (_, metadata):
-        directory = stat.S_ISDIR(metadata.st_mode)
-        if directory:
-            with os.scandir(target) as scan:
-                names = [entry.name for entry in scan]
-            for name in names:
-                _win_remove(api, root, target / name, child=True)
-    # Release the target's deny-delete handle while its ancestors remain pinned.
-    if directory:
-        os.rmdir(target)
-    else:
-        os.unlink(target)
-
 
 def _project_path(pid: str) -> str:
     proj = pm().get(pid)
@@ -426,22 +98,13 @@ def _ws(pid: str):
     # a workspace root/ancestor that has since been replaced with a link.
     if root != root.resolve():
         raise BadRequest("Symbolic link workspace paths are not allowed.")
-    if _WINDOWS:
-        # SDK initialization resolves and creates its root, so pin it first.
-        with _win_directory(root, root):
-            ws = Workspace(root)
-    else:
-        ws = Workspace(root)
+    ws = Workspace(root)
     if ws.root != root:
         raise BadRequest("Workspace path changed during access.")
     return ws
 
 
 def _safe_path(root: Path, rel: str) -> Path:
-    if _WINDOWS:
-        _windows_rel(rel)
-        if _hidden(PureWindowsPath(rel)):
-            raise NotFound("File not found.")
     original = Path(rel)
     if original.is_absolute() or ".." in original.parts:
         raise BadRequest("Invalid file path.")
@@ -471,17 +134,13 @@ def _write_lock(ws, *paths):
     from ms_agent.skill.management.models import SkillManagementError
 
     try:
-        with ExitStack() as stack:
-            if _WINDOWS:
-                # Pin the canonical resource before the SDK resolves its lock key.
-                stack.enter_context(_win_directory(ws.root, ws.root))
-            for path in paths:
-                _safe(ws, path)
-            try:
-                stack.enter_context(Workspace.mutation_lock(ws, *paths) if paths else ws.write_lock())
-            except PermissionError as error:
-                raise NotFound("File not found.") from error
-            yield
+        for path in paths:
+            _safe(ws, path)
+        try:
+            with (Workspace.mutation_lock(ws, *paths) if paths else ws.write_lock()):
+                yield
+        except PermissionError as error:
+            raise NotFound("File not found.") from error
     except SkillManagementError as error:
         if error.code == "SKILL_BUSY":
             raise Conflict(str(error)) from error
@@ -489,9 +148,6 @@ def _write_lock(ws, *paths):
 
 
 def _dir_flags() -> int:
-    # Fail closed where the OS cannot guarantee no-follow descriptor traversal.
-    if not _SECURE_DIR_FD:
-        raise BadRequest("Secure workspace access is unsupported on this platform.")
     return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -519,8 +175,6 @@ def _parent_fd(root: Path, target: Path, *, create: bool = False) -> Iterator[in
 def _open_file(root: Path, target: Path, mode: str = "rb", *,
                exclusive: bool = False) -> BinaryIO:
     """Open the actual inode securely, not a path later reopened by a response."""
-    if _WINDOWS:
-        return _win_open_file(root, target, mode, exclusive=exclusive)
     with _parent_fd(root, target, create=mode == "wb") as parent:
         flags = os.O_RDONLY if mode == "rb" else os.O_RDWR
         if mode == "wb":
@@ -541,10 +195,6 @@ def _open_file(root: Path, target: Path, mode: str = "rb", *,
 
 
 def _stat(root: Path, target: Path) -> os.stat_result:
-    if _WINDOWS:
-        with _win_parent(root, target) as api:
-            with _win_handle(api, root, target) as (_, metadata):
-                return metadata
     with _parent_fd(root, target) as parent:
         result = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
     if stat.S_ISLNK(result.st_mode):
@@ -554,10 +204,6 @@ def _stat(root: Path, target: Path) -> os.stat_result:
 
 def _walk(root: Path, start: Path) -> Iterator[tuple[Path, os.stat_result]]:
     """Enumerate only visible, non-link entries through pinned directories."""
-    if _WINDOWS:
-        yield from _win_walk(root, start)
-        return
-    _dir_flags()
 
     def walk(directory: Path, fd: int):
         with os.scandir(fd) as scan:
@@ -674,12 +320,8 @@ def create_file(pid: str, body: WorkspaceFileCreate) -> WorkspaceFile:
         target = _safe(ws, body.path)
         try:
             if body.kind == "folder":
-                if _WINDOWS:
-                    with _win_parent(ws.root, target, create=True):
-                        os.mkdir(target)
-                else:
-                    with _parent_fd(ws.root, target, create=True) as parent:
-                        os.mkdir(target.name, dir_fd=parent)
+                with _parent_fd(ws.root, target, create=True) as parent:
+                    os.mkdir(target.name, dir_fd=parent)
             else:
                 with _open_file(ws.root, target, "wb", exclusive=True) as dst:
                     dst.write(body.content.encode("utf-8"))
@@ -724,144 +366,14 @@ def _get_file_locked(ws, pid: str, path: str) -> WorkspaceFile:
     return entry
 
 
-class _MacOSCleanup:
-    """Apply cleanup-only delete rights and capture names without overwriting."""
-
-    def __init__(self):
-        import ctypes
-
-        self.ctypes = ctypes
-        self.libc = ctypes.CDLL(None, use_errno=True)
-        pointer = ctypes.c_void_p
-        signatures = {
-            "acl_get_fd": ([ctypes.c_int], pointer),
-            "acl_init": ([ctypes.c_int], pointer),
-            "acl_create_entry_np": ([ctypes.POINTER(pointer), ctypes.POINTER(pointer),
-                                     ctypes.c_int], ctypes.c_int),
-            "acl_set_tag_type": ([pointer, ctypes.c_int], ctypes.c_int),
-            "acl_set_qualifier": ([pointer, pointer], ctypes.c_int),
-            "acl_set_permset_mask_np": ([pointer, ctypes.c_uint64], ctypes.c_int),
-            "acl_set_fd": ([ctypes.c_int, pointer], ctypes.c_int),
-            "acl_free": ([pointer], ctypes.c_int),
-            "mbr_uid_to_uuid": ([ctypes.c_uint, pointer], ctypes.c_int),
-            "mbr_gid_to_uuid": ([ctypes.c_uint, pointer], ctypes.c_int),
-            "renameatx_np": ([ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
-                              ctypes.c_char_p, ctypes.c_uint], ctypes.c_int),
-        }
-        for name, (args, result) in signatures.items():
-            function = getattr(self.libc, name)
-            function.argtypes, function.restype = args, result
-
-    def check(self, result):
-        if result:
-            error = self.ctypes.get_errno()
-            raise OSError(error, os.strerror(error))
-
-    def allow_delete(self, fd: int) -> None:
-        import grp
-
-        if os.fstat(fd).st_uid != os.geteuid():
-            raise BadRequest("Temporary file ownership changed before cleanup.")
-        ctypes, libc = self.ctypes, self.libc
-        qualifier = ctypes.create_string_buffer(16)
-        error = libc.mbr_uid_to_uuid(os.geteuid(), qualifier)
-        if error:
-            raise OSError(error, os.strerror(error))
-        acl = ctypes.c_void_p(libc.acl_get_fd(fd))
-        if not acl.value and ctypes.get_errno() == errno.ENOENT:
-            acl = ctypes.c_void_p(libc.acl_init(1))
-        if not acl.value:
-            self.check(-1)
-        try:
-            everyone = ctypes.create_string_buffer(16)
-            error = libc.mbr_gid_to_uuid(grp.getgrnam("everyone").gr_gid, everyone)
-            if error:
-                raise OSError(error, os.strerror(error))
-            entry = ctypes.c_void_p()
-            self.check(libc.acl_create_entry_np(ctypes.byref(acl), ctypes.byref(entry), 0))
-            self.check(libc.acl_set_tag_type(entry, 2))
-            self.check(libc.acl_set_qualifier(entry, everyone))
-            self.check(libc.acl_set_permset_mask_np(entry, 1 << 4))
-            self.check(libc.acl_create_entry_np(ctypes.byref(acl), ctypes.byref(entry), 0))
-            self.check(libc.acl_set_tag_type(entry, 1))
-            self.check(libc.acl_set_qualifier(entry, qualifier))
-            self.check(libc.acl_set_permset_mask_np(entry, 1 << 4))
-            # Keep same-directory captures deletable only by their owner.
-            self.check(libc.acl_set_fd(fd, acl))
-        finally:
-            self.check(libc.acl_free(acl))
-
-    def rename(self, source_parent: int, source: str,
-               destination_parent: int, destination: str) -> None:
-        self.check(self.libc.renameatx_np(source_parent, os.fsencode(source),
-                                        destination_parent, os.fsencode(destination), 4))
-
-
-def _cleanup_macos_temporary(parent: int, name: str, fd: int,
-                             identity: os.stat_result) -> None:
-    try:
-        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    metadata = os.fstat(fd)
-    expected = identity.st_dev, identity.st_ino
-    if ((metadata.st_dev, metadata.st_ino) != expected or not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != os.geteuid() or metadata.st_nlink != 1):
-        raise BadRequest("Temporary file identity or ownership changed before cleanup.")
-    if (current.st_dev, current.st_ino) != expected:
-        raise Conflict("Temporary file changed before cleanup.")
-    api = _MacOSCleanup()
-    api.allow_delete(fd)
-    captured_name = f"{_WRITE_PREFIX}{uuid4().hex}.cleanup"
-    captured = False
-    try:
-        api.rename(parent, name, parent, captured_name)
-        captured = True
-        current = os.stat(captured_name, dir_fd=parent, follow_symlinks=False)
-        if (current.st_dev, current.st_ino) != expected:
-            raise Conflict("Temporary file changed before cleanup.")
-        os.unlink(captured_name, dir_fd=parent)
-        captured = False
-    finally:
-        if captured:
-            api.rename(parent, captured_name, parent, name)
-
-
 def _copy_file_metadata(source: int, destination: int) -> None:
-    """Copy access metadata on pinned inodes, never silently drop ACLs/xattrs."""
+    """Copy mode and ownership on pinned inodes."""
     original = os.fstat(source)
-    if getattr(original, "st_flags", 0):
-        # Immutable/append-only flags can prevent staging-file cleanup.
-        raise BadRequest("File flags cannot be preserved safely.")
     current = os.fstat(destination)
-    if sys.platform == "darwin" and original.st_uid != os.geteuid():
-        raise BadRequest("File ownership cannot be preserved with safe temporary cleanup.")
     if (current.st_uid, current.st_gid) != (original.st_uid, original.st_gid):
         os.fchown(destination, original.st_uid, original.st_gid)
     # A content edit must not transfer set-id privileges to a new inode.
     os.fchmod(destination, stat.S_IMODE(original.st_mode) & 0o777)
-    if sys.platform == "darwin":
-        # macOS ACLs require fcopyfile rather than Python's Linux-only xattr API.
-        import ctypes
-
-        copy = ctypes.CDLL(None, use_errno=True).fcopyfile
-        copy.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-        copy.restype = ctypes.c_int
-        if copy(source, destination, None, 1 | 4):  # COPYFILE_ACL | COPYFILE_XATTR
-            error = ctypes.get_errno()
-            raise OSError(error, os.strerror(error))
-    else:
-        if not all(hasattr(os, name) for name in
-                   ("listxattr", "getxattr", "setxattr", "removexattr")):
-            raise BadRequest("Secure file metadata preservation is unsupported on this platform.")
-        attributes = {name: os.getxattr(source, name) for name in os.listxattr(source)}
-        if "security.capability" in attributes:
-            raise BadRequest("File capabilities cannot be preserved safely.")
-        # Inherited default ACLs must not replace the original access rules.
-        for name in set(os.listxattr(destination)) - attributes.keys():
-            os.removexattr(destination, name)
-        for name, value in attributes.items():
-            os.setxattr(destination, name, value)
 
 
 def _file_snapshot(metadata):
@@ -888,50 +400,22 @@ def _atomic_write(root: Path, target: Path, data: bytes,
                   original: os.stat_result | None, *,
                   expected_digest: str | None = None) -> os.stat_result:
     temporary = target.with_name(f"{_WRITE_PREFIX}{uuid4().hex}.tmp")
-    context = (_win_parent(root, target, create=original is None) if _WINDOWS
-               else _parent_fd(root, target, create=original is None))
-    with context as parent, ExitStack() as resources:
+    with _parent_fd(root, target, create=original is None) as parent, ExitStack() as resources:
         if original is not None:
             expected_digest = _check_original(root, target, original, expected_digest)
-            if _WINDOWS:
-                handle = parent.open(target, directory=False, read=True, writable=True)
-                try:
-                    _win_check_path(parent, root, target, handle)
-                    current = parent.stat(handle)
-                finally:
-                    parent.close(handle)  # ReplaceFileW needs the target released.
-            else:
-                original_fd = os.open(target.name, os.O_RDWR | os.O_NOFOLLOW
-                                      | os.O_NONBLOCK, dir_fd=parent)
-                resources.callback(os.close, original_fd)
-                current = os.fstat(original_fd)
-                if not stat.S_ISREG(current.st_mode):
-                    raise NotFound("File not found.")
+            original_fd = os.open(target.name, os.O_RDWR | os.O_NOFOLLOW
+                                  | os.O_NONBLOCK, dir_fd=parent)
+            resources.callback(os.close, original_fd)
+            current = os.fstat(original_fd)
+            if not stat.S_ISREG(current.st_mode):
+                raise NotFound("File not found.")
             if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
                 raise Conflict("File changed since it was read. Reload before saving.")
         created = False
-        cleanup_fd = None
-        temporary_identity = None
         try:
-            if _WINDOWS:
-                handle = parent.open(temporary, directory=False, read=True,
-                                     writable=True, create=True, exclusive=True)
-                created = True
-                try:
-                    _win_check_path(parent, root, temporary, handle, hidden=False)
-                    fd = parent.to_fd(handle, writable=True)
-                except BaseException:
-                    parent.close(handle)
-                    raise
-            else:
-                fd = os.open(temporary.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                             | os.O_NOFOLLOW, 0o600 if original is not None else 0o666, dir_fd=parent)
-                created = True
-                if sys.platform == "darwin":
-                    cleanup_fd = fd
-                    resources.callback(os.close, cleanup_fd)
-                    temporary_identity = os.fstat(cleanup_fd)
-                    fd = os.dup(cleanup_fd)
+            fd = os.open(temporary.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | os.O_NOFOLLOW, 0o600 if original is not None else 0o666, dir_fd=parent)
+            created = True
             try:
                 source = os.fdopen(fd, "wb")
             except BaseException:
@@ -941,7 +425,7 @@ def _atomic_write(root: Path, target: Path, data: bytes,
                 if source.write(data) != len(data):
                     raise OSError("Incomplete file write.")
                 source.flush()
-                if not _WINDOWS and original is not None:
+                if original is not None:
                     _copy_file_metadata(original_fd, fd)
                 os.fsync(fd)
                 metadata = os.fstat(fd)
@@ -950,40 +434,25 @@ def _atomic_write(root: Path, target: Path, data: bytes,
                 # same-inode writes. An uncooperative writer can still race the
                 # final check and rename; this is not an OS-level CAS.
                 _check_original(root, target, original, expected_digest)
-            if _WINDOWS:
-                if original is None:
-                    os.rename(temporary, target)  # Win32 rename never overwrites.
-                else:
-                    with _win_handle(parent, root, target, directory=False) as (_, current):
-                        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
-                            raise Conflict("File changed since it was read. Reload before saving.")
-                    parent.replace(temporary, target)
+            try:
+                current = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                if original is not None:
+                    raise Conflict("File changed since it was read. Reload before saving.") from None
             else:
-                try:
-                    current = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
-                except FileNotFoundError:
-                    if original is not None:
-                        raise Conflict("File changed since it was read. Reload before saving.") from None
-                else:
-                    if stat.S_ISLNK(current.st_mode):
-                        raise BadRequest("Symbolic link paths are not allowed.")
-                    if original is None or (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
-                        raise Conflict("File changed since it was read. Reload before saving.")
-                os.replace(temporary.name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
+                if stat.S_ISLNK(current.st_mode):
+                    raise BadRequest("Symbolic link paths are not allowed.")
+                if original is None or (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+                    raise Conflict("File changed since it was read. Reload before saving.")
+            os.replace(temporary.name, target.name, src_dir_fd=parent, dst_dir_fd=parent)
             created = False
             return metadata
         finally:
             if created:
-                if cleanup_fd is not None:
-                    _cleanup_macos_temporary(parent, temporary.name, cleanup_fd, temporary_identity)
-                else:
-                    try:
-                        if _WINDOWS:
-                            os.unlink(temporary)
-                        else:
-                            os.unlink(temporary.name, dir_fd=parent)
-                    except FileNotFoundError:
-                        pass
+                try:
+                    os.unlink(temporary.name, dir_fd=parent)
+                except FileNotFoundError:
+                    pass
 
 
 def update_file(pid: str, path: str, body: WorkspaceFileUpdate) -> WorkspaceFile:
@@ -1012,10 +481,6 @@ def delete_file(pid: str, path: str) -> None:
     with _write_lock(ws, path):
         target = _safe(ws, path)
         try:
-            if _WINDOWS:
-                with _win_parent(ws.root, target) as api:
-                    _win_remove(api, ws.root, target)
-                return
             with _parent_fd(ws.root, target) as parent:
                 metadata = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
                 if stat.S_ISLNK(metadata.st_mode):
@@ -1060,18 +525,6 @@ def move_file(pid: str, src: str, dst: str) -> WorkspaceFile:
             # Renaming a container exposes its reserved children under an ordinary path.
             if s.name.casefold() in _MSA_DIRS or source_memory and not destination_memory:
                 raise BadRequest("Internal workspace folders must keep their protected paths.")
-        if _WINDOWS:
-            with _win_parent(ws.root, s) as api, _win_parent(ws.root, d, create=True):
-                # Rename is non-overwriting and requires releasing the source's deny-delete handle.
-                with _win_handle(api, ws.root, s):
-                    pass
-                try:
-                    os.rename(s, d)
-                except FileExistsError:
-                    raise Conflict("A file with this name already exists at the destination.") from None
-                except FileNotFoundError:
-                    raise NotFound("File not found.") from None
-            return _entry(pid, ws.root, d)
         with _parent_fd(ws.root, s) as source, _parent_fd(
                 ws.root, d, create=True) as destination:
             try:
@@ -1084,14 +537,147 @@ def move_file(pid: str, src: str, dst: str) -> WorkspaceFile:
         return _entry(pid, ws.root, d)
 
 
-def _exists(root: Path, target: Path) -> bool:
-    if not _WINDOWS:
-        return target.exists()
+def _cleanup_copy_target(target: Path, parent, identity: os.stat_result) -> None:
+    """Remove only our inode; rmtree could erase another writer's children."""
     try:
-        _stat(root, target)
-        return True
+        current = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+        if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+            raise Conflict("Copy destination changed before cleanup.")
     except FileNotFoundError:
-        return False
+        return
+    remove = os.rmdir if stat.S_ISDIR(identity.st_mode) else os.unlink
+    remove(target.name, dir_fd=parent)
+
+
+def copy_file(pid: str, src: str, dst: str) -> WorkspaceFile:
+    """Binary-safe copy of a file or the visible tree, with exclusive naming."""
+    ws = _ws(pid)
+    if _safe(ws, src) == ws.root:
+        raise BadRequest("The workspace root cannot be copied.")
+    with _write_lock(ws, src, dst), ExitStack() as resources:
+        source, base = _safe(ws, src), _safe(ws, dst)
+        if base == ws.root:
+            raise BadRequest("The workspace root cannot be a copy destination.")
+        try:
+            metadata = _stat(ws.root, source)
+        except OSError:
+            raise NotFound("File not found.") from None
+        directory = stat.S_ISDIR(metadata.st_mode)
+        if not directory and not stat.S_ISREG(metadata.st_mode):
+            raise NotFound("File not found.")
+        if directory and source in base.parents:
+            raise BadRequest("A folder cannot be copied into itself.")
+        completed = False
+
+        def remember(target, parent, identity, stack):
+            def cleanup():
+                if not completed:
+                    _cleanup_copy_target(target, parent, identity)
+            stack.callback(cleanup)
+
+        def pin_directory(target, parent, stack):
+            fd = os.open(target.name, _dir_flags(), dir_fd=parent)
+            stack.callback(os.close, fd)
+            return os.fstat(fd)
+
+        def create(target, is_dir):
+            _safe(ws, target.relative_to(ws.root).as_posix())
+            context = _parent_fd(ws.root, target)
+            # Failed name attempts must not retain ancestor handles.
+            with ExitStack() as attempt:
+                parent = attempt.enter_context(context)
+                if is_dir:
+                    os.mkdir(target.name, dir_fd=parent)
+                    identity = os.stat(target.name, dir_fd=parent, follow_symlinks=False)
+                    remember(target, parent, identity, attempt)
+                    current = pin_directory(target, parent, attempt)
+                    if (current.st_dev, current.st_ino) != (identity.st_dev, identity.st_ino):
+                        raise Conflict("Copy destination changed during creation.")
+                    resources.enter_context(attempt.pop_all())
+                    return current
+                fd = os.open(target.name, os.O_RDWR | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666, dir_fd=parent)
+                remember(target, parent, os.fstat(fd), attempt)
+                try:
+                    output = os.fdopen(fd, "wb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                resources.enter_context(attempt.pop_all())
+                return output
+
+        def copy_bytes(target, incoming, output):
+            with output:
+                while chunk := incoming.read(_ARCHIVE_CHUNK):
+                    if output.write(chunk) != len(chunk):
+                        raise OSError("Incomplete file copy.")
+                output.flush()
+                os.fsync(output.fileno())
+                return _entry(pid, ws.root, target, os.fstat(output.fileno()))
+
+        try:
+            # Create missing parents explicitly so rollback also owns those,
+            # unlike the implicit mkdirs in _open_file(..., 'wb').
+            for ancestor in reversed(base.parents):
+                if ancestor == ws.root or ws.root not in ancestor.parents:
+                    continue
+                try:
+                    current = _stat(ws.root, ancestor)
+                except FileNotFoundError:
+                    create(ancestor, True)
+                else:
+                    if not stat.S_ISDIR(current.st_mode):
+                        raise BadRequest("Not a folder.")
+                    # POSIX Path equality is case-sensitive even on a
+                    # case-insensitive macOS volume. Reject ancestor aliases too.
+                    if directory and (current.st_dev, current.st_ino) == (
+                            metadata.st_dev, metadata.st_ino):
+                        raise BadRequest("A folder cannot be copied into itself.")
+            with ExitStack() as input_resources:
+                if directory:
+                    parent = input_resources.enter_context(_parent_fd(ws.root, source))
+                    # Pin/revalidate the starting folder: _walk intentionally
+                    # suppresses inaccessible children, but not a missing source.
+                    fd = os.open(source.name, _dir_flags(), dir_fd=parent)
+                    input_resources.callback(os.close, fd)
+                else:
+                    incoming = input_resources.enter_context(_open_file(ws.root, source))
+                stem, suffix = (base.name, "") if directory else (base.stem, base.suffix)
+                target, index = base, 1
+                while True:
+                    try:
+                        output = create(target, directory)
+                        break
+                    except FileExistsError:
+                        label = " copy" if index == 1 else f" copy {index}"
+                        target = base.with_name(f"{stem}{label}{suffix}")
+                        index += 1
+                if directory:
+                    size = 0
+                    with closing(_walk(ws.root, source)) as entries:
+                        for child, info in entries:
+                            destination = target / child.relative_to(source)
+                            if stat.S_ISDIR(info.st_mode):
+                                create(destination, True)
+                            elif stat.S_ISREG(info.st_mode):
+                                with _open_file(ws.root, child) as incoming:
+                                    size += copy_bytes(destination, incoming,
+                                                       create(destination, False)).size
+                    current = _stat(ws.root, target)
+                    if (current.st_dev, current.st_ino) != (output.st_dev, output.st_ino):
+                        raise Conflict("Copy destination changed during access.")
+                    result = _entry(pid, ws.root, target, current)
+                    result.size = size
+                else:
+                    result = copy_bytes(target, incoming, output)
+            completed = True
+            return result
+        except FileNotFoundError:
+            raise NotFound("File not found.") from None
+        except FileExistsError:
+            raise Conflict("Copy destination changed during creation.") from None
+        except OSError:
+            raise BadRequest("Unable to copy file safely.") from None
 
 
 def _dedup_target(root: Path, base: Path, data: bytes) -> tuple[Path, bool]:
@@ -1104,7 +690,7 @@ def _dedup_target(root: Path, base: Path, data: bytes) -> tuple[Path, bool]:
     never overwrite the first. A same-millisecond collision falls back to a
     counter.
     """
-    if not _exists(root, base):
+    if not base.exists():
         return base, False
     try:
         with _open_file(root, base) as src:
@@ -1116,7 +702,7 @@ def _dedup_target(root: Path, base: Path, data: bytes) -> tuple[Path, bool]:
     stem, suffix, parent = base.stem, base.suffix, base.parent
     cand = parent / f"{stem}-{ts}{suffix}"
     i = 1
-    while _exists(root, cand):
+    while cand.exists():
         cand = parent / f"{stem}-{ts}-{i}{suffix}"
         i += 1
     return cand, False
@@ -1139,13 +725,7 @@ def save_upload(pid: str, rel: str, data: bytes, dedup: bool = False) -> Workspa
         raise BadRequest("A file path is required.")
     with _write_lock(ws, rel):
         base = _safe(ws, rel)
-        if _WINDOWS:
-            try:
-                is_dir = stat.S_ISDIR(_stat(ws.root, base).st_mode)
-            except FileNotFoundError:
-                is_dir = False
-        else:
-            is_dir = base.is_dir()
+        is_dir = base.is_dir()
         if is_dir:
             raise Conflict("A folder already exists at this path.")
         target, reuse = _dedup_target(ws.root, base, data) if dedup else (base, False)

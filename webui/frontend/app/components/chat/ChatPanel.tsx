@@ -186,11 +186,14 @@ export function ChatPanel({
   useOnWorkspaceChanged(onWorkspaceChanged, projectId ?? undefined)
 
   const latest = [...state.active].reverse().find(item => item.message.role === 'assistant')?.message
-  const tasks = [...(latest?.parts ?? [])].reverse().find(part => part.kind === 'tasks')
+  const planTurn = latest ?? (!state.running
+    ? [...state.history].reverse().find(item => item.message.role === 'assistant')?.message : undefined)
+  const tasks = [...(planTurn?.parts ?? [])].reverse().find(part => part.kind === 'tasks')
   const thinking: ThinkingState | null = tasks || plan?.tasks.length || artifacts.length
     ? {
         tasks: tasks?.kind === 'tasks' ? tasks.tasks : toThinkingTasks(plan?.tasks ?? []),
         planActive: !!(state.running && (tasks || plan?.active)),
+        planInterrupted: !!(!state.running && tasks && planTurn?.parts?.some(part => part.kind === 'interrupted')),
         files: toThinkingFiles(artifacts)
       } : null
   const artifactDeleted = useMemo(() => new Map(artifacts.map(item => [item.path, !!item.deleted])), [artifacts])

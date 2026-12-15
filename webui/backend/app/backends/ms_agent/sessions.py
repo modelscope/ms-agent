@@ -670,6 +670,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
     logical_turn: str | None = None
     skipped = {str(r.get('tool_call_id')) for r in rows
                if r.get('execution_status') == 'skipped'}
+    completed = _successful_tool_call_ids(rows)
 
     def _perm_key(tool: str, args) -> str:
         # Normalize dict or JSON-string arguments to a canonical form so a
@@ -931,8 +932,9 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                     # Accumulate this loop's written/edited files (plus
                     # "plan.md" for todo writes) for the turn's changed-files
                     # summary.
-                    was_skipped = str(tc.get('id') or '') in skipped
-                    wpath = None if was_skipped else _changed_entry(tc, ws, plan_paths)
+                    call_id = str(tc.get('id') or '')
+                    was_skipped = call_id in skipped
+                    wpath = _changed_entry(tc, ws, plan_paths) if call_id in completed else None
                     if wpath and wpath not in turn_changed_seen:
                         turn_changed_seen.add(wpath)
                         turn_changed.append(wpath)
@@ -965,7 +967,6 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                             pstep.meta["group"] = group_seq
                             parts.append(
                                 SessionPart(kind="step", step=pstep))
-                    call_id = str(tc.get('id') or '')
                     if call_id in question_records:
                         if call_id not in rendered_questions:
                             qstep = _question_step(question_records[call_id])
@@ -1197,6 +1198,15 @@ def _changed_entry(
     return _workspace_rel(workspace, ap)
 
 
+def _successful_tool_call_ids(rows: list[dict]) -> set[str]:
+    return {
+        str(row["tool_call_id"]) for row in rows
+        if row.get("role") == "tool" and row.get("tool_call_id")
+        and row.get("_source") != "compaction" and not row.get("is_error")
+        and row.get("execution_status", "completed") == "completed"
+    }
+
+
 def changed_files_in_rows(
     rows: list[dict],
     workspace: str | None = None,
@@ -1214,12 +1224,12 @@ def changed_files_in_rows(
         plan_paths = plan_paths_in_rows(rows, workspace)
     ordered: list[str] = []
     seen: set[str] = set()
-    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
+    completed = _successful_tool_call_ids(rows)
     for row in rows:
-        if row.get("role") != "assistant":
+        if row.get("role") != "assistant" or row.get("_source") == "compaction":
             continue
         for tc in row.get("tool_calls") or []:
-            if tc.get('id') in skipped:
+            if str(tc.get("id") or "") not in completed:
                 continue
             path = _changed_entry(tc, workspace, plan_paths)
             if path and path not in seen:
@@ -1273,19 +1283,10 @@ def list_artifacts(sid: str) -> list[Artifact]:
     except Exception:
         pass
 
-    ordered: list[str] = []
-    seen: set[str] = set()
-    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
-    for row in rows:
-        if row.get("role") != "assistant":
-            continue
-        for tc in row.get("tool_calls") or []:
-            if tc.get('id') in skipped:
-                continue
-            rel = _changed_entry(tc, ws, plan_paths)
-            if rel and rel != "plan.md" and rel not in seen:
-                seen.add(rel)
-                ordered.append(rel)
+    ordered = [
+        path for path in changed_files_in_rows(rows, ws, plan_paths)
+        if path != "plan.md"
+    ]
 
     out: list[Artifact] = []
     for path in ordered:

@@ -14,7 +14,6 @@ import {
 } from '~/lib/events'
 
 const COALESCE_MS = 250
-const MAX_WAIT_MS = 1000
 
 function resyncResources(revalidate: () => void) {
   invalidateSkillSettings()
@@ -79,12 +78,10 @@ export function applyServerChanges(changes: [string, Set<Scope> | null][], reval
 
 export function createServerChangeQueue(revalidate: () => void) {
   let timer: ReturnType<typeof setTimeout> | undefined
-  let maxTimer: ReturnType<typeof setTimeout> | undefined
   const pendingPaths = new Map<string, Set<Scope> | null>()
   const flush = () => {
     clearTimeout(timer)
-    clearTimeout(maxTimer)
-    timer = maxTimer = undefined
+    timer = undefined
     const changes = [...pendingPaths]
     pendingPaths.clear()
     if (changes.length) applyServerChanges(changes, revalidate)
@@ -96,13 +93,11 @@ export function createServerChangeQueue(revalidate: () => void) {
         ? null : new Set([...(previous ?? []), ...scopes]))
       clearTimeout(timer)
       timer = setTimeout(flush, COALESCE_MS)
-      if (maxTimer === undefined) maxTimer = setTimeout(flush, MAX_WAIT_MS)
     },
     flush,
     dispose() {
       clearTimeout(timer)
-      clearTimeout(maxTimer)
-      timer = maxTimer = undefined
+      timer = undefined
       pendingPaths.clear()
     }
   }
@@ -114,11 +109,8 @@ export function ServerEventsBridge() {
   revalidateRef.current = revalidator.revalidate
 
   useEffect(() => {
-    if (typeof window === 'undefined') return
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
     let disposed = false
-    let retryDelay = 1000
-    let retryTimer: ReturnType<typeof setTimeout> | undefined
-    let es: EventSource | null = null
     const queue = createServerChangeQueue(() => { revalidateRef.current() })
     const stopLocal = subscribeApiChanges(queue.enqueue)
 
@@ -134,47 +126,27 @@ export function ServerEventsBridge() {
       }
     }
     const onReady = () => {
-      retryDelay = 1000
       resyncResources(revalidateRef.current)
     }
-    const disconnect = () => {
-      es?.removeEventListener('change', onChange)
-      es?.removeEventListener('ready', onReady)
-      es?.removeEventListener('error', onError)
-      es?.close()
-      es = null
-    }
-    const reconnect = () => {
-      if (disposed || retryTimer !== undefined) return
-      retryTimer = setTimeout(() => {
-        retryTimer = undefined
-        connect()
-      }, retryDelay)
-      retryDelay = Math.min(retryDelay * 2, 30_000)
-    }
     const onError = () => {
-      if (!es || es.readyState !== EventSource.CLOSED) return
-      disconnect()
+      if (es.readyState !== EventSource.CLOSED) return
       api.getAuthStatus({ silent: true }).then((auth) => {
         if (disposed) return
         if (auth.enabled && !auth.authenticated) window.location.replace(signInUrl())
-        else reconnect()
-      }).catch(reconnect)
+      }).catch(() => {})
     }
-    const connect = () => {
-      if (disposed || typeof EventSource === 'undefined') return
-      es = new EventSource('/api/events')
-      es.addEventListener('change', onChange)
-      es.addEventListener('ready', onReady)
-      es.addEventListener('error', onError)
-    }
-    connect()
+    const es = new EventSource('/api/events')
+    es.addEventListener('change', onChange)
+    es.addEventListener('ready', onReady)
+    es.addEventListener('error', onError)
     return () => {
       disposed = true
-      clearTimeout(retryTimer)
       stopLocal()
       queue.dispose()
-      disconnect()
+      es.removeEventListener('change', onChange)
+      es.removeEventListener('ready', onReady)
+      es.removeEventListener('error', onError)
+      es.close()
     }
   }, [])
   return null

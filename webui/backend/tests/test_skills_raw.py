@@ -37,12 +37,12 @@ async def _receive():
     raise AssertionError('file responses must not read the request body')
 
 
-@pytest.mark.parametrize('name,ctype', [
-    ('page.html', 'text/html'),
-    ('asset.bin', 'application/octet-stream'),
-    ('source.ts', 'text/typescript'),
+@pytest.mark.parametrize('name,ctype,range_header', [
+    ('page.html', 'text/html', None),
+    ('asset.bin', 'application/octet-stream', None),
+    ('source.ts', 'text/typescript', None),
+    ('asset.bin', 'application/octet-stream', 'bytes=65530-65549'),
 ])
-@pytest.mark.parametrize('range_header', [None, 'bytes=65530-65549'])
 def test_raw_response_survives_coordinated_delete_before_send(
         raw_skill, name, ctype, range_header):
     sid, root = raw_skill

@@ -190,7 +190,7 @@ class MemoryOrchestrator(Memory):
         # normally finishes while the user reads the previous answer, so this
         # rarely actually waits.
         async with _store_lock(self.mem_config.base_dir):
-            if not self.mem_config.enabled or self._closed:
+            if self._closed:
                 return messages
             backend = await self._ensure_started()
             msg_dicts = _messages_to_dicts(messages)
@@ -217,7 +217,7 @@ class MemoryOrchestrator(Memory):
         if not self.mem_config.enabled or self._closed:
             return ''
         async with _store_lock(self.mem_config.base_dir):
-            if not self.mem_config.enabled or self._closed:
+            if self._closed:
                 return ''
             backend = await self._ensure_started()
             fn = getattr(backend, 'recall_block', None)
@@ -294,7 +294,7 @@ class MemoryOrchestrator(Memory):
         self._inflight |= claimed
         try:
             async with _store_lock(self.mem_config.base_dir):
-                if not self.mem_config.enabled or self._closed:
+                if self._closed:
                     return 0
                 backend = await self._ensure_started()
                 delta = self._ledger_delta(msg_dicts)
@@ -454,7 +454,7 @@ class MemoryOrchestrator(Memory):
         if not self.mem_config.enabled or self._closed:
             return 'skipped'
         async with _store_lock(self.mem_config.base_dir):
-            if not self.mem_config.enabled or self._closed:
+            if self._closed:
                 return 'skipped'
             backend = await self._ensure_started()
             msg_dicts = [
