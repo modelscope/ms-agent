@@ -427,6 +427,170 @@ def test_repeated_cancel_joins_checks_still_finishing_filesystem_io(setup, monke
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('action', ['share', 'cancel', 'close', 'cancel-close'])
+@pytest.mark.parametrize('fail_cleanup', [False, True])
+def test_same_key_check_joins_retiring_result_io_before_new_work(
+        setup, monkeypatch, action, fail_cleanup):
+
+    async def run():
+        service, provider = setup
+        scope = SkillScope()
+        identity = await install(service, scope)
+        before = service.installation(scope, identity)
+        # Download unchanged content so the old current check owns real staging.
+        provider.revision = 'b' * 40
+        entered, release = Event(), Event()
+        owner_join, handoff_join, close_join = (asyncio.Event() for _ in range(3))
+        reads, revisions, saves, folders, descriptors, owned = [], [], [], [], [], []
+        original_read = service._check_installations
+        original_latest = provider.latest
+        original_download = provider.materialize
+        original_save = service._save_check_result
+        original_join = module._cancel_and_join
+        original_remove = module._remove_check_folder
+        old = None
+        joins = 0
+
+        def read(location):
+            reads.append(True)
+            if len(reads) > 1:
+                assert old.done()
+                assert not folders[0].exists()
+                for fd in descriptors:
+                    with pytest.raises(OSError):
+                        os.fstat(fd)
+            return original_read(location)
+
+        async def latest(source):
+            revisions.append(asyncio.current_task())
+            return await original_latest(source)
+
+        async def download(source, destination):
+            owned.append(asyncio.current_task())
+            folders.append(destination)
+            return await original_download(source, destination)
+
+        def save(location, selected, row, result):
+            saves.append(result['remote_status'])
+            if len(saves) == 1:
+                assert result['remote_status'] == 'current'
+                # Pause the offloaded worker BEFORE the real records lock/write.
+                with (folders[0] / 'sample/SKILL.md').open('rb') as stream:
+                    descriptors.append(stream.fileno())
+                    entered.set()
+                    assert release.wait(5)
+                    return original_save(location, selected, row, result)
+            return original_save(location, selected, row, result)
+
+        async def join(tasks, **kwargs):
+            nonlocal joins
+            tasks = tuple(tasks)
+            if old is not None and old in tasks:
+                joins += 1
+                if joins == 1:
+                    owner_join.set()
+                if joins == 3:
+                    handoff_join.set()
+                if joins == 4:
+                    close_join.set()
+            return await original_join(tasks, **kwargs)
+
+        def remove(folder):
+            original_remove(folder)
+            if fail_cleanup and folder == folders[0]:
+                raise OSError('Retiring check cleanup failed')
+
+        monkeypatch.setattr(service, '_check_installations', read)
+        monkeypatch.setattr(provider, 'latest', latest)
+        monkeypatch.setattr(provider, 'materialize', download)
+        monkeypatch.setattr(service, '_save_check_result', save)
+        monkeypatch.setattr(module, '_cancel_and_join', join)
+        monkeypatch.setattr(module, '_remove_check_folder', remove)
+        owner = asyncio.create_task(service.check_updates(scope, [identity], force=True))
+        successors, close = [], None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            old, = service._checks.values()
+            owner.cancel()
+            await asyncio.wait_for(owner_join.wait(), 5)
+            assert not service._checks and old in service._closing_checks
+            write_skill(provider.root, text='Second version')
+            provider.revision = 'c' * 40
+            started = [asyncio.Event(), asyncio.Event()]
+
+            async def successor(event):
+                event.set()
+                return await service.check_updates(scope, [identity], force=True)
+
+            successors = [asyncio.create_task(successor(event)) for event in started]
+            await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)), 5)
+            # Each caller has entered check_updates and reached its first await.
+            # No new owner, record read, network operation or commit may start.
+            assert not service._checks
+            assert reads == [True] and len(revisions) == 1 and saves == ['current']
+            assert len(folders) == 1
+            await asyncio.wait_for(handoff_join.wait(), 5)
+            assert service._retiring_checks == {(None, (identity,), True): old}
+            if 'cancel' in action:
+                for _ in range(3):
+                    owner.cancel()
+                    for task in successors:
+                        task.cancel()
+                    await asyncio.sleep(0)
+            if 'close' in action:
+                close = asyncio.create_task(service.aclose())
+                await asyncio.wait_for(close_join.wait(), 5)
+                with pytest.raises(RuntimeError, match='closed'):
+                    await service.check_updates(scope, [identity], force=True)
+                assert not provider.closed
+            assert all(not task.done() for task in [owner, old, *successors])
+            assert reads == [True] and len(revisions) == 1 and saves == ['current']
+            assert folders[0].is_dir()
+            assert all(os.fstat(fd).st_size > 0 for fd in descriptors)
+        finally:
+            release.set()
+            results = await asyncio.gather(owner, *successors, *([close] if close else []),
+                                           return_exceptions=True)
+            if close is None:
+                await service.aclose()
+        if fail_cleanup:
+            # Even cancelled handoff callers must see the old cleanup failure,
+            # never a new available/failed item result or ordinary cancellation.
+            assert all(isinstance(result, OSError) for result in results), results
+            assert all(str(result) == 'Retiring check cleanup failed' for result in results)
+        else:
+            assert isinstance(results[0], asyncio.CancelledError), results
+            for result in results[1:3]:
+                if 'cancel' in action:
+                    assert isinstance(result, asyncio.CancelledError), results
+                elif action == 'close':
+                    assert isinstance(result, RuntimeError) and 'closed' in str(result)
+                else:
+                    assert result[0]['remote_status'] == 'available'
+            if close is not None:
+                assert results[-1] is None
+        if action == 'share' and not fail_cleanup:
+            assert results[1] == results[2]
+            assert reads == [True, True] and len(revisions) == 2
+            assert saves == ['current', 'available'] and len(folders) == 2
+        else:
+            assert reads == [True] and len(revisions) == 1 and saves == ['current']
+        live = service.installation(scope, identity)
+        assert live['generation'] == before['generation']
+        assert live['update']['remote_status'] == (
+            'available' if action == 'share' and not fail_cleanup else 'current')
+        assert old.done() and all(task.done() for task in [*owned, *revisions])
+        assert not list((service.root / 'checks').glob('*'))
+        assert not service._checks and not service._check_waiters
+        assert not service._retiring_checks and not service._closing_checks
+        assert provider.closed
+        for fd in descriptors:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('stage', ['latest', 'materialize'])
 def test_checks_keep_translated_provider_errors_as_item_results(setup, monkeypatch, stage):
 
@@ -551,8 +715,27 @@ def test_repeated_cleanup_without_task_cancelling_api(fail_cleanup):
 
 @pytest.mark.parametrize('already_cancelling', [False, True])
 @pytest.mark.parametrize('fail_cleanup', [False, True])
+@pytest.mark.parametrize('legacy_api', [False, True])
 def test_collection_repeated_cancel_joins_real_descriptors_and_snapshot_removal(
-        setup, monkeypatch, already_cancelling, fail_cleanup):
+        setup, monkeypatch, already_cancelling, fail_cleanup, legacy_api):
+
+    class TrackedTask(module._OwnedTask):
+
+        def __init__(self, coroutine):
+            self.cancel_count = 0
+            super().__init__(coroutine)
+
+        def __getattribute__(self, name):
+            if (legacy_api and name == 'cancelling'
+                    and self.get_coro().__name__ == 'inspect_member'):
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+        def cancel(self, *args, **kwargs):
+            self.cancel_count += 1
+            return super().cancel(*args, **kwargs)
+
+    monkeypatch.setattr(module, '_OwnedTask', TrackedTask)
 
     async def run():
         service, provider = setup
@@ -616,7 +799,9 @@ def test_collection_repeated_cancel_joins_real_descriptors_and_snapshot_removal(
                 task.cancel()
                 await asyncio.sleep(0)
             assert not task.done()
-            assert all(child.cancelling() == 1 for child in owned.values())
+            assert all(child.cancel_count == 1 for child in owned.values())
+            if legacy_api:
+                assert all(not hasattr(child, 'cancelling') for child in owned.values())
             assert all(folder.is_dir() for folder in folders.values())
             assert all(os.fstat(fd).st_size == 0 for fd in descriptors.values())
             release.set()
@@ -1013,5 +1198,752 @@ def test_check_current_result_only_persists_for_live_generation(
                     key: value for key, value in result.items() if key != 'installation_id'}
         finally:
             await service.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('operation,stage', [
+    ('single', 'resolve'), ('single', 'materialize'),
+    ('collection', 'resolve_member'), ('collection', 'materialize'),
+    ('update', 'latest'), ('update', 'materialize')])
+@pytest.mark.parametrize('fail_cleanup', [False, True])
+def test_direct_close_owns_remote_operations_until_provider_and_staging_cleanup(
+        setup, monkeypatch, operation, stage, fail_cleanup):
+
+    async def run():
+        service, provider = setup
+        scope = SkillScope()
+        identity = await install(service, scope) if operation == 'update' else None
+        entered, cleaning, release = (asyncio.Event() for _ in range(3))
+        removing, remove_release = Event(), Event()
+        owned, descriptors, folders, completed, closes = [], [], [], [], []
+        original_remove = module.shutil.rmtree
+        original_close = provider.aclose
+
+        async def remote(*args):
+            owned.append(asyncio.current_task())
+            if stage == 'materialize':
+                destination = args[1]
+                destination.mkdir(parents=True)
+                folders.append(destination)
+                descriptors.append(os.open(destination / 'partial.zip',
+                                           os.O_CREAT | os.O_WRONLY, 0o600))
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await release.wait()
+                for fd in descriptors:
+                    os.write(fd, b'closed')
+                    os.close(fd)
+                completed.append(True)
+                if fail_cleanup:
+                    raise OSError('Owned provider cleanup failed')
+
+        async def collection(_):
+            return SourceCollection('example/tools', 'collection', 'Tools', ['example/first'])
+
+        async def member(label):
+            return ManagedSource('github', label, 'main', provider.revision)
+
+        async def close_provider():
+            assert completed == [True]
+            assert all(task.done() for task in owned)
+            assert all(not folder.exists() for folder in folders)
+            closes.append(True)
+            await original_close()
+
+        def remove(path, *args, **kwargs):
+            if Path(path).parent in (service.root / 'sources', service.root / 'downloads'):
+                assert completed == [True]
+                removing.set()
+                assert remove_release.wait(5)
+            return original_remove(path, *args, **kwargs)
+
+        if operation == 'collection':
+            monkeypatch.setattr(provider, 'resolve', collection)
+            monkeypatch.setattr(provider, 'resolve_member', member, raising=False)
+        monkeypatch.setattr(provider, stage, remote, raising=False)
+        monkeypatch.setattr(provider, 'aclose', close_provider)
+        monkeypatch.setattr(module.shutil, 'rmtree', remove)
+        call = (service.prepare_update(scope, identity) if operation == 'update'
+                else service.inspect_source(scope, operation))
+        task = asyncio.create_task(call)
+        closers = []
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            closers.append(asyncio.create_task(service.aclose()))
+            await asyncio.wait_for(cleaning.wait(), 5)
+            closers.append(asyncio.create_task(service.aclose()))
+            for _ in range(2):
+                closers[0].cancel()
+                task.cancel()
+                await asyncio.sleep(0)
+            for call in (service.inspect_source(scope, 'late'),
+                         service.prepare_update(scope, identity),
+                         service.check_updates(scope, force=True)):
+                with pytest.raises(RuntimeError, match='service is closed'):
+                    await call
+            assert not provider.closed and not task.done()
+            assert all(not close.done() for close in closers)
+            assert all(os.fstat(fd).st_size == 0 for fd in descriptors)
+            release.set()
+            if stage == 'materialize':
+                assert await asyncio.to_thread(removing.wait, 5)
+                for _ in range(2):
+                    closers[0].cancel()
+                    task.cancel()
+                    await asyncio.sleep(0)
+                assert not provider.closed and not task.done()
+        finally:
+            release.set()
+            remove_release.set()
+            results = await asyncio.gather(task, *closers, return_exceptions=True)
+            if not completed:
+                for fd in descriptors:
+                    os.close(fd)
+        assert completed == [True] and closes == [True]
+        assert provider.closed and not service._operations
+        assert all(child.done() for child in owned)
+        assert all(not folder.exists() for folder in folders)
+        for fd in descriptors:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+        if fail_cleanup:
+            assert all(isinstance(result, OSError) for result in results), results
+        else:
+            assert isinstance(results[0], asyncio.CancelledError), results
+            assert isinstance(results[1], asyncio.CancelledError), results
+            assert results[2] is None, results
+            await service.aclose()
+            assert closes == [True]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stage', ['latest', 'materialize'])
+def test_check_unconsumed_completed_provider_cleanup_error_propagates(setup, monkeypatch, stage):
+
+    async def run():
+        service, provider = setup
+        scope = SkillScope()
+        await install(service, scope)
+        provider.revision = 'b' * 40
+        entered, cleaning, release = (asyncio.Event() for _ in range(3))
+        joined, join_release = asyncio.Event(), asyncio.Event()
+        owned, folders, consumers = [], [], []
+        original_join = module._cancel_and_join
+
+        async def remote(*args):
+            owned.append(asyncio.current_task())
+            if stage == 'materialize':
+                destination = args[1]
+                destination.mkdir(parents=True)
+                folders.append(destination)
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await release.wait()
+                raise OSError('Unconsumed provider cleanup failed')
+
+        async def join(tasks, **kwargs):
+            tasks = tuple(tasks)
+            result = await original_join(tasks, **kwargs)
+            if tasks and all(task.get_coro().__name__ == 'check' for task in tasks):
+                consumers.extend(tasks)
+                joined.set()
+                await join_release.wait()
+            return result
+
+        monkeypatch.setattr(provider, stage, remote)
+        monkeypatch.setattr(module, '_cancel_and_join', join)
+        task = asyncio.create_task(service.check_updates(scope, force=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            task.cancel()
+            await asyncio.wait_for(joined.wait(), 5)
+            assert all(consumer.done() for consumer in consumers)
+            owned[0].cancel()
+            await asyncio.wait_for(cleaning.wait(), 5)
+            release.set()
+            result, = await asyncio.gather(*owned, return_exceptions=True)
+            assert isinstance(result, OSError) and owned[0].done()
+        finally:
+            release.set()
+            join_release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            await service.aclose()
+        assert isinstance(result, OSError), result
+        assert str(result) == 'Unconsumed provider cleanup failed'
+        assert not service._checks and not service._closing_checks
+        assert all(not folder.exists() for folder in folders)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stage', ['latest', 'materialize'])
+def test_shared_provider_failure_is_translated_for_each_installation(setup, monkeypatch, stage):
+
+    async def run():
+        service, provider = setup
+        scope = SkillScope()
+        write_skill(provider.root, name='second')
+        identities = [await install(service, scope),
+                      await install(service, scope, name='second')]
+        provider.revision = 'b' * 40
+        calls = []
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def fail(*args):
+            calls.append(args)
+            entered.set()
+            await release.wait()
+            raise SkillManagementError('SOURCE_UNAVAILABLE', 'Shared remote failure')
+
+        monkeypatch.setattr(provider, stage, fail)
+        task = asyncio.create_task(service.check_updates(scope, identities, force=True))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            await asyncio.sleep(0)
+            release.set()
+            results = await task
+            assert len(calls) == 1
+            assert [result['installation_id'] for result in results] == identities
+            assert all(result['remote_status'] == 'failed' for result in results)
+            assert all(result['error']['code'] == 'SOURCE_UNAVAILABLE' for result in results)
+            assert not list((service.root / 'checks').glob('*'))
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('collection', [False, True])
+@pytest.mark.parametrize('stage', ['before', 'download', 'conflict'])
+def test_inspection_deleted_project_never_recreates_scope_gates(
+        project_setup, monkeypatch, collection, stage):
+
+    async def run():
+        service, provider, manager, project, scope = project_setup
+        entered, release = Event(), Event()
+        original_download, original_conflict = provider.materialize, service._conflict
+
+        async def resolve(_):
+            return SourceCollection('example/tools', 'collection', 'Tools', ['example/first'])
+
+        async def resolve_member(member):
+            return ManagedSource('github', member, 'main', provider.revision)
+
+        async def download(*args):
+            entered.set()
+            assert await asyncio.to_thread(release.wait, 5)
+            return await original_download(*args)
+
+        def conflict(*args):
+            entered.set()
+            assert release.wait(5)
+            return original_conflict(*args)
+
+        if collection:
+            monkeypatch.setattr(provider, 'resolve', resolve)
+            monkeypatch.setattr(provider, 'resolve_member', resolve_member, raising=False)
+        if stage == 'download':
+            monkeypatch.setattr(provider, 'materialize', download)
+        elif stage == 'conflict':
+            monkeypatch.setattr(service, '_conflict', conflict)
+        else:
+            await asyncio.to_thread(manager.delete, project.id)
+        task = asyncio.create_task(service.inspect_source(scope, 'skills'))
+        try:
+            if stage != 'before':
+                assert await asyncio.to_thread(entered.wait, 5)
+                await asyncio.wait_for(asyncio.to_thread(manager.delete, project.id), 5)
+            assert_project_absent(manager, project)
+        finally:
+            release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            await service.aclose()
+        assert isinstance(result, SkillManagementError), result
+        assert result.code == 'PROJECT_NOT_FOUND'
+        assert_project_absent(manager, project)
+        assert not list((service.root / 'sources').glob('*'))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('stage', ['before', 'latest', 'materialize', 'prepare'])
+def test_prepare_update_deleted_project_never_recreates_scope_gates(
+        project_setup, monkeypatch, stage):
+
+    async def run():
+        service, provider, manager, project, scope = project_setup
+        identity = await install(service, scope)
+        before = set((service.root / 'plans').glob('*'))
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_io = module.complete_io
+
+        async def pause(function, *args):
+            if function.__name__ == 'prepare':
+                entered.set()
+                await release.wait()
+            return await original_io(function, *args)
+
+        if stage in ('latest', 'materialize'):
+            original = getattr(provider, stage)
+
+            async def remote(*args):
+                entered.set()
+                await release.wait()
+                return await original(*args)
+
+            monkeypatch.setattr(provider, stage, remote)
+        elif stage == 'prepare':
+            monkeypatch.setattr(module, 'complete_io', pause)
+        else:
+            await asyncio.to_thread(manager.delete, project.id)
+        task = asyncio.create_task(service.prepare_update(scope, identity))
+        try:
+            if stage != 'before':
+                await asyncio.wait_for(entered.wait(), 5)
+                await asyncio.wait_for(asyncio.to_thread(manager.delete, project.id), 5)
+            assert_project_absent(manager, project)
+        finally:
+            release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            await service.aclose()
+        assert isinstance(result, SkillManagementError), result
+        assert result.code == 'PROJECT_NOT_FOUND'
+        assert_project_absent(manager, project)
+        assert not list((service.root / 'downloads').glob('*'))
+        assert set((service.root / 'plans').glob('*')) == before
+
+    asyncio.run(run())
+
+
+async def local_operation(service, provider, scope, operation):
+    """Build real inputs before installing concurrency or filesystem probes."""
+    if operation == 'restore':
+        plan = await prepare(service, provider, scope, 'restore')
+        identity = plan.items[0].installation_id
+        return lambda: service.prepare_restore(scope, identity)
+    if operation == 'link':
+        write_skill(service.tree(scope))
+    preview = await service.inspect_source(scope, 'skills')
+    candidate = preview.candidates[0].id
+    if operation == 'link':
+        return lambda: service.prepare_link(scope, 'sample', preview.id, candidate)
+    if operation == 'install':
+        return lambda: service.prepare_install(scope, preview.id, [candidate])
+    plan = await service.prepare_install(scope, preview.id, [candidate])
+    return lambda: service.apply_plan(plan.id, request_id='owned-local')
+
+
+@pytest.mark.parametrize('operation', ['install', 'link', 'restore', 'apply'])
+def test_closed_local_entrypoints_do_not_start_filesystem_work(setup, monkeypatch, operation):
+
+    async def run():
+        service, provider = setup
+        call = await local_operation(service, provider, SkillScope(), operation)
+        await service.aclose()
+        touched = []
+
+        def unexpected(*args, **kwargs):
+            touched.append(args)
+            pytest.fail('Closed entrypoint started filesystem work')
+
+        monkeypatch.setattr(service, '_load', unexpected)
+        monkeypatch.setattr(service, 'installation', unexpected)
+        monkeypatch.setattr(service, '_project_lifecycle', unexpected)
+        with pytest.raises(RuntimeError, match='service is closed'):
+            await call()
+        assert touched == [] and not service._operations
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('operation', ['install', 'link', 'restore', 'apply-read', 'apply-commit'])
+@pytest.mark.parametrize('cancel_first', [False, True])
+def test_local_transactions_join_real_io_before_close(
+        setup, monkeypatch, operation, cancel_first):
+
+    async def run():
+        service, provider = setup
+        scope = SkillScope()
+        call = await local_operation(service, provider, scope, operation)
+        entered, release = Event(), Event()
+        closing = asyncio.Event()
+        descriptors, completed, notices, progress = [], [], [], []
+        service.on_change = notices.append
+        original_copy = module.copy_content
+        original_read = service._read_json
+        original_write = module.atomic_write_json
+        original_join = module._cancel_and_join
+        original_close = provider.aclose
+
+        def pause(path):
+            fd = os.open(path, os.O_RDONLY)
+            descriptors.append(fd)
+            try:
+                entered.set()
+                assert release.wait(5)
+                assert os.read(fd, 1)
+                completed.append(True)
+            finally:
+                os.close(fd)
+
+        def copy(src, dst):
+            if not descriptors:
+                pause(Path(src) / 'SKILL.md')
+            return original_copy(src, dst)
+
+        def read(path):
+            if not descriptors:
+                pause(path)
+            return original_read(path)
+
+        def write(path, data):
+            if Path(path) == service._records_path(scope):
+                pause(service.tree(scope) / 'sample/SKILL.md')
+            return original_write(path, data)
+
+        async def join(tasks, **kwargs):
+            if asyncio.current_task().get_coro().__name__ == 'close':
+                closing.set()
+            return await original_join(tasks, **kwargs)
+
+        async def close_provider():
+            assert completed == [True]
+            await original_close()
+
+        if operation == 'apply-read':
+            monkeypatch.setattr(service, '_read_json', read)
+        elif operation == 'apply-commit':
+            monkeypatch.setattr(module, 'atomic_write_json', write)
+            # Capture the original public callback contract at commit completion.
+            plan = next(p for p in (service.root / 'plans').glob('*'))
+            call = lambda: service.apply_plan(
+                plan.name, request_id='owned-local',
+                on_progress=lambda *args: progress.append(args))
+        else:
+            monkeypatch.setattr(module, 'copy_content', copy)
+        monkeypatch.setattr(module, '_cancel_and_join', join)
+        monkeypatch.setattr(provider, 'aclose', close_provider)
+        task = asyncio.create_task(call())
+        closers = []
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            internal, = service._operations
+            if cancel_first:
+                task.cancel()
+                await asyncio.sleep(0)
+            closers.append(asyncio.create_task(service.aclose()))
+            await asyncio.wait_for(closing.wait(), 5)
+            closers.append(asyncio.create_task(service.aclose()))
+            for _ in range(3):
+                task.cancel()
+                internal.cancel()
+                closers[0].cancel()
+                await asyncio.sleep(0)
+            assert not task.done() and all(not close.done() for close in closers)
+            assert not provider.closed and completed == []
+            assert all(os.fstat(fd).st_size > 0 for fd in descriptors)
+        finally:
+            release.set()
+            results = await asyncio.gather(task, *closers, return_exceptions=True)
+            await service.aclose()
+        assert isinstance(results[0], asyncio.CancelledError), results
+        assert isinstance(results[1], asyncio.CancelledError), results
+        assert results[2] is None, results
+        assert completed == [True] and provider.closed and not service._operations
+        for fd in descriptors:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+        if operation == 'apply-commit':
+            assert notices == [scope]
+            assert progress == []  # Cancelled transaction still commits, not progress.
+            _, data = service._load('plans', plan.name)
+            assert next(iter(data['results'].values()))['status'] == 'succeeded'
+            assert len(service.installations(scope)) == 1
+        elif operation == 'apply-read':
+            assert notices == [] and not service.installations(scope)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('operation', ['install', 'link', 'restore'])
+@pytest.mark.parametrize('stage', ['before', 'queued'])
+def test_local_prepare_rejects_deleted_project_before_any_gates(
+        project_setup, monkeypatch, operation, stage):
+
+    async def run():
+        service, provider, manager, project, scope = project_setup
+        call = await local_operation(service, provider, scope, operation)
+        before = set((service.root / 'plans').glob('*'))
+        entered, release = Event(), Event()
+        original = service._project_lifecycle
+        loop_thread = get_ident()
+        gates = []
+
+        @contextmanager
+        def lifecycle(location):
+            assert get_ident() != loop_thread
+            entered.set()
+            if stage == 'queued':
+                assert release.wait(5)
+            with original(location):
+                yield
+
+        @contextmanager
+        def unexpected_gate(*args, **kwargs):
+            gates.append(args)
+            pytest.fail('Deleted project reached a source, records or tree gate')
+            yield
+
+        monkeypatch.setattr(service, '_project_lifecycle', lifecycle)
+        monkeypatch.setattr(module, 'file_lock', unexpected_gate)
+        monkeypatch.setattr(module, 'skill_read', unexpected_gate)
+        if stage == 'before':
+            await asyncio.to_thread(manager.delete, project.id)
+        task = asyncio.create_task(call())
+        try:
+            if stage == 'queued':
+                assert await asyncio.to_thread(entered.wait, 5)
+                await asyncio.wait_for(asyncio.to_thread(manager.delete, project.id), 5)
+            assert_project_absent(manager, project)
+        finally:
+            release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            await service.aclose()
+        assert isinstance(result, SkillManagementError), result
+        assert result.code == 'PROJECT_NOT_FOUND'
+        assert gates == [] and not service._operations
+        assert set((service.root / 'plans').glob('*')) == before
+        assert_project_absent(manager, project)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('operation', ['install', 'link', 'restore'])
+def test_local_prepare_holds_lifecycle_from_reads_through_transaction(
+        project_setup, monkeypatch, operation):
+
+    async def run():
+        service, provider, manager, project, scope = project_setup
+        call = await local_operation(service, provider, scope, operation)
+        entered, release, deleting = Event(), Event(), Event()
+        original_lifecycle = service._project_lifecycle
+        original_lock = module.file_lock
+        original_copy = module.copy_content
+        original_deleting = manager.deleting
+        admitted, copied, reads = {}, [], []
+        loop_thread = get_ident()
+
+        @contextmanager
+        def lifecycle(location):
+            assert get_ident() != loop_thread
+            with original_lifecycle(location):
+                thread = get_ident()
+                admitted[thread] = admitted.get(thread, 0) + 1
+                try:
+                    yield
+                finally:
+                    admitted[thread] -= 1
+
+        @contextmanager
+        def gate(path, *args, **kwargs):
+            assert get_ident() != loop_thread and admitted.get(get_ident(), 0)
+            reads.append(Path(path))
+            with original_lock(path, *args, **kwargs):
+                yield
+
+        @contextmanager
+        def delete_gate(identity):
+            deleting.set()
+            with original_deleting(identity) as live:
+                yield live
+
+        def copy(src, dst):
+            assert admitted.get(get_ident(), 0)
+            if not copied:
+                entered.set()
+                assert release.wait(5)
+            result = original_copy(src, dst)
+            copied.append(True)
+            return result
+
+        monkeypatch.setattr(service, '_project_lifecycle', lifecycle)
+        monkeypatch.setattr(module, 'file_lock', gate)
+        monkeypatch.setattr(module, 'copy_content', copy)
+        monkeypatch.setattr(manager, 'deleting', delete_gate)
+        task = asyncio.create_task(call())
+        deletion = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            # Probe the real lifecycle gate from a different thread, not timing.
+            def probe():
+                with pytest.raises(TimeoutError):
+                    with usage.file_lock(manager._base / 'project-skill-lifecycle', timeout=0):
+                        pass
+
+            await asyncio.to_thread(probe)
+            deletion = asyncio.create_task(asyncio.to_thread(manager.delete, project.id))
+            assert await asyncio.to_thread(deleting.wait, 5)
+            assert not deletion.done() and manager.get(project.id) is not None
+        finally:
+            release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if deletion is not None:
+                await asyncio.wait_for(deletion, 5)
+            await service.aclose()
+        assert not isinstance(result, BaseException), result
+        assert copied and reads and not any(admitted.values())
+        assert_project_absent(manager, project)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('operation', [
+    'source', 'collection', 'install', 'replace', 'replace-update', 'replace-restore'])
+@pytest.mark.parametrize('fail_cleanup', [False, True])
+@pytest.mark.parametrize('cancel', [False, True])
+def test_invalid_packages_join_strict_root_cleanup(
+        setup, monkeypatch, operation, fail_cleanup, cancel):
+
+    async def run():
+        service, provider = setup
+        scope = SkillScope()
+        original_download = provider.materialize
+        original_remove = module.shutil.rmtree
+        entered, release = Event(), Event()
+        closing = asyncio.Event()
+        original_join = module._cancel_and_join
+        folders, descriptors, removed = [], [], []
+
+        async def join(tasks, **kwargs):
+            if asyncio.current_task().get_coro().__name__ == 'close':
+                closing.set()
+            return await original_join(tasks, **kwargs)
+
+        def invalidate(skill):
+            (skill / 'unsupported').symlink_to('SKILL.md')
+
+        async def download(source, destination):
+            root = await original_download(source, destination)
+            invalidate(root / 'sample')
+            return root
+
+        async def resolve(_):
+            return SourceCollection('example/tools', 'collection', 'Tools', ['example/invalid'])
+
+        async def resolve_member(member):
+            return ManagedSource('github', member, 'main', provider.revision)
+
+        if operation == 'replace-update':
+            identity = await install(service, scope)
+            provider.revision = 'b' * 40
+            monkeypatch.setattr(provider, 'materialize', download)
+            call = lambda: service.prepare_update(scope, identity)
+            category = service.root / 'plans'
+        elif operation == 'replace-restore':
+            plan = await prepare(service, provider, scope, 'restore')
+            identity = plan.items[0].installation_id
+            backup = service.installation(scope, identity)['backup']
+            invalidate(service.tree(scope).parent / 'skill-state' / 'backups' / backup['id'] / 'content')
+            call = lambda: service.prepare_restore(scope, identity)
+            category = service.root / 'plans'
+        elif operation in ('install', 'replace'):
+            if operation == 'replace':
+                write_skill(service.tree(scope))
+            preview = await service.inspect_source(scope, 'skills')
+            folder, data = service._load('sources', preview.id)
+            invalidate(folder / data['root'] / 'sample')
+            candidate = preview.candidates[0].id
+            call = (lambda: service.prepare_install(scope, preview.id, [candidate])) if (
+                operation == 'install') else (
+                lambda: service.prepare_link(scope, 'sample', preview.id, candidate))
+            category = service.root / 'plans'
+        else:
+            monkeypatch.setattr(provider, 'materialize', download)
+            if operation == 'collection':
+                monkeypatch.setattr(provider, 'resolve', resolve)
+                monkeypatch.setattr(provider, 'resolve_member', resolve_member, raising=False)
+            call = lambda: service.inspect_source(scope, operation)
+            category = service.root / 'sources'
+
+        def remove(path, *args, **kwargs):
+            folder = Path(path)
+            if (folder.parent == category or folder.parent.parent == category) and folder.exists():
+                folders.append(folder)
+                fd = os.open(folder / 'cleanup-owned', os.O_CREAT | os.O_RDWR, 0o600)
+                descriptors.append(fd)
+                try:
+                    os.write(fd, b'owned')
+                    entered.set()
+                    assert release.wait(5)
+                finally:
+                    os.close(fd)
+                if fail_cleanup:
+                    raise PermissionError('Cannot remove owned snapshot')
+                result = original_remove(path, *args, **kwargs)
+                removed.append(folder)
+                return result
+            return original_remove(path, *args, **kwargs)
+
+        monkeypatch.setattr(module.shutil, 'rmtree', remove)
+        monkeypatch.setattr(module, '_cancel_and_join', join)
+        task = asyncio.create_task(call())
+        close = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            internal, = service._operations
+            if cancel:
+                close = asyncio.create_task(service.aclose())
+                await asyncio.wait_for(closing.wait(), 5)
+                for _ in range(3):
+                    task.cancel()
+                    internal.cancel()
+                    close.cancel()
+                    await asyncio.sleep(0)
+                assert not task.done() and not close.done() and not provider.closed
+            assert all(folder.exists() for folder in folders)
+            assert all(os.fstat(fd).st_size == 5 for fd in descriptors)
+        finally:
+            release.set()
+            results = await asyncio.gather(task, *([close] if close else []), return_exceptions=True)
+            # The close task may report the same strict cleanup failure.
+            try:
+                await service.aclose()
+            except PermissionError:
+                assert fail_cleanup
+            except SkillManagementError as exc:
+                assert not fail_cleanup and exc.code == 'INVALID_PACKAGE'
+        try:
+            if fail_cleanup:
+                assert all(isinstance(result, PermissionError) for result in results), results
+                assert all(str(result) == 'Cannot remove owned snapshot' for result in results)
+                assert all(folder.exists() for folder in folders) and removed == []
+            else:
+                assert all(not folder.exists() for folder in folders)
+                if operation == 'collection':
+                    if cancel:
+                        assert isinstance(results[0], asyncio.CancelledError), results
+                    else:
+                        assert results[0].candidates[0].error['code'] == 'INVALID_PACKAGE'
+                else:
+                    assert isinstance(results[0], SkillManagementError), results
+                    assert results[0].code == 'INVALID_PACKAGE'
+            assert not service._operations and provider.closed
+            for fd in descriptors:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+        finally:
+            for folder in folders:
+                if folder.exists():
+                    original_remove(folder)
 
     asyncio.run(run())

@@ -65,23 +65,35 @@ async def _finish_cleanup(coroutine):
     return result
 
 
+class _OwnedTask(asyncio.Task):
+
+    def __init__(self, coroutine):
+        self.cancel_requested = False
+        super().__init__(coroutine)
+
+    def cancel(self, *args, **kwargs):
+        # Record external cancellation even on Python 3.10.
+        self.cancel_requested = True
+        return super().cancel(*args, **kwargs)
+
+
 def _is_cancelling(task):
     cancelling = getattr(task, 'cancelling', None)
-    return task in _cancelled_tasks or bool(cancelling and cancelling())
+    return (isinstance(task, _OwnedTask) and task.cancel_requested
+            or task in _cancelled_tasks or bool(cancelling and cancelling()))
 
 
-async def _cancel_and_join(tasks, *, ignore_completed_errors=False):
+async def _cancel_and_join(tasks, *, consumed_errors=()):
     tasks = tuple(tasks)
     pending = {task for task in tasks if not task.done()}
     for task in pending:
-        # Python 3.10 lacks Task.cancelling(); retain owned cancellation requests.
         cancel = not _is_cancelling(task)
         _cancelled_tasks.add(task)
         if cancel:
             task.cancel()
     results = await asyncio.gather(*tasks, return_exceptions=True)
     for task, result in zip(tasks, results):
-        if ignore_completed_errors and task not in pending:
+        if task in consumed_errors:
             continue
         if isinstance(result, BaseException) and not isinstance(
                 result, asyncio.CancelledError):
@@ -109,7 +121,10 @@ class SkillManagementService:
         self.project_manager = project_manager
         self._checks = {}
         self._check_waiters = {}
+        self._retiring_checks = {}
         self._closing_checks = set()
+        self._operations = set()
+        self._close_task = None
 
     @property
     def provider(self):
@@ -117,17 +132,40 @@ class SkillManagementService:
             self._provider = SkillSourceProvider()
         return self._provider
 
+    def _ensure_open(self):
+        if self._close_task is not None:
+            raise RuntimeError('The Skill management service is closed.')
+
+    async def _run_owned(self, worker, *args):
+        self._ensure_open()
+        task = _OwnedTask(worker(*args))
+        self._operations.add(task)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            try:
+                await _finish_cleanup(_cancel_and_join([task]))
+            finally:
+                self._operations.discard(task)
+
     async def aclose(self):
 
         async def close():
-            pending = {*self._checks.values(), *self._closing_checks}
+            pending = {*self._checks.values(), *self._closing_checks,
+                       *self._operations}
             try:
                 await _cancel_and_join(pending)
             finally:
                 if self._provider is not None:
                     await self._provider.aclose()
 
-        await _finish_cleanup(close())
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(close())
+
+        async def join():
+            return await asyncio.shield(self._close_task)
+
+        await _finish_cleanup(join())
 
     def tree(self, scope: SkillScope) -> Path:
         return (self.config.project_skills_tree(scope.project_path)
@@ -245,6 +283,10 @@ class SkillManagementService:
 
     async def inspect_source(self, scope: SkillScope,
                              source: str) -> SourcePreview:
+        return await self._run_owned(self._inspect_source, scope, source)
+
+    async def _inspect_source(self, scope, source):
+        await complete_io(self.validate_scope, scope)
         await complete_io(self.cleanup)
         resolved = await self.provider.resolve(source)
         identity = _id()
@@ -263,8 +305,7 @@ class SkillManagementService:
             return preview
         except BaseException:
             try:
-                await _finish_cleanup(complete_io(
-                    lambda: shutil.rmtree(folder, ignore_errors=True)))
+                await _finish_cleanup(complete_io(_remove_check_folder, folder))
             except asyncio.CancelledError:
                 # Removal has finished; preserve the original failure.
                 pass
@@ -300,10 +341,12 @@ class SkillManagementService:
                     return preview.candidates
                 except Exception as exc:
                     # Cancellation cleanup failures must not become ordinary member errors.
-                    if _is_cancelling(asyncio.current_task()):
+                    if (_is_cancelling(asyncio.current_task())
+                            or getattr(exc, 'code', None)
+                            == 'PROJECT_NOT_FOUND'):
                         raise
-                    await complete_io(lambda: shutil.rmtree(
-                        member_folder, ignore_errors=True))
+                    await _finish_cleanup(complete_io(_remove_check_folder,
+                                                      member_folder))
                     return [
                         SourceCandidate(
                             _id(),
@@ -316,7 +359,7 @@ class SkillManagementService:
                     ]
 
         tasks = [
-            asyncio.create_task(inspect_member(member))
+            _OwnedTask(inspect_member(member))
             for member in collection.members
         ]
         batch = asyncio.gather(*tasks)
@@ -415,9 +458,10 @@ class SkillManagementService:
         return SourcePreview(identity, scope, source, candidates, _expires())
 
     def _conflict(self, scope, runtime_id, name, source=None):
-        with skill_scope_read(self.config, scope.project_path) as settings:
-            return self._conflict_locked(scope, runtime_id, name, settings,
-                                         source)
+        with self._project_lifecycle(scope):
+            with skill_scope_read(self.config, scope.project_path) as settings:
+                return self._conflict_locked(scope, runtime_id, name, settings,
+                                             source)
 
     def _conflict_locked(self, scope, runtime_id, name, settings, source=None):
         tree = self.tree(scope)
@@ -447,9 +491,20 @@ class SkillManagementService:
         folder.mkdir(parents=True)
         return plan, folder
 
+    async def _prepare_local(self, prepare, scope, *args):
+
+        def worker():
+            with self._project_lifecycle(scope):
+                return prepare(scope, *args)
+
+        # Shield the IO owner so cancellation cannot consume cleanup failures.
+        return await _finish_cleanup(complete_io(worker))
+
     async def prepare_install(self, scope, source_snapshot_id, candidate_ids):
-        return await complete_io(self._prepare_install, scope,
-                                 source_snapshot_id, list(candidate_ids))
+        self._ensure_open()
+        return await self._run_owned(self._prepare_local, self._prepare_install,
+                                     scope, source_snapshot_id,
+                                     list(candidate_ids))
 
     def _prepare_install(self, scope, source_snapshot_id, candidate_ids):
         if not candidate_ids or len(candidate_ids) > 100 or len(
@@ -495,7 +550,7 @@ class SkillManagementService:
                 atomic_write_json(folder / 'record.json', plan.to_dict())
                 return plan
             except BaseException:
-                shutil.rmtree(folder, ignore_errors=True)
+                _remove_check_folder(folder)
                 raise
 
     def _validate(self, path):
@@ -525,8 +580,9 @@ class SkillManagementService:
     async def prepare_link(self, scope, runtime_skill_id, source_snapshot_id,
                            candidate_id):
         """Explicitly associate one existing managed directory with an upstream."""
-        return await complete_io(self._prepare_link, scope, runtime_skill_id,
-                                 source_snapshot_id, candidate_id)
+        return await self._run_owned(self._prepare_local, self._prepare_link,
+                                     scope, runtime_skill_id,
+                                     source_snapshot_id, candidate_id)
 
     def _prepare_link(self, scope, runtime_id, snapshot, candidate_id):
         if runtime_id == '.' or '/' in runtime_id or relative_path(
@@ -561,12 +617,17 @@ class SkillManagementService:
             return self._prepare_replace('link', scope, None, row, source, src)
 
     async def check_updates(self, scope, installation_ids=None, force=False):
+        self._ensure_open()
         selected = None if installation_ids is None else tuple(
             sorted(installation_ids))
         key = (scope.project_path, selected, force)
+        while (retiring := self._retiring_checks.get(key)) is not None:
+            # An old result's offloaded write must finish before new reads/IO.
+            await _finish_cleanup(_cancel_and_join([retiring]))
+            self._ensure_open()
         task = self._checks.get(key)
         if task is None:
-            task = asyncio.create_task(
+            task = _OwnedTask(
                 self._check_updates(scope, installation_ids, force))
             self._checks[key] = task
         self._check_waiters[key] = self._check_waiters.get(key, 0) + 1
@@ -577,12 +638,15 @@ class SkillManagementService:
             if not self._check_waiters[key]:
                 self._check_waiters.pop(key)
                 self._checks.pop(key, None)
+                self._retiring_checks[key] = task
                 # Keep shutdown aware of work no longer shared with callers.
                 self._closing_checks.add(task)
                 try:
                     await _finish_cleanup(_cancel_and_join([task]))
                 finally:
                     self._closing_checks.discard(task)
+                    if self._retiring_checks.get(key) is task:
+                        self._retiring_checks.pop(key)
 
     def _check_installations(self, scope):
         with self._project_lifecycle(scope):
@@ -614,12 +678,12 @@ class SkillManagementService:
         downloads = {}
         revisions = {}
         folders = []
+        consumed_errors = set()
 
         async def latest_source(source):
             key = (*source.identity, source.ref, source.selector_kind)
             if key not in revisions:
-                revisions[key] = asyncio.create_task(
-                    self.provider.latest(source))
+                revisions[key] = _OwnedTask(self.provider.latest(source))
             latest = await asyncio.shield(revisions[key])
             return replace(latest, subdir=source.subdir, url=source.url)
 
@@ -632,7 +696,7 @@ class SkillManagementService:
                     folders.append(folder)
                     return await self.provider.materialize(source, folder)
 
-                downloads[key] = asyncio.create_task(fetch())
+                downloads[key] = _OwnedTask(fetch())
             return await asyncio.shield(downloads[key])
 
         async def check(identity):
@@ -694,6 +758,12 @@ class SkillManagementService:
                                 'content_digest': digest
                             }
                     except Exception as exc:
+                        if _is_cancelling(asyncio.current_task()):
+                            raise
+                        for task in (*downloads.values(), *revisions.values()):
+                            if (task.done() and not task.cancelled()
+                                    and task.exception() is exc):
+                                consumed_errors.add(task)
                         result.update(
                             remote_status='failed',
                             stale=True,
@@ -705,7 +775,7 @@ class SkillManagementService:
                                   row, result)
                 return {'installation_id': identity, **result}
 
-        checks = [asyncio.create_task(check(identity)) for identity in ids]
+        checks = [_OwnedTask(check(identity)) for identity in ids]
 
         async def cleanup():
             # Checks can still register downloads/revisions while finishing IO.
@@ -713,12 +783,9 @@ class SkillManagementService:
                 await _cancel_and_join(checks)
             finally:
                 try:
-                    # Finished provider failures have already been translated
-                    # into per-installation results by checks. Only failures
-                    # while cancelling unfinished providers are cleanup errors.
                     await _cancel_and_join(
                         [*downloads.values(), *revisions.values()],
-                        ignore_completed_errors=True)
+                        consumed_errors=consumed_errors)
                 finally:
                     results = await asyncio.gather(*(
                         complete_io(_remove_check_folder, folder)
@@ -733,7 +800,16 @@ class SkillManagementService:
             await _finish_cleanup(cleanup())
 
     async def prepare_update(self, scope, installation_id):
-        row = self.installation(scope, installation_id)
+        return await self._run_owned(self._prepare_update, scope,
+                                     installation_id)
+
+    async def _prepare_update(self, scope, installation_id):
+
+        def read():
+            with self._project_lifecycle(scope):
+                return self.installation(scope, installation_id)
+
+        row = await complete_io(read)
         source = ManagedSource(**row['source'])
         if source.selector_kind != 'branch':
             raise SkillManagementError('PINNED_VERSION',
@@ -742,13 +818,23 @@ class SkillManagementService:
         staging = self.root / 'downloads' / _id()
         try:
             root = await self.provider.materialize(latest, staging)
-            return await complete_io(self._prepare_replace, 'update', scope,
-                                     installation_id, row, latest,
-                                     root / source.subdir)
+
+            def prepare():
+                with self._project_lifecycle(scope):
+                    return self._prepare_replace(
+                        'update', scope, installation_id, row, latest,
+                        root / source.subdir)
+
+            # Preserve strict plan-cleanup failures even if cancelled during IO.
+            return await _finish_cleanup(complete_io(prepare))
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            await _finish_cleanup(complete_io(_remove_check_folder, staging))
 
     async def prepare_restore(self, scope, installation_id):
+        return await self._run_owned(self._prepare_local, self._prepare_restore,
+                                     scope, installation_id)
+
+    def _prepare_restore(self, scope, installation_id):
         row = self.installation(scope, installation_id)
         backup = row.get('backup')
         if not backup:
@@ -756,10 +842,9 @@ class SkillManagementService:
                                        'No previous version is available.')
         root = self.tree(
             scope).parent / 'skill-state' / 'backups' / backup['id']
-        return await complete_io(self._prepare_replace, 'restore', scope,
-                                 installation_id, row,
-                                 ManagedSource(**backup['record']['source']),
-                                 root / 'content')
+        return self._prepare_replace(
+            'restore', scope, installation_id, row,
+            ManagedSource(**backup['record']['source']), root / 'content')
 
     def _prepare_replace(self, kind, scope, identity, row, source, content):
         plan, folder = self._new_plan(kind, scope)
@@ -805,7 +890,7 @@ class SkillManagementService:
             atomic_write_json(folder / 'record.json', data)
             return plan
         except BaseException:
-            shutil.rmtree(folder, ignore_errors=True)
+            _remove_check_folder(folder)
             raise
 
     def get_plan(self, identity):
@@ -836,11 +921,17 @@ class SkillManagementService:
                          request_id,
                          acknowledge_risk=False,
                          on_progress=None):
+        return await self._run_owned(self._apply_plan, plan_id,
+                                     local_changes_policy, request_id,
+                                     acknowledge_risk, on_progress)
+
+    async def _apply_plan(self, plan_id, local_changes_policy, request_id,
+                          acknowledge_risk, on_progress):
         if local_changes_policy not in (
                 'abort', 'replace') or not request_id or len(request_id) > 128:
             raise SkillManagementError('INVALID_REQUEST',
                                        'Invalid apply request.')
-        plan = self.get_plan(plan_id)
+        plan = await complete_io(self.get_plan, plan_id)
         # This runs after the operation semaphore admits queued work. Each
         # individual commit also validates while owning the deletion lifecycle.
         await complete_io(self.validate_scope, plan.scope)

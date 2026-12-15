@@ -1,6 +1,7 @@
 """HTTP-host adaptation of the SDK Skill lifecycle. No execution or file copies."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from functools import wraps
 from pathlib import Path
@@ -11,6 +12,7 @@ from app.backends.ms_agent.common import home, pm
 from app.core.events import event_bus
 from ms_agent.skill.management import SkillManagementError, SkillManagementService, SkillScope
 from ms_agent.skill.management.operations import SkillOperations
+from ms_agent.skill.management.service import _finish_cleanup
 from ms_agent.skill.management.usage import skill_mutation
 
 logger = logging.getLogger(__name__)
@@ -112,12 +114,27 @@ def _completed(scope, kind):
 
 
 async def shutdown():
-    for manager in list(_operations.values()):
-        await manager.aclose()
-    for manager in list(_services.values()):
-        await manager.aclose()
-    _operations.clear()
-    _services.clear()
+
+    async def close():
+        try:
+            results = await asyncio.gather(*(
+                manager.aclose() for manager in list(_operations.values())),
+                return_exceptions=True)
+            results.extend(await asyncio.gather(*(
+                manager.aclose() for manager in list(_services.values())),
+                return_exceptions=True))
+            for result in results:
+                if (isinstance(result, BaseException)
+                        and not isinstance(result, asyncio.CancelledError)):
+                    raise result
+            for result in results:
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+        finally:
+            _operations.clear()
+            _services.clear()
+
+    await _finish_cleanup(close())
 
 
 def recover():

@@ -1389,6 +1389,143 @@ def test_skill_scope_read_retries_configuration_with_input_ancestors(tmp_path, m
     assert not (ordinary_tree.parent / '.locks').exists()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['operations', 'services'])
+@pytest.mark.parametrize('cancellations', [1, 3])
+async def test_shutdown_joins_operations_and_providers_after_cancellation(
+        tmp_path, monkeypatch, stage, cancellations):
+    from ms_agent.skill.management import SkillManagementService
+    from ms_agent.skill.management.operations import SkillOperations
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    finished, closed = [], []
+
+    async def work():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+            finished.append('operation')
+
+    async def close_provider():
+        if stage == 'services':
+            entered.set()
+            await release.wait()
+        else:
+            assert finished == ['operation']
+        closed.append(True)
+
+    service = SkillManagementService(
+        str(tmp_path / 'home'), provider=SimpleNamespace(aclose=close_provider))
+    registry = SkillOperations(tmp_path / 'operations')
+    monkeypatch.setattr(management, '_operations', {'home': registry})
+    monkeypatch.setattr(management, '_services', {'home': service})
+    if stage == 'operations':
+        row = registry.submit('checking', 'global', work)
+        await asyncio.wait_for(entered.wait(), 5)
+    shutdown = asyncio.create_task(management.shutdown())
+    try:
+        if stage == 'services':
+            await asyncio.wait_for(entered.wait(), 5)
+        else:
+            for _ in range(3):
+                await asyncio.sleep(0)
+        for _ in range(cancellations):
+            shutdown.cancel()
+            await asyncio.sleep(0)
+        assert not shutdown.done() and not closed
+        assert management._services and management._operations
+    finally:
+        release.set()
+        result, = await asyncio.gather(shutdown, return_exceptions=True)
+        await registry.aclose()
+        await service.aclose()
+    assert isinstance(result, asyncio.CancelledError), result
+    assert closed == [True]
+    assert management._services == {} and management._operations == {}
+    if stage == 'operations':
+        assert registry.get(row['id'])['status'] == 'cancelled'
+        assert not registry.tasks and finished == ['operation']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['operations', 'services'])
+@pytest.mark.parametrize('error_type', [PermissionError, asyncio.CancelledError])
+async def test_shutdown_closes_every_manager_before_propagating_a_failure(
+        tmp_path, monkeypatch, stage, error_type):
+    from ms_agent.skill.management import SkillManagementService
+    from ms_agent.skill.management.operations import SkillOperations
+
+    closed = []
+    error = error_type('owned cleanup failed')
+
+    async def failing():
+        closed.append('failed')
+        raise error
+
+    async def healthy():
+        closed.append('healthy')
+
+    async def provider():
+        closed.append('provider')
+
+    service = SkillManagementService(
+        str(tmp_path / 'home'), provider=SimpleNamespace(aclose=provider))
+    registry = SkillOperations(tmp_path / 'operations')
+    failing_manager = SimpleNamespace(aclose=failing)
+    healthy_manager = SimpleNamespace(aclose=healthy)
+    monkeypatch.setattr(management, '_operations', {
+        'first': failing_manager, 'second': healthy_manager,
+    } if stage == 'operations' else {'home': registry})
+    monkeypatch.setattr(management, '_services', {
+        **({'first': failing_manager, 'second': healthy_manager}
+           if stage == 'services' else {}), 'home': service,
+    })
+    try:
+        with pytest.raises(error_type) as caught:
+            await management.shutdown()
+        if error_type is PermissionError:
+            assert str(caught.value) == 'owned cleanup failed'
+        assert set(closed) == {'failed', 'healthy', 'provider'}
+        assert management._services == {} and management._operations == {}
+    finally:
+        await registry.aclose()
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['operations', 'services'])
+async def test_shutdown_keeps_cleanup_errors_when_another_manager_is_cancelled(
+        monkeypatch, stage):
+    closed = []
+
+    async def cancelled():
+        closed.append('cancelled')
+        raise asyncio.CancelledError
+
+    async def failed():
+        closed.append('failed')
+        raise PermissionError('Cannot close provider')
+
+    async def healthy():
+        closed.append('healthy')
+
+    managers = {
+        'first': SimpleNamespace(aclose=cancelled),
+        'second': SimpleNamespace(aclose=failed),
+        'third': SimpleNamespace(aclose=healthy),
+    }
+    monkeypatch.setattr(management, '_operations',
+                        managers if stage == 'operations' else {})
+    monkeypatch.setattr(management, '_services',
+                        managers if stage == 'services' else {})
+    with pytest.raises(PermissionError, match='Cannot close provider'):
+        await management.shutdown()
+    assert closed == ['cancelled', 'failed', 'healthy']
+    assert management._services == {} and management._operations == {}
+
+
 @pytest.mark.parametrize('project_scope', [False, True])
 @pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
 @pytest.mark.parametrize('path_content', [False, True])
