@@ -19,6 +19,16 @@ from ms_agent.utils.file_lock import file_lock
 from .models import SkillManagementError
 
 
+def is_managed_state_parent(parent: Path, homes=None) -> bool:
+    from ms_agent.project.paths import global_home
+
+    if homes is None:
+        homes = {global_home().resolve()}
+    return (parent.name.casefold() in ('.ms_agent', '.ms-agent')
+            or parent.resolve() in homes
+            or (parent / 'skill-installs.json').exists())
+
+
 def managed_skill_trees(paths, *, global_dir=None):
     """Identify managed ancestors without writing state in ordinary sources."""
     from ms_agent.project.paths import global_home
@@ -32,10 +42,8 @@ def managed_skill_trees(paths, *, global_dir=None):
             continue
         path = Path(value).expanduser().resolve()
         for candidate in (path, *path.parents):
-            if candidate.name == 'skills' and (
-                    candidate.parent.name in ('.ms_agent', '.ms-agent')
-                    or candidate.parent in homes
-                    or (candidate.parent / 'skill-installs.json').exists()):
+            if candidate.name == 'skills' and is_managed_state_parent(
+                    candidate.parent, homes):
                 trees.add(candidate)
                 break
     return trees
@@ -108,9 +116,7 @@ def managed_skill_state_aliases(root: Path):
     states = {root / internal / 'skill-state'
               for internal in ('.ms_agent', '.ms-agent')}
     states.add(global_home() / 'skill-state')
-    if (root.name.casefold() in ('.ms_agent', '.ms-agent')
-            or root == global_home().resolve()
-            or (root / 'skill-installs.json').exists()):
+    if is_managed_state_parent(root):
         states.add(root / 'skill-state')
     aliases = set()
     for state in states:
@@ -131,16 +137,12 @@ def managed_skill_state_aliases(root: Path):
 
 
 def _register_state_alias(tree: Path):
-    from ms_agent.project.paths import global_home
-
     state = tree.parent / 'skill-state'
     resolved = state.resolve()
     readers = (state / 'readers').resolve()
     parent = state.parent
     if (state == resolved and readers == resolved / 'readers'
-            and (parent.name.casefold() in ('.ms_agent', '.ms-agent')
-                 or parent == global_home().resolve()
-                 or (parent / 'skill-installs.json').exists())):
+            and is_managed_state_parent(parent)):
         return None
     return _register_record(_alias_directory().resolve(), tree, resolved,
                             readers)
@@ -176,12 +178,32 @@ def scope_skill_trees(manager, paths, project_path=None):
     return defaults | managed_skill_trees(paths, global_dir=global_tree.parent)
 
 
+def _local_source_paths(data):
+    from ms_agent.skill.sources import SkillSourceType, parse_skill_source
+
+    sources = [parse_skill_source(str(raw))
+               for raw in data.get('sources', [])]
+    return [source.path for source in sources
+            if source.type == SkillSourceType.LOCAL_DIR and source.path]
+
+
+@contextmanager
+def _stable_scope(load, trees_for, config_paths):
+    while True:
+        trees = trees_for(load())
+        with skill_read(trees), ExitStack() as stack:
+            for path in sorted(config_paths):
+                stack.enter_context(file_lock(path))
+            current = load()
+            if trees_for(current) <= trees:
+                yield current, trees
+                return
+
+
 @contextmanager
 def skill_scope_read(manager, project_path=None, *, include_global=False,
                      input_paths=()):
     """Gate configured and input managed trees before locking configuration."""
-    from ms_agent.skill.sources import SkillSourceType, parse_skill_source
-
     input_paths = tuple(input_paths)
 
     def settings():
@@ -189,26 +211,16 @@ def skill_scope_read(manager, project_path=None, *, include_global=False,
                 manager.load_global())
 
     def trees_for(data):
-        sources = [parse_skill_source(str(raw))
-                   for raw in data.get('sources', [])]
-        paths = [source.path for source in sources
-                 if source.type == SkillSourceType.LOCAL_DIR and source.path]
-        return scope_skill_trees(manager, [*paths, *input_paths], project_path)
+        return scope_skill_trees(
+            manager, [*_local_source_paths(data), *input_paths], project_path)
 
     defaults = scope_skill_trees(manager, [], project_path)
     config_paths = {tree.parent / 'skills.json' for tree in defaults}
     if include_global:
         config_paths.add(manager.global_skills_tree().resolve().parent
                          / 'skills.json')
-    while True:
-        trees = trees_for(settings())
-        with skill_read(trees), ExitStack() as stack:
-            for path in sorted(config_paths):
-                stack.enter_context(file_lock(path))
-            current = settings()
-            if trees_for(current) <= trees:
-                yield current
-                return
+    with _stable_scope(settings, trees_for, config_paths) as (current, _):
+        yield current
 
 
 def _lock(fd):
@@ -251,8 +263,6 @@ class SkillUseLease:
             return self._enter_trees()
 
     def _enter_scope(self):
-        from ms_agent.skill.sources import SkillSourceType, parse_skill_source
-
         manager = self.manager
         defaults = (scope_skill_trees(manager, [])
                     | scope_skill_trees(manager, [], self.project_path))
@@ -260,22 +270,14 @@ class SkillUseLease:
         config_paths = {tree.parent / 'skills.json' for tree in defaults}
 
         def trees_for(data):
-            sources = [parse_skill_source(str(raw))
-                       for raw in data.get('sources', [])]
-            paths = [source.path for source in sources
-                     if source.type == SkillSourceType.LOCAL_DIR and source.path]
             return defaults | explicit_trees | managed_skill_trees(
-                paths, global_dir=manager.global_skills_tree().resolve().parent)
+                _local_source_paths(data),
+                global_dir=manager.global_skills_tree().resolve().parent)
 
-        while True:
-            trees = trees_for(manager.load_merged(self.project_path))
-            with skill_read(trees), ExitStack() as stack:
-                for path in sorted(config_paths):
-                    stack.enter_context(file_lock(path))
-                current = manager.load_merged(self.project_path)
-                if trees_for(current) <= trees:
-                    self.trees = sorted(trees)
-                    return self._enter_trees()
+        with _stable_scope(lambda: manager.load_merged(self.project_path),
+                           trees_for, config_paths) as (_, trees):
+            self.trees = sorted(trees)
+            return self._enter_trees()
 
     def _enter_trees(self):
         try:

@@ -177,26 +177,22 @@ function useResource<K extends Kind>(kind: K, scope: Scope | null) {
   const catalog = useRouteLoaderData<Pick<ResourceItems, 'providers' | 'models' | 'agentSettings'> & ResourceVersions>('routes/settings/models')
   const search = useRouteLoaderData<Pick<ResourceItems, 'searchSettings'> & ResourceVersions>('routes/settings/search')
   const personalization = useRouteLoaderData<Pick<ResourceItems, 'agentSettings'> & ResourceVersions>('routes/settings/personalization')
-  const globals: Partial<ResourceItems> = {
-    mcps: app?.globalMcps,
-    skills: app?.globalSkills,
-    providers: catalog?.providers ?? app?.providers,
-    models: catalog?.models ?? app?.models,
-    agentSettings: personalization?.agentSettings ?? catalog?.agentSettings ?? app?.agentSettings,
-    searchSettings: search?.searchSettings ?? app?.searchSettings
-  }
   const listed = settings?.scope === scope
     ? kind === 'mcps' ? settings.mcps : kind === 'skills' ? settings.skills : undefined
     : undefined
   // Pair each value with the loader that actually supplied it. A matching
   // settings list is newer than the still-mounted app loader, even globally.
-  const initial = listed ?? (scope === 'global' ? globals[kind] : undefined)
   const globalSource = kind === 'providers' ? catalog?.providers != null ? catalog : app
     : kind === 'models' ? catalog?.models != null ? catalog : app
     : kind === 'agentSettings' ? personalization?.agentSettings != null ? personalization
       : catalog?.agentSettings != null ? catalog : app
     : kind === 'searchSettings' ? search?.searchSettings != null ? search : app : app
   const source = listed !== undefined ? settings : scope === 'global' ? globalSource : undefined
+  const initial = listed ?? (scope === 'global'
+    ? kind === 'mcps' ? app?.globalMcps
+      : kind === 'skills' ? app?.globalSkills
+      : (globalSource as Partial<ResourceItems> | undefined)?.[kind]
+    : undefined)
   const generation = scope ? source?.resourceVersions?.[`${kind}:${scope}`] ?? 0 : 0
   const serverSnapshot = useMemo<Snapshot<K>>(() => ({
     items: (initial as ResourceItems[K] | undefined) ??

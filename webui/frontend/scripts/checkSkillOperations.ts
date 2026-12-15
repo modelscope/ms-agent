@@ -599,38 +599,39 @@ try {
       localChanges.length = 0
     }
     const allSkills = ['/api/skills?scope=global', '/api/skills?scope=project%3Aone', '/api/skills?scope=project%3Atwo']
+    const allMcps = ['/api/mcps?scope=global', '/api/mcps?scope=project%3Aone', '/api/mcps?scope=project%3Atwo']
     const projectSkill = { ...skill, scope: 'project:one' as const, enabled: false }
     writeData = projectSkill
     await api.updateSkill(skill.id, { enabled: false })
-    assert.deepEqual(localChanges, [{ path: '/api/skills/fixture', scopes: ['project:one'] }])
-    await flushReads(['/api/skills?scope=project%3Aone'])
+    assert.deepEqual(localChanges, [{ path: '/api/skills/fixture' }])
+    await flushReads(allSkills)
 
     writeData = skill
     await api.createSkill({ name: skill.name, scope: 'global', kind: 'bundle', content: skill.content, enabled: true })
-    assert.deepEqual(localChanges, [{ path: '/api/skills', scopes: undefined }])
+    assert.deepEqual(localChanges, [{ path: '/api/skills' }])
     await flushReads(allSkills)
 
     const sourceId = 'src::' + Buffer.from('project:one\x1ffixture').toString('base64url')
     writeStatus = 204
     await api.deleteSkill(sourceId)
-    assert.deepEqual(localChanges, [{ path: `/api/skills/${encodeURIComponent(sourceId)}`, scopes: ['project:one'] }])
-    await flushReads(['/api/skills?scope=project%3Aone'])
-    await api.deleteSkill('legacy-unknown-scope')
-    assert.deepEqual(localChanges, [{ path: '/api/skills/legacy-unknown-scope', scopes: undefined }])
+    assert.deepEqual(localChanges, [{ path: `/api/skills/${encodeURIComponent(sourceId)}` }])
     await flushReads(allSkills)
-    console.log('PASS skill toggle/create/delete refresh without SSE, with safe broad global and unknown-ID fallbacks')
+    await api.deleteSkill('legacy-unknown-scope')
+    assert.deepEqual(localChanges, [{ path: '/api/skills/legacy-unknown-scope' }])
+    await flushReads(allSkills)
+    console.log('PASS skill toggle/create/delete refresh without SSE via broad path notifications')
 
     writeStatus = 200
     writeData = []
     await api.replaceMcps('project:one', [])
-    assert.deepEqual(localChanges, [{ path: '/api/mcps', scopes: ['project:one'] }])
-    await flushReads(['/api/mcps?scope=project%3Aone'])
+    assert.deepEqual(localChanges, [{ path: '/api/mcps' }])
+    await flushReads(allMcps)
     const mcpId = Buffer.from('project:two\x1ffixture').toString('base64url')
     writeStatus = 204
     await api.deleteMcp(mcpId)
-    assert.deepEqual(localChanges, [{ path: `/api/mcps/${mcpId}`, scopes: ['project:two'] }])
-    await flushReads(['/api/mcps?scope=project%3Atwo'])
-    console.log('PASS empty MCP replacement and bodyless deletion retain precise scopes without touching skills')
+    assert.deepEqual(localChanges, [{ path: `/api/mcps/${mcpId}` }])
+    await flushReads(allMcps)
+    console.log('PASS empty MCP replacement and bodyless deletion refresh MCP scopes without touching skills')
 
     writeStatus = 200
     writeData = {}
@@ -652,12 +653,12 @@ try {
     window.addEventListener('msa:project-settings-changed', onSettings)
     try {
       await api.putInstruction('project:one', 'new instructions', '')
-      assert.deepEqual(localChanges, [{ path: '/api/instructions', scopes: ['project:one'] }])
+      assert.deepEqual(localChanges, [{ path: '/api/instructions' }])
       await flushReads([])
       await api.putProfile({ description: 'new profile' })
       await flushReads([])
       assert.deepEqual(settingsChanges, [
-        { kind: 'instructions', scopes: ['project:one'] }, { kind: 'profile', scopes: undefined }
+        { kind: 'instructions', scopes: undefined }, { kind: 'profile', scopes: undefined }
       ])
     } finally { window.removeEventListener('msa:project-settings-changed', onSettings) }
     console.log('PASS local instruction/profile writes notify uncached widgets without fetching unrelated lists')
@@ -667,7 +668,7 @@ try {
     // API and SSE changes must union scopes instead of duplicating reads.
     queue.enqueue({ path: '/api/skills/fixture', scopes: ['project:one', 'project:two'] })
     queue.enqueue({ path: '/api/skills/another', scopes: ['project:one'] })
-    await flushReads(['/api/skills?scope=project%3Aone', '/api/skills?scope=project%3Atwo'])
+    await flushReads(allSkills)
     await api.updateSkill(skill.id, { enabled: false })
     queue.enqueue({ path: '/api/skills/fixture' })
     queue.enqueue({ path: '/api/skills/fixture', scopes: ['project:two'] })
@@ -750,10 +751,10 @@ try {
 
     writeData = { id: 'one', name: 'renamed' }
     await api.updateProject('one', { name: 'renamed' })
-    assert.deepEqual(localChanges, [{ path: '/api/projects/one', scopes: undefined }])
+    assert.deepEqual(localChanges, [{ path: '/api/projects/one' }])
     await flushReads([])
     await api.createProject({ name: 'created' })
-    assert.deepEqual(localChanges, [{ path: '/api/projects', scopes: undefined }])
+    assert.deepEqual(localChanges, [{ path: '/api/projects' }])
     await flushReads([])
     assert.equal(localRevalidations, 2)
     console.log('PASS committed project changes refresh locally independently of later workflow steps')

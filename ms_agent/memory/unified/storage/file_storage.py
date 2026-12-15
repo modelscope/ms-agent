@@ -217,7 +217,6 @@ class FileMemoryStorage:
         self._cache_stat = stat_key
         return content
 
-    @locked(lambda self, *args, **kwargs: self.memory_path)
     def _write(self, content: str) -> None:
         try:
             atomic_write_text(self.memory_path, content)

@@ -44,8 +44,6 @@ class EventBus:
                 try:
                     loop.call_soon_threadsafe(self._deliver, q, event)
                 except RuntimeError:
-                    if not loop.is_closed():
-                        raise
                     # A loop closed after the snapshot cannot consume notices.
                     self._unregister(q)
 

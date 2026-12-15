@@ -1023,6 +1023,28 @@ def test_dedup_upload_reuses_identical_bytes():
         before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
 
 
+@pytest.mark.parametrize('initial', [None, b'first', b'same'])
+def test_dedup_upload_rejects_destination_changed_after_selection(monkeypatch, initial):
+    pid = _new_project('ws-dedup-changed')
+    if initial is not None:
+        workspace.save_upload(pid, 'a.txt', initial)
+    select = workspace._dedup_target
+    selected = []
+
+    def changed(*args):
+        target, reuse = select(*args)
+        target.write_bytes(b'external-content')
+        selected.append(target)
+        return target, reuse
+
+    monkeypatch.setattr(workspace, '_dedup_target', changed)
+    with pytest.raises(Conflict):
+        workspace.save_upload(pid, 'a.txt', b'same', dedup=True)
+    assert selected[0].read_bytes() == b'external-content'
+    if initial == b'first':
+        assert workspace.get_file(pid, 'a.txt').content == 'first'
+
+
 def test_listing_carries_content_type():
     pid = _new_project("ws-list")
     workspace.save_upload(pid, "data.json", b"{}")

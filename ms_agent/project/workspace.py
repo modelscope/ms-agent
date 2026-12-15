@@ -216,8 +216,8 @@ class Workspace:
 
     def _resolve_mutation_safe(self, rel_path: str, state_aliases=None) -> Path:
         """Keep user mutations away from OS-locked Skill bookkeeping."""
-        from ms_agent.project.paths import global_home
         from ms_agent.skill.management.usage import (_admission_directory,
+                                                     is_managed_state_parent,
                                                      managed_skill_state_aliases)
 
         # Check lexical and resolved paths so symlink aliases cannot hide reserved state.
@@ -233,9 +233,7 @@ class Workspace:
                 if candidate.name.casefold() != 'skill-state':
                     continue
                 parent = candidate.parent
-                if (parent.name.casefold() in ('.ms_agent', '.ms-agent')
-                        or parent.resolve() == global_home().resolve()
-                        or (parent / 'skill-installs.json').exists()):
+                if is_managed_state_parent(parent):
                     raise PermissionError(
                         f'Reserved Skill state cannot be modified: {rel_path}')
         if state_aliases is None:

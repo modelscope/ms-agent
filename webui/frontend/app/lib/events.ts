@@ -195,16 +195,15 @@ export function matchesSettingsChange(change: SettingsChange, kinds?: SettingsKi
 }
 
 export function useOnProjectSettingsChanged(callback: () => void, kinds?: SettingsKind[], scope?: Scope) {
-  const filter = kinds?.join(',')
   useEffect(() => {
     if (typeof window === 'undefined') return
     const handler = (event: Event) => {
       const change = (event as CustomEvent<SettingsChange>).detail ?? {}
-      if (matchesSettingsChange(change, filter?.split(',') as SettingsKind[] | undefined, scope)) callback()
+      if (matchesSettingsChange(change, kinds, scope)) callback()
     }
     window.addEventListener('msa:project-settings-changed', handler)
     return () => window.removeEventListener('msa:project-settings-changed', handler)
-  }, [callback, filter, scope])
+  }, [callback, kinds, scope])
 }
 
 // ─── Project list (create / rename / delete a project) ─────────────────────

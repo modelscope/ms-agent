@@ -1600,6 +1600,88 @@ def test_legacy_path_import_gates_input_before_config_and_index(
 
 
 @pytest.mark.parametrize('path_content', [False, True])
+def test_legacy_path_import_cannot_recreate_deleted_project(
+        api, monkeypatch, path_content):
+    from app.backends.ms_agent.common import pm
+
+    client, source = api
+    project = client.post('/api/projects', json={
+        'name': 'legacy-import-delete',
+    }).json()['data']
+    scope = 'project:' + project['id']
+    project_path = Path(project['local_path'])
+    entered, release = Event(), Event()
+    resolve_scope = management.sdk_scope
+
+    def paused(value):
+        sdk = resolve_scope(value)
+        if value == scope:
+            entered.set()
+            assert release.wait(5)
+        return sdk
+
+    monkeypatch.setattr(management, 'sdk_scope', paused)
+    endpoint = '/api/skills' if path_content else '/api/skills/import-path'
+    body = ({'name': 'fixture', 'content': str(source.root), 'scope': scope}
+            if path_content else {'path': str(source.root), 'scope': scope})
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        importing = pool.submit(client.post, endpoint, json=body)
+        try:
+            assert entered.wait(5)
+            deleted = client.delete('/api/projects/' + project['id'])
+            assert deleted.status_code == 200, deleted.text
+            assert pm().get(project['id']) is None
+            assert not project_path.exists()
+        finally:
+            release.set()
+        response = importing.result(5)
+    assert not project_path.exists(), 'Import gates resurrected the deleted project'
+    assert response.status_code == 409, response.text
+    assert 'The project no longer exists.' in response.text
+    assert (source.root / 'fixture/SKILL.md').exists()
+
+
+@pytest.mark.parametrize('path_content', [False, True])
+def test_legacy_path_import_holds_project_lifecycle_through_copy(
+        api, monkeypatch, path_content):
+    from app.backends.ms_agent import skills
+    from ms_agent.utils.file_lock import file_lock
+
+    client, source = api
+    project = client.post('/api/projects', json={
+        'name': 'legacy-import-admission',
+    }).json()['data']
+    scope = 'project:' + project['id']
+    copy_tree = skills._copy_skill_tree
+    copied = []
+
+    def acquire():
+        try:
+            with file_lock(Path(management.home()) / 'project-skill-lifecycle',
+                           timeout=0):
+                return True
+        except TimeoutError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def checked_copy(*args, **kwargs):
+            assert not pool.submit(acquire).result(5)
+            copied.append(args[0])
+            return copy_tree(*args, **kwargs)
+
+        monkeypatch.setattr(skills, '_copy_skill_tree', checked_copy)
+        response = client.post(
+            '/api/skills' if path_content else '/api/skills/import-path',
+            json=({'name': 'fixture', 'content': str(source.root), 'scope': scope}
+                  if path_content else {'path': str(source.root), 'scope': scope}))
+        assert response.status_code == 201, response.text
+        assert copied == [source.root / 'fixture']
+        assert pool.submit(acquire).result(5)
+    assert (Path(project['local_path']) / '.ms_agent/skills/fixture/SKILL.md'
+            ).read_text() == (source.root / 'fixture/SKILL.md').read_text()
+
+
+@pytest.mark.parametrize('path_content', [False, True])
 @pytest.mark.parametrize('cleanup_error', [False, True])
 def test_committed_legacy_import_survives_notification_failure(
         api, monkeypatch, path_content, cleanup_error):

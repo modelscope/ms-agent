@@ -71,13 +71,11 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
         if (!isCurrent(target) || target.refreshRevision !== refreshVersion) return
         target.refreshError = null
         target.needsAuthority = false
-        if (modelSettled && target.modelRevision === modelVersion
-          && target.settledModelRevision === modelVersion) {
+        if (modelSettled && target.modelRevision === modelVersion && target.settledModelRevision === modelVersion) {
           target.saved = target.selected = session.model_id || ''
         }
-        if (modelSettled && target.modelRevision === modelVersion
-          && target.settledModelRevision === modelVersion && thinkingSettled
-          && target.thinkingRevision === thinkingVersion && target.settledThinkingRevision === thinkingVersion) {
+        if (modelSettled && target.modelRevision === modelVersion && target.settledModelRevision === modelVersion
+          && thinkingSettled && target.thinkingRevision === thinkingVersion && target.settledThinkingRevision === thinkingVersion) {
           target.savedEfforts = target.efforts = session.reasoning_efforts ?? {}
         }
         changed(target)
@@ -178,16 +176,14 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
       if (target.modelRevision === version) target.modelError = failure
       if (isCurrent(target) && target.modelRevision === version) {
         // Thinking changes cannot supersede a partial model save's rollback.
-        if (target.sessionId) {
-          try {
-            const session = await Promise.race([
-              api.getSession(target.sessionId, { silent: true, fresh: true, signal: target.reads.signal }),
-              target.detached.promise.then(() => null)
-            ])
-            if (session && isCurrent(target) && target.modelRevision === version) target.saved = session.model_id || ''
-          } catch { /* keep the last persisted selection */ }
-        }
+        const session = target.sessionId
+          ? await Promise.race([
+            api.getSession(target.sessionId, { silent: true, fresh: true, signal: target.reads.signal }),
+            target.detached.promise.then(() => null)
+          ]).catch(() => null)
+          : null
         if (isCurrent(target) && target.modelRevision === version) {
+          if (session) target.saved = session.model_id || ''
           target.selected = target.saved
           emit()
         }
@@ -217,16 +213,14 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
     }, async (failure) => {
       if (target.thinkingRevision === version) target.thinkingError = failure
       if (isCurrent(target) && target.thinkingRevision === version) {
-        if (target.sessionId) {
-          try {
-            const session = await Promise.race([
-              api.getSession(target.sessionId, { silent: true, fresh: true, signal: target.reads.signal }),
-              target.detached.promise.then(() => null)
-            ])
-            if (session && isCurrent(target) && target.thinkingRevision === version) target.savedEfforts = session.reasoning_efforts ?? {}
-          } catch { /* keep the last persisted efforts */ }
-        }
+        const session = target.sessionId
+          ? await Promise.race([
+            api.getSession(target.sessionId, { silent: true, fresh: true, signal: target.reads.signal }),
+            target.detached.promise.then(() => null)
+          ]).catch(() => null)
+          : null
         if (isCurrent(target) && target.thinkingRevision === version) {
+          if (session) target.savedEfforts = session.reasoning_efforts ?? {}
           target.efforts = target.savedEfforts
           emit()
         }

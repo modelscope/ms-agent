@@ -170,7 +170,7 @@ def identify(skill_id):
     sdk = sdk_scope(scope)
     effective = _skill_dir_for(skill_id)
     expected = service().tree(sdk) / runtime_id
-    if effective is None or effective.resolve() != expected:
+    if effective.resolve() != expected:
         raise HTTPException(409,
                             'Another source currently supplies this Skill.')
     for identity, row in service().installations(sdk).items():
@@ -320,20 +320,12 @@ def coordinated_mutation(scope_for, *, input_paths_for=None):
             sdk = sdk_scope(scope)
             from app.backends.ms_agent.skill_index import skill_index
 
-            read_scope = skill_index.read_scope(scope, sdk.project_path)
             input_paths = (input_paths_for(*args, **kwargs)
                            if input_paths_for is not None else ())
-            if input_paths:
-                from ms_agent.config.skills_manager import SkillsConfigManager
-                from ms_agent.skill.management.usage import skill_scope_read
-
-                read_scope = skill_scope_read(
-                    SkillsConfigManager(global_dir=home()), sdk.project_path,
-                    include_global=True,
-                    input_paths=input_paths)
             try:
                 # Input and configured gates precede config, mutation and index.
-                with read_scope:
+                with skill_index.read_scope(scope, sdk.project_path,
+                                            input_paths=input_paths):
                     with skill_mutation(service().tree(sdk)):
                         result = function(*args, **kwargs)
             except SkillManagementError as exc:

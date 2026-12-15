@@ -84,8 +84,13 @@ class TestWorkspace:
             pool.submit(ws.write_file, 'after.txt', 'released').result(timeout=5)
 
     @pytest.mark.parametrize('relative', ['.', '..' + '/workspace'])
-    def test_delete_workspace_root_is_rejected(self, ws, relative):
+    def test_delete_workspace_root_is_rejected(self, ws, relative, monkeypatch):
         ws.write_file('retained.txt', 'original')
+
+        def rejected(*paths):
+            pytest.fail('Root deletion must not enter mutation admission')
+
+        monkeypatch.setattr(ws, 'mutation_lock', rejected)
         with pytest.raises(PermissionError, match='workspace root'):
             ws.delete(relative)
         assert ws.read_file('retained.txt') == 'original'

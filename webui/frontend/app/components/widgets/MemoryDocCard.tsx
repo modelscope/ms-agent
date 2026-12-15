@@ -4,7 +4,8 @@ import { CodeEditor } from '~/components/common/CodeEditor'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { EmptyState } from '~/components/common/EmptyState'
 import { Markdown } from '~/components/common/Markdown'
-import { api, ApiError } from '~/lib/api'
+import { api } from '~/lib/api'
+import { confirmDocumentOverwrite } from '~/lib/documentConflict'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { Project } from '~/lib/types'
@@ -108,9 +109,10 @@ export function MemoryDocCard({ project }: { project: Project }) {
   // Listen for memory writes; project configuration changes flow through props.
   useOnProjectSettingsChanged(refresh, ['memory'], `project:${project.id}`)
 
+  const isCurrent = () => activeProjectId.current === project.id && editRevision.current === editorRevision
+
   const openEditor = () => {
-    if (!loaded || !memoryOn || activeProjectId.current !== project.id
-      || editRevision.current !== editorRevision) return
+    if (!loaded || !memoryOn || !isCurrent()) return
     editRevision.current++
     setEditingProjectId(project.id)
     if (editingProjectId !== project.id || !dirty) {
@@ -123,23 +125,20 @@ export function MemoryDocCard({ project }: { project: Project }) {
   }
 
   const changeDraft = (next: string) => {
-    if (!loaded || !memoryOn || !open || editingProjectId !== project.id
-      || activeProjectId.current !== project.id
-      || editRevision.current !== editorRevision) return
+    if (!loaded || !memoryOn || !open || editingProjectId !== project.id || !isCurrent()) return
     editRevision.current++
     setDraft(next)
   }
 
   const resetDraft = () => {
-    if (!loaded || !memoryOn || !open || activeProjectId.current !== project.id
-      || editingProjectId !== project.id || editRevision.current !== editorRevision) return
+    if (!loaded || !memoryOn || !open || editingProjectId !== project.id || !isCurrent()) return
     editRevision.current++
     setDraft(content)
     setDraftBase(content)
   }
 
   const closeEditor = () => {
-    if (activeProjectId.current !== project.id || editRevision.current !== editorRevision) return
+    if (!isCurrent()) return
     editRevision.current++
     confirmation.current?.destroy()
     confirmation.current = null
@@ -148,15 +147,14 @@ export function MemoryDocCard({ project }: { project: Project }) {
 
   const save = async () => {
     if (!loaded || !memoryOn || !open || editingProjectId !== project.id
-      || activeProjectId.current !== editingProjectId
-      || editRevision.current !== editorRevision
+      || !isCurrent()
       || pendingWrites.current.has(editingProjectId) || confirmation.current) return
     const projectId = editingProjectId
     const revision = editRevision.current
     const epoch = requestEpoch.current
-    const isCurrent = () => activeProjectId.current === projectId && requestEpoch.current === epoch
+    const isSameEpoch = () => activeProjectId.current === projectId && requestEpoch.current === epoch
     const accept = (saved: { content: string }) => {
-      if (!isCurrent()) return
+      if (!isSameEpoch()) return
       requestRevision.current++
       setContent(saved.content)
       setDraftBase(saved.content)
@@ -175,20 +173,18 @@ export function MemoryDocCard({ project }: { project: Project }) {
     try {
       accept(await api.putMemoryDoc(projectId, draft, draftBase, { silent: [409] }))
     } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409 || !isCurrent()) return
-      const latest = await api.getMemoryDoc(projectId, { fresh: true }).catch(() => null)
-      if (!latest || !isCurrent() || editRevision.current !== revision) return
-      setContent(latest.content)
-      confirmation.current = modal.confirm({
-        title: t.widgets.documentConflictTitle,
-        content: t.widgets.documentConflictHint,
-        okText: t.resources.jsonOverwrite,
-        cancelText: t.widgets.cancel,
-        onOk: async () => {
-          if (!isCurrent() || editRevision.current !== revision) return
-          accept(await api.putMemoryDoc(projectId, draft, latest.content))
+      await confirmDocumentOverwrite({
+        error,
+        t,
+        modal,
+        confirmation,
+        isCurrent: isSameEpoch,
+        draftUnchanged: () => editRevision.current === revision,
+        fetchLatest: () => api.getMemoryDoc(projectId, { fresh: true }),
+        overwrite: async (latestContent) => {
+          accept(await api.putMemoryDoc(projectId, draft, latestContent))
         },
-        afterClose: () => { confirmation.current = null }
+        onLatest: (latestContent) => setContent(latestContent)
       })
     } finally {
       pendingWrites.current.delete(projectId)

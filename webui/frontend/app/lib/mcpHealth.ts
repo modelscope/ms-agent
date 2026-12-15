@@ -9,7 +9,6 @@ export interface McpHealthState {
 }
 const PENDING: McpHealthState = { rows: {}, sweeping: true }
 let state = PENDING
-let currentRows = state.rows
 let generation = 0
 let fetchedAt = 0
 let inFlight: Promise<void> | null = null
@@ -35,7 +34,6 @@ export function sweepMcpHealth(force = false): Promise<void> {
   if (force) {
     generation++
     fetchedAt = 0
-    currentRows = {}
     set({ rows: {}, sweeping: true })
   }
   if (inFlight && !force) return inFlight
@@ -46,8 +44,10 @@ export function sweepMcpHealth(force = false): Promise<void> {
   const request = api.listMcpHealth(force ? { fresh: true } : undefined).then((rows) => {
     if (current !== generation) return
     fetchedAt = Date.now()
-    currentRows = Object.fromEntries(rows.map((row) => [row.id, prefer(currentRows[row.id], row)]))
-    set({ rows: currentRows, sweeping: false })
+    set({
+      rows: Object.fromEntries(rows.map((row) => [row.id, prefer(state.rows[row.id], row)])),
+      sweeping: false
+    })
   }).catch(() => {
     if (current === generation) set({ ...state, sweeping: false })
   }).finally(() => {
@@ -62,8 +62,7 @@ export async function testMcpHealth(id: string): Promise<McpHealth> {
   const current = generation
   const row = await api.checkMcpHealth(id)
   if (current === generation) {
-    const next = prefer(currentRows[row.id], row)
-    currentRows = { ...currentRows, [row.id]: next }
+    const next = prefer(state.rows[row.id], row)
     set({ ...state, rows: { ...state.rows, [row.id]: next } })
   }
   return row
@@ -75,7 +74,6 @@ export function invalidateMcpHealth() {
     generation++
     inFlight = null
     fetchedAt = 0
-    currentRows = {}
     set({ rows: {}, sweeping: false })
   }
 }

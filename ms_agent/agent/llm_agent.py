@@ -377,8 +377,7 @@ class LLMAgent(Agent):
         sources = getattr(skills, 'sources', None)
         if sources:
             paths.extend(source.path for source in sources
-                         if source.type in (SkillSourceType.LOCAL_DIR.value,
-                                            SkillSourceType.LOCAL_DIR)
+                         if source.type == SkillSourceType.LOCAL_DIR.value
                          and getattr(source, 'path', None))
         else:
             raw_paths = getattr(skills, 'path', None) or []
@@ -959,9 +958,7 @@ class LLMAgent(Agent):
             if not items:
                 break
             for item in items:
-                if 'initialization_error' in item['prepared']:
-                    raise ValueError(
-                        str(item['prepared']['initialization_error']))
+                controller._validate_steering_preparation(item['prepared'])
             for item in items:
                 prepared = item['prepared']
                 message = Message(

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { App } from 'antd'
-import { api, ApiError } from '~/lib/api'
+import { api } from '~/lib/api'
+import { confirmDocumentOverwrite } from '~/lib/documentConflict'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { Scope } from '~/lib/types'
@@ -107,20 +108,18 @@ export function InstructionsCard({ scope }: { scope: Scope }) {
     try {
       accept(await api.putInstruction(scope, content, savedContent.current, { silent: [409] }))
     } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409 || !isCurrent()) return
-      conflicted.current = true
-      const latest = await api.getInstruction(scope, { fresh: true }).catch(() => null)
-      if (!latest || !isCurrent() || draftRevision.current !== draftAtSave) return
-      confirmation.current = modal.confirm({
-        title: t.widgets.documentConflictTitle,
-        content: t.widgets.documentConflictHint,
-        okText: t.resources.jsonOverwrite,
-        cancelText: t.widgets.cancel,
-        onOk: async () => {
-          if (!isCurrent() || draftRevision.current !== draftAtSave) return
-          accept(await api.putInstruction(scope, content, latest.content))
+      await confirmDocumentOverwrite({
+        error,
+        t,
+        modal,
+        confirmation,
+        isCurrent,
+        draftUnchanged: () => draftRevision.current === draftAtSave,
+        fetchLatest: () => api.getInstruction(scope, { fresh: true }),
+        overwrite: async (latestContent) => {
+          accept(await api.putInstruction(scope, content, latestContent))
         },
-        afterClose: () => { confirmation.current = null }
+        onConflict: () => { conflicted.current = true }
       })
     } finally {
       if (isCurrent()) {

@@ -136,16 +136,13 @@ class Conversation:
         command = router.resolve(router.parse_input(prompt)[0]) if prompt.startswith('/') else None
         if command is not None and self.controller.active_turn:
             raise Conflict('Administrative commands are available after the current task finishes')
-        marker = None
         if skills or '/' in prompt:
             expanded = chat._expand_skill_request(rt, prompt, skills)
             if expanded:
-                kind, prompt, marker = expanded
+                kind, prompt, expanded_marker = expanded
                 if kind != 'submit':
                     raise BadRequest('This command cannot be submitted as a message')
-        # Always preserve the original display text, including attachment refs.
-        marker = marker or {'original_text': chat._compose_turn(req.message)[0],
-                            'skill_ids': skills}
+                marker = expanded_marker or marker
         if isinstance(req.message.content, list):
             marker['segments'] = [s.model_dump() for s in req.message.content]
         message = Message(role='user', content=prompt)
@@ -307,7 +304,7 @@ class Conversation:
                 self.controller.log.record_loop_end({
                     'duration_ms': int((time.monotonic() - self.started_at) * 1000),
                     'changed_files': []})
-                if not self.viewers and not self.controller.stopping:
+                if not self.viewers:
                     from app.backends.ms_agent import sidecar
                     sidecar.merge('sessions', self.session.id, {'unread': True})
             self.controller.hold('error')

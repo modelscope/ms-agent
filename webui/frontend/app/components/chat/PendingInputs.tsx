@@ -275,18 +275,18 @@ export function PendingInputs({
     setDragging(null)
     setDragPoint(null)
   }
-  const dragged = inputs.find((item) => item.input_id === dragging)
-  const dragContent =
-    dragged &&
-    (typeof dragged.request.message.content === 'string'
-      ? dragged.request.message.content
-      : dragged.request.message.content
+  const messageText = (message: PendingInput['request']['message']) =>
+    typeof message.content === 'string'
+      ? message.content
+      : message.content
           .map((segment) =>
             segment.type === 'text'
               ? segment.text
               : `/${segment.name || segment.id}`
           )
-          .join(' '))
+          .join(' ')
+  const dragged = inputs.find((item) => item.input_id === dragging)
+  const dragContent = dragged && messageText(dragged.request.message)
   const hasDragContent = !!dragContent?.trim()
   const dragFileNames = dragged?.request.message.files
     ?.map((file) => `[${file.name}]`)
@@ -333,16 +333,7 @@ export function PendingInputs({
       >
         <div ref={contentRef} className="relative flex flex-col gap-1.5">
           {visibleInputs.map((item, index) => {
-            const content =
-              typeof item.request.message.content === 'string'
-                ? item.request.message.content
-                : item.request.message.content
-                    .map((segment) =>
-                      segment.type === 'text'
-                        ? segment.text
-                        : `/${segment.name || segment.id}`
-                    )
-                    .join(' ')
+            const content = messageText(item.request.message)
             const hasContent = content.trim().length > 0
             const fileNames = item.request.message.files
               ?.map((file) => `[${file.name}]`)

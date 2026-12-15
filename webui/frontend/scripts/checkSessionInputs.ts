@@ -4,6 +4,7 @@ import { acknowledgeInput, acknowledgePromotion, conversationMessages, conversat
 import type { AgentChunk, AgentInput } from '~/lib/agentProvider'
 import { ApiError, api } from '~/lib/api'
 import { draftFromMessage, readComposerDraft, saveComposerDraft, shouldRestoreSubmittedDraft } from '~/lib/composerDraft'
+import { createSessionModelState } from '~/lib/sessionModel'
 
 const input = (id: string): PendingInput => ({ input_id: id,
   request: { message: { role: 'user', content: id } }, delivery: 'steer',
@@ -545,6 +546,58 @@ for (const project_id of [null, 'upgrade-project']) await withInputSubmitter(ini
   synchronized.response.resolve(receiptFor(synchronized.request, control.state))
   await fourth
 })
+
+{
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const originalGet = api.getSession
+  const originalModel = api.updateSessionModel
+  const originalThinking = api.updateSessionThinking
+  type Session = Awaited<ReturnType<typeof api.getSession>>
+  const session = (modelId: string) => ({ model_id: modelId, reasoning_efforts: {} }) as Session
+  const recovery = deferred<Session>()
+  const staleRefresh = deferred<Session>()
+  const recoveryStarted = deferred<void>()
+  const refreshStarted = deferred<void>()
+  let reads = 0
+  let disconnect: (() => void) | undefined
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
+  try {
+    api.getSession = async () => {
+      if (++reads === 1) return session('A')
+      if (reads === 2) { recoveryStarted.resolve(); return recovery.promise }
+      if (reads === 3) { refreshStarted.resolve(); return staleRefresh.promise }
+      return session('D')
+    }
+    const failure = new Error('Partial model save failed')
+    api.updateSessionModel = async () => { throw failure }
+    api.updateSessionThinking = async () => session('A')
+    const selection = createSessionModelState('A', {}, () => {})
+    disconnect = selection.connect('model-recovery-session', () => {})
+    assert.equal(await selection.ready(), 'A')
+    const modelSave = selection.select('provider', 'C').catch(error => {
+      assert.equal(error, failure)
+    })
+    await recoveryStarted.promise
+    await selection.setThinking('C', 'high')
+    const refresh = selection.refresh()
+    await refreshStarted.promise
+    recovery.resolve(session('B'))
+    await modelSave
+    assert.equal(selection.getSnapshot().modelId, 'B')
+    staleRefresh.resolve(session('A'))
+    await refresh
+    assert.equal(selection.getSnapshot().modelId, 'B', 'a refresh started before rollback settled cannot replace its result')
+    await selection.refresh()
+    assert.equal(selection.getSnapshot().modelId, 'D', 'a refresh after settlement still accepts authoritative changes')
+  } finally {
+    disconnect?.()
+    api.getSession = originalGet
+    api.updateSessionModel = originalModel
+    api.updateSessionThinking = originalThinking
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+}
 
 const savedStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
 try {

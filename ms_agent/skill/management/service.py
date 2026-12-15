@@ -501,7 +501,6 @@ class SkillManagementService:
         return await _finish_cleanup(complete_io(worker))
 
     async def prepare_install(self, scope, source_snapshot_id, candidate_ids):
-        self._ensure_open()
         return await self._run_owned(self._prepare_local, self._prepare_install,
                                      scope, source_snapshot_id,
                                      list(candidate_ids))
@@ -932,8 +931,8 @@ class SkillManagementService:
             raise SkillManagementError('INVALID_REQUEST',
                                        'Invalid apply request.')
         plan = await complete_io(self.get_plan, plan_id)
-        # This runs after the operation semaphore admits queued work. Each
-        # individual commit also validates while owning the deletion lifecycle.
+        # Each individual commit also validates while owning the deletion
+        # lifecycle.
         await complete_io(self.validate_scope, plan.scope)
         results = []
         for item in plan.items:
@@ -993,7 +992,7 @@ class SkillManagementService:
             pass
 
     @contextmanager
-    def _commit_gate(self, scope, kind, tree):
+    def _commit_gate(self, scope, tree):
         # Keep deletion excluded until all content and recovery writes finish.
         # Crucially this precedes gates which create files under the workspace.
         with self._project_lifecycle(scope):
@@ -1052,7 +1051,7 @@ class SkillManagementService:
                 'SAFETY_REVIEW_REQUIRED',
                 'Review the Skill safety findings before installing.')
         target = tree / item['runtime_skill_id']
-        with self._commit_gate(scope, plan['kind'], tree) as settings, file_lock(
+        with self._commit_gate(scope, tree) as settings, file_lock(
                 records_path):
             self._recover_locked(scope)
             data = self._read_records(scope)

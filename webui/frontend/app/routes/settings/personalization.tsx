@@ -6,7 +6,8 @@ import {
 } from '~/components/project/MemoryModelConfig'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { MsaTextArea } from '~/components/common/MsaTextArea'
-import { api, ApiError, orThrow } from '~/lib/api'
+import { api, orThrow } from '~/lib/api'
+import { confirmDocumentOverwrite } from '~/lib/documentConflict'
 import { useLoaderData } from 'react-router'
 import { loadResourceSnapshot, useAgentSettings } from '~/lib/resources'
 import { useOnProjectSettingsChanged } from '~/lib/events'
@@ -133,20 +134,18 @@ export default function PersonalizationSettings() {
     try {
       accept(await api.putInstruction('global', content, instructionBaseline.current, { silent: [409] }))
     } catch (error) {
-      if (!(error instanceof ApiError) || error.status !== 409 || !mounted.current) return
-      instructionConflicted.current = true
-      const latest = await api.getInstruction('global', { fresh: true }).catch(() => null)
-      if (!latest || !mounted.current || version !== instructionVersion.current) return
-      confirmation.current = modal.confirm({
-        title: t.widgets.documentConflictTitle,
-        content: t.widgets.documentConflictHint,
-        okText: t.resources.jsonOverwrite,
-        cancelText: t.widgets.cancel,
-        onOk: async () => {
-          if (!mounted.current || version !== instructionVersion.current) return
-          accept(await api.putInstruction('global', content, latest.content))
+      await confirmDocumentOverwrite({
+        error,
+        t,
+        modal,
+        confirmation,
+        isCurrent: () => mounted.current,
+        draftUnchanged: () => version === instructionVersion.current,
+        fetchLatest: () => api.getInstruction('global', { fresh: true }),
+        overwrite: async (latestContent) => {
+          accept(await api.putInstruction('global', content, latestContent))
         },
-        afterClose: () => { confirmation.current = null }
+        onConflict: () => { instructionConflicted.current = true }
       })
     } finally {
       instructionPending.current = false

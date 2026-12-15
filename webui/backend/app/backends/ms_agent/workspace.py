@@ -994,9 +994,6 @@ def update_file(pid: str, path: str, body: WorkspaceFileUpdate) -> WorkspaceFile
         target = _safe(ws, path)
         try:
             with _open_file(ws.root, target) as source:
-                current = source.read()
-                if hashlib.sha256(current).hexdigest() != body.expected_version:
-                    raise Conflict("File changed since it was read. Reload before saving.")
                 original = os.fstat(source.fileno())
             data = body.content.encode("utf-8")
             metadata = _atomic_write(ws.root, target, data, original,
@@ -1014,8 +1011,6 @@ def delete_file(pid: str, path: str) -> None:
         raise BadRequest("The workspace root cannot be deleted.")
     with _write_lock(ws, path):
         target = _safe(ws, path)
-        if target == ws.root:
-            raise BadRequest("The workspace root cannot be deleted.")
         try:
             if _WINDOWS:
                 with _win_parent(ws.root, target) as api:
@@ -1066,8 +1061,6 @@ def move_file(pid: str, src: str, dst: str) -> WorkspaceFile:
             if s.name.casefold() in _MSA_DIRS or source_memory and not destination_memory:
                 raise BadRequest("Internal workspace folders must keep their protected paths.")
         if _WINDOWS:
-            if s == ws.root:
-                raise BadRequest("The workspace root cannot be moved.")
             with _win_parent(ws.root, s) as api, _win_parent(ws.root, d, create=True):
                 # Rename is non-overwriting and requires releasing the source's deny-delete handle.
                 with _win_handle(api, ws.root, s):
@@ -1101,7 +1094,7 @@ def _exists(root: Path, target: Path) -> bool:
         return False
 
 
-def _dedup_target(root: Path, base: Path, data: bytes) -> Path:
+def _dedup_target(root: Path, base: Path, data: bytes) -> tuple[Path, bool]:
     """Non-clobbering destination for a chat upload under ``user_files/``.
 
     The FIRST upload of a given browser file name keeps that name as-is. A
@@ -1112,11 +1105,11 @@ def _dedup_target(root: Path, base: Path, data: bytes) -> Path:
     counter.
     """
     if not _exists(root, base):
-        return base
+        return base, False
     try:
         with _open_file(root, base) as src:
             if src.read() == data:
-                return base  # identical re-upload of the first file → reuse
+                return base, True  # identical re-upload of the first file → reuse
     except OSError:
         pass
     ts = int(time.time() * 1000)
@@ -1126,7 +1119,7 @@ def _dedup_target(root: Path, base: Path, data: bytes) -> Path:
     while _exists(root, cand):
         cand = parent / f"{stem}-{ts}-{i}{suffix}"
         i += 1
-    return cand
+    return cand, False
 
 
 def save_upload(pid: str, rel: str, data: bytes, dedup: bool = False) -> WorkspaceFile:
@@ -1155,17 +1148,19 @@ def save_upload(pid: str, rel: str, data: bytes, dedup: bool = False) -> Workspa
             is_dir = base.is_dir()
         if is_dir:
             raise Conflict("A folder already exists at this path.")
-        target = _dedup_target(ws.root, base, data) if dedup else base
+        target, reuse = _dedup_target(ws.root, base, data) if dedup else (base, False)
         try:
-            try:
-                original = _stat(ws.root, target)
-            except FileNotFoundError:
-                original = None
-            if dedup and original is not None:
+            if reuse:
                 with _open_file(ws.root, target) as source:
-                    if source.read() == data:
-                        return _entry(pid, ws.root, target, os.fstat(source.fileno()))
-                raise Conflict("Upload destination changed during access.")
+                    if source.read() != data:
+                        raise Conflict("Upload destination changed during access.")
+                    return _entry(pid, ws.root, target, os.fstat(source.fileno()))
+            original = None
+            if not dedup:
+                try:
+                    original = _stat(ws.root, target)
+                except FileNotFoundError:
+                    pass
             metadata = _atomic_write(ws.root, target, data, original)
             return _entry(pid, ws.root, target, metadata)
         except OSError:

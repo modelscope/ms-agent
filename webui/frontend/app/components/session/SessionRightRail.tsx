@@ -427,16 +427,12 @@ export function SessionRightRail({
 
   // Everything holding text that is not on disk: the parked buffers plus the open
   // one, if it has been edited.
-  const unsavedPaths = Object.entries(stash)
-    .filter(([path, buffer]) => isBufferDirty(prevProjectRef.current, path, buffer.draft, buffer.disk, buffer.changed))
-    .map(([path]) => path)
-  if (selectedFile && dirty) unsavedPaths.push(selectedFile)
-  unsavedPaths.sort()
-  const dirtyKeys = useMemo(
-    () => unsavedPaths.map((p) => `file:${p}`),
-    [unsavedPaths]
-  )
   const unsavedEntries = collectUnsaved()
+  const unsavedPaths = unsavedEntries
+    .filter((entry) => entry.projectId === prevProjectRef.current)
+    .map((entry) => entry.path)
+    .sort()
+  const dirtyKeys = unsavedPaths.map((p) => `file:${p}`)
 
   // Set webkitdirectory attribute via DOM (React doesn't support it natively)
   useEffect(() => {
@@ -493,7 +489,6 @@ export function SessionRightRail({
     if (diskContent.current === null) return
     const revision = selectionRevision.current
     const scope = scopeRef.current
-    if (scope.projectId !== project.id) return
     let latest: string
     let version: string | null
     try {
@@ -662,7 +657,6 @@ export function SessionRightRail({
   // which goes back on top of the file's content so the user's edits survive the
   // round trip through another file.
   const loadPath = (path: string, restore: ParkedBuffer | null) => {
-    if (scopeRef.current.projectId !== project.id) return
     putSelectedFile(path)
     const revision = ++selectionRevision.current
     const scope = scopeRef.current
@@ -1091,25 +1085,24 @@ export function SessionRightRail({
       await Promise.all([...pendingWrites.current.values()].map(pending => pending.request))
   }
 
-  const saveSelected = async (quiet = false): Promise<boolean> => {
-    if (!mounted.current || scopeRef.current.projectId !== project.id) return false
+  const saveSelected = async () => {
+    if (!mounted.current) return
     const path = selectedFileRef.current
     const { draft: text, fileContent } = editorRef.current
-    if (!path || fileContent === null) return false
+    if (!path || fileContent === null) return
     const scope = scopeRef.current
     const selection = selectionScope.current
     const revision = selectionRevision.current
     const editorLifetime = lifetime.current
-    const interactive = !quiet && !savingAllRef.current
+    const interactive = !savingAllRef.current
     const res = await writeBuffer(project.id, path, text, bufferVersion.current)
-    if (interactive && mounted.current && lifetime.current === editorLifetime &&
+    if (interactive && lifetime.current === editorLifetime &&
       !savingAllRef.current && scopeRef.current === scope &&
       selectionScope.current === selection && selectionRevision.current === revision &&
       selectedFileRef.current === path) {
       if (res.status === 'failed') message.error(t.workspace.saveFailed)
       if (res.status === 'conflict') overwriteOpenFile()
     }
-    return res.status === 'saved'
   }
 
   const saveFile = async () => {
@@ -1139,10 +1132,10 @@ export function SessionRightRail({
     const selection = selectionScope.current
     const revision = selectionRevision.current
     const editorLifetime = lifetime.current
-    if (!mounted.current || !path || scope.projectId !== project.id || overwritePrompt.current ||
+    if (!mounted.current || !path || overwritePrompt.current ||
       pendingWrites.current.has(JSON.stringify([project.id, path]))) return
     let cancelled = false
-    const isCurrent = () => !cancelled && mounted.current && lifetime.current === editorLifetime &&
+    const isCurrent = () => !cancelled && lifetime.current === editorLifetime &&
       scopeRef.current === scope &&
       selectionScope.current === selection && selectionRevision.current === revision &&
       selectedFileRef.current === path && editorRef.current.fileContent !== null
@@ -1186,7 +1179,7 @@ export function SessionRightRail({
           if (res.status === 'failed' && isCurrent()) message.error(t.workspace.saveFailed)
         } finally {
           releasePrompt()
-          if (mounted.current && lifetime.current === editorLifetime) setSaving(false)
+          if (lifetime.current === editorLifetime) setSaving(false)
         }
         if (res?.status === 'conflict' && isCurrent() && !savingAllRef.current) {
           dialog.destroy()
@@ -1202,9 +1195,9 @@ export function SessionRightRail({
     const scope = scopeRef.current
     const selection = selectionScope.current
     const editorLifetime = lifetime.current
-    const isCurrent = () => mounted.current && lifetime.current === editorLifetime &&
+    const isCurrent = () => lifetime.current === editorLifetime &&
       scopeRef.current === scope && selectedFileRef.current === path && selectionScope.current === selection
-    if (!path || scope.projectId !== project.id || !isCurrent()) return
+    if (!path) return
     reloadDialog.current?.destroy()
     if (reloadDialog.current) fileDialogs.current.delete(reloadDialog.current)
     const request = ++reloadRequest.current

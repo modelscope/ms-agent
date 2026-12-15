@@ -93,11 +93,6 @@ export async function waitSkillOperation<T>(
       if (pollSignal.aborted) throw new SkillOperationError({ code: 'INTERRUPTED', message: 'Timed out' })
       throw error
     }
-    if (Date.now() > deadline)
-      throw new SkillOperationError({
-        code: 'INTERRUPTED',
-        message: 'Timed out'
-      })
     publish()
   }
   if (signal.aborted) throw new DOMException('Cancelled', 'AbortError')

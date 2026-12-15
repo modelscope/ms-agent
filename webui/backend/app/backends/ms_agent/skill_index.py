@@ -145,7 +145,8 @@ class SkillIndex:
         )
 
     @contextmanager
-    def read_scope(self, scope: str, project_path: str | None = None):
+    def read_scope(self, scope: str, project_path: str | None = None, *,
+                   input_paths=()):
         """Use the SDK's complete gate order before config and index locks."""
         from ms_agent.config.skills_manager import SkillsConfigManager
         from ms_agent.skill.management.usage import skill_scope_read
@@ -155,7 +156,8 @@ class SkillIndex:
         lifecycle = (pm().skill_lifecycle(project_path)
                      if project_path is not None else nullcontext())
         with lifecycle:
-            with skill_scope_read(manager, project_path, include_global=True):
+            with skill_scope_read(manager, project_path, include_global=True,
+                                  input_paths=input_paths):
                 yield self._scope_inputs(scope, project_path)
 
     def snapshot(

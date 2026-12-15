@@ -389,7 +389,7 @@ export function NewProjectModal({
           <div
             aria-disabled={submitting}
             className="flex cursor-pointer flex-col items-center gap-3 rounded-lg border border-dashed border-msa-line-2 bg-msa-fill-1 px-4 py-8 transition-colors hover:border-msa-purple-5"
-            onClick={() => { if (pendingSubmit.current === null) fileInputRef.current?.click() }}
+            onClick={() => fileInputRef.current?.click()}
             onDragOver={(e) => {
               e.preventDefault()
               e.dataTransfer.dropEffect = pendingSubmit.current === null ? 'copy' : 'none'
@@ -423,14 +423,14 @@ export function NewProjectModal({
               <Button
                 className="rounded-sm"
                 disabled={submitting}
-                onClick={() => { if (pendingSubmit.current === null) fileInputRef.current?.click() }}
+                onClick={() => fileInputRef.current?.click()}
               >
                 {t.workspace.uploadFile}
               </Button>
               <Button
                 className="rounded-sm"
                 disabled={submitting}
-                onClick={() => { if (pendingSubmit.current === null) folderInputRef.current?.click() }}
+                onClick={() => folderInputRef.current?.click()}
               >
                 {t.workspace.uploadFolder}
               </Button>
@@ -444,7 +444,6 @@ export function NewProjectModal({
             multiple
             className="hidden"
             onChange={(e) => {
-              if (pendingSubmit.current !== null) { e.target.value = ''; return }
               if (!e.target.files) return
               const selected = Array.from(e.target.files).map(
                 (file) =>
@@ -466,7 +465,6 @@ export function NewProjectModal({
             disabled={submitting}
             className="hidden"
             onChange={(e) => {
-              if (pendingSubmit.current !== null) { e.target.value = ''; return }
               if (!e.target.files) return
               const selected = Array.from(e.target.files).map(
                 (file) =>
@@ -500,7 +498,6 @@ export function NewProjectModal({
                       icon={<CloseIcon className="h-3.5 w-3.5" />}
                       disabled={submitting}
                       onClick={() => {
-                        if (pendingSubmit.current !== null) return
                         setFiles((prev) => prev.filter((x) => x.uid !== f.uid))
                       }}
                     />
@@ -552,7 +549,6 @@ export function NewProjectModal({
               {t.newProject.memoryDesc}
             </span>
             <MsaSwitch checked={memoryEnabled} disabled={submitting} onChange={(enabled) => {
-              if (pendingSubmit.current !== null) return
               memoryEdited.current.enabled = true
               setMemoryEnabled(enabled)
               setMemoryErrors({})
@@ -569,7 +565,7 @@ export function NewProjectModal({
                   value={memoryBackend}
                   disabled={backendLocked || submitting}
                   onChange={(e) => {
-                    if (pendingSubmit.current !== null || backendLocked || retainedProject.current?.memory_backend_locked) return
+                    if (backendLocked || retainedProject.current?.memory_backend_locked) return
                     memoryEdited.current.backend = true
                     setMemoryBackend(e.target.value)
                     setMemoryErrors({})
@@ -591,7 +587,6 @@ export function NewProjectModal({
                     errors={memoryErrors}
                     disabled={submitting}
                     onChange={(patch, source) => {
-                      if (pendingSubmit.current !== null) return
                       if (source !== 'normalize') memoryEdited.current.models = true
                       setMemoryModels((cur) => ({ ...cur, ...patch }))
                       setMemoryErrors({})

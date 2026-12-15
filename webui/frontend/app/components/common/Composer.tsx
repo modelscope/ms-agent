@@ -15,7 +15,6 @@ import { api } from '~/lib/api'
 import { useAgentSettings, useMcps, useModels, useProviders, useSearchSettings, useSkills } from '~/lib/resources'
 import { useSessionModel, type SessionModelSelection } from '~/lib/sessionModel'
 import {
-  useOnProjectsChanged,
   dispatchModelsChanged,
   dispatchWorkspaceChanged
 } from '~/lib/events'
@@ -208,7 +207,6 @@ export function Composer({
   const appData = useRouteLoaderData('layouts/app') as
     | Awaited<ReturnType<typeof appLoader>>
     | undefined
-  const hasAppData = !!appData
 
   // Prevent SSR hydration flash: fix height until client mount
   const [mounted, setMounted] = useState(false)
@@ -391,18 +389,6 @@ export function Composer({
   const { items: projectMcpItems } = useMcps(projectScope)
   const { items: projectSkillItems } = useSkills(projectScope)
 
-  // The picker seeds its project list from the loader once at mount; a project
-  // added, renamed or removed elsewhere (or by an external API call) reaches it
-  // through this event. Only meaningful when the picker is shown (homepage).
-  const refreshProjects = useCallback(() => {
-    if (!hasProjectPicker || hasAppData) return
-    api
-      .listProjects()
-      .then(setProjects)
-      .catch(() => {})
-  }, [hasProjectPicker, hasAppData])
-  useOnProjectsChanged(refreshProjects)
-
   const mergedMcps = useMemo(
     () => Array.from(new Map([
       ...(globalMcpItems ?? []),
@@ -421,8 +407,6 @@ export function Composer({
   // Web-search config is GLOBAL, so it is resolved once by the app layout's
   // loader rather than per Composer mount — asking again on every session switch
   // both repeated a settled question and flashed the pill in a beat after paint.
-  // Seeded into state so the fallback below can fill it when this Composer is
-  // mounted outside that layout.
   const searchSettings = searchResource.items
   // Show the "search not configured" hint ONLY when search is on and the
   // selected provider genuinely cannot run — i.e. it needs a key and has none.
@@ -434,20 +418,6 @@ export function Composer({
     !searchSettings.has_key &&
     !searchSettings.supports_keyless &&
     searchSettings.provider !== 'arxiv'
-
-  useEffect(() => {
-    // Everything here already arrived with the layout loader on the normal
-    // path; this only covers a Composer mounted outside that layout, where
-    // there is no loader data to seed from.
-    if (hasAppData) return
-    if (hasProjectPicker) {
-      // Already `[]`, so this only keeps the rejection from going unhandled.
-      api
-        .listProjects()
-        .then(setProjects)
-        .catch(() => setProjects([]))
-    }
-  }, [hasProjectPicker, hasAppData])
 
   const selectModel = async (providerId: string, modelId: string) => {
     if (modelWritePending.current) return
@@ -752,8 +722,7 @@ export function Composer({
   const uploadOne = useCallback(
     async (att: ProjectAttachedFile) => {
       const scope = uploadScope.current
-      if (!renderedDraftScope || draftScope.current !== renderedDraftScope ||
-        scope.projectId !== effectiveProjectId) return
+      if (!renderedDraftScope || draftScope.current !== renderedDraftScope) return
       const request = {}
       uploadRequests.current.set(att.id, request)
       const isCurrent = () => draftScope.current === renderedDraftScope &&

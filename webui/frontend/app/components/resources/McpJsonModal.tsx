@@ -157,7 +157,7 @@ export function McpJsonModal({
       okText: t.resources.jsonReload,
       cancelText: t.resources.cancel,
       onOk: async () => {
-        if (!currentEditor() || editRevision.current !== revision
+        if (!editorOpen.current || activeScope.current !== scope || editRevision.current !== revision
           || pendingWrites.current.has(scope) || pendingReload.current || pendingConflict.current) return
         const request = Symbol()
         pendingReload.current = request
@@ -224,8 +224,7 @@ export function McpJsonModal({
         setServerConflict(false)
       }
       onSaved?.()
-      if (activeScope.current === scope && editorOpen.current && editorRevision.current === editor
-        && editRevision.current === revision && latestRef.current?.signature === next.signature
+      if (editRevision.current === revision && latestRef.current?.signature === next.signature
         && !conflictRef.current) {
         closeEditor()
       }
@@ -274,7 +273,7 @@ export function McpJsonModal({
           <>
             <CancelBtn />
             <Button onClick={() => {
-              if (!currentEditor() || editRevision.current !== revision
+              if (!editorOpen.current || activeScope.current !== scope || editRevision.current !== revision
                 || pendingConflict.current !== request) { dismiss(); return }
               dismiss()
               reset()
@@ -283,7 +282,7 @@ export function McpJsonModal({
           </>
         ),
         onOk: async () => {
-          if (!currentEditor() || editRevision.current !== revision
+          if (!editorOpen.current || activeScope.current !== scope || editRevision.current !== revision
             || pendingConflict.current !== request) { dismiss(); return }
           if (!latestRef.current || latestRef.current.signature !== next.signature) {
             dismiss()
