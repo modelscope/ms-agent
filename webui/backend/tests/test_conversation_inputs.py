@@ -1144,6 +1144,18 @@ def test_reorder_api_shape_conflicts_and_restore_resume(client, monkeypatch):
         {'input_id': 'two', 'revision': 2}, {'input_id': 'one', 'revision': 2}]}).status_code == 409
 
 
+def _consume_queue(controller, pending):
+    for expected in pending:
+        item = controller.start_next()
+        assert item['input_id'] == expected['input_id']
+        assert item['revision'] == expected['revision']
+        controller.append_message({'role': 'user', 'content': item['prepared']['prompt'],
+                                   'input_id': item['input_id']})
+        assert controller.take_steering() == [] and controller.finish()
+    assert controller.start_next() is None
+    return [row['input_id'] for row in controller.log.get_all_messages()]
+
+
 def test_reorder_api_after_queue_start_matches_consumption_order(client):
     sid = send(client, 'first').json()['data']['session_id']
     assert send(client, 'second', sid).status_code == 200
@@ -1162,6 +1174,8 @@ def test_reorder_api_after_queue_start_matches_consumption_order(client):
     assert [item['input_id'] for item in state['pending']] == ['third', 'second']
     assert [item['revision'] for item in state['pending']] == [2, 2]
     assert state['turn_id'] == first_turn
+    assert c.take_steering() == [] and c.finish()
+    assert _consume_queue(c, state['pending']) == ['first', 'third', 'second']
 
 
 def test_input_action_body_validation_and_bounds(client):
@@ -1386,6 +1400,11 @@ def test_failed_preparation_rejects_pending_steer_mutations_without_harming_turn
     if operation == 'promote':
         assert client.post(url + '/promote', json={
             'revision': 3, 'expected_turn_id': turn}).status_code == 200
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['waiting']
+    c.append_message({'role': 'user', 'content': 'retry', 'input_id': 'waiting'})
+    assert c.finish()
+    assert [row['input_id'] for row in c.log.get_all_messages()] == ['one', 'waiting']
 
 
 @pytest.fixture
@@ -2526,6 +2545,9 @@ def test_paused_queue_new_send_stays_held_until_resume_across_api_and_sse(client
                and item['target_turn_id'] is None for item in pending)
     assert [item['dispatching'] for item in pending] == [True, False, False]
     assert c.log.get_all_messages() == []
+    assert _consume_queue(c, pending) == ['old', 'waiting', 'new']
+    module.conversations.pop(sid)
+    assert client.get(f'/api/chat/sessions/{sid}/inputs').json()['data']['pending'] == []
 
 
 def _assert_session_pending_status(client, sid, expected, *, in_memory=True):

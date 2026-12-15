@@ -8,7 +8,6 @@ export default defineConfig({
     }
   },
   test: {
-    server: { deps: { inline: ['@ant-design/x-markdown'] } },
     environment: 'node',
     include: ['scripts/check*.ts', 'tests/**/*.test.{ts,tsx}'],
     clearMocks: true,

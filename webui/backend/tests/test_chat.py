@@ -54,6 +54,8 @@ def test_compose_turn_splits_images_from_ordinary_files():
             ChatFile(name="one.png", path="user_files/one.png"),
             ChatFile(name="two.JPG", path="user_files/two.JPG"),
             ChatFile(name="notes.txt", path="user_files/notes.txt"),
+            ChatFile(name="gallery.png", path="gallery.png", type="folder",
+                     reference=True),
         ],
     )
     prompt, attachments = chat._compose_turn(msg)
@@ -67,9 +69,9 @@ def test_compose_turn_splits_images_from_ordinary_files():
     # different pictures the same name ("Image 1" in turn one and again in turn
     # two), which is precisely what the ordinal exists to prevent.
     assert [a["label"] for a in attachments] == ["one.png", "two.JPG"]
-    # Every file still listed, so replay can reconstruct all four cards.
+    # Every file still listed, so replay can reconstruct all cards.
     for path in ("user_files/a.pdf", "user_files/one.png",
-                 "user_files/two.JPG", "user_files/notes.txt"):
+                 "user_files/two.JPG", "user_files/notes.txt", "gallery.png"):
         assert path in prompt
     # Nothing here may claim what the images will look like to the model. This
     # function runs before the switch, the endpoint and the encoder have had any
@@ -84,37 +86,9 @@ def test_compose_turn_splits_images_from_ordinary_files():
         if line.startswith("- "):
             assert line[2:] in (
                 "user_files/a.pdf", "user_files/one.png",
-                "user_files/two.JPG", "user_files/notes.txt"
+                "user_files/two.JPG", "user_files/notes.txt", "gallery.png"
             ), f"path line carries an annotation: {line!r}"
     assert prompt.startswith("compare these")
-
-
-def test_compose_turn_reference_does_not_change_prompt_or_media():
-    message = ChatMessage(role="user", content="inspect these", files=[
-        ChatFile(name="note.txt", path="user_files/note.txt"),
-        ChatFile(name="photo.png", path="user_files/photo.png"),
-        ChatFile(name="gallery.png", path="gallery.png", type="folder"),
-    ])
-    original = chat._compose_turn(message)
-    assert all(file.reference is False for file in message.files)
-    for file in message.files:
-        file.reference = True
-    assert chat._compose_turn(message) == original
-    assert chat._compose_prompt(message) == original[0]
-
-
-def test_compose_turn_image_named_folder_stays_path_only():
-    msg = ChatMessage(
-        role="user",
-        content="inspect this folder",
-        files=[
-            ChatFile(name="gallery.png", path="gallery.png", type="folder"),
-            ChatFile(name="photo.png", path="photo.png", type="file"),
-        ],
-    )
-    prompt, attachments = chat._compose_turn(msg)
-    assert "- gallery.png" in prompt
-    assert [item["path"] for item in attachments] == ["photo.png"]
 
 
 def test_compose_turn_non_image_media_is_not_attached():
@@ -3262,38 +3236,6 @@ async def test_stream_message_kind_short_circuits_without_a_turn(monkeypatch):
     assert fake_rt.watchers == 0
 
 
-@pytest.mark.parametrize("reference", [False, True])
-@pytest.mark.parametrize("expand_skill", [False, True])
-async def test_legacy_enqueue_preserves_file_reference_marker(monkeypatch, reference, expand_skill):
-    fake_rt = _FakeRuntime()
-
-    async def get_runtime(project, session):
-        monkeypatch.setitem(chat.registry._runtimes, session.id, fake_rt)
-        return fake_rt
-
-    monkeypatch.setattr(chat.registry, "get", get_runtime)
-    message = ChatMessage(role="user", content="/writer go" if expand_skill else "inspect these", files=[
-        ChatFile(name="note.txt", path="user_files/note.txt", reference=reference),
-        ChatFile(name="photo.png", path="user_files/photo.png", reference=False),
-    ])
-    prompt, attachments = chat._compose_turn(message)
-    expected_marker = {"original_text": prompt, "skill_ids": ["writer"] if expand_skill else []}
-    if expand_skill:
-        monkeypatch.setattr(chat, "_expand_skill_request", lambda *args: (
-            "submit", "ENRICHED PROMPT", {"original_text": prompt, "skill_ids": ["writer"]}))
-    if reference:
-        expected_marker["file_references"] = ["user_files/note.txt"]
-    try:
-        rt, enqueued, _, sent = await chat._start_turn(
-            _FakeProject(), _FakeSession(), message, prompt, attachments)
-        expected_prompt = "ENRICHED PROMPT" if expand_skill else prompt
-        assert rt is fake_rt and enqueued and sent == expected_prompt
-        assert fake_rt.input_queue.get_nowait() == (expected_prompt, expected_marker, attachments)
-    finally:
-        if fake_rt.turn_lock.locked():
-            fake_rt.turn_lock.release()
-
-
 async def test_stream_slash_submit_enqueues_expanded_prompt_with_marker(
         monkeypatch):
     fake_rt = _FakeRuntime()
@@ -3310,10 +3252,9 @@ async def test_stream_slash_submit_enqueues_expanded_prompt_with_marker(
         chat, "_expand_skill_request", lambda rt, prompt, ids:
         ("submit", "ENRICHED PROMPT", the_marker))
 
-    req = ChatRequest(session_id="sid-1",
-                      message=ChatMessage(role="user",
-                                          content="/writer go",
-                                          skills=["writer"]))
+    reference = ChatFile(name="note.txt", path="note.txt", reference=True)
+    req = ChatRequest(session_id="sid-1", message=ChatMessage(
+        role="user", content="/writer go", skills=["writer"], files=[reference]))
     frames: list[dict] = []
 
     async def _consume():
@@ -3324,7 +3265,10 @@ async def test_stream_slash_submit_enqueues_expanded_prompt_with_marker(
     # The expanded prompt (not the raw "/writer go") is what the agent runs,
     # and the display marker rides alongside for the input source to persist.
     item = await asyncio.wait_for(fake_rt.input_queue.get(), timeout=2)
-    assert item == ("ENRICHED PROMPT", the_marker)
+    assert item == ("ENRICHED PROMPT", {
+        "original_text": "/writer go", "skill_ids": ["writer"],
+        "file_references": ["note.txt"],
+    })
     fake_rt.sink.push({"type": rt_mod.TURN_END})
     await asyncio.wait_for(task, timeout=2)
 

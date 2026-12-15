@@ -325,21 +325,46 @@ async def test_preparation_crossing_stop_is_held_even_after_stop_returns(tmp_pat
     assert c.start_next() is None
 
 
+@pytest.mark.parametrize('attachment', [
+    {'path': 'note.txt'},
+    {'path': 'gallery.png', 'type': 'folder'},
+])
 @pytest.mark.asyncio
-async def test_missing_attachment_is_held_before_delivery_and_survives_restart(tmp_path):
+async def test_missing_attachment_is_held_before_delivery_and_survives_restart(
+        tmp_path, attachment):
     from ms_agent.project import Workspace
     workspace = Workspace(tmp_path / 'workspace')
-    workspace.write_file('note.txt', 'secret fixture')
+    path = attachment['path']
+    if attachment.get('type') == 'folder':
+        (workspace.root / path).mkdir()
+    else:
+        workspace.write_file(path, 'secret fixture')
     c = controller(tmp_path)
     c.workspace = workspace
-    await c.accept('file', {'message': {'content': 'read this', 'files': [{'path': 'note.txt'}]}}, prepare)
-    workspace.delete('note.txt')
+    await c.accept('file', {'message': {'content': 'read this', 'files': [attachment]}}, prepare)
+    workspace.delete(path)
     with pytest.raises(ValueError, match='no longer available'):
         c.start_next()
     assert c.log.get_all_messages() == []
     restored = controller(tmp_path)
     assert restored.pending()[0]['held'] == 'unavailable'
-    assert 'note.txt' in restored.pending()[0]['error']
+    assert path in restored.pending()[0]['error']
+
+
+@pytest.mark.parametrize('attachment, error', [
+    ({'path': 'docs'}, 'no longer available'),
+    ({'path': 'note.txt', 'type': 'folder'}, 'no longer available'),
+    ({'path': '../outside', 'type': 'folder'}, 'outside the workspace'),
+])
+def test_attachment_kind_and_workspace_boundary(tmp_path, attachment, error):
+    from ms_agent.project import Workspace
+    c = controller(tmp_path)
+    c.workspace = Workspace(tmp_path / 'workspace')
+    (c.workspace.root / 'docs').mkdir()
+    (tmp_path / 'outside').mkdir()
+    c.workspace.write_file('note.txt', 'file')
+    with pytest.raises(ValueError, match=error):
+        c.validate_files({'message': {'files': [attachment]}})
 
 
 @pytest.mark.asyncio
