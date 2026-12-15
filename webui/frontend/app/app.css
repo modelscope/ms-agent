@@ -307,12 +307,12 @@ a {
 /* Inset focus outlines stay visible inside clipped and scrollable containers. */
 @layer components {
   :focus-visible {
-    outline: 2px solid currentColor;
+    outline: 2px solid var(--msa-text-brand1);
     outline-offset: -2px;
   }
 
-  .ant-btn:not(.ant-btn-color-default):focus-visible {
-    outline-color: var(--ant-btn-color-base, currentColor);
+  .ant-btn:not(.ant-btn-color-default):not(.ant-btn-color-primary):focus-visible {
+    outline-color: var(--ant-btn-color-base, var(--msa-text-brand1));
   }
 
   /* A contrasting inset separates the focus outline from a same-colour fill. */
@@ -371,6 +371,7 @@ a {
 }
 
 @keyframes msa-session-dot {
+
   0%,
   60%,
   100% {
@@ -383,6 +384,7 @@ a {
 }
 
 @keyframes msa-agent-gaze-working {
+
   0%,
   8%,
   28%,
@@ -411,6 +413,7 @@ a {
 }
 
 @keyframes msa-agent-left-eye-working {
+
   0%,
   30%,
   38%,
@@ -433,6 +436,7 @@ a {
 }
 
 @keyframes msa-agent-right-eye-working {
+
   0%,
   30%,
   38%,
@@ -474,6 +478,7 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   .msa-agent-working .task-icon-eyes,
   .msa-agent-working .task-icon-eye {
     animation: none;

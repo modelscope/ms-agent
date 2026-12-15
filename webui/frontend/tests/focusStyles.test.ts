@@ -5,20 +5,25 @@ import { describe, expect, it } from 'vitest'
 const css = readFileSync(new URL('../app/app.css', import.meta.url), 'utf8')
 
 describe('keyboard focus styles', () => {
-  it('uses an inset outline matching the foreground instead of a universal brand colour', () => {
-    expect(css).toMatch(/:focus-visible\s*\{\s*outline: 2px solid currentColor;\s*outline-offset: -2px;/)
+  it('uses an inset brand outline by default instead of the foreground colour', () => {
+    expect(css).toMatch(/:focus-visible\s*\{\s*outline: 2px solid var\(--msa-text-brand1\);\s*outline-offset: -2px;/)
   })
 
-  it('matches coloured buttons and separates the outline from a same-colour fill', () => {
-    expect(css).toContain('.ant-btn:not(.ant-btn-color-default):focus-visible {\n    outline-color: var(--ant-btn-color-base, currentColor);')
+  it('only overrides non-brand button colours and separates the outline from a same-colour fill', () => {
+    expect(css).toContain('.ant-btn:not(.ant-btn-color-default):not(.ant-btn-color-primary):focus-visible {\n    outline-color: var(--ant-btn-color-base, var(--msa-text-brand1));')
     expect(css).toContain('.ant-btn:not(.ant-btn-color-default).ant-btn-variant-solid:focus-visible {\n    outline-offset: -3px;\n    box-shadow: inset 0 0 0 4px currentColor;')
   })
 
-  it('keeps the slider and attachment focus indicators inside their bounds', () => {
+  it('removes the outer focus frames from both tree focus targets', () => {
+    const tree = readFileSync(new URL('../app/components/common/FolderTree.css', import.meta.url), 'utf8')
+    expect(tree).toContain('.ft-container:focus-visible,\n.folder-tree .ant-tree-list:focus-visible {\n    outline: none;')
+  })
+
+  it('keeps slider and attachment focus indicators inset and on-theme', () => {
     const slider = readFileSync(new URL('../app/components/common/ModelSelector.css', import.meta.url), 'utf8')
     const attachment = readFileSync(new URL('../app/components/messages/UserBubble.tsx', import.meta.url), 'utf8')
     expect(slider).toMatch(/\.msel-thinking-levels:has\(\.msel-thinking-range:focus-visible\)\s*\{[^}]*outline-offset: -2px;/)
-    expect(attachment).toContain('rounded-xl focus-visible:outline-msa-line-2')
+    expect(attachment).toContain('className="group/filecard min-w-0 cursor-pointer rounded-xl"')
   })
 })
 

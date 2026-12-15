@@ -860,10 +860,9 @@ export function FolderTree({
         if (!e.currentTarget.contains(e.target as Node)) return
         if (!actions || renamingKey || (e.target as HTMLElement).closest('input, textarea, [contenteditable]:not([contenteditable="false"])')) return
         const key = e.key.toLowerCase()
-        const deleteShortcut = !e.ctrlKey && !e.altKey && !e.shiftKey && (
-          /Mac/i.test(navigator.platform)
-            ? key === 'backspace' && e.metaKey
-            : key === 'delete' && !e.metaKey
+        const deleteShortcut = !e.altKey && !e.shiftKey && (
+          (key === 'delete' && !e.ctrlKey && !e.metaKey) ||
+          (key === 'backspace' && (e.ctrlKey || e.metaKey))
         )
         if (pointerDrag.current?.ghost) {
           if (key === 'escape') {

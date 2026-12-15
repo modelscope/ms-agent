@@ -95,7 +95,7 @@
     display: none !important;
 }
 
-.ft-container:focus-visible {
-    outline: 1px solid var(--msa-line-2);
-    outline-offset: -1px;
+.ft-container:focus-visible,
+.folder-tree .ant-tree-list:focus-visible {
+    outline: none;
 }

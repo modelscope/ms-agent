@@ -126,7 +126,6 @@ beforeEach(() => {
     setPointerCapture: vi.fn((id: number) => captured.add(id)),
     hasPointerCapture: (id: number) => captured.has(id),
     releasePointerCapture: vi.fn((id: number) => captured.delete(id)) }
-  vi.stubGlobal('navigator', { platform: 'Win32' })
   vi.stubGlobal('getComputedStyle', () => ({ overflowY: 'auto' }))
   vi.stubGlobal('requestAnimationFrame', vi.fn((callback: FrameRequestCallback) => {
     frames.set(++nextFrame, callback)
@@ -233,16 +232,15 @@ describe('file tree context menu event boundaries', () => {
 
 describe('file tree delete shortcuts', () => {
   const shortcuts = [
-    { platform: 'MacIntel', key: 'Backspace', metaKey: true },
-    { platform: 'Win32', key: 'Delete', metaKey: false },
-    { platform: 'Linux x86_64', key: 'Delete', metaKey: false }
+    { key: 'Delete', ctrlKey: false, metaKey: false },
+    { key: 'Backspace', ctrlKey: true, metaKey: false },
+    { key: 'Backspace', ctrlKey: false, metaKey: true }
   ]
 
-  it.each(shortcuts)('requests single-file confirmation without clearing the selection: %j', ({ platform, key, metaKey }) => {
-    vi.stubGlobal('navigator', { platform })
+  it.each(shortcuts)('requests single-file confirmation without clearing the selection: %j', ({ key, ...modifiers }) => {
     const callbacks = actions()
     select(callbacks, 'file:src/a.txt')
-    const event = keyEvent(key, { ctrlKey: false, metaKey })
+    const event = keyEvent(key, modifiers)
     render(callbacks).container.onKeyDownCapture(event)
     expect(callbacks.onDelete).toHaveBeenCalledExactlyOnceWith('src/a.txt', false)
     expect(callbacks.onDeleteMany).not.toHaveBeenCalled()
@@ -251,12 +249,11 @@ describe('file tree delete shortcuts', () => {
     expect(render(callbacks).tree.selectedKeys).toEqual(['file:src/a.txt'])
   })
 
-  it.each(shortcuts)('requests batch confirmation with the platform shortcut: %j', ({ platform, key, metaKey }) => {
-    vi.stubGlobal('navigator', { platform })
+  it.each(shortcuts)('requests batch confirmation with the shared shortcuts: %j', ({ key, ...modifiers }) => {
     const callbacks = actions()
     select(callbacks, 'file:src/a.txt')
     select(callbacks, 'file:src/b.txt', true)
-    render(callbacks).container.onKeyDownCapture(keyEvent(key, { ctrlKey: false, metaKey }))
+    render(callbacks).container.onKeyDownCapture(keyEvent(key, modifiers))
     expect(callbacks.onDeleteMany).toHaveBeenCalledExactlyOnceWith([
       { path: 'src/a.txt', isDir: false }, { path: 'src/b.txt', isDir: false }
     ])
@@ -298,38 +295,50 @@ describe('file tree delete shortcuts', () => {
     expect(event.preventDefault).not.toHaveBeenCalled()
   })
 
-  it.each(shortcuts)('does not open repeated confirmations when the key is held down: %j', ({ platform, key, metaKey }) => {
-    vi.stubGlobal('navigator', { platform })
+  it.each(shortcuts)('does not open repeated confirmations when the key is held down: %j', ({ key, ...modifiers }) => {
     const callbacks = actions()
     select(callbacks, 'file:src/a.txt')
-    render(callbacks).container.onKeyDownCapture(keyEvent(key, { ctrlKey: false, metaKey }))
-    render(callbacks).container.onKeyDownCapture(keyEvent(key, { ctrlKey: false, metaKey, repeat: true }))
+    render(callbacks).container.onKeyDownCapture(keyEvent(key, modifiers))
+    render(callbacks).container.onKeyDownCapture(keyEvent(key, { ...modifiers, repeat: true }))
     expect(callbacks.onDelete).toHaveBeenCalledExactlyOnceWith('src/a.txt', false)
   })
 
-  it.each([
-    { platform: 'MacIntel', key: 'Backspace', metaKey: false },
-    { platform: 'MacIntel', key: 'Delete', metaKey: false },
-    { platform: 'MacIntel', key: 'Delete', metaKey: true },
-    { platform: 'Win32', key: 'Backspace', metaKey: false },
-    { platform: 'Win32', key: 'Backspace', metaKey: true },
-    { platform: 'Linux x86_64', key: 'Backspace', metaKey: false }
-  ])('ignores deletion keys for another platform: %j', ({ platform, key, metaKey }) => {
-    vi.stubGlobal('navigator', { platform })
+  it.each(shortcuts)('does not require navigator platform information: %j', ({ key, ...modifiers }) => {
+    vi.stubGlobal('navigator', undefined)
     const callbacks = actions()
     select(callbacks, 'file:src/a.txt')
-    const event = keyEvent(key, { ctrlKey: false, metaKey })
+    render(callbacks).container.onKeyDownCapture(keyEvent(key, modifiers))
+    expect(callbacks.onDelete).toHaveBeenCalledExactlyOnceWith('src/a.txt', false)
+  })
+
+  it('ignores plain Backspace', () => {
+    const callbacks = actions()
+    select(callbacks, 'file:src/a.txt')
+    const event = keyEvent('Backspace', { ctrlKey: false, metaKey: false })
     render(callbacks).container.onKeyDownCapture(event)
     expect(callbacks.onDelete).not.toHaveBeenCalled()
     expect(callbacks.onDeleteMany).not.toHaveBeenCalled()
     expect(event.preventDefault).not.toHaveBeenCalled()
   })
 
-  it.each([{ ctrlKey: true }, { altKey: true }, { shiftKey: true }])('does not accept extra modifiers with Command+Backspace: %j', (extra) => {
-    vi.stubGlobal('navigator', { platform: 'MacIntel' })
+  it.each(shortcuts.filter(({ key }) => key === 'Backspace'))('does not steal modified Backspace from editable targets: %j', ({ key, ...modifiers }) => {
     const callbacks = actions()
     select(callbacks, 'file:src/a.txt')
-    const event = keyEvent('Backspace', { ctrlKey: false, metaKey: true, ...extra })
+    const event = keyEvent(key, { ...modifiers, target: { closest: () => ({}) } })
+    render(callbacks).container.onKeyDownCapture(event)
+    expect(callbacks.onDelete).not.toHaveBeenCalled()
+    expect(event.preventDefault).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { ctrlKey: true, metaKey: false, altKey: true },
+    { ctrlKey: true, metaKey: false, shiftKey: true },
+    { ctrlKey: false, metaKey: true, altKey: true },
+    { ctrlKey: false, metaKey: true, shiftKey: true }
+  ])('does not accept Alt or Shift with modified Backspace: %j', (modifiers) => {
+    const callbacks = actions()
+    select(callbacks, 'file:src/a.txt')
+    const event = keyEvent('Backspace', modifiers)
     render(callbacks).container.onKeyDownCapture(event)
     expect(callbacks.onDelete).not.toHaveBeenCalled()
     expect(event.preventDefault).not.toHaveBeenCalled()

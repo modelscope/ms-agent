@@ -113,7 +113,7 @@ function UserFileCard({
           onOpenFile(f.path)
         }
       }}
-      className="group/filecard min-w-0 cursor-pointer rounded-xl focus-visible:outline-msa-line-2"
+      className="group/filecard min-w-0 cursor-pointer rounded-xl"
     >
       {card}
     </div>
