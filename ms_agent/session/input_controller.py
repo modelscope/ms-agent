@@ -184,7 +184,9 @@ class SessionInputController:
                 raise ValueError(
                     f'Attachment is outside the workspace: {file["path"]}'
                 ) from None
-            if not path.is_file():
+            available = (path.is_dir() if file.get('type') == 'folder' else
+                         path.is_file())
+            if not available:
                 raise ValueError(
                     f'Attachment is no longer available: {file["path"]}')
 

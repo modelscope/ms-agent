@@ -56,6 +56,69 @@ def test_attached_files_exists_flag_and_kind(tmp_path):
     assert gone.size is None
 
 
+@pytest.mark.parametrize("name", ["docs", "gallery.png"])
+def test_reconstruct_directory_attachment(tmp_path, name):
+    (tmp_path / name).mkdir()
+    messages = _reconstruct([
+        {"role": "user", "content": f"inspect this\n\n[Attached files]\n- {name}"},
+    ], _project(tmp_path))
+    assert len(messages) == 1
+    assert messages[0].content == "inspect this"
+    assert len(messages[0].files) == 1
+    folder = messages[0].files[0]
+    assert folder.name == name and folder.path == name
+    assert folder.type == "folder" and folder.exists is True
+    assert folder.size is None
+    assert folder.url == f"/api/projects/p1/workspace/raw/{name}"
+
+
+def test_deleted_directory_attachment_is_unavailable(tmp_path):
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    assert _attached_files(_project(tmp_path), ["docs"])[0].exists is True
+    folder.rmdir()
+    replayed = _attached_files(_project(tmp_path), ["docs"])[0]
+    assert replayed.exists is False
+    assert replayed.size is None
+
+
+@pytest.mark.parametrize("name, kind", [
+    ("notes.txt", "file"), ("photo.png", "image"),
+    ("sound.mp3", "audio"), ("clip.mp4", "video"),
+])
+def test_attached_regular_files_keep_kind_size_and_delivery(tmp_path, name, kind):
+    (tmp_path / name).write_bytes(b"abc")
+    file = _attached_files(_project(tmp_path), [name], {name: "path_only"})[0]
+    assert file.type == kind and file.exists is True
+    assert file.size == 3 and file.delivery == "path_only"
+
+
+@pytest.mark.parametrize("is_directory", [False, True])
+@pytest.mark.parametrize("escape", ["relative", "absolute", "symlink"])
+def test_replayed_attachments_cannot_escape_workspace(tmp_path, is_directory,
+                                                     escape):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    outside = tmp_path / "workspace-other"
+    outside.mkdir()
+    target = outside / "attachment"
+    if is_directory:
+        target.mkdir()
+    else:
+        target.write_bytes(b"outside")
+    if escape == "relative":
+        path = "../workspace-other/attachment"
+    elif escape == "absolute":
+        path = str(target)
+    else:
+        (root / "escape").symlink_to(target, target_is_directory=is_directory)
+        path = "escape"
+    file = _attached_files(_project(root), [path])[0]
+    assert file.exists is False
+    assert file.size is None
+    assert file.type != "folder"
+
+
 def test_reconstruct_user_message_strips_block(tmp_path):
     (tmp_path / "user_files").mkdir()
     (tmp_path / "user_files" / "a.txt").write_text("hi")
@@ -77,6 +140,41 @@ def test_reconstruct_user_message_strips_block(tmp_path):
     assert m.content == "1"  # attachment block stripped from display text
     assert len(m.files) == 1 and m.files[0].path == "user_files/a.txt"
     assert m.files[0].exists is True
+
+
+def test_reconstruct_file_references_are_explicit_and_turn_local(tmp_path):
+    user_files = tmp_path / "user_files"
+    user_files.mkdir()
+    for name in ("reference.txt", "upload.txt", "photo.png"):
+        (user_files / name).write_bytes(b"abc")
+    (tmp_path / "docs").mkdir()
+    paths = ["user_files/reference.txt", "user_files/upload.txt", "docs",
+             "user_files/deleted.txt"]
+    references = [paths[0], "docs", "user_files/deleted.txt", "user_files/photo.png"]
+    display = "inspect these\n\n[Attached files]\n" + "\n".join(f"- {p}" for p in paths)
+    rows = [
+        {"_type": "skill_invocation", "original_text": display,
+         "skill_ids": ["reader"], "file_references": references},
+        {"role": "user", "content": "expanded skill prompt", "attachments": [
+            {"type": "image", "path": "user_files/photo.png", "delivery": "degraded"},
+        ]},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": display + "\n- user_files/photo.png"},
+        {"_type": "skill_invocation", "original_text": display, "skill_ids": []},
+        {"role": "user", "content": display},
+    ]
+    first, _, unmarked, legacy = _reconstruct(rows, _project(tmp_path))
+    assert first.content == "inspect these"
+    assert [file.path for file in first.files] == paths + ["user_files/photo.png"]
+    assert [file.reference for file in first.files] == [True, False, True, True, True]
+    reference, upload, folder, deleted, image = first.files
+    assert reference.type == upload.type == "file"
+    assert reference.size == upload.size == 3
+    assert folder.type == "folder" and folder.exists and folder.size is None
+    assert not deleted.exists and deleted.size is None
+    assert image.type == "image" and image.delivery == "degraded" and image.exists
+    assert not any(file.reference for file in unmarked.files + legacy.files)
+    assert unmarked.files[-1].delivery is None
 
 
 def test_reconstruct_plain_user_message_unchanged(tmp_path):

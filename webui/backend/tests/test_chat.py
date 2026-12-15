@@ -89,6 +89,34 @@ def test_compose_turn_splits_images_from_ordinary_files():
     assert prompt.startswith("compare these")
 
 
+def test_compose_turn_reference_does_not_change_prompt_or_media():
+    message = ChatMessage(role="user", content="inspect these", files=[
+        ChatFile(name="note.txt", path="user_files/note.txt"),
+        ChatFile(name="photo.png", path="user_files/photo.png"),
+        ChatFile(name="gallery.png", path="gallery.png", type="folder"),
+    ])
+    original = chat._compose_turn(message)
+    assert all(file.reference is False for file in message.files)
+    for file in message.files:
+        file.reference = True
+    assert chat._compose_turn(message) == original
+    assert chat._compose_prompt(message) == original[0]
+
+
+def test_compose_turn_image_named_folder_stays_path_only():
+    msg = ChatMessage(
+        role="user",
+        content="inspect this folder",
+        files=[
+            ChatFile(name="gallery.png", path="gallery.png", type="folder"),
+            ChatFile(name="photo.png", path="photo.png", type="file"),
+        ],
+    )
+    prompt, attachments = chat._compose_turn(msg)
+    assert "- gallery.png" in prompt
+    assert [item["path"] for item in attachments] == ["photo.png"]
+
+
 def test_compose_turn_non_image_media_is_not_attached():
     """Only formats every provider accepts become image attachments; anything
     else (svg/heic/pdf) keeps the previous path-only behaviour."""
@@ -3232,6 +3260,38 @@ async def test_stream_message_kind_short_circuits_without_a_turn(monkeypatch):
     assert not fake_rt.turn_lock.locked()
     assert fake_rt.input_queue.empty()
     assert fake_rt.watchers == 0
+
+
+@pytest.mark.parametrize("reference", [False, True])
+@pytest.mark.parametrize("expand_skill", [False, True])
+async def test_legacy_enqueue_preserves_file_reference_marker(monkeypatch, reference, expand_skill):
+    fake_rt = _FakeRuntime()
+
+    async def get_runtime(project, session):
+        monkeypatch.setitem(chat.registry._runtimes, session.id, fake_rt)
+        return fake_rt
+
+    monkeypatch.setattr(chat.registry, "get", get_runtime)
+    message = ChatMessage(role="user", content="/writer go" if expand_skill else "inspect these", files=[
+        ChatFile(name="note.txt", path="user_files/note.txt", reference=reference),
+        ChatFile(name="photo.png", path="user_files/photo.png", reference=False),
+    ])
+    prompt, attachments = chat._compose_turn(message)
+    expected_marker = {"original_text": prompt, "skill_ids": ["writer"] if expand_skill else []}
+    if expand_skill:
+        monkeypatch.setattr(chat, "_expand_skill_request", lambda *args: (
+            "submit", "ENRICHED PROMPT", {"original_text": prompt, "skill_ids": ["writer"]}))
+    if reference:
+        expected_marker["file_references"] = ["user_files/note.txt"]
+    try:
+        rt, enqueued, _, sent = await chat._start_turn(
+            _FakeProject(), _FakeSession(), message, prompt, attachments)
+        expected_prompt = "ENRICHED PROMPT" if expand_skill else prompt
+        assert rt is fake_rt and enqueued and sent == expected_prompt
+        assert fake_rt.input_queue.get_nowait() == (expected_prompt, expected_marker, attachments)
+    finally:
+        if fake_rt.turn_lock.locked():
+            fake_rt.turn_lock.release()
 
 
 async def test_stream_slash_submit_enqueues_expanded_prompt_with_marker(

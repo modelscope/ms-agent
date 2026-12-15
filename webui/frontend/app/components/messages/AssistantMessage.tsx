@@ -147,7 +147,7 @@ export function AssistantMessage({
           </TurnProcess>
         )}
         {message.content && (
-          <Markdown content={message.content} streaming={streaming} />
+          <Markdown content={message.content} streaming={streaming} workspace onOpenFile={onOpenFile} />
         )}
       </div>
     )
@@ -224,6 +224,8 @@ export function AssistantMessage({
             key={key}
             content={part.text}
             streaming={live && isLast}
+            workspace
+            onOpenFile={onOpenFile}
           />
         )
       )
@@ -287,7 +289,7 @@ export function AssistantMessage({
       {errorParts.map((p, i) => (
         <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} />
       ))}
-      {summary && <Markdown content={summary.text} streaming={false} />}
+      {summary && <Markdown content={summary.text} streaming={false} workspace onOpenFile={onOpenFile} />}
       {renderParts(trailingNotices, true)}
       {/* The turn's deliverables (files written/edited this loop) close the
           message, after the summary. */}

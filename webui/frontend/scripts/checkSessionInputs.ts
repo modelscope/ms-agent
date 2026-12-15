@@ -545,11 +545,11 @@ describe('composer drafts and authorization replay', () => {
     const editable = draftFromMessage({ role: 'user', content: [
       { type: 'text', text: 'before\n' }, { type: 'skill', id: 'writer', name: 'Writer' },
       { type: 'text', text: '\nafter' }, { type: 'skill', id: 'writer', name: 'Writer' }
-    ], files: [{ name: 'note.txt', path: 'note.txt', size: 12, type: 'file' },
-      { name: 'image.png', path: 'image.png', size: 24, type: 'image', url: '/image.png' }] })
+    ], files: [{ name: 'note.txt', path: 'note.txt', size: 12, type: 'file', reference: true },
+      { name: 'image.png', path: 'image.png', size: 24, type: 'image', url: '/image.png', reference: true }] })
     expect(editable.delivery).toBe('queue')
     expect(editable.text).toBe('before\n\nafter')
-    expect(editable.slots.map(slot => slot.type)).toStrictEqual(['text', 'tag', 'text', 'tag'])
+    expect(editable.slots.map(slot => slot.type)).toStrictEqual(['text', 'tag', 'text', 'tag', 'tag', 'tag'])
     expect(new Set(editable.skills.map(skill => skill.key)).size).toBe(2)
     expect(editable.files.map(file => [file.path, file.byte, file.status])).toStrictEqual([['note.txt', 12, 'done'], ['image.png', 24, 'done']])
     try {

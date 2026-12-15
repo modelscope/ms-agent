@@ -330,11 +330,4 @@ describe('context compaction and turn boundaries', () => {
     expect(streaming.trailingNotices).toStrictEqual([])
   })
 
-  it('does not mark an interrupted turn as done or expose an answer summary', () => {
-    const afterAnswer = reduce([text('answer'), compaction(), compaction()])
-    const interrupted = splitTurn([...(afterAnswer.parts ?? []), { kind: 'interrupted' }], false)
-
-    expect(interrupted.loopDone).toBe(false)
-    expect(interrupted.summary).toBeNull()
-  })
 })

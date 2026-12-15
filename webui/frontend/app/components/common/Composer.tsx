@@ -15,10 +15,7 @@ import { PillButton } from './PillButton'
 import { api } from '~/lib/api'
 import { useAgentSettings, useMcps, useModels, useProviders, useSearchSettings, useSkills } from '~/lib/resources'
 import { useSessionModel, type SessionModelSelection } from '~/lib/sessionModel'
-import {
-  dispatchModelsChanged,
-  dispatchWorkspaceChanged
-} from '~/lib/events'
+import { dispatchModelsChanged, useOnWorkspaceReferenceDrag } from '~/lib/events'
 import type { AgentInput, ChatFileRef } from '~/lib/agentProvider'
 import { useT } from '~/lib/i18n'
 import { clientId } from '~/lib/clientId'
@@ -28,10 +25,12 @@ import type {
   PermissionMode,
   Project,
   ReasoningEffort,
-  Scope
+  Scope,
+  WorkspaceFile
 } from '~/lib/types'
 import { FileCard, FileTypeIcon, fileToAttached } from './FileCard'
-import type { AttachedFile } from './FileCard'
+import { folderToAttached, MAX_COMPOSER_FILES, prepareWorkspaceReferences, syncWorkspaceFiles, uploadComposerFile, workspaceFileSlot, type ComposerFile } from '~/lib/composerFiles'
+import { FileMentionPicker } from './FileMentionPicker'
 import { IconButton } from './IconButton'
 import { StableSender } from './StableSender'
 import type { SenderHandle } from './StableSender'
@@ -57,10 +56,7 @@ import CloseIcon from '~/assets/icons/close.svg?react'
 const ALWAYS_SLOT_MODE: SlotConfigType[] = []
 const EMPTY_PENDING: PendingInput[] = []
 
-type ProjectAttachedFile = AttachedFile & {
-  projectId?: string | null
-  sourceFile?: File
-}
+type ProjectAttachedFile = ComposerFile
 
 export interface ThinkingTask {
   id: string
@@ -217,7 +213,14 @@ export function Composer({
 
   const [draft, setDraft] = useState('')
   const [files, setFiles] = useState<ProjectAttachedFile[]>([])
+  const composerCardRef = useRef<HTMLDivElement>(null)
+  const [workspaceDragging, setWorkspaceDragging] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const folderInputRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    folderInputRef.current?.setAttribute('webkitdirectory', '')
+    folderInputRef.current?.setAttribute('directory', '')
+  }, [attachable])
   const [thinkingExpanded, setThinkingExpanded] = useState(false)
   const thinkingTriggerRef = useRef<HTMLButtonElement>(null)
   const thinkingCloseRef = useRef<HTMLButtonElement>(null)
@@ -653,7 +656,7 @@ export function Composer({
     }
   }
 
-  const MAX_FILES = 10
+  const MAX_FILES = MAX_COMPOSER_FILES
 
   // Attachments belong to the project they were picked in; switching projects
   // drops them instead of migrating bytes into another workspace.
@@ -661,15 +664,22 @@ export function Composer({
   useEffect(() => {
     if (uploadProject.current === effectiveProjectId) return
     uploadProject.current = effectiveProjectId
-    setFiles([])
-  }, [effectiveProjectId])
+    const alive = new Set(draftSnapshot.current.files.filter(file => file.projectId === effectiveProjectId).map(file => file.slotKey))
+    const slots = senderRef.current?.getValue()?.slotConfig ?? []
+    const next = slots.filter(slot => slot.type !== 'tag' || !slot.key?.startsWith('workspace-') || alive.has(slot.key))
+    if (next.length !== slots.length) {
+      restoreSenderSlots(next)
+      setDraft(senderRef.current?.getValue()?.value ?? '')
+    }
+    setFiles(prev => prev.filter(file => file.projectId === effectiveProjectId))
+  }, [effectiveProjectId, restoreSenderSlots])
 
   // Upload one attached file to <project>/user_files/ immediately on selection,
   // then stamp the real (deduped) path + raw URL the backend returns. Failures
   // flip the card to an 'error' state that the user can retry.
   const uploadOne = useCallback(
     async (att: ProjectAttachedFile) => {
-      if (!effectiveProjectId || !att.sourceFile) {
+      if (!effectiveProjectId || (!att.sourceFile && !att.sourceFiles?.length)) {
         setFiles((prev) => prev.map((f) => f.id === att.id ? { ...f, status: 'error' } : f))
         return
       }
@@ -677,20 +687,14 @@ export function Composer({
         ...f, projectId: effectiveProjectId, path: undefined, url: undefined, status: 'uploading'
       } : f))
       try {
-        const res = await api.uploadWorkspaceFile(
-          effectiveProjectId,
-          att.sourceFile,
-          `user_files/${att.file.name}`,
-          { dedup: true, silent: true }
-        )
-        const url = api.workspaceFileRawUrl(effectiveProjectId, res.path)
+        const res = await uploadComposerFile(att, effectiveProjectId, (uploadPath) => {
+          setFiles((prev) => prev.map((f) => f.id === att.id ? { ...f, uploadPath } : f))
+        })
         setFiles((prev) => prev.map((f) =>
-          f.id === att.id ? { ...f, status: 'done', path: res.path, url } : f
+          f.id === att.id ? {
+            ...f, status: 'done', path: res.path, url: res.url, name: res.path.split('/').pop()!
+          } : f
         ))
-        // The upload landed a new file in the workspace (user_files/…) — tell
-        // the workspace panel / file tree so it shows up without a manual
-        // refresh. Pass the real deduped path as an optimistic "exists" hint.
-        dispatchWorkspaceChanged([res.path], effectiveProjectId, false)
       } catch (error) {
         setFiles((prev) => prev.map((f) =>
           f.id === att.id ? { ...f, status: 'error' } : f
@@ -864,7 +868,8 @@ export function Composer({
       path: f.path!,
       url: f.url,
       size: f.byte,
-      type: f.type
+      type: f.type,
+      reference: !!f.slotKey
     }))
     // Rebuild the ORDERED segments from the editable area's document-order
     // slot structure (free text nodes interleaved with skill pills) — the
@@ -970,6 +975,7 @@ export function Composer({
         message.warning(t.home.maxFilesReached)
         return
       }
+      if (list.length > remaining) message.warning(t.home.maxFilesReached)
       const added = list.slice(0, remaining).map((file) => ({
         ...fileToAttached(file), projectId: effectiveProjectId, sourceFile: file
       }))
@@ -985,7 +991,37 @@ export function Composer({
     e.target.value = ''
   }
 
+  const handleFolderChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(event.target.files ?? [])
+    event.target.value = ''
+    if (!selected.length) return
+    if (files.length >= MAX_FILES) { message.warning(t.home.maxFilesReached); return }
+    let added: ComposerFile
+    try { added = folderToAttached(selected, effectiveProjectId) }
+    catch { message.error(t.home.invalidFolder); return }
+    setFiles(prev => [...prev, added])
+    void uploadOne(added)
+  }
+
+  const pickWorkspaceFiles = (entries: WorkspaceFile[], position: 'cursor' | 'end' = 'cursor') => {
+    if (!effectiveProjectId || !attachable || preparing || !senderRef.current) return
+    const { added, limited } = prepareWorkspaceReferences(entries, files, effectiveProjectId)
+    if (limited) message.warning(t.home.maxFilesReached)
+    if (!added.length) return
+    senderRef.current.insert(added.map(workspaceFileSlot), position)
+    setFiles(prev => [...prev, ...added])
+    senderRef.current.focus()
+  }
+
+  useOnWorkspaceReferenceDrag(({ projectId, target, files: dropped }) => {
+    const matches = target === composerCardRef.current && projectId === effectiveProjectId && attachable && !preparing
+    setWorkspaceDragging(matches && dropped === undefined)
+    if (matches && dropped) pickWorkspaceFiles(dropped, 'end')
+  })
+  useEffect(() => { setWorkspaceDragging(false) }, [effectiveProjectId, preparing, attachable])
+
   const isMaxFiles = files.length >= MAX_FILES
+  const uploadedFiles = files.filter(file => !file.slotKey)
 
   const removeFile = (id: string) => {
     setFiles((prev) => prev.filter((f) => f.id !== id))
@@ -996,7 +1032,7 @@ export function Composer({
   // area is truly empty — no text AND no skill pills — so pill backspacing (the
   // Sender's own handling) is never pre-empted.
   const backspaceRemovesFile =
-    draft === '' && pickedSkills.length === 0 && files.length > 0
+    draft === '' && pickedSkills.length === 0 && !files.some(file => file.slotKey) && uploadedFiles.length > 0
   const removeLastFile = () => {
     setFiles((prev) => prev.slice(0, -1))
   }
@@ -1185,7 +1221,11 @@ export function Composer({
 
         <div className="relative">
         {/* Card-style composer container */}
-        <div className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
+        <div ref={composerCardRef} data-workspace-drop-project={attachable && !preparing ? effectiveProjectId : undefined}
+          className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
+          {workspaceDragging && <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-3xl border-2 border-dashed border-msa-text-brand1 bg-msa-bg-1/90 px-5 text-sm text-msa-text-brand1">
+            {isMaxFiles ? t.home.maxFilesReached : t.home.workspaceDropHint}
+          </div>}
           {/* Project picker (top-right, outside card flow) */}
           {hasProjectPicker && projectMenuItems && (
             <div className="absolute -top-8 right-0">
@@ -1213,6 +1253,11 @@ export function Composer({
 
           {/* Sender (textarea) with slash-command suggestion */}
           {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions */}
+          <FileMentionPicker key={`${draftKey ?? sessionId}:${effectiveProjectId}`}
+            senderRef={senderRef} projectId={effectiveProjectId}
+            disabled={!attachable || preparing} atLimit={isMaxFiles}
+            onOpen={closeSuggestions} onPickWorkspace={entry => pickWorkspaceFiles([entry])}
+            onPickExternal={kind => (kind === 'file' ? fileInputRef : folderInputRef).current?.click()}>
           <div onKeyDown={handleSuggestionKeyDown}>
             <Dropdown
               open={suggestOpen && filteredSuggestions.length > 0}
@@ -1264,6 +1309,7 @@ export function Composer({
                       const next = prev.filter((p) => alive.has(p.key))
                       return next.length === prev.length ? prev : next
                     })
+                    setFiles(prev => syncWorkspaceFiles(prev, slotCfg ?? []))
                     onType?.()
                     if (v === '/' || v.endsWith(' /')) {
                       openSuggestions()
@@ -1325,9 +1371,9 @@ export function Composer({
                     footer: '!p-0'
                   }}
                   header={
-                    files.length > 0 ? (
+                    uploadedFiles.length > 0 || (visionOff && hasImageFile) ? (
                       <div className="flex flex-wrap gap-2 pb-3">
-                        {files.map((f) => (
+                        {uploadedFiles.map((f) => (
                           <FileCard
                             key={f.id}
                             name={f.name}
@@ -1506,6 +1552,8 @@ export function Composer({
                               className="hidden"
                               onChange={handleFileChange}
                             />
+                            <input ref={folderInputRef} type="file" multiple className="hidden"
+                              onChange={handleFolderChange} />
                             <Tooltip
                               title={
                                 isMaxFiles
@@ -1566,6 +1614,7 @@ export function Composer({
               </div>
             </Dropdown>
           </div>
+          </FileMentionPicker>
         </div>
         </div>
       </div>

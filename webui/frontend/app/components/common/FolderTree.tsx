@@ -2,6 +2,8 @@ import { Dropdown, Tree } from 'antd'
 import type { MenuProps, TreeDataNode, TreeProps } from 'antd'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { collectDroppedFiles } from '~/lib/dropFiles'
+import { dispatchWorkspaceReferenceDrag } from '~/lib/events'
+import type { WorkspaceFile } from '~/lib/types'
 import type { DroppedFile } from '~/lib/dropFiles'
 import { useT } from '~/lib/i18n'
 import { InlineNameInput } from './InlineNameInput'
@@ -105,6 +107,7 @@ interface FolderTreeProps {
   filter?: string
   /** File-management callbacks; when omitted the tree is read-only. */
   actions?: FolderTreeActions
+  workspace?: { projectId: string; files: WorkspaceFile[] }
   /** An entry being created: an empty name input shown as the last row of `dir`
    *  ('' = workspace root), editor-style. null = nothing being created. */
   draft?: { dir: string; kind: 'file' | 'folder' } | null
@@ -211,6 +214,7 @@ export function FolderTree({
   onSelect,
   filter = '',
   actions,
+  workspace,
   draft = null,
   onDraftCommit,
   onDraftCancel,
@@ -227,6 +231,7 @@ export function FolderTree({
     keys: string[]; row: HTMLElement; scroll: HTMLElement | null
     ghost: HTMLElement | null; frame: number | null; time: number
     hoverDir: string | null; hoverTimer: ReturnType<typeof setTimeout> | null
+    workspace: FolderTreeProps['workspace']; referenceTarget: HTMLElement | null
   } | null>(null)
   const suppressDragClick = useRef(false)
   const [clipboard, setClipboard] = useState<{ keys: string[]; cut: boolean } | null>(null)
@@ -691,6 +696,8 @@ export function FolderTree({
     if (drag && drag.frame !== null) cancelAnimationFrame(drag.frame)
     if (drag && drag.hoverTimer !== null) clearTimeout(drag.hoverTimer)
     drag?.ghost?.remove()
+    if (drag?.referenceTarget && drag.workspace)
+      dispatchWorkspaceReferenceDrag({ projectId: drag.workspace.projectId, target: null })
     if (drag && containerRef.current?.hasPointerCapture(drag.id)) containerRef.current.releasePointerCapture(drag.id)
     dragKeys.current = []
     setDropDir(null)
@@ -703,6 +710,8 @@ export function FolderTree({
     if (drag && drag.frame !== null) cancelAnimationFrame(drag.frame)
     if (drag && drag.hoverTimer !== null) clearTimeout(drag.hoverTimer)
     drag?.ghost?.remove()
+    if (drag?.referenceTarget && drag.workspace)
+      dispatchWorkspaceReferenceDrag({ projectId: drag.workspace.projectId, target: null })
   }, [])
 
   const pointerDestination = (x: number, y: number) => {
@@ -712,10 +721,21 @@ export function FolderTree({
     return key ? treeDestination(key) : ''
   }
 
+  const referenceDestination = (drag: NonNullable<typeof pointerDrag.current>, x = drag.x, y = drag.y) => {
+    if (!drag.workspace) return null
+    const target = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-workspace-drop-project]')
+    return target?.dataset.workspaceDropProject === drag.workspace.projectId ? target : null
+  }
+
   const updatePointerDrag = () => {
     const drag = pointerDrag.current
     if (!drag?.ghost) return
     drag.ghost.style.transform = `translate(${drag.x + 12}px, ${drag.y + 16}px)`
+    const referenceTarget = referenceDestination(drag)
+    if (referenceTarget !== drag.referenceTarget) {
+      drag.referenceTarget = referenceTarget
+      dispatchWorkspaceReferenceDrag({ projectId: drag.workspace!.projectId, target: referenceTarget })
+    }
     const dir = pointerDestination(drag.x, drag.y)
     const target = dir !== null && treeTransfers(dragKeys.current, dir).length ? dir : null
     setDropDir(target)
@@ -762,7 +782,8 @@ export function FolderTree({
     pointerDrag.current = {
       id: e.pointerId, startX: e.clientX, startY: e.clientY, x: e.clientX, y: e.clientY,
       keys: selectedKeys.includes(key) ? selectedKeys : [key], row, scroll,
-      ghost: null, frame: null, time: 0, hoverDir: null, hoverTimer: null
+      ghost: null, frame: null, time: 0, hoverDir: null, hoverTimer: null,
+      workspace, referenceTarget: null
     }
   }
 
@@ -841,8 +862,19 @@ export function FolderTree({
           e.preventDefault()
           e.stopPropagation()
           suppressDragClick.current = true
-          const dir = pointerDestination(e.clientX, e.clientY)
-          if (dir !== null) void dropInto(dir)
+          const target = referenceDestination(drag, e.clientX, e.clientY)
+          if (target && drag.workspace) {
+            const { projectId, files } = drag.workspace
+            const references = treeEntries(drag.keys).flatMap(entry => {
+              const file = files.find(file => file.path === entry.path)
+              return file ? [file] : entry.isDir
+                ? [{ project_id: projectId, path: entry.path, kind: 'folder', size: 0, updated_at: '' }] : []
+            })
+            dispatchWorkspaceReferenceDrag({ projectId, target, files: references })
+          } else {
+            const dir = pointerDestination(e.clientX, e.clientY)
+            if (dir !== null) void dropInto(dir)
+          }
         }
         stopPointerDrag()
       }}

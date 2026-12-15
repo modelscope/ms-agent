@@ -83,7 +83,8 @@ export interface ChatFileRef {
   path: string;
   url?: string;
   size?: number;
-  type?: "file" | "image" | "audio" | "video";
+  reference?: boolean;
+  type?: "file" | "folder" | "image" | "audio" | "video";
   // False when reconstructed from history and the workspace file has since been
   // deleted — the bubble then shows a generic card + "deleted" note. Live
   // uploads leave this undefined (treated as present).

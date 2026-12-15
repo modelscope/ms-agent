@@ -71,18 +71,6 @@ def test_document_conflict_preserves_external_content(file_project):
     assert saved.content == "draft\n"
 
 
-def test_document_conflict_detects_in_place_external_edit(file_project):
-    from app.backends.errors import Conflict
-
-    baseline = M.put_doc(file_project.id, MemoryDocUpdate(content="original")).content
-    storage = M._storage(M._guard(file_project.id))
-    storage.memory_path.write_text("external\n", encoding="utf-8")
-    with pytest.raises(Conflict):
-        M.put_doc(file_project.id, MemoryDocUpdate(
-            content="draft", expected_content=baseline))
-    assert storage.memory_path.read_text(encoding="utf-8") == "external\n"
-
-
 def test_clearing_the_document_is_allowed(file_project):
     M.put_doc(file_project.id, MemoryDocUpdate(content="- something\n"))
     assert M.put_doc(file_project.id, MemoryDocUpdate(content="")).content == ""

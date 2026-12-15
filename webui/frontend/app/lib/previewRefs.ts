@@ -12,7 +12,7 @@
 
 /** References that must be left exactly as written: absolute URLs, protocol
  * relative URLs, data/blob payloads, in-page anchors and empty values. */
-function isExternal(ref: string): boolean {
+export function isExternalRef(ref: string): boolean {
   return (
     ref === '' ||
     ref.startsWith('#') ||
@@ -29,27 +29,36 @@ function isExternal(ref: string): boolean {
  * A leading `/` counts as root-relative: inside a previewed document the site
  * root means nothing, so it is the file tree the author meant.
  */
-export function resolveRef(base: string, ref: string): string | null {
-  if (isExternal(ref)) return null
-  // `?query` / `#hash` are not part of the path but have to survive it.
+export function resolveFileRef(base: string, ref: string): { path: string; suffix: string } | null {
+  if (isExternalRef(ref)) return null
   const cut = ref.search(/[?#]/)
   const suffix = cut === -1 ? '' : ref.slice(cut)
   const rawPath = cut === -1 ? ref : ref.slice(0, cut)
   if (!rawPath) return null
 
-  const fromRoot = rawPath.startsWith('/')
-  const dir = fromRoot ? [] : base.split('/').slice(0, -1)
-  const out: string[] = [...dir]
-  for (const seg of rawPath.split('/')) {
-    if (seg === '' || seg === '.') continue
-    if (seg === '..') {
-      if (!out.length) return null // climbs past the root
+  const out = rawPath.startsWith('/') ? [] : base.split('/').slice(0, -1)
+  for (const rawSegment of rawPath.split('/')) {
+    let segment: string
+    try {
+      segment = decodeURIComponent(rawSegment)
+    } catch {
+      return null
+    }
+    if (/[/\\\u0000-\u001f\u007f]/.test(segment)) return null
+    if (segment === '' || segment === '.') continue
+    if (segment === '..') {
+      if (!out.length) return null
       out.pop()
       continue
     }
-    out.push(seg)
+    out.push(segment)
   }
-  return out.length ? out.join('/') + suffix : null
+  return out.length ? { path: out.join('/'), suffix } : null
+}
+
+export function resolveRef(base: string, ref: string): string | null {
+  const file = resolveFileRef(base, ref)
+  return file ? file.path + file.suffix : null
 }
 
 /**
@@ -61,7 +70,7 @@ export function makeRefResolver(
   rawUrl: (path: string) => string
 ): (ref: string) => string | undefined {
   return (ref) => {
-    const path = resolveRef(base, ref)
-    return path == null ? undefined : rawUrl(path)
+    const file = resolveFileRef(base, ref)
+    return file ? rawUrl(file.path) + file.suffix : undefined
   }
 }

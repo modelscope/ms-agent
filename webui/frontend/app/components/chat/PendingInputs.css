@@ -3,6 +3,12 @@
   overflow-anchor: none;
 }
 
+.msa-inline-reference.pi-upload {
+  background: var(--msa-fill-tag);
+  border-color: var(--msa-line-input);
+  color: var(--msa-text-1);
+}
+
 .pi-drag-handle {
   touch-action: none;
 }

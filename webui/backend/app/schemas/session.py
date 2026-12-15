@@ -130,6 +130,7 @@ class SessionFile(BaseModel):
     type: str | None = None  # 'file' | 'image' | 'audio' | 'video'
     size: int | None = None  # bytes (None when the file no longer exists)
     exists: bool = True
+    reference: bool = False
     # For images: what actually happened to this picture when the turn was
     # answered — 'delivered' | 'degraded' | 'unreadable'. None for non-images
     # and for turns recorded before this was tracked. It is the only way a

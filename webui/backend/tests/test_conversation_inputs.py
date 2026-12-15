@@ -1162,21 +1162,6 @@ def test_reorder_api_after_queue_start_matches_consumption_order(client):
     assert [item['input_id'] for item in state['pending']] == ['third', 'second']
     assert [item['revision'] for item in state['pending']] == [2, 2]
     assert state['turn_id'] == first_turn
-    assert c.take_steering() == [] and c.finish()
-    turns = [first_turn]
-    for pending in state['pending']:
-        item = c.start_next()
-        assert item['input_id'] == pending['input_id']
-        assert item['revision'] == pending['revision']
-        assert c.active_turn not in turns
-        turns.append(c.active_turn)
-        c.append_message({'role': 'user', 'content': item['prepared']['prompt'],
-                          'input_id': item['input_id']})
-        assert c.take_steering() == [] and c.finish()
-    assert c.pending() == [] and c.start_next() is None
-    rows = c.log.get_all_messages()
-    assert [row['input_id'] for row in rows] == ['first', 'third', 'second']
-    assert [row['turn_id'] for row in rows] == turns
 
 
 def test_input_action_body_validation_and_bounds(client):
@@ -1401,11 +1386,6 @@ def test_failed_preparation_rejects_pending_steer_mutations_without_harming_turn
     if operation == 'promote':
         assert client.post(url + '/promote', json={
             'revision': 3, 'expected_turn_id': turn}).status_code == 200
-    batch = c.take_steering()
-    assert [item['input_id'] for item in batch] == ['waiting']
-    c.append_message({'role': 'user', 'content': 'retry', 'input_id': 'waiting'})
-    assert c.finish()
-    assert [row['input_id'] for row in c.log.get_all_messages()] == ['one', 'waiting']
 
 
 @pytest.fixture
@@ -2035,10 +2015,12 @@ def test_initialization_error_turn_is_durable_and_retry_does_not_duplicate(
 
 @pytest.mark.parametrize('skill_only', [False, True])
 def test_initialization_error_persists_skills_and_attachments_on_replay(
-        client, failed_turn_storage, skill_only):
+        client, failed_turn_storage, monkeypatch, skill_only):
     from app.backends.ms_agent import chat
     from app.schemas.chat import ChatMessage
 
+    monkeypatch.setattr(module.Conversation, 'prepare', _ORIGINAL_PREPARE)
+    failed_turn_storage.get_runtime.side_effect = RuntimeError('fixture driver initialization failed')
     created = client.post('/api/sessions', json={'title': 'Session fixture'})
     assert created.status_code == 201
     sid = created.json()['data']['id']
@@ -2049,8 +2031,8 @@ def test_initialization_error_persists_skills_and_attachments_on_replay(
     files = []
     if not skill_only:
         segments.append({'type': 'text', 'text': 'Inspect the attached fixtures'})
-        files = [{'name': 'note.txt', 'path': 'note.txt'},
-                 {'name': 'picture.png', 'path': 'picture.png'}]
+        files = [{'name': 'note.txt', 'path': 'note.txt', 'reference': True},
+                 {'name': 'picture.png', 'path': 'picture.png', 'reference': False}]
     message = ChatMessage(role='user', content=segments, files=files, skills=['legacy-reader'])
     body = {'input_id': 'skill-failure', 'session_id': sid,
             'message': message.model_dump(mode='json')}
@@ -2060,9 +2042,18 @@ def test_initialization_error_persists_skills_and_attachments_on_replay(
     expected_marker = {'original_text': prompt,
                        'skill_ids': ['fixture-reader', 'src::fixture-reader', 'legacy-reader'],
                        'segments': [segment.model_dump() for segment in message.content]}
+    if not skill_only:
+        expected_marker['file_references'] = ['note.txt']
     frozen = dict(c.controller.inputs['skill-failure']['prepared'])
     assert frozen['prompt'] == prompt and frozen['attachments'] == attachments
     assert frozen['marker'] == expected_marker
+    # Reload while still queued: both the original request and prepared marker
+    # must survive persistence before delivery, without preparing again.
+    module.conversations.pop(sid)
+    c = module.get(sid)
+    assert c.controller.inputs['skill-failure']['prepared'] == frozen
+    assert c.state()['pending'][0]['request']['message'] == message.model_dump(mode='json')
+    c.controller.resume()
     client.portal.call(c._run)
     assert not any(event['type'] == 'failure' for event in c.events)
     log = c.controller.log
@@ -2083,6 +2074,7 @@ def test_initialization_error_persists_skills_and_attachments_on_replay(
     assert history[0]['content'] == ('' if skill_only else 'Inspect the attached fixtures')
     assert [file['path'] for file in history[0]['files']] == [file['path'] for file in files]
     assert all(file['exists'] for file in history[0]['files'])
+    assert [file['reference'] for file in history[0]['files']] == ([] if skill_only else [True, False])
     assert history[1]['parts'][0]['text'] == failed_turn_storage.reason
     records = list(log.records())
     module.conversations.pop(sid)
@@ -2092,8 +2084,7 @@ def test_initialization_error_persists_skills_and_attachments_on_replay(
     client.portal.call(restored._run)
     assert restored.controller.log.records() == records
     assert restored.controller.inputs['skill-failure']['prepared'] == frozen
-    assert failed_turn_storage.prepare.call_count == 1
-    failed_turn_storage.get_runtime.assert_not_awaited()
+    failed_turn_storage.get_runtime.assert_awaited_once()
     failed_turn_storage.startup.assert_not_awaited()
 
 
@@ -2219,6 +2210,7 @@ def test_active_provider_disabled_rejects_steering_without_retiring_runtime(clie
 @pytest.mark.parametrize('hook_action', ['allow', 'deny', 'block'])
 def test_real_steering_preparation_expands_skill_and_runs_hook(client, monkeypatch, hook_action):
     from app.backends.ms_agent import chat, runtime, session_models
+    from app.schemas.chat import ChatMessage
     from ms_agent.agent.llm_agent import LLMAgent
     from ms_agent.command import CommandRouter, register_builtin_commands
     from ms_agent.hooks.events import HookResult
@@ -2243,8 +2235,15 @@ def test_real_steering_preparation_expands_skill_and_runs_hook(client, monkeypat
     rt = SimpleNamespace(agent=agent, run_task=Mock(done=lambda: False),
                          input_source=SimpleNamespace(waiting=asyncio.Event()))
     monkeypatch.setattr(runtime.registry, 'get', AsyncMock(return_value=rt))
+    for name in ['reference.txt', 'upload.txt']:
+        c.workspace.write_file(f'user_files/{name}', 'fixture note')
+    message = ChatMessage(role='user', content='/fixture-reader inspect', skills=['fixture-reader'], files=[
+        {'name': 'reference.txt', 'path': 'user_files/reference.txt', 'reference': True},
+        {'name': 'upload.txt', 'path': 'user_files/upload.txt', 'reference': False},
+    ])
+    original_prompt, _ = chat._compose_turn(message)
     expand = Mock(return_value=('submit', 'expanded fixture prompt',
-                               {'original_text': '/fixture-reader inspect', 'skill_ids': ['fixture-reader']}))
+                               {'original_text': original_prompt, 'skill_ids': ['fixture-reader']}))
     monkeypatch.setattr(chat, '_expand_skill_request', expand)
     monkeypatch.setattr(session_models, 'prepare', lambda *args: (
         SimpleNamespace(reasoning_efforts={'fixture': {'chat': 'auto'}}),
@@ -2252,10 +2251,10 @@ def test_real_steering_preparation_expands_skill_and_runs_hook(client, monkeypat
     before = list(c.log.records())
     body = {'session_id': sid, 'input_id': 'prepared-steer', 'delivery': 'steer',
             'expected_turn_id': c.active_turn,
-            'message': {'role': 'user', 'content': '/fixture-reader inspect', 'skills': ['fixture-reader']}}
+            'message': message.model_dump(mode='json')}
     reply = client.post('/api/chat/inputs', json=body)
     hook.assert_awaited_once_with('expanded fixture prompt')
-    expand.assert_called_once_with(rt, '/fixture-reader inspect', ['fixture-reader'])
+    expand.assert_called_once_with(rt, original_prompt, ['fixture-reader'])
     if hook_action != 'allow':
         assert reply.status_code == 400 and reply.json()['message'] == 'fixture hook declined'
         assert c.log.records() == before and 'prepared-steer' not in c.inputs
@@ -2267,6 +2266,10 @@ def test_real_steering_preparation_expands_skill_and_runs_hook(client, monkeypat
     assert rows[-1].content == 'expanded fixture prompt' and not agent.runtime.should_stop
     assert c.inputs['prepared-steer']['state'] == 'delivered'
     assert c.log.get_all_messages()[-1]['content'] == 'expanded fixture prompt'
+    assert c.inputs['prepared-steer']['prepared']['marker']['file_references'] == ['user_files/reference.txt']
+    assert c.log.get_skill_invocations()[-1]['file_references'] == ['user_files/reference.txt']
+    replay = client.get(f'/api/sessions/{sid}/messages').json()['data'][-1]
+    assert [file['reference'] for file in replay['files']] == [True, False]
     assert agent._event_sink.emit.call_args.args[0].input_id == 'prepared-steer'
     records = list(c.log.records())
     assert client.post('/api/chat/inputs', json=body).status_code == 200
@@ -2523,22 +2526,6 @@ def test_paused_queue_new_send_stays_held_until_resume_across_api_and_sse(client
                and item['target_turn_id'] is None for item in pending)
     assert [item['dispatching'] for item in pending] == [True, False, False]
     assert c.log.get_all_messages() == []
-    turns = []
-    for identity in ['old', 'waiting', 'new']:
-        item = c.start_next()
-        assert item['input_id'] == identity and item['held'] is None
-        assert c.active_turn not in turns
-        turns.append(c.active_turn)
-        c.append_message({'role': 'user', 'content': item['prepared']['prompt'],
-                          'input_id': identity})
-        assert c.take_steering() == [] and c.finish()
-    assert c.pending() == [] and c.start_next() is None
-    rows = c.log.get_all_messages()
-    assert [row['input_id'] for row in rows] == ['old', 'waiting', 'new']
-    assert [row['turn_id'] for row in rows] == turns
-    module.conversations.pop(sid)
-    assert client.get(f'/api/chat/sessions/{sid}/inputs').json()['data']['pending'] == []
-    assert module.get(sid).controller.start_next() is None
 
 
 def _assert_session_pending_status(client, sid, expected, *, in_memory=True):

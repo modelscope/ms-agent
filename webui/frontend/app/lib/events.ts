@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { invalidateResources, type ResourceChange } from './resources'
 import { invalidateMcpHealth } from './mcpHealth'
-import type { Scope } from './types'
+import type { Scope, WorkspaceFile } from './types'
 
 // ─── URL change (history.replaceState bypass) ───────────────────────────────
 
@@ -50,6 +50,24 @@ export function useOnWorkspaceChanged(
     window.addEventListener('msa:workspace-changed', handler)
     return () => window.removeEventListener('msa:workspace-changed', handler)
   }, [callback, projectId])
+}
+
+export interface WorkspaceReferenceDrag {
+  projectId: string
+  target: HTMLElement | null
+  files?: WorkspaceFile[]
+}
+
+export function dispatchWorkspaceReferenceDrag(detail: WorkspaceReferenceDrag) {
+  window.dispatchEvent(new CustomEvent('msa:workspace-reference-drag', { detail }))
+}
+
+export function useOnWorkspaceReferenceDrag(callback: (detail: WorkspaceReferenceDrag) => void) {
+  useEffect(() => {
+    const handler = (event: Event) => callback((event as CustomEvent<WorkspaceReferenceDrag>).detail)
+    window.addEventListener('msa:workspace-reference-drag', handler)
+    return () => window.removeEventListener('msa:workspace-reference-drag', handler)
+  }, [callback])
 }
 
 // ─── MCP / Skill configuration ─────────────────────────────────────────────

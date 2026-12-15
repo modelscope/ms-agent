@@ -103,6 +103,9 @@ class Conversation:
         if not prompt and not skills:
             raise BadRequest('The message is empty')
         marker = {'original_text': prompt, 'skill_ids': skills}
+        file_references = [f.path for f in req.message.files if f.reference]
+        if file_references:
+            marker['file_references'] = file_references
         if isinstance(req.message.content, list):
             marker['segments'] = [s.model_dump() for s in req.message.content]
         prepared = dict(prompt=prompt, attachments=attachments, marker=marker)
@@ -143,6 +146,8 @@ class Conversation:
                 if kind != 'submit':
                     raise BadRequest('This command cannot be submitted as a message')
                 marker = expanded_marker or marker
+        if file_references:
+            marker['file_references'] = file_references
         if isinstance(req.message.content, list):
             marker['segments'] = [s.model_dump() for s in req.message.content]
         message = Message(role='user', content=prompt)

@@ -717,7 +717,7 @@ export const api = {
     ),
   createWorkspaceFile: (
     projectId: string,
-    body: { path: string; content?: string; kind?: string; size?: number },
+    body: { path: string; content?: string; kind?: string; size?: number; dedup?: boolean },
     opts?: ApiCallOpts
   ) =>
     json<WorkspaceFile>(

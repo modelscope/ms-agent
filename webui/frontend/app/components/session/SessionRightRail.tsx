@@ -1496,6 +1496,7 @@ export function SessionRightRail({
                 ) : (
                   <FolderTree
                     key={project.id}
+                    workspace={{ projectId: project.id, files }}
                     treeData={treeData}
                     selectedKey={selectedFile ? `file:${selectedFile}` : ''}
                     dirtyKeys={dirtyKeys}

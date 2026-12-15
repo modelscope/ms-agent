@@ -25,6 +25,7 @@ class WorkspaceFileCreate(BaseModel):
     path: str = Field(min_length=1, max_length=400)
     content: str = ""
     kind: str = "file"
+    dedup: bool = False
     size: int | None = None  # If provided, use this instead of computing from content
 
 

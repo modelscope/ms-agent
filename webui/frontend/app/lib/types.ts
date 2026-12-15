@@ -96,8 +96,9 @@ export interface SessionMessage {
     name: string
     path: string
     url?: string
-    type?: 'file' | 'image' | 'audio' | 'video'
+    type?: 'file' | 'folder' | 'image' | 'audio' | 'video'
     size?: number
+    reference?: boolean
     exists?: boolean
     // Images only: what the model actually received when this turn was
     // answered. Same union as ChatFileRef so history and live turns are one

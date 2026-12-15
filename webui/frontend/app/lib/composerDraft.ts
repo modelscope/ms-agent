@@ -1,17 +1,12 @@
 import type { SlotConfigType } from '@ant-design/x/es/sender'
-import type { AttachedFile } from '~/components/common/FileCard'
+import { workspaceFileSlot, type ComposerFile } from '~/lib/composerFiles'
 import type { AgentInput } from '~/lib/agentProvider'
 
 export interface ComposerDraft {
   text: string
   slots: SlotConfigType[]
   skills: { key: string; id: string; name: string }[]
-  files: (AttachedFile & {
-    projectId?: string | null
-    needsReupload?: boolean
-    /** Original bytes retained for pending uploads and workspace migration. */
-    sourceFile?: File
-  })[]
+  files: (ComposerFile & { needsReupload?: boolean })[]
   delivery?: 'queue'
 }
 
@@ -26,15 +21,18 @@ export function draftFromMessage(message: AgentInput['message']): ComposerDraft 
     skills.push({ key, id: segment.id, name })
     return { type: 'tag', key, props: { label: `/${name}`, value: segment.id }, formatResult: () => '' }
   })
+  const files: ComposerFile[] = (message.files ?? []).map(file => ({
+    id: crypto.randomUUID(), file: new File([], file.name), name: file.name,
+    byte: file.size ?? 0, type: file.type ?? 'file', status: 'done',
+    path: file.path, url: file.url, src: file.url,
+    slotKey: file.reference ? `workspace-${crypto.randomUUID()}` : undefined
+  }))
+  slots.push(...files.filter(file => file.slotKey).map(workspaceFileSlot))
   return {
     text: segments.map(segment => segment.type === 'text' ? segment.text : '').join(''),
     slots,
     skills,
-    files: (message.files ?? []).map(file => ({
-      id: crypto.randomUUID(), file: new File([], file.name), name: file.name,
-      byte: file.size ?? 0, type: file.type ?? 'file', status: 'done',
-      path: file.path, url: file.url, src: file.url
-    })),
+    files,
     delivery: 'queue'
   }
 }

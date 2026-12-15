@@ -20,7 +20,31 @@ import {
   HolderOutlined as DragIcon
 } from '@ant-design/icons'
 import CloseIcon from '~/assets/icons/close.svg?react'
+import '~/components/common/InlineReference.css'
 import './PendingInputs.css'
+
+function PendingInputMessage({ message }: { message: PendingInput['request']['message'] }) {
+  // Clip without a formatting context so the inline-block retains its text baseline.
+  return (
+    <div className="pi-message line-clamp-2 whitespace-pre-wrap leading-[22px]">
+      {message.files?.map((file) => (
+        <span key={file.path} title={file.path}
+          className={`msa-inline-reference${file.reference ? '' : ' pi-upload'}`}>
+          <span className="block overflow-clip whitespace-nowrap text-ellipsis">{file.reference ? `@${file.path}` : file.name}</span>
+        </span>
+      ))}
+      {typeof message.content === 'string' ? message.content : message.content.map((segment, index) =>
+        segment.type === 'text' ? (
+          <span key={index}>{segment.text}</span>
+        ) : (
+          <span key={index} className="msa-inline-reference" title={segment.name || segment.id}>
+            <span className="block overflow-clip whitespace-nowrap text-ellipsis">/{segment.name || segment.id}</span>
+          </span>
+        )
+      )}
+    </div>
+  )
+}
 
 export function PendingInputs({
   sessionId,
@@ -249,22 +273,7 @@ export function PendingInputs({
     setDragging(null)
     setDragPoint(null)
   }
-  const messageText = (message: PendingInput['request']['message']) =>
-    typeof message.content === 'string'
-      ? message.content
-      : message.content
-          .map((segment) =>
-            segment.type === 'text'
-              ? segment.text
-              : `/${segment.name || segment.id}`
-          )
-          .join(' ')
   const dragged = inputs.find((item) => item.input_id === dragging)
-  const dragContent = dragged && messageText(dragged.request.message)
-  const hasDragContent = !!dragContent?.trim()
-  const dragFileNames = dragged?.request.message.files
-    ?.map((file) => `[${file.name}]`)
-    .join(' ')
   if (!visibleInputs.length) return null
   return (
     <AnimatedHeight
@@ -310,11 +319,6 @@ export function PendingInputs({
       >
         <div ref={contentRef} className="relative flex flex-col gap-1.5">
           {visibleInputs.map((item, index) => {
-            const content = messageText(item.request.message)
-            const hasContent = content.trim().length > 0
-            const fileNames = item.request.message.files
-              ?.map((file) => `[${file.name}]`)
-              .join(' ')
             return (
               <div
                 key={item.input_id}
@@ -443,11 +447,9 @@ export function PendingInputs({
                 />
                 <div className="min-w-0">
                   <div className="flex min-h-6 min-w-0 items-center gap-2">
-                    <p
-                      className={`m-0 min-w-0 flex-1 truncate leading-6 ${hasContent ? '' : 'text-xs text-msa-text-3'}`}
-                    >
-                      {hasContent ? content : fileNames}
-                    </p>
+                    <div className="min-w-0 flex-1">
+                      <PendingInputMessage message={item.request.message} />
+                    </div>
                     {item.error && (
                       <span
                         role="alert"
@@ -458,11 +460,6 @@ export function PendingInputs({
                       </span>
                     )}
                   </div>
-                  {hasContent && fileNames && (
-                    <p className="m-0 mt-1 truncate text-xs text-msa-text-3">
-                      {fileNames}
-                    </p>
-                  )}
                 </div>
                 <div className="pi-actions flex items-center gap-2 text-msa-text-3">
                   <Tooltip title={t.followUp.insert}>
@@ -534,16 +531,7 @@ export function PendingInputs({
               width: dragPoint.width
             }}
           >
-            <p
-              className={`m-0 min-h-6 truncate leading-6 ${hasDragContent ? '' : 'text-xs text-msa-text-3'}`}
-            >
-              {hasDragContent ? dragContent : dragFileNames}
-            </p>
-            {hasDragContent && dragFileNames && (
-              <p className="m-0 mt-1 truncate text-xs text-msa-text-3">
-                {dragFileNames}
-              </p>
-            )}
+            <PendingInputMessage message={dragged.request.message} />
           </div>,
           document.body
         )}

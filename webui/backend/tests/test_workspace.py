@@ -230,30 +230,112 @@ def test_upload_overwrites_same_path():
     assert workspace.get_file(pid, "a.txt").content == "two"
 
 
-def test_dedup_upload_keeps_first_name_timestamps_rest():
+@pytest.mark.parametrize('name,pattern', [
+    ('a.txt', r'a-\d{13}\.txt'),
+    ('archive.tar.gz', r'archive\.tar-\d{13}\.gz'),
+    ('notes', r'notes-\d{13}'),
+    ('.env', r'\.env-\d{13}'),
+])
+def test_dedup_upload_keeps_first_name_and_timestamp_suffix(name, pattern):
     pid = _new_project("ws-dedup")
-    first = workspace.save_upload(pid, "user_files/a.txt", b"one", dedup=True)
-    second = workspace.save_upload(pid, "user_files/a.txt", b"two", dedup=True)
-    # First upload keeps the plain name; a later same-named upload with
-    # DIFFERENT bytes is timestamped (<stem>-<ms>.ext) so it never clobbers it.
-    assert first.path == "user_files/a.txt"
-    assert re.fullmatch(r"user_files/a-\d+(?:-\d+)?\.txt", second.path)
+    path = f"user_files/{name}"
+    first = workspace.save_upload(pid, path, b"one", dedup=True)
+    second = workspace.save_upload(pid, path, b"two", dedup=True)
+    assert first.path == path
+    assert re.fullmatch(f"user_files/{pattern}", second.path)
     assert first.path != second.path
-    assert workspace.get_file(pid, "user_files/a.txt").content == "one"
-    assert workspace.get_file(pid, second.path).content == "two"
+    root = Path(workspace._project_path(pid))
+    assert (root / path).read_bytes() == b"one"
+    assert (root / second.path).read_bytes() == b"two"
 
 
-def test_dedup_upload_reuses_identical_bytes():
+@pytest.mark.parametrize('data', [b'same', b'', _PNG])
+def test_dedup_upload_reuses_identical_bytes(data):
     pid = _new_project("ws-dedup-same")
-    first = workspace.save_upload(pid, "user_files/a.txt", b"same", dedup=True)
+    first = workspace.save_upload(pid, "user_files/a.txt", data, dedup=True)
     target = Path(workspace._project_path(pid)) / first.path
     before = target.stat()
-    second = workspace.save_upload(pid, "user_files/a.txt", b"same", dedup=True)
+    second = workspace.save_upload(pid, "user_files/a.txt", data, dedup=True)
     # Re-uploading the exact same file reuses the inode and timestamps, not just its path.
     assert first.path == second.path == "user_files/a.txt"
     after = target.stat()
     assert (after.st_ino, after.st_mtime_ns, after.st_ctime_ns) == (
         before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+
+
+@pytest.mark.parametrize('dedup', [False, True])
+def test_upload_rejects_existing_directory(dedup):
+    pid = _new_project('ws-upload-directory-conflict')
+    path = 'user_files/a.txt'
+    workspace.save_upload(pid, f'{path}/keep.bin', b'keep')
+    root = Path(workspace._project_path(pid))
+    before = (root / path).stat()
+    with pytest.raises(Conflict) as error:
+        workspace.save_upload(pid, path, b'uploaded', dedup=dedup)
+    assert error.value.status_code == 409
+    assert (root / path).stat().st_ino == before.st_ino
+    assert (root / path / 'keep.bin').read_bytes() == b'keep'
+    assert {p.name for p in (root / 'user_files').iterdir()} == {'a.txt'}
+
+
+@pytest.mark.parametrize('collision_kind', ['file', 'folder'])
+def test_dedup_upload_retries_timestamp_collisions(monkeypatch, collision_kind):
+    pid = _new_project('ws-dedup-timestamp-collision')
+    workspace.save_upload(pid, 'user_files/a.txt', b'original')
+    collision = 'user_files/a-1700000000000.txt'
+    if collision_kind == 'file':
+        workspace.save_upload(pid, collision, b'uploaded')
+    else:
+        workspace.create_file(pid, WorkspaceFileCreate(path=collision, kind='folder'))
+    root = Path(workspace._project_path(pid))
+    before = (root / collision).stat()
+    monkeypatch.setattr(workspace.time, 'time', lambda: 1700000000)
+
+    uploaded = workspace.save_upload(pid, 'user_files/a.txt', b'uploaded', dedup=True)
+    assert uploaded.path == 'user_files/a-1700000000000-1.txt'
+    assert (root / uploaded.path).read_bytes() == b'uploaded'
+    assert (root / 'user_files/a.txt').read_bytes() == b'original'
+    assert (root / collision).stat().st_ino == before.st_ino
+    if collision_kind == 'file':
+        assert (root / collision).read_bytes() == b'uploaded'
+    else:
+        assert (root / collision).is_dir() and not list((root / collision).iterdir())
+    assert not list(root.rglob(f'{workspace._WRITE_PREFIX}*'))
+
+
+@pytest.mark.parametrize('collision_kind', ['file', 'folder'])
+def test_create_directory_api_dedup_uses_original_naming(monkeypatch, collision_kind):
+    from app.api.workspace import router
+    from app.core.envelope import register_exception_handlers
+
+    pid = _new_project('ws-create-directory-conflict')
+    path = 'user_files/tree.v1'
+    if collision_kind == 'folder':
+        workspace.save_upload(pid, f'{path}/keep.bin', _PNG)
+    else:
+        workspace.save_upload(pid, path, _PNG)
+    root = Path(workspace._project_path(pid))
+    before = (root / path).stat()
+    monkeypatch.setattr(workspace.time, 'time', lambda: 1700000000)
+    application = FastAPI()
+    application.include_router(router)
+    register_exception_handlers(application)
+    url = f'/api/projects/{pid}/workspace/files'
+    with TestClient(application) as client:
+        response = client.post(url, json={'path': path, 'kind': 'folder'})
+        assert response.status_code == response.json()['code'] == 409
+        for expected in [f'{path}-1700000000000', f'{path}-1700000000000-1', 'user_files/new']:
+            requested = path if expected.startswith(path) else expected
+            response = client.post(url, json={'path': requested, 'kind': 'folder', 'dedup': True})
+            assert response.status_code == 201
+            assert response.json()['data']['path'] == expected
+            assert (root / expected).is_dir()
+    assert (root / path).stat().st_ino == before.st_ino
+    if collision_kind == 'folder':
+        assert (root / path / 'keep.bin').read_bytes() == _PNG
+        assert {p.name for p in (root / path).iterdir()} == {'keep.bin'}
+    else:
+        assert (root / path).read_bytes() == _PNG
 
 
 @pytest.mark.parametrize('initial', [None, b'first', b'same'])

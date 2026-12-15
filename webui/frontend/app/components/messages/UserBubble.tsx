@@ -5,6 +5,7 @@ import type { OnOpenFile } from '~/components/messages/types'
 import { useT } from '~/lib/i18n'
 import { useFileExists } from '~/lib/workspaceFiles'
 import { useImageDelivery } from '~/lib/imageDelivery'
+import '~/components/common/InlineReference.css'
 
 /**
  * "This picture did not reach the model."
@@ -120,12 +121,28 @@ function UserFileCard({
   )
 }
 
-/** User message bubble content (right-aligned, preserves line breaks). Any
- * files the user attached this turn render as cards above the text; media use
- * the workspace raw URL for an inline preview. Non-deleted cards are clickable
- * and open the file in the workspace rail. On history replay a file whose
- * workspace entry has since been deleted (`exists === false`) falls back to a
- * generic card with a "deleted" note and is not clickable. */
+function UserFileReference({ file, onOpenFile }: { file: ChatFileRef; onOpenFile?: OnOpenFile }) {
+  const { t } = useT()
+  const deleted = !useFileExists(file.path, file.exists !== false)
+  const title = deleted ? `${file.path} · ${t.home.fileDeleted}` : file.path
+  const tag = onOpenFile ? (
+    <button type="button" className="msa-inline-reference" title={title} disabled={deleted}
+      onClick={() => onOpenFile(file.path)}>
+      @{file.path}
+    </button>
+  ) : (
+    <span className="msa-inline-reference" title={title} aria-disabled={deleted || undefined}>
+      @{file.path}
+    </span>
+  )
+  return (
+    <span className="relative inline-block max-w-full">
+      {tag}
+      {!deleted && file.type === 'image' && <DeliveryBadge path={file.path} recorded={file.delivery} />}
+    </span>
+  )
+}
+
 export function UserBubble({
   message,
   id,
@@ -138,37 +155,29 @@ export function UserBubble({
   onOpenFile?: OnOpenFile
 }) {
   const files = message.files ?? []
+  const uploads = files.filter(file => !file.reference)
+  const references = files.filter(file => file.reference)
   return (
     <div className="flex flex-col gap-2" data-msa-msg-key={id}>
-      {files.length > 0 && (
-        <div className="flex flex-wrap items-start justify-end gap-2">
-          {files.map((f) => (
+      {uploads.length > 0 && (
+        <div className="flex flex-wrap items-start justify-start gap-2">
+          {uploads.map((f) => (
             <UserFileCard key={f.path} file={f} onOpenFile={onOpenFile} />
           ))}
         </div>
       )}
-      {message.segments && message.segments.length > 0 ? (
+      {(references.length > 0 || message.content || message.segments?.length) ? (
         <div className="whitespace-pre-wrap text-sm leading-[22px]">
-          {message.segments.map((seg, i) =>
-            seg.type === 'skill' ? (
-              <span
-                key={i}
-                className="mr-1.5 inline-flex items-center rounded-md bg-msa-fill-2 px-1.5 py-0.5 font-mono text-xs text-msa-text-brand1"
-              >
-                /{seg.name || seg.id}
-              </span>
+          {references.map(file => <UserFileReference key={file.path} file={file} onOpenFile={onOpenFile} />)}
+          {message.segments && message.segments.length > 0
+            ? message.segments.map((seg, i) => seg.type === 'skill' ? (
+              <span key={i} className="msa-inline-reference">/{seg.name || seg.id}</span>
             ) : (
               <span key={i}>{seg.text}</span>
-            )
-          )}
+            ))
+            : message.content}
         </div>
-      ) : (
-        message.content && (
-          <div className="whitespace-pre-wrap text-sm leading-[22px]">
-            {message.content}
-          </div>
-        )
-      )}
+      ) : null}
     </div>
   )
 }

@@ -318,6 +318,8 @@ def create_file(pid: str, body: WorkspaceFileCreate) -> WorkspaceFile:
     ws = _ws(pid)
     with _write_lock(ws, body.path):
         target = _safe(ws, body.path)
+        if body.kind == "folder" and body.dedup and target.exists():
+            target = _dedup_name(target, folder=True)
         try:
             if body.kind == "folder":
                 with _parent_fd(ws.root, target, create=True) as parent:
@@ -680,46 +682,32 @@ def copy_file(pid: str, src: str, dst: str) -> WorkspaceFile:
             raise BadRequest("Unable to copy file safely.") from None
 
 
-def _dedup_target(root: Path, base: Path, data: bytes) -> tuple[Path, bool]:
-    """Non-clobbering destination for a chat upload under ``user_files/``.
+def _dedup_name(base: Path, *, folder: bool = False) -> Path:
+    ts = int(time.time() * 1000)
+    stem, suffix = (base.name, "") if folder else (base.stem, base.suffix)
+    cand = base.parent / f"{stem}-{ts}{suffix}"
+    i = 1
+    while cand.exists():
+        cand = base.parent / f"{stem}-{ts}-{i}{suffix}"
+        i += 1
+    return cand
 
-    The FIRST upload of a given browser file name keeps that name as-is. A
-    LATER upload of the same name is compared byte-for-byte against that first
-    file: identical bytes (re-upload of the same file) REUSE it (no new file);
-    different bytes are stored timestamped (``<stem>-<epoch_ms><ext>``) so they
-    never overwrite the first. A same-millisecond collision falls back to a
-    counter.
-    """
+
+def _dedup_target(root: Path, base: Path, data: bytes) -> tuple[Path, bool]:
+    """Keep the original name or identical file; suffix conflicting uploads."""
     if not base.exists():
         return base, False
     try:
         with _open_file(root, base) as src:
             if src.read() == data:
-                return base, True  # identical re-upload of the first file → reuse
+                return base, True
     except OSError:
         pass
-    ts = int(time.time() * 1000)
-    stem, suffix, parent = base.stem, base.suffix, base.parent
-    cand = parent / f"{stem}-{ts}{suffix}"
-    i = 1
-    while cand.exists():
-        cand = parent / f"{stem}-{ts}-{i}{suffix}"
-        i += 1
-    return cand, False
+    return _dedup_name(base), False
 
 
 def save_upload(pid: str, rel: str, data: bytes, dedup: bool = False) -> WorkspaceFile:
-    """Persist a raw uploaded file (binary-safe) under the workspace.
-
-    Uploads write bytes directly instead of going through the text-only
-    ``write_file`` so images/archives/etc. aren't corrupted by UTF-8 coercion.
-    By default a same-path file is overwritten (explicit-path uploads / import).
-    With ``dedup`` (chat attachments landing flat in ``user_files/``) the first
-    upload of a name keeps it; a later same-named upload reuses that first file
-    when the bytes are identical, else is timestamped
-    (``<stem>-<epoch_ms><ext>``), so the returned ``path`` is the real location
-    the caller must use for links + agent references.
-    """
+    """Persist binary-safe bytes, optionally reusing or renaming conflicts."""
     ws = _ws(pid)
     if not rel:
         raise BadRequest("A file path is required.")

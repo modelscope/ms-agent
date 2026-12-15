@@ -138,7 +138,7 @@ def _compose_turn(msg) -> tuple[str, list[dict]]:
         # one off again. Per-image notes therefore go on their own trailing
         # line, which the parser ignores.
         lines.append(f"- {f.path}")
-        media_type = _image_media_type(f.path)
+        media_type = None if f.type == 'folder' else _image_media_type(f.path)
         if media_type:
             attachments.append({
                 "type": "image",
@@ -1578,6 +1578,9 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # display marker through SessionInputController.
         if marker is None:
             marker = {"original_text": user_typed, "skill_ids": []}
+        file_references = [f.path for f in user_msg.files if f.reference]
+        if file_references:
+            marker['file_references'] = file_references
 
         if isinstance(getattr(user_msg, "content", None), list):
             # Persist the configuration-style segments AS SENT (skill id +
