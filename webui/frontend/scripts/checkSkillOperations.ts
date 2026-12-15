@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { waitSkillOperation, SkillOperationError } from '../app/lib/skillManagement'
+import { waitSkillOperation, SkillOperationError, skillErrorText } from '../app/lib/skillManagement'
+import en from '../app/lib/locales/en.json'
+import zh from '../app/lib/locales/zh.json'
 import type { Scope, Skill, SkillItemResult, SkillOperation } from '../app/lib/types'
 import { api, invalidateSkillSettings, subscribeApiChanges, type ApiChange } from '../app/lib/api'
 import { clearResources, getResourceSnapshot, invalidateResources, loadResourceSnapshot, refreshResource, seedResource, subscribeResource, useAgentSettings, useModels, useProviders, useSearchSettings, useSkills } from '../app/lib/resources'
@@ -153,6 +155,17 @@ describe('skill operation polling', () => {
     const pending = waitSkillOperation(operation({ status, result, error }), new AbortController().signal)
     await expect(pending).rejects.toBeInstanceOf(SkillOperationError)
     await expect(pending).rejects.toMatchObject({ detail: { code } })
+  })
+
+  it.each([en, zh])('按当前语言显示来源名称不一致错误 %#', async locale => {
+    const pending = waitSkillOperation(operation({
+      status: 'failed', error: { code: 'NAME_MISMATCH', message: 'Names differ' }
+    }), new AbortController().signal)
+    await expect(pending).rejects.toBeInstanceOf(SkillOperationError)
+    const error = await pending.catch(error => error)
+    expect(error.detail.code).toBe('NAME_MISMATCH')
+    expect(skillErrorText(error, locale.skillManagement)).toBe(locale.skillManagement.nameMismatch)
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it.each(['cancel', 'timeout'])('aborts a pending request on %s', async cause => {

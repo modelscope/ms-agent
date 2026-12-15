@@ -142,8 +142,14 @@ def test_api_collection_preview_selection_and_individual_sources(api, monkeypatc
     assert 'kind' not in skill['installation']['source']
 
 
-def test_api_install_update_local_replace_restore_and_delete(api):
+def test_api_install_update_local_replace_restore_and_delete(api, monkeypatch):
+    def scan(*args, **kwargs):
+        pytest.fail('Skill management must not run safety scans')
+
+    monkeypatch.setattr('ms_agent.skill.safety.SkillSafetyScanner.scan_skill', scan)
     client, source = api
+    source_path = source.root / 'fixture/SKILL.md'
+    source_path.write_text(source_path.read_text() + '\nmodel.eval()')
     skill = install(client)
     sid = skill['id']
     assert skill['installation']['source']['revision'] == source.revision
@@ -154,7 +160,7 @@ def test_api_install_update_local_replace_restore_and_delete(api):
         management.sdk_scope('global')) / 'fixture'
     (path / 'custom.md').write_text('Local notes')
     (source.root / 'fixture/SKILL.md'
-     ).write_text('---\nname: fixture\ndescription: Example\n---\nUpdated')
+     ).write_text('---\nname: fixture\ndescription: Example\n---\nUpdated\nmodel.cuda().eval()')
     source.revision = 'b' * 40
     check = operation(
         client,
@@ -179,7 +185,7 @@ def test_api_install_update_local_replace_restore_and_delete(api):
         client,
         client.post(
             f"/api/skills/plans/{plan['id']}/apply",
-            json={'request_id': 'safe'}))
+            json={'request_id': 'safe', 'acknowledge_risk': True}))
     assert response['result'][0]['error']['code'] == 'LOCAL_MODIFIED'
     assert (path / 'custom.md').exists()
     with SkillUseLease(
@@ -231,7 +237,12 @@ def test_api_install_update_local_replace_restore_and_delete(api):
         management.sdk_scope('global'))
 
 
-def test_project_scope_and_legacy_link_api(api):
+@pytest.mark.parametrize('local_name,local_text', [
+    ('fixture', 'Original'),
+    ('fixture', 'Local edits'),
+    ('different', 'Original'),
+])
+def test_project_scope_and_legacy_link_api(api, local_name, local_text):
     client, source = api
     project = client.get('/api/projects').json()['data'][0]
     scope = 'project:' + project['id']
@@ -246,15 +257,18 @@ def test_project_scope_and_legacy_link_api(api):
         '/api/skills/' + skill['id'], json={
             'enabled': False
         }).json()['data']['enabled'] is False
-    # A pre-existing managed directory is associated without replacing files.
+    # Link an untracked local import through the public operation endpoints.
     target = management.service().tree(
         management.sdk_scope('global')) / 'fixture'
     shutil.copytree(source.root / 'fixture', target)
+    local_content = (
+        f'---\nname: {local_name}\ndescription: Example\n---\n{local_text}')
+    (target / 'SKILL.md').write_text(local_content)
     management._changed('global')
     legacy = next(
         s for s in client.get('/api/skills', params={
             'scope': 'global'
-        }).json()['data'] if s['name'] == 'fixture')
+        }).json()['data'] if s['name'] == local_name)
     assert legacy['capabilities']['can_link']
     preview = operation(
         client,
@@ -264,20 +278,39 @@ def test_project_scope_and_legacy_link_api(api):
                 'scope': 'global',
                 'source': 'https://github.com/fixture/skills'
             }))['result']
-    plan = operation(
+    prepared = operation(
         client,
         client.post(
             f"/api/skills/{legacy['id']}/link-plans",
             json={
                 'source_snapshot_id': preview['id'],
                 'candidate_id': preview['candidates'][0]['id']
-            }))['result']
-    assert plan['items'][0]['changes'] == []
-    assert operation(
+            }))
+    if local_name != 'fixture':
+        assert prepared['status'] == 'failed'
+        assert prepared['error']['code'] == 'NAME_MISMATCH'
+        assert prepared['result'] is None
+        assert (target / 'SKILL.md').read_text() == local_content
+        assert not management.service().installations(
+            management.sdk_scope('global'))
+        return
+    plan = prepared['result']
+    assert bool(plan['items'][0]['changes']) == (local_text != 'Original')
+    applied = operation(
         client,
         client.post(
             f"/api/skills/plans/{plan['id']}/apply",
-            json={'request_id': 'link'}))['status'] == 'succeeded'
+            json={'request_id': 'link'}))
+    if local_text != 'Original':
+        assert applied['result'][0]['error']['code'] == 'BASELINE_UNKNOWN'
+        assert (target / 'SKILL.md').read_text() == local_content
+        applied = operation(client, client.post(
+            f"/api/skills/plans/{plan['id']}/apply",
+            json={'request_id': 'replace-link',
+                  'local_changes_policy': 'replace'}))
+    assert applied['status'] == 'succeeded'
+    assert (target / 'SKILL.md').read_bytes() == (
+        source.root / 'fixture/SKILL.md').read_bytes()
     assert client.get(
         '/api/skills/'
         + legacy['id']).json()['data']['capabilities']['can_update']

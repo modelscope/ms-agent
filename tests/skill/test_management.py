@@ -205,6 +205,57 @@ async def install(service, scope):
     return result
 
 
+def test_management_skips_safety_scan_and_accepts_legacy_plans(
+        setup, monkeypatch):
+
+    def scan(*args, **kwargs):
+        pytest.fail('Skill management must not run safety scans')
+
+    monkeypatch.setattr('ms_agent.skill.safety.SkillSafetyScanner.scan_skill',
+                        scan)
+
+    async def run():
+        service, provider, scope = setup
+        write_skill(provider.root, text='model.eval()')
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_install(scope, preview.id,
+                                             [preview.candidates[0].id])
+        assert plan.items[0].safety is None
+        # Persisted plans from an older server may still carry findings.
+        record_path = service.root / 'plans' / plan.id / 'record.json'
+        record = json.loads(record_path.read_text())
+        record['items'][0]['safety'] = {
+            'risk_level': 'dangerous',
+            'findings': []
+        }
+        record_path.write_text(json.dumps(record))
+        result = await service.apply_plan(plan.id, request_id='legacy')
+        assert result[0].status == 'succeeded'
+        identity = result[0].installation_id
+
+        write_skill(provider.root, text='model.cuda().eval()')
+        updated = await service.prepare_update(scope, identity)
+        assert updated.items[0].safety is None
+        assert (await service.apply_plan(
+            updated.id, request_id='update'))[0].status == 'succeeded'
+        restored = await service.prepare_restore(scope, identity)
+        assert restored.items[0].safety is None
+        assert (await service.apply_plan(
+            restored.id, request_id='restore'))[0].status == 'succeeded'
+
+        project = SkillScope(str(provider.root.parent / 'project'))
+        write_skill(service.tree(project), text='Local version')
+        preview = await service.inspect_source(project, 'source')
+        linked = await service.prepare_link(project, 'sample', preview.id,
+                                            preview.candidates[0].id)
+        assert linked.items[0].safety is None
+        result = await service.apply_plan(
+            linked.id, request_id='link', local_changes_policy='replace')
+        assert result[0].status == 'succeeded'
+
+    asyncio.run(run())
+
+
 def test_install_update_restore_preserves_binary_disabled_and_local_customization(
         setup):
 
@@ -426,6 +477,45 @@ def test_unchanged_revision_avoids_archive_download(setup):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('local_name,remote_name,directory,matches', [
+    ('other', 'sample', 'sample', False),
+    ('Sample', 'sample', 'sample', False),
+    ('sample_name', 'sample-name', 'sample', False),
+    ('sample', 'sample', 'renamed-directory', True),
+    (' sample ', 'sample', 'sample', True),
+    (None, 'sample', 'sample', True),
+    ('sample', None, 'sample', True),
+    ('other', None, 'other', False),
+])
+def test_link_requires_matching_skill_names(setup, local_name, remote_name,
+                                           directory, matches):
+
+    async def run():
+        service, provider, scope = setup
+        target = write_skill(service.tree(scope), directory)
+        for path, name in ((target, local_name),
+                           (provider.root / 'sample', remote_name)):
+            header = f'name: {json.dumps(name)}\n' if name is not None else ''
+            (path / 'SKILL.md').write_text(
+                f'---\n{header}description: Example\n---\nInstructions\n')
+        original = manifest(target)[0]
+        preview = await service.inspect_source(scope, 'source')
+        if matches:
+            plan = await service.prepare_link(scope, directory, preview.id,
+                                              preview.candidates[0].id)
+            assert plan.items[0].name == 'sample'
+        else:
+            with pytest.raises(SkillManagementError) as error:
+                await service.prepare_link(scope, directory, preview.id,
+                                           preview.candidates[0].id)
+            assert error.value.code == 'NAME_MISMATCH'
+            assert not list((service.root / 'plans').iterdir())
+        assert manifest(target)[0] == original
+        assert not service.installations(scope)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('same', [True, False])
 def test_link_legacy_skill_requires_explicit_replace_and_restores_unknown_baseline(
         setup, same):
@@ -463,6 +553,34 @@ def test_link_legacy_skill_requires_explicit_replace_and_restores_unknown_baseli
             assert service._local_state(
                 scope, service.installation(
                     scope, result[0].installation_id))[0] == 'unknown'
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('declared_name', [True, False])
+def test_link_rejects_legacy_mismatched_plan_even_with_replace(
+        setup, monkeypatch, declared_name):
+
+    async def run():
+        service, provider, scope = setup
+        target = write_skill(service.tree(scope), 'different')
+        if not declared_name:
+            remote = provider.root / 'sample/SKILL.md'
+            remote.write_text(remote.read_text().replace('name: sample\n', ''))
+        original = manifest(target)[0]
+        preview = await service.inspect_source(scope, 'source')
+        # Simulate a persisted plan from the version without name validation.
+        with monkeypatch.context() as previous_version:
+            previous_version.setattr(service, '_validate_link_name',
+                                     lambda *args: 'sample' if declared_name
+                                     else 'different')
+            plan = await service.prepare_link(scope, 'different', preview.id,
+                                              preview.candidates[0].id)
+        result = await service.apply_plan(
+            plan.id, request_id='legacy-link', local_changes_policy='replace')
+        assert result[0].error['code'] == 'NAME_MISMATCH'
+        assert manifest(target)[0] == original
+        assert not service.installations(scope)
 
     asyncio.run(run())
 

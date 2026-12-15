@@ -10,11 +10,7 @@ import {
   useSkillOperation
 } from '~/lib/skillManagement'
 import type { Skill, SkillDiff, SkillPlan } from '~/lib/types'
-import {
-  requiresSkillReview,
-  SkillSafetyReview,
-  SkillSourceDetails
-} from './SkillSourceDetails'
+import { SkillSourceDetails } from './SkillSourceDetails'
 
 export function SkillUpdatePanel({
   skill,
@@ -40,7 +36,6 @@ export function SkillUpdatePanel({
   const [diff, setDiff] = useState<SkillDiff | null>(null)
   const [loading, setLoading] = useState(true)
   const [applying, setApplying] = useState(false)
-  const [reviewed, setReviewed] = useState(false)
   const [error, setError] = useState('')
 
   async function prepare() {
@@ -48,7 +43,6 @@ export function SkillUpdatePanel({
     setError('')
     setPlan(null)
     setDiff(null)
-    setReviewed(false)
     try {
       if (kind === 'link' && !initialPlan) return
       const next =
@@ -94,8 +88,7 @@ export function SkillUpdatePanel({
         api.applySkillPlan(
           plan.id,
           crypto.randomUUID(),
-          plan.items[0].local_status === 'clean' ? 'abort' : 'replace',
-          reviewed
+          plan.items[0].local_status === 'clean' ? 'abort' : 'replace'
         )
       )
       const failed = results.find((r) => r.status === 'failed')
@@ -215,13 +208,6 @@ export function SkillUpdatePanel({
                     : s.overwriteNotice}
                 </p>
               )}
-              {plan && (
-                <SkillSafetyReview
-                  plan={plan}
-                  checked={reviewed}
-                  onChange={setReviewed}
-                />
-              )}
               <SkillSourceDetails source={item.source} />
             </>
           )
@@ -257,8 +243,7 @@ export function SkillUpdatePanel({
           disabled={
             !item ||
             loading ||
-            (kind === 'update' && !item.changes.length && !modified) ||
-            (requiresSkillReview(plan) && !reviewed)
+            (kind === 'update' && !item.changes.length && !modified)
           }
           onClick={apply}
         >

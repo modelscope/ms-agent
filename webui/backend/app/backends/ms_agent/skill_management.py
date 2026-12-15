@@ -278,7 +278,7 @@ def submit_link(skill_id, snapshot, candidate):
         lambda: service().prepare_link(sdk, runtime_id, snapshot, candidate))
 
 
-def submit_apply(plan_id, policy, request_id, acknowledge_risk):
+def submit_apply(plan_id, policy, request_id):
     plan = guarded_call(service().get_plan, plan_id)
     scope = 'global'
     if plan.scope.project_path:
@@ -300,7 +300,6 @@ def submit_apply(plan_id, policy, request_id, acknowledge_risk):
             plan_id,
             local_changes_policy=policy,
             request_id=request_id,
-            acknowledge_risk=acknowledge_risk,
             on_progress=lambda results, total: manager.progress(
                 operation['id'], results, total))
 

@@ -577,8 +577,7 @@ export const api = {
   applySkillPlan: (
     id: string,
     request_id: string,
-    local_changes_policy: 'abort' | 'replace' = 'abort',
-    acknowledge_risk = false
+    local_changes_policy: 'abort' | 'replace' = 'abort'
   ) =>
     json<SkillOperation<SkillItemResult[]>>(
       `/api/skills/plans/${pid(id)}/apply`,
@@ -586,8 +585,7 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({
           request_id,
-          local_changes_policy,
-          acknowledge_risk
+          local_changes_policy
         })
       },
       { silent: true }
