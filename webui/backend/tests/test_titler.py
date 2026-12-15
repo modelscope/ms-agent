@@ -89,6 +89,13 @@ async def test_generate_keeps_original_first_message_prompt(titler_http):
     assert payload["messages"][-1] == {"role": "user", "content": text}
 
 
+async def test_generate_bounds_first_message(titler_http):
+    text = "User context " * 500
+    assert await titler.generate_title_and_category(text) == ("Fix login bug", "coding")
+    assert len(titler_http) == 1
+    assert titler_http[0]["messages"][-1] == {"role": "user", "content": text[:2000]}
+
+
 @pytest.fixture
 def model_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("MS_AGENT_HOME", str(tmp_path))
@@ -107,4 +114,24 @@ def model_settings(tmp_path, monkeypatch):
 def test_llm_config_keeps_default_model(model_settings, tmp_path):
     before = (tmp_path / "settings.json").read_bytes()
     assert titler._llm_config() == ("default-model", "", "https://default.invalid/v1", "openai")
+    assert (tmp_path / "settings.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("provider,protocol", [("legacy", "anthropic"), ("anthropic", None)])
+def test_llm_config_keeps_legacy_credentials_and_resolved_protocol(
+    model_settings, tmp_path, provider, protocol,
+):
+    data = model_settings._load_raw()
+    data["llm"] = {
+        "provider": provider, "model": "legacy-default", "api_key": "legacy-test-key",
+        "base_url": "https://legacy.invalid",
+    }
+    if protocol is not None:
+        data["llm"]["protocol"] = protocol
+    data["default_model"] = f"{provider}/legacy-default"
+    model_settings._save_raw(data)
+    before = (tmp_path / "settings.json").read_bytes()
+    assert titler._llm_config() == (
+        "legacy-default", "legacy-test-key", "https://legacy.invalid", "anthropic",
+    )
     assert (tmp_path / "settings.json").read_bytes() == before

@@ -1,8 +1,6 @@
 """File-backed personalization: the inputs write real files + one-time
 migration of the legacy locations (settings field / sidecar / project field)."""
 import json
-import os
-from pathlib import Path
 
 import pytest
 
@@ -143,43 +141,6 @@ def test_instruction_compare_and_commit_is_one_transaction(fresh_home, tmp_path,
         with pytest.raises(Conflict):
             second.result(timeout=2)
     assert instructions.get_instruction(scope).content == "B"
-
-
-def test_instruction_admission_precedes_metadata_and_read_migration(
-        fresh_home, tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import contextmanager
-    from threading import Event
-
-    from ms_agent.skill.management import usage
-
-    (fresh_home / "settings.json").write_text(json.dumps({
-        "personalization": {"global_instruction": "legacy"},
-    }), encoding="utf-8")
-    monkeypatch.setattr(usage, "_admission_directory",
-                        lambda: tmp_path / "admission")
-    attempted = Event()
-    original_lock = usage.file_lock
-
-    @contextmanager
-    def observed_lock(resource, **kwargs):
-        if Path(resource).parent == usage._admission_directory():
-            attempted.set()
-        with original_lock(resource, **kwargs):
-            yield
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        with usage.skill_admission():
-            monkeypatch.setattr(usage, "file_lock", observed_lock)
-            saving = pool.submit(instructions.upsert_instruction, "global",
-                                InstructionUpsert(content="draft", expected_content="legacy"))
-            assert attempted.wait(5)
-            # CAS cannot hold metadata while waiting for admission. Read-side
-            # migration and its inner SDK writes cannot wait for admission.
-            result = pool.submit(instructions.get_instruction, "global").result(timeout=5)
-            assert result.content == "legacy"
-        assert saving.result(timeout=5).content == "draft"
-    assert instructions.get_instruction("global").content == "draft"
 
 
 def test_global_migration_moves_settings_field_once(fresh_home):

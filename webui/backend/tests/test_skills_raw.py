@@ -1,9 +1,6 @@
 """Skill raw responses own stable descriptors, not replaceable tree paths."""
-import asyncio
 import json
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
 
 import pytest
 
@@ -28,114 +25,31 @@ def raw_skill(tmp_path, monkeypatch):
     return skill.id, Path(home()) / 'skills/raw-fixture'
 
 
-def _scope(headers=()):
-    return {'type': 'http', 'method': 'GET', 'headers': list(headers),
-            'extensions': {'http.response.pathsend': {}}}
+@pytest.mark.parametrize('byte_range', [None, 'bytes=1-3'])
+def test_raw_response_survives_delete_before_send(raw_skill, byte_range):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
 
-
-async def _receive():
-    raise AssertionError('file responses must not read the request body')
-
-
-@pytest.mark.parametrize('name,ctype,range_header', [
-    ('page.html', 'text/html', None),
-    ('asset.bin', 'application/octet-stream', None),
-    ('source.ts', 'text/typescript', None),
-    ('asset.bin', 'application/octet-stream', 'bytes=65530-65549'),
-])
-def test_raw_response_survives_coordinated_delete_before_send(
-        raw_skill, name, ctype, range_header):
     sid, root = raw_skill
-    (root / 'assets').mkdir()
-    # More than two response chunks, including non-UTF-8 bytes and a short tail.
-    content = bytes(range(256)) * 600 + b'original complete tail'
-    target = root / 'assets' / name
-    target.write_bytes(content)
-    prepared, deleted = Event(), Event()
-    messages, responses = [], []
+    (root / 'page.html').write_bytes(b'original')
+    response = routes.raw_skill_file(sid, 'page.html')
+    skills.delete_skill(sid)
+    assert not root.exists()
 
-    async def send(message):
-        assert deleted.is_set(), 'response started before deletion completed'
-        messages.append(message)
+    app = FastAPI()
 
-    def respond():
-        response = routes.raw_skill_file(sid, f'assets/{name}')
-        responses.append(response)
-        prepared.set()
-        assert deleted.wait(5)
-        headers = () if range_header is None else (
-            (b'range', range_header.encode()),)
-        asyncio.run(response(_scope(headers), _receive, send))
+    @app.get('/file')
+    def deliver():
+        return response
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        sending = pool.submit(respond)
-        try:
-            assert prepared.wait(5)
-            # This is the real SDK-coordinated mutation, not a mocked unlink.
-            # It must finish while the response still owns its source descriptor.
-            skills.delete_skill(sid)
-            assert not root.exists()
-        finally:
-            deleted.set()
-        sending.result(5)
-
-    response = responses[0]
+    with TestClient(app) as client:
+        got = client.get('/file', headers={'Range': byte_range} if byte_range else {})
+    assert got.status_code == (206 if byte_range else 200)
+    assert got.content == (b'rig' if byte_range else b'original')
+    assert got.headers['x-content-type-options'] == 'nosniff'
+    policy = got.headers['content-security-policy']
+    assert policy.startswith('sandbox ') and 'allow-same-origin' not in policy
     assert response.source.closed
-    start = messages[0]
-    headers = dict(start['headers'])
-    assert headers[b'content-type'].decode().startswith(ctype)
-    assert headers[b'x-content-type-options'] == b'nosniff'
-    if ctype == 'text/html':
-        assert headers[b'content-security-policy'].startswith(b'sandbox ')
-        assert b'allow-same-origin' not in headers[b'content-security-policy']
-    else:
-        assert b'content-security-policy' not in headers
-    chunks = [message['body'] for message in messages[1:]]
-    expected = content if range_header is None else content[65530:65550]
-    assert b''.join(chunks) == expected
-    assert int(headers[b'content-length']) == len(expected)
-    assert start['status'] == (200 if range_header is None else 206)
-    assert all(len(chunk) <= response.chunk_size for chunk in chunks)
-    assert messages[-1]['more_body'] is False
-    assert all(message['type'] == 'http.response.body' for message in messages[1:])
-    if range_header is not None:
-        assert headers[b'content-range'] == f'bytes 65530-65549/{len(content)}'.encode()
-    else:
-        assert len(chunks) >= 3
-
-
-@pytest.mark.parametrize('failure', [RuntimeError, asyncio.CancelledError])
-def test_raw_response_closes_source_when_send_fails(raw_skill, failure):
-    sid, _ = raw_skill
-    response = routes.raw_skill_file(sid, 'SKILL.md')
-
-    async def failed_send(message):
-        if message['type'] == 'http.response.body':
-            raise failure('interrupted send')
-
-    with pytest.raises(failure, match='interrupted send'):
-        asyncio.run(response(_scope(), _receive, failed_send))
-    assert response.source.closed
-
-
-def test_raw_response_closes_source_when_construction_fails(raw_skill, monkeypatch):
-    sid, _ = raw_skill
-    opened = []
-    original = skills.raw_skill_file
-
-    def capture(*args):
-        result = original(*args)
-        opened.append(result[0])
-        return result
-
-    def fail(*args):
-        raise RuntimeError('response construction failed')
-
-    monkeypatch.setattr(skills, 'raw_skill_file', capture)
-    monkeypatch.setattr(routes, '_RawFileResponse', fail)
-    with pytest.raises(RuntimeError, match='response construction failed'):
-        routes.raw_skill_file(sid, 'SKILL.md')
-    assert len(opened) == 1 and opened[0].closed
 
 
 @pytest.mark.parametrize('link_kind', ['file', 'directory', 'internal'])

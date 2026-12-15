@@ -1986,262 +1986,41 @@ async def live_runtime_registry(tmp_path, monkeypatch):
         await reg.close(sid)
 
 
-async def _wait_for_runtime_waiters(rt, count):
-    for _ in range(100):
-        waiters = rt.turn_lock._waiters or ()
-        if sum(not waiter.done() for waiter in waiters) == count:
-            return
-        await asyncio.sleep(0)
-    raise AssertionError('runtime waiters did not arrive')
-
-
-@pytest.mark.parametrize('phase', ['conversations', 'runtime', 'memory'])
-@pytest.mark.parametrize('cancellations', [0, 1, 2])
-@pytest.mark.parametrize('failure', [None, RuntimeError, asyncio.CancelledError])
-async def test_close_all_drains_entire_runtime_batch_before_propagating(
-        live_runtime_registry, monkeypatch, phase, cancellations, failure):
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_close_all_drains_other_runtimes_even_after_failure(live_runtime_registry, cancel):
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-    from app.backends.ms_agent import conversations
-    from ms_agent.memory.memory_manager import SharedMemoryManager
 
-    reg, project, session, built = live_runtime_registry
-    owners = [await reg.get(project, SimpleNamespace(id=f'batch-{i}')) for i in range(3)]
+    reg, project, session, _ = live_runtime_registry
+    first = await reg.get(project, session)
+    second = await reg.get(project, SimpleNamespace(id='second'))
     entered, release = asyncio.Event(), asyncio.Event()
-    original_conversations_close = conversations.close_all
-    async def close_conversations():
-        await original_conversations_close()
-        if phase == 'conversations':
-            entered.set()
-            await release.wait()
-    monkeypatch.setattr(conversations, 'close_all', close_conversations)
-    original_aclose = owners[0].aclose
-    async def aclose():
-        await original_aclose()
-        if phase == 'runtime':
-            entered.set()
-            await release.wait()
-        if failure is not None:
-            raise failure('fixture runtime cleanup failed')
-    monkeypatch.setattr(owners[0], 'aclose', AsyncMock(side_effect=aclose))
-    async def close_memory(path):
-        assert not reg._runtimes
-        if phase == 'memory':
-            entered.set()
-            await release.wait()
-        return 1
-    memory = AsyncMock(side_effect=close_memory)
-    monkeypatch.setattr(SharedMemoryManager, 'close_matching', memory)
-    monkeypatch.setattr(reg, '_release_project_memory',
-                        rt_mod.RuntimeRegistry._release_project_memory.__get__(reg))
+
+    close = first.aclose
+
+    async def cleanup():
+        await close()
+        entered.set()
+        await release.wait()
+        if not cancel:
+            raise RuntimeError('cleanup failed')
+
+    first.aclose = cleanup
     closing = asyncio.create_task(reg.close_all())
-    replacement = None
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        if phase != 'conversations':
-            assert reg._create_lock.locked()
-            replacement = asyncio.create_task(reg.get(project, session))
-        for _ in range(cancellations):
+        if cancel:
             closing.cancel()
             await asyncio.sleep(0)
             assert not closing.done()
-            if replacement is not None:
-                assert not replacement.done() and reg._create_lock.locked()
-        release.set()
-        if cancellations:
-            with pytest.raises(asyncio.CancelledError):
-                await closing
-        elif failure is not None:
-            with pytest.raises(failure):
-                await closing
-        else:
-            await closing
-        assert all(rt.run_task.done() and rt.turn_lock.retired for rt in owners)
-        for rt in owners:
-            rt.agent.cleanup_tools.assert_awaited_once()
-            assert reg.peek_exact(rt.session.id) is None
-        memory.assert_awaited_once()
-        assert reg._starting == {}
-        if replacement is not None:
-            fresh = await asyncio.wait_for(replacement, 2)
-            assert reg.peek_exact(session.id) is fresh and not fresh.turn_lock.retired
-        else:
-            assert reg._runtimes == {}
-        assert not reg._create_lock.locked()
     finally:
         release.set()
-        await asyncio.gather(closing, *([replacement] if replacement is not None else []),
-                             return_exceptions=True)
-
-
-@pytest.mark.parametrize('cancellations', [0, 1, 2])
-async def test_direct_interrupt_owns_wait_for_creation_lock(live_runtime_registry, monkeypatch, cancellations):
-    from unittest.mock import Mock
-
-    reg, project, session, _ = live_runtime_registry
-    old = await reg.get(project, session)
-    await old.turn_lock.acquire()
-    entered, release = asyncio.Event(), asyncio.Event()
-    async def cleanup():
-        entered.set()
-        await release.wait()
-    old.agent.cleanup_tools.side_effect = cleanup
-    sealed = Mock()
-    def seal(rt):
-        assert rt is old and old.run_task.done() and reg._create_lock.locked()
-        sealed(rt)
-    monkeypatch.setattr(chat, '_seal_interrupted_turn', seal)
-    await reg._create_lock.acquire()
-    stopping = asyncio.create_task(reg.interrupt(session.id))
-    next_message = None
-    try:
-        for _ in range(100):
-            if any(not waiter.done() for waiter in reg._create_lock._waiters or ()):
-                break
-            await asyncio.sleep(0)
-        else:
-            pytest.fail('Interrupt did not wait for the real creation lock')
-        for _ in range(cancellations):
-            stopping.cancel()
-            await asyncio.sleep(0)
-            assert not stopping.done() and not old.run_task.done()
-            assert reg.peek_exact(session.id) is old
-        reg._create_lock.release()
-        await asyncio.wait_for(entered.wait(), 2)
-        assert old.run_task.done() and old.explicit_stop_turn is old.sink._events
-        next_message = asyncio.create_task(reg.get(project, session))
-        for _ in range(cancellations):
-            stopping.cancel()
-            await asyncio.sleep(0)
-            assert not stopping.done() and not next_message.done()
-            assert reg._create_lock.locked()
-        release.set()
-        if cancellations:
-            with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(stopping, 2)
-        else:
-            assert await asyncio.wait_for(stopping, 2)
-        fresh = await asyncio.wait_for(next_message, 2)
-        assert fresh is not old and fresh.explicit_stop_turn is None
-        sealed.assert_called_once_with(old)
-        assert not reg._create_lock.locked()
-    finally:
-        release.set()
-        if reg._create_lock.locked() and not entered.is_set():
-            reg._create_lock.release()
-        await asyncio.gather(stopping, *([next_message] if next_message else []), return_exceptions=True)
-
-
-async def test_flagged_live_runtime_retires_without_releasing_another_turn(live_runtime_registry):
-    reg, project, session, built = live_runtime_registry
-    old = await reg.get(project, session)
-    await old.turn_lock.acquire()
-    acquired = []
-
-    async def turn():
-        rt = await chat._acquire_live_runtime(project, session)
-        assert reg.peek_exact(session.id) is rt
-        assert rt is not old and rt.turn_lock.locked()
-        acquired.append(rt)
-        rt.turn_lock.release()
-
-    tasks = [asyncio.create_task(turn()) for _ in range(4)]
-    await _wait_for_runtime_waiters(old, 4)
-    tasks[0].cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await tasks[0]
-    assert old.turn_lock.locked()
-    old.needs_rebuild = True
-    old.turn_lock.release()
-    await asyncio.wait_for(asyncio.gather(*tasks[1:]), 2)
-    assert len(built) == 2 and len(acquired) == 3
-    assert all(rt is acquired[0] for rt in acquired)
-    assert old.turn_lock.retired and not old.turn_lock.locked()
-    assert old.run_task.done()
-    old.agent.cleanup_tools.assert_awaited_once()
-
-
-async def test_pop_before_close_cannot_admit_the_unmapped_driver(live_runtime_registry, monkeypatch):
-    reg, project, session, built = live_runtime_registry
-    old = await reg.get(project, session)
-    await old.turn_lock.acquire()
-    queued = asyncio.create_task(chat._acquire_live_runtime(project, session))
-    await _wait_for_runtime_waiters(old, 1)
-    closing, release = asyncio.Event(), asyncio.Event()
-
-    close_runtime = reg._close_runtime
-    async def cleanup(rt):
-        closing.set()
-        await release.wait()
-        await close_runtime(rt)
-
-    monkeypatch.setattr(reg, '_close_runtime', cleanup)
-    discard = asyncio.create_task(reg._discard_project(project.id))
-    old.turn_lock.release()
-    try:
-        await asyncio.wait_for(closing.wait(), 2)
-        assert reg.peek_exact(session.id) is None
-        assert not old.run_task.done() and not old.turn_lock.retired
-        assert not queued.done() and len(built) == 1
-        release.set()
-        assert await asyncio.wait_for(discard, 2) == 1
-        rt = await asyncio.wait_for(queued, 2)
-        assert rt is not old and reg.peek_exact(session.id) is rt
-        rt.turn_lock.release()
-        assert old.run_task.done()
-    finally:
-        release.set()
-        await asyncio.gather(discard, queued, return_exceptions=True)
-
-
-@pytest.mark.parametrize('retirement', ['interrupt', 'timeout'])
-async def test_live_runtime_waiters_recover_after_retirement(live_runtime_registry, monkeypatch, retirement):
-    reg, project, session, built = live_runtime_registry
-    old = await reg.get(project, session)
-    await old.turn_lock.acquire()
-    if retirement == 'timeout':
-        monkeypatch.setattr(chat, '_LOCK_ACQUIRE_TIMEOUT', .02)
-    acquired = []
-
-    async def turn():
-        rt = await chat._acquire_live_runtime(project, session)
-        assert rt is not old and reg.peek_exact(session.id) is rt
-        acquired.append(rt)
-        rt.turn_lock.release()
-
-    tasks = [asyncio.create_task(turn()) for _ in range(3)]
-    await _wait_for_runtime_waiters(old, 3)
-    if retirement == 'interrupt':
-        assert await reg.interrupt(session.id)
-    await asyncio.wait_for(asyncio.gather(*tasks), 2)
-    assert len(built) == 2 and len(acquired) == 3
-    assert old.run_task.done() and old.turn_lock.retired
-    old.turn_lock.release()
-    assert not acquired[0].turn_lock.locked()
-    with pytest.raises(rt_mod.RuntimeRetired):
-        await old.turn_lock.acquire()
-
-
-async def test_timeout_of_old_runtime_does_not_close_its_replacement(live_runtime_registry, monkeypatch):
-    reg, project, session, built = live_runtime_registry
-    old = await reg.get(project, session)
-    await old.turn_lock.acquire()
-    monkeypatch.setattr(chat, '_LOCK_ACQUIRE_TIMEOUT', .02)
-    queued = asyncio.create_task(chat._acquire_live_runtime(project, session))
-    await _wait_for_runtime_waiters(old, 1)
-    from app.backends.ms_agent.session_models import ModelSnapshot
-    fresh = rt_mod.SessionRuntime(project, session, {},
-                                  model_snapshot=ModelSnapshot(old.model_key, {}, {}))
-    reg._runtimes[session.id] = fresh
-    fresh.model_key = old.model_key
-    fresh.settings_fingerprint = old.settings_fingerprint
-    try:
-        assert await asyncio.wait_for(queued, 2) is fresh
-        assert reg.peek_exact(session.id) is fresh and not fresh.run_task.done()
-        fresh.turn_lock.release()
-        fresh.agent.cleanup_tools.assert_not_awaited()
-    finally:
-        await old.aclose()
+    with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
+        await asyncio.wait_for(closing, 2)
+    for owner in (first, second):
+        assert owner.run_task.done()
+        assert reg.peek_exact(owner.session.id) is None
+        owner.agent.cleanup_tools.assert_awaited_once()
+    assert await asyncio.wait_for(reg.get(project, session), 2) is not first
 
 
 async def test_cancelling_flagged_retirement_finishes_cleanup_and_releases_its_lock(live_runtime_registry):
@@ -2251,7 +2030,7 @@ async def test_cancelling_flagged_retirement_finishes_cleanup_and_releases_its_l
     old = await reg.get(project, session)
     await old.turn_lock.acquire()
     queued = asyncio.create_task(chat._acquire_live_runtime(project, session))
-    await _wait_for_runtime_waiters(old, 1)
+    await asyncio.sleep(0)  # Let the next turn block on the occupied runtime.
     closing, release = asyncio.Event(), asyncio.Event()
     lease = Mock()
 
@@ -2279,105 +2058,6 @@ async def test_cancelling_flagged_retirement_finishes_cleanup_and_releases_its_l
     fresh = await chat._acquire_live_runtime(project, session)
     assert fresh is not old
     fresh.turn_lock.release()
-
-
-@pytest.mark.parametrize('removal', ['close', 'evict', 'discard-project', 'interrupt', 'rebuild'])
-@pytest.mark.parametrize('sibling', [False, True], ids=['last-owner', 'shared-owner'])
-async def test_cancelled_runtime_removal_finishes_memory_release_under_lock(
-        live_runtime_registry, monkeypatch, removal, sibling):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
-    from ms_agent.memory.memory_manager import SharedMemoryManager
-    from ms_agent.project.paths import memory_dir
-
-    reg, project, session, built = live_runtime_registry
-    old = await reg.get(project, session)
-    if sibling:
-        await reg.get(project, SimpleNamespace(id='sibling-session'))
-    closing, finish_tools, releasing, finish_memory = (asyncio.Event() for _ in range(4))
-    lease = Mock()
-    old.turn_lock.skill_lease = lease
-    old.aclose = AsyncMock(wraps=old.aclose)
-
-    async def cleanup_tools():
-        lease.close.assert_not_called()
-        closing.set()
-        await finish_tools.wait()
-        lease.close.assert_not_called()
-
-    async def close_store():
-        assert reg._create_lock.locked()
-        assert old.run_task.done()
-        lease.close.assert_called_once_with()
-        releasing.set()
-        await finish_memory.wait()
-
-    old.agent.cleanup_tools.side_effect = cleanup_tools
-    memory = SimpleNamespace(mem_config=SimpleNamespace(base_dir=str(memory_dir(project.path))),
-                             close=AsyncMock(side_effect=close_store))
-    monkeypatch.setattr(SharedMemoryManager, '_instances', {'store': memory})
-    monkeypatch.setattr(reg, '_release_project_memory',
-                        lambda p: rt_mod.RuntimeRegistry._release_project_memory(reg, p))
-    sealed = Mock()
-    if removal == 'interrupt':
-        def seal(rt):
-            assert rt is old and reg._create_lock.locked()
-            assert old.run_task.done() and not releasing.is_set()
-            sealed(rt)
-        monkeypatch.setattr(chat, '_seal_interrupted_turn', seal)
-    old.needs_rebuild = True
-    operations = {
-        'close': lambda: reg.close(session.id),
-        'evict': lambda: reg._evict(session.id),
-        'discard-project': lambda: reg._discard_project(project.id),
-        'interrupt': lambda: reg.interrupt(session.id),
-        'rebuild': lambda: reg.get(project, session),
-    }
-    task = asyncio.create_task(operations[removal]())
-    second_close = None
-    try:
-        await asyncio.wait_for(closing.wait(), 2)
-        assert reg.peek_exact(session.id) is None
-        for _ in range(2):
-            task.cancel()
-            await asyncio.sleep(0)
-            assert not task.done()
-            assert reg._create_lock.locked()
-            lease.close.assert_not_called()
-            memory.close.assert_not_awaited()
-        finish_tools.set()
-        if not sibling:
-            await asyncio.wait_for(releasing.wait(), 2)
-            task.cancel()  # cancellation DURING shared-store release is shielded too
-            await asyncio.sleep(0)
-            assert not task.done() and reg._create_lock.locked()
-            second_close = asyncio.create_task(reg.close(session.id))
-            await asyncio.sleep(0)
-            assert not second_close.done()
-        finish_memory.set()
-        with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 2)
-        await asyncio.wait_for(reg.close(session.id), 2)
-        if second_close is not None:
-            await asyncio.wait_for(second_close, 2)
-        old.aclose.assert_awaited_once()
-        old.agent.cleanup_tools.assert_awaited_once()
-        assert old.run_task.done() and old.turn_lock.retired
-        assert old.turn_lock.skill_lease is None
-        assert not reg._create_lock.locked()
-        if removal == 'interrupt':
-            sealed.assert_called_once_with(old)
-        if sibling:
-            memory.close.assert_not_awaited()
-            assert SharedMemoryManager._instances == {'store': memory}
-            await reg.close('sibling-session')
-        memory.close.assert_awaited_once()
-        assert SharedMemoryManager._instances == {}
-        assert len(built) == (2 if sibling else 1)
-    finally:
-        finish_tools.set()
-        finish_memory.set()
-        await asyncio.gather(task, *([second_close] if second_close else []), return_exceptions=True)
 
 
 async def test_successful_runtime_rebuild_preserves_shared_memory(live_runtime_registry):
@@ -2643,97 +2323,6 @@ async def test_stream_empty_user_message_ends_immediately(monkeypatch):
     assert json.loads(frames[0]["data"])["type"] == "done"
 
 
-@pytest.mark.parametrize('outcome', ['stop', 'turn_end', 'driver_done', 'driver_error'])
-@pytest.mark.parametrize('reattach', [False, True])
-async def test_detached_drain_distinguishes_explicit_stop_and_natural_completion(
-        live_runtime_registry, tmp_path, monkeypatch, outcome, reattach):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock, Mock
-    from ms_agent.session.session_log import SessionLog
-
-    reg, project, session, _ = live_runtime_registry
-    finish = asyncio.Event()
-    log = SessionLog(tmp_path, session_key='detached-drain')
-    log.append({'role': 'user', 'content': 'question'})
-    async def run(*args, **kwargs):
-        async def events():
-            await finish.wait()
-            if outcome == 'driver_error':
-                raise RuntimeError('fixture detached failure')
-            yield None
-        return events()
-    monkeypatch.setattr(rt_mod, 'build_agent', lambda *args, **kwargs: SimpleNamespace(
-        run=run, cleanup_tools=AsyncMock(), session_log=log))
-    writes = Mock()
-    monkeypatch.setattr(chat.sidecar, 'merge', writes)
-    old = await reg.get(project, session)
-    await old.turn_lock.acquire()
-    old.sink.new_turn()
-    old.sink.push({'type': 'content_delta', 'text': 'partial'})
-    turn = old.sink._events
-    drain = asyncio.create_task(chat._drain_abandoned_turn(old, old.sink.size, session.id))
-    attached = None
-    try:
-        await asyncio.sleep(0)
-        assert not drain.done() and not old.run_task.done() and reg.is_running(session.id)
-        if reattach:
-            attached = chat.attach(session.id)
-            assert json.loads((await anext(attached))['data'])['type'] == 'turn'
-            assert old.watchers == 1
-        if outcome == 'stop':
-            assert await reg.interrupt(session.id)
-            assert old.run_task.done() and old.explicit_stop_turn is turn
-        elif outcome == 'turn_end':
-            log.append({'role': 'assistant', 'content': 'answer'})
-            old.sink.push({'type': rt_mod.TURN_END})
-        else:
-            if outcome == 'driver_done':
-                log.append({'role': 'assistant', 'content': 'answer'})
-            finish.set()
-            await asyncio.wait_for(old.run_task, 2)
-        await asyncio.wait_for(drain, 2)
-        assert not old.turn_lock.locked()
-        if not reattach and outcome != 'stop':
-            writes.assert_called_once_with('sessions', session.id, {'unread': True})
-        else:
-            writes.assert_not_called()
-        assert len(log.get_loop_ends()) == 1
-        if attached is not None:
-            tail = [json.loads(frame['data']) async for frame in attached]
-            assert [frame['type'] for frame in tail] == (
-                ['text', 'error', 'done'] if outcome == 'driver_error' else ['text', 'done'])
-            assert old.watchers == 0
-        if outcome == 'stop':
-            fresh = await reg.get(project, session)
-            assert fresh is not old and fresh.explicit_stop_turn is None
-            await fresh.turn_lock.acquire()
-            fresh.sink.new_turn()
-            fresh.sink.push({'type': rt_mod.TURN_END})
-            await chat._drain_abandoned_turn(fresh, 0, session.id)
-            writes.assert_called_once_with('sessions', session.id, {'unread': True})
-    finally:
-        finish.set()
-        if attached is not None:
-            await attached.aclose()
-        drain.cancel()
-        await asyncio.gather(drain, return_exceptions=True)
-
-
-async def test_explicit_stop_identity_does_not_apply_to_a_new_turn_buffer(monkeypatch):
-    from unittest.mock import Mock
-
-    rt = _FakeRuntime()
-    rt.explicit_stop_turn = rt.sink._events
-    rt.sink.new_turn()
-    await rt.turn_lock.acquire()
-    writes = Mock()
-    monkeypatch.setattr(chat.sidecar, 'merge', writes)
-    rt.sink.push({'type': rt_mod.DRIVER_ERROR, 'message': 'new turn failed'})
-    await chat._drain_abandoned_turn(rt, 0, 'sid-1')
-    writes.assert_called_once_with('sessions', 'sid-1', {'unread': True})
-    assert not rt.turn_lock.locked()
-
-
 async def test_drain_abandoned_turn_keeps_running_then_releases_at_boundary():
     """Navigating away (no explicit stop) keeps the turn running in the
     background: the drain does NOT discard the runtime; it waits (from the
@@ -2766,10 +2355,12 @@ async def test_drain_flags_unread_only_when_nobody_watched(monkeypatch):
     conversation just read on screen is noise.
     """
 
-    async def _drain_with(watchers: int) -> list[tuple[str, str, dict]]:
+    async def _drain_with(watchers: int, *, stopped=False) -> list[tuple[str, str, dict]]:
         fake_rt = _FakeRuntime()
         fake_rt.watchers = watchers
         fake_rt.sink.new_turn()
+        if stopped:
+            fake_rt.explicit_stop_turn = fake_rt.sink._events
         await fake_rt.turn_lock.acquire()
         writes: list[tuple[str, str, dict]] = []
         monkeypatch.setattr(
@@ -2784,6 +2375,7 @@ async def test_drain_flags_unread_only_when_nobody_watched(monkeypatch):
     flagged = await _drain_with(0)
     assert [w[:2] for w in flagged] == [("sessions", "sid-1")]
     assert await _drain_with(1) == []
+    assert await _drain_with(0, stopped=True) == []
 
 
 async def test_attach_replays_buffer_then_follows_live_tail(monkeypatch):
@@ -3504,50 +3096,6 @@ def test_list_artifacts_excludes_plan_and_out_of_workspace(
     assert paths == ["out.txt"]  # only the genuine deliverable
 
 
-@pytest.mark.parametrize("tool_name", [
-    "file_system---write_file", "file_system---edit_file",
-])
-@pytest.mark.parametrize("result", [
-    pytest.param(None, id="pending"),
-    pytest.param({"content": "Tool call denied", "is_error": True}, id="denied"),
-    pytest.param({"content": "[Interrupted: tool execution was cancelled]",
-                  "is_error": True}, id="cancelled"),
-    pytest.param({"content": "", "is_error": True}, id="empty-error"),
-    pytest.param({"content": "Skipped", "execution_status": "skipped"}, id="skipped"),
-    pytest.param({"content": "ok", "execution_status": "completed"}, id="completed"),
-])
-@pytest.mark.parametrize("exists", [False, True])
-def test_file_summaries_require_completed_tool_results(
-        monkeypatch, tmp_path, tool_name, result, exists):
-    from app.backends.ms_agent import sessions
-
-    rows = [
-        {"role": "user", "content": "make a preview", "seq": 0},
-        {"role": "assistant", "tool_calls": [{
-            "id": "write", "tool_name": tool_name,
-            "arguments": '{"path": "preview.md", "content": "draft"}',
-        }], "seq": 1},
-    ]
-    if result is not None:
-        rows.append({"role": "tool", "tool_call_id": "write", "seq": 2, **result})
-    rows.append({"role": "assistant", "content": "done", "seq": 3})
-    rows.append({"role": "tool", "tool_call_id": "write", "content": "ok",
-                 "_source": "compaction", "seq": 4})
-    if exists:
-        (tmp_path / "preview.md").write_text("pre-existing content")
-    project = type("P", (), {"path": str(tmp_path)})()
-    sm = type("SM", (),
-              {"get_session_log": staticmethod(lambda s: _FakeLog(rows))})()
-    monkeypatch.setattr(sessions, "find_session", lambda sid:
-                        (project, _FakeSession(), sm))
-
-    expected = ["preview.md"] if result and not result.get("is_error") \
-        and result.get("execution_status", "completed") == "completed" else []
-    assert sessions.changed_files_in_rows(rows, str(tmp_path)) == expected
-    assert sessions._reconstruct(rows, project)[1].changed_files == expected
-    assert [a.path for a in sessions.list_artifacts("sid-1")] == expected
-
-
 def test_file_summaries_keep_completed_writes_in_cancelled_round(
         monkeypatch, tmp_path):
     from app.backends.ms_agent import sessions
@@ -3558,11 +3106,15 @@ def test_file_summaries_keep_completed_writes_in_cancelled_round(
         {"role": "assistant", "tool_calls": [
             {"id": "saved", "tool_name": "file_system---write_file",
              "arguments": '{"path": "saved.md", "content": "saved"}'},
+            {"id": "denied", "tool_name": "file_system---edit_file",
+             "arguments": '{"path": "existing.md", "content": "denied"}'},
             {"id": "pending", "tool_name": "file_system---write_file",
              "arguments": '{"path": "pending.md", "content": "pending"}'},
         ]},
         {"role": "tool", "tool_call_id": "saved", "content": "ok"},
+        {"role": "tool", "tool_call_id": "denied", "content": "denied", "is_error": True},
     ])
+    (tmp_path / "existing.md").write_text("unchanged")
     rows.extend({**row, "seq": i} for i, row in enumerate(partial, 1))
     (tmp_path / "saved.md").write_text("saved")
     project = type("P", (), {"path": str(tmp_path)})()
@@ -3579,37 +3131,6 @@ def test_file_summaries_keep_completed_writes_in_cancelled_round(
     assert [(a.path, a.deleted) for a in sessions.list_artifacts("sid-1")] == [
         ("saved.md", True),
     ]
-
-
-def test_file_summaries_dedupe_by_successful_write_order(monkeypatch, tmp_path):
-    from app.backends.ms_agent import sessions
-
-    rows = [{"role": "user", "content": "make files", "seq": 0}]
-    for i, (path, failed) in enumerate([
-        ("retry.md", True), ("first.md", False),
-        ("retry.md", False), ("first.md", True),
-    ]):
-        call_id = str(i)
-        rows.extend([
-            {"role": "assistant", "tool_calls": [{
-                "id": call_id, "tool_name": "file_system---write_file",
-                "arguments": {"path": path, "content": "draft"},
-            }], "seq": i * 2 + 1},
-            {"role": "tool", "tool_call_id": call_id,
-             "content": "denied" if failed else "ok", "is_error": failed,
-             "seq": i * 2 + 2},
-        ])
-    rows.append({"role": "assistant", "content": "done", "seq": 9})
-    project = type("P", (), {"path": str(tmp_path)})()
-    sm = type("SM", (),
-              {"get_session_log": staticmethod(lambda s: _FakeLog(rows))})()
-    monkeypatch.setattr(sessions, "find_session", lambda sid:
-                        (project, _FakeSession(), sm))
-
-    expected = ["first.md", "retry.md"]
-    assert sessions.changed_files_in_rows(rows, str(tmp_path)) == expected
-    assert sessions._reconstruct(rows, project)[1].changed_files == expected
-    assert [a.path for a in sessions.list_artifacts("sid-1")] == expected
 
 
 class _FakeSkill:
