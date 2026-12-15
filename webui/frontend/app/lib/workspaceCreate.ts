@@ -88,9 +88,7 @@ export async function createWorkspaceEntry({
       reason: err instanceof ApiError && err.status === 409 ? 'exists' : 'failed'
     }
   }
-  // Broadcast instead of a local reload: every listener refreshes (the tree, the
-  // overview table, chat file cards). Files carry their path so listeners merge
-  // it optimistically, flipping a card to "exists" without awaiting its refetch.
-  dispatchWorkspaceChanged(kind === 'file' ? [path] : undefined)
+  // The created path updates cards optimistically; SSE refreshes the shared list.
+  dispatchWorkspaceChanged(kind === 'file' ? [path] : undefined, projectId, false)
   return { ok: true, path }
 }

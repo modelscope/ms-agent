@@ -147,16 +147,14 @@ export function AssistantMessage({
           </TurnProcess>
         )}
         {message.content && (
-          <Markdown content={message.content} streaming={streaming} />
+          <Markdown content={message.content} streaming={streaming} workspace onOpenFile={onOpenFile} />
         )}
       </div>
     )
   }
 
-  // An interrupted turn produced no summary — it stays in the "processing"
-  // presentation forever (per spec), so the partial work isn't hidden behind a
-  // "processed" header that never really happened.
-  const { loopDone, processParts, summary, trailingNotices } = splitTurn(parts, streaming)
+  const { interrupted, loopDone, processParts, summary, trailingNotices } = splitTurn(parts, streaming)
+  const live = streaming && !interrupted
 
   const renderParts = (source: AgentPart[], frozen: boolean) =>
     groupParts(source).map((g, gi) => {
@@ -177,7 +175,7 @@ export function AssistantMessage({
         // backstop for a path that doesn't, e.g. a turn the user stopped, whose
         // parts are frozen exactly as the last frame left them. A pulsing
         // "preparing …" row over finished work is worse than no row at all.
-        if (!streaming || !isLast) return null
+        if (!live || !isLast) return null
         return <ToolComposing key={key} steps={g.parts} />
       }
       if (g.kind === 'steps') {
@@ -213,7 +211,7 @@ export function AssistantMessage({
         // point in the stream (each update appends a new one) — never animated,
         // even mid-turn. The composer's pinned panel is the live view.
         return (
-          <TaskPlan key={key} tasks={part.tasks} isLast={isLast} streaming={false} />
+          <TaskPlan key={key} tasks={part.tasks} isLast={isLast} streaming={false} interrupted={interrupted && part.tasks === turnPlanTasks} />
         )
       }
       if (part.kind === 'interrupted') {
@@ -225,7 +223,9 @@ export function AssistantMessage({
           <Markdown
             key={key}
             content={part.text}
-            streaming={streaming && isLast}
+            streaming={live && isLast}
+            workspace
+            onOpenFile={onOpenFile}
           />
         )
       )
@@ -272,7 +272,8 @@ export function AssistantMessage({
         (streaming && message.turnStartedAt != null)) && (
         <TurnProcess
           done={loopDone}
-          live={streaming}
+          live={live}
+          interrupted={interrupted}
           startedAt={message.turnStartedAt}
           durationMs={message.loopDurationMs}
         >
@@ -288,7 +289,7 @@ export function AssistantMessage({
       {errorParts.map((p, i) => (
         <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} />
       ))}
-      {summary && <Markdown content={summary.text} streaming={false} />}
+      {summary && <Markdown content={summary.text} streaming={false} workspace onOpenFile={onOpenFile} />}
       {renderParts(trailingNotices, true)}
       {/* The turn's deliverables (files written/edited this loop) close the
           message, after the summary. */}

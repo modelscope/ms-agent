@@ -1,8 +1,8 @@
 from fastapi import APIRouter, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 
+from app.api.workspace import _RawFileResponse
 from app.core.envelope import EnvelopeRoute
-from app.core.filetypes import raw_headers
 from app.schemas.skill import (
     Skill,
     SkillCreate,
@@ -155,8 +155,13 @@ def raw_skill_file(skill_id: str, file_path: str) -> Response:
     """
     from app.backends.ms_agent import skills
 
-    target, ctype = skills.raw_skill_file(skill_id, file_path)
-    return FileResponse(target, media_type=ctype, headers=raw_headers(ctype))
+    source, ctype = skills.raw_skill_file(skill_id, file_path)
+    try:
+        # Thread locks must be released before asynchronous descriptor streaming.
+        return _RawFileResponse(source, ctype)
+    except BaseException:
+        source.close()
+        raise
 
 
 @router.patch("/{skill_id}")

@@ -203,9 +203,9 @@ async def edit_input(session_id: str, input_id: str, body: InputEdit):
     from ms_agent.session.input_controller import InputConflict
     conversation = get(session_id)
     request = body.request.model_dump(exclude={
-        'input_id', 'expected_turn_id', 'session_id', 'project_id', 'delivery'})
+        'input_id', 'expected_turn_id', 'expected_input_id', 'session_id', 'project_id', 'delivery'})
     try:
-        await conversation.controller.edit(input_id, body.revision, request, conversation.prepare)
+        await conversation.edit(input_id, body.revision, request)
     except InputConflict as exc:
         raise Conflict(str(exc)) from None
     except ValueError as exc:

@@ -61,6 +61,10 @@
         #1c1c2e;
 }
 
+.composer-thinking-wrapper[data-interrupted='true'] {
+    background: var(--msa-fill-2);
+}
+
 .composer-thinking-summary,
 .composer-thinking-details {
     display: grid;
@@ -83,6 +87,10 @@
 
 .composer-thinking-details[data-expanded='true'] {
     pointer-events: auto;
+}
+
+.composer-thinking-control:focus-visible {
+    outline-offset: -2px;
 }
 
 

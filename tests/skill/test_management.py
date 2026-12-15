@@ -1,6 +1,5 @@
 """Lifecycle contracts: real files and transactions, deterministic upstream."""
 import asyncio
-import io
 import json
 import shutil
 import zipfile
@@ -53,6 +52,80 @@ class Provider:
 
     async def aclose(self):
         pass
+
+
+@pytest.mark.parametrize('crash', [False, True])
+def test_physical_state_aliases_protect_across_processes(tmp_path, crash):
+    import subprocess
+    import sys
+    from ms_agent.project.workspace import Workspace
+    from ms_agent.skill.management import usage
+
+    root = tmp_path / 'workspace'
+    tree = root / 'outer/.ms_agent/skills'
+    tree.mkdir(parents=True)
+    physical = root / 'ordinary/state-data'
+    physical.mkdir(parents=True)
+    (tree.parent / 'skill-state').symlink_to(physical, target_is_directory=True)
+    script = '''
+import os, sys
+from ms_agent.skill.management.usage import SkillUseLease
+lease = SkillUseLease([sys.argv[1]])
+lease.__enter__()
+print(lease.files[0][0].resolve(), flush=True)
+sys.stdin.readline()
+if sys.argv[2] == 'True':
+    os._exit(0)
+lease.close()
+'''
+    with subprocess.Popen([sys.executable, '-c', script, str(tree), str(crash)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as process:
+        try:
+            path = Path(process.stdout.readline().strip())
+            assert path.is_file()
+            assert (tree, physical) in usage.managed_skill_state_aliases(root)
+            with pytest.raises(PermissionError, match='Reserved Skill state'):
+                Workspace(root).delete(str(path.relative_to(root)))
+            assert path.read_bytes() == b'1'
+        finally:
+            process.communicate('\n', timeout=10)
+        assert process.returncode == 0
+    assert usage.managed_skill_state_aliases(root) == set()
+    Workspace(root).delete('ordinary')
+
+
+@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
+def test_external_state_alias_preserves_older_lease(tmp_path, internal):
+    import os
+    from ms_agent.project.workspace import Workspace
+    from ms_agent.skill.management import usage
+
+    root = tmp_path / 'workspace'
+    tree = root / 'nested' / internal / 'skills'
+    skill = tree / 'demo/SKILL.md'
+    skill.parent.mkdir(parents=True)
+    skill.write_text('original')
+    first = tmp_path / 'first-state'
+    second = tmp_path / 'second-state'
+    first.mkdir()
+    second.mkdir()
+    state = tree.parent / 'skill-state'
+    state.symlink_to(first, target_is_directory=True)
+    workspace = Workspace(root)
+    with SkillUseLease([tree]) as lease:
+        path, fd = lease.files[0]
+        state.unlink()
+        state.symlink_to(second, target_is_directory=True)
+        assert (tree, first) in usage.managed_skill_state_aliases(root)
+        with pytest.raises(SkillManagementError) as error:
+            workspace.delete(str(skill.relative_to(root)))
+        assert error.value.code == 'SKILL_BUSY'
+        assert skill.read_text() == 'original'
+        assert path.read_bytes() == b'1'
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+    assert not path.exists()
+    workspace.delete(str(skill.relative_to(root)))
 
 
 def test_checks_do_not_merge_native_and_mirrored_modelscope_repositories(
@@ -240,6 +313,31 @@ def test_install_multi_select_and_partial_conflict_retry(setup):
         assert len(service.installations(scope)) == 2
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('observer_fails', [False, True])
+async def test_apply_notifies_once_per_commit_even_on_retry(setup, observer_fails):
+    service, provider, scope = setup
+    write_skill(provider.root, 'second')
+    notified = []
+
+    def changed(current):
+        notified.append(len(service.installations(current)))
+        if observer_fails:
+            raise RuntimeError('Observer failed')
+
+    service.on_change = changed
+    try:
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_install(
+            scope, preview.id, [x.id for x in preview.candidates])
+        results = await service.apply_plan(plan.id, request_id='batch')
+        assert all(x.status == 'succeeded' for x in results)
+        assert await service.apply_plan(plan.id, request_id='retry') == results
+        assert notified == [1, 2]
+    finally:
+        await service.aclose()
 
 
 def test_preview_pins_download_and_local_edit_invalidates_confirmation(setup):
@@ -496,6 +594,8 @@ def test_failed_commit_restores_files_and_records_then_can_retry(
         identity = (await install(service, scope))[0].installation_id
         original = service.installation(scope, identity)
         original_hash = manifest(service.tree(scope) / 'sample')[0]
+        notifications = []
+        service.on_change = notifications.append
         write_skill(provider.root, text='Second version')
         plan = await service.prepare_update(scope, identity)
         from ms_agent.skill.management import service as module
@@ -526,8 +626,10 @@ def test_failed_commit_restores_files_and_records_then_can_retry(
                                    request_id='failure'))[0].status == 'failed'
         assert service.installation(scope, identity) == original
         assert manifest(service.tree(scope) / 'sample')[0] == original_hash
+        assert notifications == []
         assert (await service.apply_plan(
             plan.id, request_id='retry'))[0].status == 'succeeded'
+        assert notifications == [scope]
 
     asyncio.run(run())
 
@@ -543,6 +645,8 @@ def test_install_retry_after_lost_receipt_does_not_duplicate(
         from ms_agent.skill.management import service as module
         write = module.atomic_write_json
         receipt = service._directory('plans', plan.id) / 'record.json'
+        notifications = []
+        service.on_change = notifications.append
 
         def fail_receipt(path, data, *args, **kwargs):
             if Path(path) == receipt and 'results' in data:
@@ -550,12 +654,61 @@ def test_install_retry_after_lost_receipt_does_not_duplicate(
             return write(path, data, *args, **kwargs)
 
         monkeypatch.setattr(module, 'atomic_write_json', fail_receipt)
-        with pytest.raises(OSError):
+        with pytest.raises(OSError, match='Lost acknowledgement'):
             await service.apply_plan(plan.id, request_id='first')
+        assert notifications == [scope]
+        records = service.installations(scope)
+        assert len(records) == 1
+        assert manifest(service.tree(scope) / 'sample')[0] == (
+            plan.items[0].candidate_digest)
+        assert 'results' not in service._read_json(receipt)
         monkeypatch.setattr(module, 'atomic_write_json', write)
         assert (await service.apply_plan(
             plan.id, request_id='retry'))[0].status == 'succeeded'
         assert len(service.installations(scope)) == 1
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('succeeded', [True, False])
+def test_cancel_apply_waits_for_commit_and_only_notifies_success(
+        setup, monkeypatch, succeeded):
+    import threading
+
+    async def run():
+        service, _, scope = setup
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_install(scope, preview.id,
+                                             [preview.candidates[0].id])
+        notifications = []
+        service.on_change = notifications.append
+        entered, release = threading.Event(), threading.Event()
+        commit = service._commit
+
+        def waiting_commit(*args):
+            entered.set()
+            assert release.wait(5)
+            if not succeeded:
+                raise OSError('Commit failed')
+            return commit(*args)
+
+        monkeypatch.setattr(service, '_commit', waiting_commit)
+        task = asyncio.create_task(service.apply_plan(
+            plan.id, request_id='cancel'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            result, = await asyncio.gather(task, return_exceptions=True)
+        assert isinstance(result, asyncio.CancelledError)
+        assert notifications == ([scope] if succeeded else [])
+        assert len(service.installations(scope)) == int(succeeded)
+        assert (service.tree(scope) / 'sample/SKILL.md').exists() == succeeded
 
     asyncio.run(run())
 
@@ -737,6 +890,22 @@ def test_corrupt_runtime_identity_cannot_target_the_entire_tree(setup):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('parent_name', ['.agents', 'ordinary'])
+def test_loader_does_not_create_state_in_ordinary_sources(
+        tmp_path, parent_name):
+    from ms_agent.skill.loader import SkillLoader
+    from ms_agent.skill.management import usage
+
+    parent = tmp_path / parent_name
+    tree = parent / 'skills'
+    skill = write_skill(tree)
+    before = set(parent.rglob('*'))
+    assert usage.managed_skill_trees([str(tree), str(skill)]) == set()
+    assert SkillLoader().discover_skills(str(tree))
+    assert SkillLoader().load_skills(str(skill))
+    assert set(parent.rglob('*')) == before
+
+
 def test_repeated_cancel_waits_for_file_commit(tmp_path):
     import threading
     from ms_agent.skill.management.io import complete_io
@@ -766,3 +935,136 @@ def test_repeated_cancel_waits_for_file_commit(tmp_path):
         assert target.read_text() == 'complete'
 
     asyncio.run(run())
+
+
+def test_project_lifecycle_is_checked_before_each_plan_item(setup, tmp_path):
+    from ms_agent.project.manager import ProjectManager
+
+    service, provider, _ = setup
+    manager = ProjectManager(str(tmp_path / 'home'))
+    project = manager.create('multiple commits', init_workspace=False)
+    scope = SkillScope(project.path)
+    write_skill(provider.root, name='second')
+    service.project_manager = lambda: manager
+
+    def progress(results, total):
+        if len(results) == 1:
+            manager.delete(project.id)
+
+    async def run():
+        preview = await service.inspect_source(scope, 'fixture')
+        plan = await service.prepare_install(
+            scope, preview.id, [candidate.id for candidate in preview.candidates])
+        result = await service.apply_plan(plan.id, request_id='multiple',
+                                          on_progress=progress)
+        assert result[0].status == 'succeeded'
+        assert result[1].status == 'failed'
+        assert result[1].error['code'] == 'PROJECT_NOT_FOUND'
+        assert not Path(project.path).exists()
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind,code', [
+    ('remote', 'SOURCE_CONFLICT'),
+    ('local', 'PLAN_STALE'),
+    ('alias', 'PLAN_STALE'),
+])
+async def test_changed_effective_source_blocks_pending_update(setup, tmp_path, kind, code):
+    service, provider, scope = setup
+    try:
+        identity = (await install(service, scope))[0].installation_id
+        provider.revision = 'b' * 40
+        write_skill(provider.root, text='Updated')
+        plan = await service.prepare_update(scope, identity)
+        target = service.tree(scope) / 'sample'
+        before = manifest(target)[0]
+        records = service.installations(scope)
+        notices = []
+        service.on_change = notices.append
+        if kind == 'remote':
+            service.config.add_source('modelscope://example/other')
+        else:
+            write_skill(tmp_path / 'external', text='User customization')
+            service.config.add_source(str(tmp_path / 'external'))
+            if kind == 'alias':
+                alias = tmp_path / 'alias'
+                alias.symlink_to(service.tree(scope), target_is_directory=True)
+                service.config.add_source(str(alias))
+
+        result, = await service.apply_plan(plan.id, request_id='stale')
+        assert result.error['code'] == code
+        assert manifest(target)[0] == before
+        assert service.installations(scope) == records
+        assert not notices
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_deleted_project_cannot_be_revived_by_update_check(setup, monkeypatch):
+    from ms_agent.project.manager import ProjectManager
+
+    service, provider, _ = setup
+    manager = ProjectManager(str(service.root.parent))
+    project = manager.create('updates', init_workspace=False)
+    service.project_manager = manager
+    scope = SkillScope(project.path)
+    try:
+        identity = (await install(service, scope))[0].installation_id
+
+        async def latest(source):
+            await asyncio.to_thread(manager.delete, project.id)
+            return replace(source, revision='b' * 40)
+
+        monkeypatch.setattr(provider, 'latest', latest)
+        with pytest.raises(SkillManagementError) as error:
+            await asyncio.wait_for(service.check_updates(scope, [identity], force=True), 5)
+        assert error.value.code == 'PROJECT_NOT_FOUND'
+        assert manager.get(project.id) is None
+        assert not Path(project.path).exists()
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_cancelled_provider_cleanup(setup, monkeypatch):
+    service, provider, scope = setup
+    await install(service, scope)
+    provider.revision = 'b' * 40
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    closed = []
+
+    async def download(source, destination):
+        destination.mkdir(parents=True)
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+            (destination / 'finished').write_text('done')
+            closed.append('download')
+
+    async def close():
+        closed.append('provider')
+
+    monkeypatch.setattr(provider, 'materialize', download)
+    monkeypatch.setattr(provider, 'aclose', close)
+    check = asyncio.create_task(service.check_updates(scope, force=True))
+    shutdown = None
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        check.cancel()
+        await asyncio.wait_for(cleaning.wait(), 5)
+        shutdown = asyncio.create_task(service.aclose())
+        await asyncio.sleep(0)
+        assert not shutdown.done() and not closed
+    finally:
+        release.set()
+        await asyncio.gather(check, return_exceptions=True)
+        await asyncio.wait_for(shutdown or service.aclose(), 5)
+    assert check.cancelled()
+    assert closed == ['download', 'provider']
+    assert not list((service.root / 'checks').glob('*'))

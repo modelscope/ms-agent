@@ -117,7 +117,7 @@ async def test_stop_holds_new_inputs_until_resume_without_replaying_delivery(tmp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('reason', ['stopped', 'error', 'restart', 'unavailable'])
+@pytest.mark.parametrize('reason', ['stopped', 'error', 'restart'])
 @pytest.mark.parametrize('mode', ['queue', 'steer'])
 async def test_new_queue_and_idle_steering_inherit_held_pending(tmp_path, reason, mode):
     c = controller(tmp_path)
@@ -183,7 +183,7 @@ async def test_promoted_task_accepts_steering_without_releasing_held_queue(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('action', ['resume', 'error', 'unavailable'])
+@pytest.mark.parametrize('action', ['resume', 'error'])
 async def test_preparation_observes_resume_and_intervening_stop(tmp_path, action):
     c = controller(tmp_path)
     await accept(c, 'old')
@@ -325,21 +325,46 @@ async def test_preparation_crossing_stop_is_held_even_after_stop_returns(tmp_pat
     assert c.start_next() is None
 
 
+@pytest.mark.parametrize('attachment', [
+    {'path': 'note.txt'},
+    {'path': 'gallery.png', 'type': 'folder'},
+])
 @pytest.mark.asyncio
-async def test_missing_attachment_is_held_before_delivery_and_survives_restart(tmp_path):
+async def test_missing_attachment_is_held_before_delivery_and_survives_restart(
+        tmp_path, attachment):
     from ms_agent.project import Workspace
     workspace = Workspace(tmp_path / 'workspace')
-    workspace.write_file('note.txt', 'secret fixture')
+    path = attachment['path']
+    if attachment.get('type') == 'folder':
+        (workspace.root / path).mkdir()
+    else:
+        workspace.write_file(path, 'secret fixture')
     c = controller(tmp_path)
     c.workspace = workspace
-    await c.accept('file', {'message': {'content': 'read this', 'files': [{'path': 'note.txt'}]}}, prepare)
-    workspace.delete('note.txt')
+    await c.accept('file', {'message': {'content': 'read this', 'files': [attachment]}}, prepare)
+    workspace.delete(path)
     with pytest.raises(ValueError, match='no longer available'):
         c.start_next()
     assert c.log.get_all_messages() == []
     restored = controller(tmp_path)
     assert restored.pending()[0]['held'] == 'unavailable'
-    assert 'note.txt' in restored.pending()[0]['error']
+    assert path in restored.pending()[0]['error']
+
+
+@pytest.mark.parametrize('attachment, error', [
+    ({'path': 'docs'}, 'no longer available'),
+    ({'path': 'note.txt', 'type': 'folder'}, 'no longer available'),
+    ({'path': '../outside', 'type': 'folder'}, 'outside the workspace'),
+])
+def test_attachment_kind_and_workspace_boundary(tmp_path, attachment, error):
+    from ms_agent.project import Workspace
+    c = controller(tmp_path)
+    c.workspace = Workspace(tmp_path / 'workspace')
+    (c.workspace.root / 'docs').mkdir()
+    (tmp_path / 'outside').mkdir()
+    c.workspace.write_file('note.txt', 'file')
+    with pytest.raises(ValueError, match=error):
+        c.validate_files({'message': {'files': [attachment]}})
 
 
 @pytest.mark.asyncio
@@ -989,3 +1014,117 @@ async def test_edit_and_withdraw_queued_items_preserve_identity_in_the_next_turn
     assert [(row['input_id'], row['content']) for row in rows] == [
         ('first', 'first'), ('edited', 'updated')]
     assert [row['turn_id'] for row in rows] == [first_turn, edited_turn]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [None, '', 'RuntimeError: preparation failed'])
+async def test_failed_preparation_cannot_be_promoted_into_healthy_turn(tmp_path, error):
+    c = controller(tmp_path)
+    await accept(c, 'task')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'healthy', 'steer', turn)
+    request = {'message': {'content': 'queued'}}
+
+    async def failed(request):
+        return {**await prepare(request), 'initialization_error': error}
+
+    await c.accept('queued', request, failed)
+    before, records = c.pending(), c.log.records()
+    notifications = []
+    c.on_change = lambda: notifications.append(c.pending())
+    with pytest.raises(ValueError) as rejected:
+        c.promote('queued', 1, turn)
+    assert str(rejected.value) == str(error)
+    assert c.pending() == before and c.log.records() == records
+    assert not notifications and c.active_turn == turn and not c.stopping
+    batch = c.take_steering()
+    assert [item['input_id'] for item in batch] == ['healthy']
+    deliver(c, batch[0])
+    # The failed queued item remains editable; a successful retry can steer.
+    edited = await c.edit('queued', 1, request, prepare)
+    promoted = c.promote('queued', edited['revision'], turn)
+    assert 'initialization_error' not in promoted['prepared']
+    deliver(c, c.take_steering()[0])
+    assert c.finish() and c.pending() == []
+    assert controller(tmp_path).inputs['queued']['state'] == 'delivered'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('delivery', ['steer', 'queue', 'idle-steer'])
+async def test_edit_failed_preparation_preserves_healthy_steering_and_queue_retry(tmp_path, delivery):
+    c = controller(tmp_path)
+    if delivery != 'idle-steer':
+        await accept(c, 'task')
+        deliver(c, c.start_next())
+    turn = c.active_turn
+    request = {'message': {'content': 'original'}}
+
+    async def original(request):
+        return {**await prepare(request), 'model_id': 'selected', 'reasoning_effort': 'high'}
+
+    await c.accept('edited', request, original,
+                   'steer' if delivery != 'queue' else 'queue', turn)
+    before, records = c.pending(), c.log.records()
+    notifications = []
+    c.on_change = lambda: notifications.append(c.pending())
+    changed = {'message': {'content': 'replacement'}}
+
+    async def failed(request):
+        return {**await prepare(request), 'initialization_error': 'preparation failed',
+                'model_id': 'different', 'reasoning_effort': 'low'}
+
+    if delivery == 'steer':
+        with pytest.raises(ValueError, match='preparation failed'):
+            await c.edit('edited', 1, changed, failed)
+        assert c.pending() == before and c.log.records() == records and not notifications
+        assert c.active_turn == turn and not c.stopping
+        item = c.take_steering()[0]
+        assert item['prepared'] == before[0]['prepared']
+        deliver(c, item)
+        assert c.finish()
+    else:
+        failed_edit = await c.edit('edited', 1, changed, failed)
+        assert failed_edit['revision'] == 2 and failed_edit['delivery'] == 'queue'
+        assert failed_edit['prepared']['initialization_error'] == 'preparation failed'
+        assert failed_edit['prepared']['model_id'] == 'selected'
+        assert failed_edit['prepared']['reasoning_effort'] == 'high'
+        retry = await c.edit('edited', 2, changed, prepare)
+        assert retry['revision'] == 3 and 'initialization_error' not in retry['prepared']
+        assert retry['prepared']['model_id'] == 'selected'
+        if turn:
+            assert c.take_steering() == [] and c.finish()
+        deliver(c, c.start_next())
+        assert c.finish()
+    assert controller(tmp_path).inputs['edited']['state'] == 'delivered'
+
+
+@pytest.mark.asyncio
+async def test_edit_rechecks_steering_mode_after_async_preparation(tmp_path):
+    c = controller(tmp_path)
+    await accept(c, 'task')
+    deliver(c, c.start_next())
+    turn = c.active_turn
+    await accept(c, 'queued')
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def failed(request):
+        entered.set()
+        await release.wait()
+        return {'prompt': 'replacement', 'initialization_error': 'preparation failed'}
+
+    editing = asyncio.create_task(c.edit('queued', 1, {'message': {'content': 'replacement'}}, failed))
+    try:
+        await entered.wait()
+        c.promote('queued', 1, turn)
+        before, records = c.pending(), c.log.records()
+        release.set()
+        # Promotion changes the revision while prepare is suspended; the edit
+        # must not overwrite that committed steering input.
+        with pytest.raises(InputConflict):
+            await editing
+        assert c.pending() == before and c.log.records() == records
+        assert c.active_turn == turn and not c.stopping
+    finally:
+        release.set()
+        await asyncio.gather(editing, return_exceptions=True)

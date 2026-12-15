@@ -174,8 +174,9 @@ export function SkillsFromLocalModal({
 
   /** Ask before replacing, then retry only the picks that collided. */
   const confirmOverwrite = (batch: LocalPick[]) => {
-    const names = batch.map((p) => pickNames[p.uid] ?? p.name).join('\u3001')
+    const names = batch.map((p) => pickNames[p.uid] ?? p.name).join(t.common.listSeparator)
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.skillImport.duplicateTitle,
       content: t.skillImport.duplicateContent.replace('{names}', names),
       okText: t.skillImport.duplicateOk,
@@ -197,6 +198,7 @@ export function SkillsFromLocalModal({
 
   const confirmPathOverwrite = () => {
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.skillImport.duplicateTitle,
       content: t.skillImport.pathDuplicateContent,
       okText: t.skillImport.duplicateOk,

@@ -7,7 +7,7 @@ export interface TurnSplit {
   interrupted: boolean
   /** The tool-call loop closed (SDK `loop_end`) → the turn has a final summary
    * and its process history folds into a collapsible card. An interrupted turn
-   * never reaches this state: it keeps the flat "processing" presentation. */
+   * never reaches this state: its partial work stays flat and visible. */
   loopDone: boolean
   /** Everything produced BEFORE the summary (thoughts, texts, tool rounds). */
   processParts: AgentPart[]

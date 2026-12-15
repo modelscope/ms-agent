@@ -547,16 +547,23 @@ def _attached_files(project,
                     paths: list[str],
                     deliveries: dict[str, str] | None = None
                     ) -> list[SessionFile]:
-    root = Path(project.path)
+    from ms_agent.project.workspace import Workspace
+
+    workspace = Workspace(project.path, create=False)
     deliveries = deliveries or {}
     out: list[SessionFile] = []
     for p in paths:
         size: int | None = None
+        kind = _file_kind(p)
         try:
-            fp = root / p
-            exists = fp.is_file()
-            if exists:
-                size = fp.stat().st_size
+            fp = workspace._resolve_safe(p)
+            if fp.is_dir():
+                exists = True
+                kind = "folder"
+            else:
+                exists = fp.is_file()
+                if exists:
+                    size = fp.stat().st_size
         except OSError:
             exists = False
         out.append(
@@ -564,7 +571,7 @@ def _attached_files(project,
                 name=p.split("/")[-1],
                 path=p,
                 url=_raw_url(project.id, p),
-                type=_file_kind(p),
+                type=kind,
                 size=size,
                 exists=exists,
                 delivery=deliveries.get(p),
@@ -670,6 +677,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
     logical_turn: str | None = None
     skipped = {str(r.get('tool_call_id')) for r in rows
                if r.get('execution_status') == 'skipped'}
+    completed = _successful_tool_call_ids(rows)
 
     def _perm_key(tool: str, args) -> str:
         # Normalize dict or JSON-string arguments to a canonical form so a
@@ -824,6 +832,10 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                     s for s in (row.get("segments") or [])
                     if isinstance(s, dict)
                 ],
+                "file_references": [
+                    p for p in (row.get("file_references") or [])
+                    if isinstance(p, str)
+                ],
             }
             continue
         role = row.get("role")
@@ -842,6 +854,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                 display = _REMINDER_RE.sub("", display).strip()
                 skill_ids = (pending_skill or {}).get("skill_ids") or []
                 sent_segments = (pending_skill or {}).get("segments") or []
+                reference_paths = (pending_skill or {}).get("file_references") or []
                 pending_skill = None
                 text, paths = _split_attached(display)
                 # Images are persisted structurally on the row as well. Prefer
@@ -863,6 +876,8 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                         deliveries[att_path] = str(att["delivery"])
                 files = (_attached_files(project, paths, deliveries)
                          if paths and project is not None else [])
+                for file in files:
+                    file.reference = file.path in reference_paths
                 # Configuration-style echo: prefer the segments AS SENT by the
                 # composer (skill id + display name + text); fall back to
                 # rebuilding from bare skill ids for older records.
@@ -931,8 +946,9 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                     # Accumulate this loop's written/edited files (plus
                     # "plan.md" for todo writes) for the turn's changed-files
                     # summary.
-                    was_skipped = str(tc.get('id') or '') in skipped
-                    wpath = None if was_skipped else _changed_entry(tc, ws, plan_paths)
+                    call_id = str(tc.get('id') or '')
+                    was_skipped = call_id in skipped
+                    wpath = _changed_entry(tc, ws, plan_paths) if call_id in completed else None
                     if wpath and wpath not in turn_changed_seen:
                         turn_changed_seen.add(wpath)
                         turn_changed.append(wpath)
@@ -965,7 +981,6 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                             pstep.meta["group"] = group_seq
                             parts.append(
                                 SessionPart(kind="step", step=pstep))
-                    call_id = str(tc.get('id') or '')
                     if call_id in question_records:
                         if call_id not in rendered_questions:
                             qstep = _question_step(question_records[call_id])
@@ -1197,6 +1212,15 @@ def _changed_entry(
     return _workspace_rel(workspace, ap)
 
 
+def _successful_tool_call_ids(rows: list[dict]) -> set[str]:
+    return {
+        str(row["tool_call_id"]) for row in rows
+        if row.get("role") == "tool" and row.get("tool_call_id")
+        and row.get("_source") != "compaction" and not row.get("is_error")
+        and row.get("execution_status", "completed") == "completed"
+    }
+
+
 def changed_files_in_rows(
     rows: list[dict],
     workspace: str | None = None,
@@ -1214,12 +1238,12 @@ def changed_files_in_rows(
         plan_paths = plan_paths_in_rows(rows, workspace)
     ordered: list[str] = []
     seen: set[str] = set()
-    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
+    completed = _successful_tool_call_ids(rows)
     for row in rows:
-        if row.get("role") != "assistant":
+        if row.get("role") != "assistant" or row.get("_source") == "compaction":
             continue
         for tc in row.get("tool_calls") or []:
-            if tc.get('id') in skipped:
+            if str(tc.get("id") or "") not in completed:
                 continue
             path = _changed_entry(tc, workspace, plan_paths)
             if path and path not in seen:
@@ -1273,19 +1297,10 @@ def list_artifacts(sid: str) -> list[Artifact]:
     except Exception:
         pass
 
-    ordered: list[str] = []
-    seen: set[str] = set()
-    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
-    for row in rows:
-        if row.get("role") != "assistant":
-            continue
-        for tc in row.get("tool_calls") or []:
-            if tc.get('id') in skipped:
-                continue
-            rel = _changed_entry(tc, ws, plan_paths)
-            if rel and rel != "plan.md" and rel not in seen:
-                seen.add(rel)
-                ordered.append(rel)
+    ordered = [
+        path for path in changed_files_in_rows(rows, ws, plan_paths)
+        if path != "plan.md"
+    ]
 
     out: list[Artifact] = []
     for path in ordered:

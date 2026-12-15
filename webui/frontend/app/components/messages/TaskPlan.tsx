@@ -46,12 +46,14 @@ export function taskStatusIcon(
 export function TaskPlan({
   tasks,
   isLast,
-  streaming = false
+  streaming = false,
+  interrupted = false
 }: {
   tasks: AgentTask[]
   isLast?: boolean
   /** Whether a turn is live — gates the animated "running" spinner. */
   streaming?: boolean
+  interrupted?: boolean
 }) {
   const { t } = useT()
   const [expanded, setExpanded] = useState(isLast ?? false)
@@ -81,6 +83,7 @@ export function TaskPlan({
         <span className="min-w-0 flex-1 truncate text-sm text-msa-text-3">
           {done}/{total}
         </span>
+        {interrupted && <span className="shrink-0 text-xs text-msa-text-3">{t.chat.turnInterrupted}</span>}
         <ArrowDownIcon
           className={`h-3.5 w-3.5 shrink-0 text-msa-text-3 transition-transform duration-200 ${
             expanded ? 'rotate-180' : ''
@@ -103,7 +106,7 @@ export function TaskPlan({
                 {/* Status circle + dashed connector down to the next item */}
                 <div className="flex flex-col items-center self-stretch">
                   <span className="flex h-5 w-5 shrink-0 items-center justify-center overflow-hidden">
-                    {taskStatusIcon(task.status, streaming)}
+                    {taskStatusIcon(task.status, streaming && !interrupted)}
                   </span>
                   {i < tasks.length - 1 && (
                     <span className="w-[0px] flex-1 border-0 border-l border-dashed border-[#D8D8D8]" />
@@ -119,6 +122,9 @@ export function TaskPlan({
                   }`}
                 >
                   {task.label}
+                  {interrupted && task.status === 'running' && (
+                    <span className="ml-2 text-xs font-normal text-msa-text-3">{t.chat.turnInterrupted}</span>
+                  )}
                 </div>
               </div>
             ))}

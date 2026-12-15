@@ -36,6 +36,7 @@ class _ScopeState:
     generation: int = 0
     batches: int = 0
     events: int = 0
+    verified: bool = False
     fail_safe: bool = False
     error: str | None = None
     stop_event: threading.Event = field(default_factory=threading.Event)
@@ -113,8 +114,7 @@ class SkillChangeTracker:
 
         if previous is not None and previous.thread is not None:
             previous.thread.join(timeout=0.25)
-        # The first timeout yield happens after the native watcher is active.
-        # Waiting briefly closes the startup race without walking the tree.
+        # A timeout confirms initialization, not native event delivery.
         if normalised:
             state.ready_event.wait(timeout=0.25)
         return self.snapshot(scope)
@@ -141,9 +141,12 @@ class SkillChangeTracker:
                 with self._lock:
                     if self._states.get(scope) is not state:
                         break
+                    state.verified = True
                     state.generation += 1
                     state.batches += 1
                     state.events += len(changes)
+            if not state.stop_event.is_set():
+                raise RuntimeError("skill watcher stopped unexpectedly")
         except Exception as exc:
             with self._lock:
                 if self._states.get(scope) is state and not state.stop_event.is_set():
@@ -174,15 +177,26 @@ class SkillChangeTracker:
             state = self._states.get(scope)
             if state is None:
                 return ChangeSnapshot(0, True, False, (), 0, 0)
+            unverified = bool(state.roots) and not state.verified
             return ChangeSnapshot(
                 generation=state.generation,
                 ready=state.ready_event.is_set(),
-                fail_safe=state.fail_safe,
+                fail_safe=state.fail_safe or unverified,
                 roots=tuple(str(root) for root in state.roots),
                 batches=state.batches,
                 events=state.events,
-                error=state.error,
+                error=state.error or (
+                    "watcher event delivery is unverified" if unverified else None
+                ),
             )
+
+    def stop(self, scope: str) -> None:
+        with self._lock:
+            state = self._states.pop(scope, None)
+            if state is not None:
+                state.stop_event.set()
+        if state is not None and state.thread is not None:
+            state.thread.join()
 
     def stop_all(self) -> None:
         with self._lock:

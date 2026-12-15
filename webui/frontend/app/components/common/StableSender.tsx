@@ -1,6 +1,7 @@
 import { Sender } from '@ant-design/x'
 import type { SenderProps } from '@ant-design/x/es/sender'
 import { useMemo } from 'react'
+import './InlineReference.css'
 
 const LINE_HEIGHT = 22
 const PADDING_BLOCK = 5
@@ -15,7 +16,7 @@ type StableSenderProps = SenderProps & {
 }
 
 export function StableSender(props: StableSenderProps) {
-  const { autoSize, classNames, styles, ref, ...rest } = props
+  const { autoSize, className, classNames, styles, ref, ...rest } = props
 
   const minRows = typeof autoSize === 'object' ? (autoSize.minRows ?? 1) : 1
 
@@ -41,6 +42,7 @@ export function StableSender(props: StableSenderProps) {
   return (
     <Sender
       ref={ref}
+      className={`msa-stable-sender ${className ?? ''}`}
       autoSize={autoSize}
       classNames={mergedClassNames}
       styles={mergedStyles}

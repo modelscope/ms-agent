@@ -609,7 +609,7 @@ class TestSkillToolSet(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_get_tools_includes_all(self):
-        tools = asyncio.get_event_loop().run_until_complete(
+        tools = asyncio.run(
             self.toolset._get_tools_inner())
         names = [t["tool_name"] for t in tools["skills"]]
         self.assertIn("skills_list", names)
@@ -619,7 +619,7 @@ class TestSkillToolSet(unittest.TestCase):
     def test_get_tools_without_manage(self):
         from ms_agent.skill.skill_tools import SkillToolSet
         ts = SkillToolSet(DictConfig({}), self.catalog, enable_manage=False)
-        tools = asyncio.get_event_loop().run_until_complete(
+        tools = asyncio.run(
             ts._get_tools_inner())
         names = [t["tool_name"] for t in tools["skills"]]
         self.assertNotIn("skill_manage", names)
@@ -748,7 +748,7 @@ class TestSkillToolSet(unittest.TestCase):
             self.catalog.get_skill("demo").description, "Updated desc")
 
     def test_call_tool_dispatch(self):
-        result = asyncio.get_event_loop().run_until_complete(
+        result = asyncio.run(
             self.toolset.call_tool(
                 "skills", tool_name="skills_list", tool_args={}))
         self.assertIn("demo", result)
@@ -848,7 +848,7 @@ class TestLLMAgentSkillIntegration(unittest.TestCase):
         agent = self._make_agent(CLAUDE_SKILLS_DIR)
         agent.tool_manager = MagicMock()
         agent.tool_manager.index_extra_tool = AsyncMock()
-        asyncio.get_event_loop().run_until_complete(
+        asyncio.run(
             agent.prepare_skills())
         self.assertIsNotNone(agent._skill_catalog)
         self.assertIsNotNone(agent._skill_injector)
@@ -864,7 +864,7 @@ class TestLLMAgentSkillIntegration(unittest.TestCase):
             "prompt": {"system": "Test"},
         })
         agent = LLMAgent(config=config, tag="no-skill-agent")
-        asyncio.get_event_loop().run_until_complete(
+        asyncio.run(
             agent.prepare_skills())
         self.assertIsNone(agent._skill_catalog)
         self.assertIsNone(agent._skill_injector)
@@ -873,10 +873,10 @@ class TestLLMAgentSkillIntegration(unittest.TestCase):
         agent = self._make_agent(CLAUDE_SKILLS_DIR)
         agent.tool_manager = MagicMock()
         agent.tool_manager.index_extra_tool = AsyncMock()
-        asyncio.get_event_loop().run_until_complete(
+        asyncio.run(
             agent.prepare_skills())
 
-        msgs = asyncio.get_event_loop().run_until_complete(
+        msgs = asyncio.run(
             agent.create_messages("Hello"))
 
         system_content = msgs[0].content
@@ -895,7 +895,7 @@ class TestLLMAgentSkillIntegration(unittest.TestCase):
             "prompt": {"system": "You are a test agent."},
         })
         agent = LLMAgent(config=config, tag="no-skill")
-        msgs = asyncio.get_event_loop().run_until_complete(
+        msgs = asyncio.run(
             agent.create_messages("Hello"))
         self.assertNotIn("Available Skills", msgs[0].content)
 
@@ -915,9 +915,9 @@ class TestLLMAgentSkillIntegration(unittest.TestCase):
             agent = LLMAgent(config=config, tag="always-test")
             agent.tool_manager = MagicMock()
             agent.tool_manager.index_extra_tool = AsyncMock()
-            asyncio.get_event_loop().run_until_complete(
+            asyncio.run(
                 agent.prepare_skills())
-            msgs = asyncio.get_event_loop().run_until_complete(
+            msgs = asyncio.run(
                 agent.create_messages("Hi"))
             content = msgs[0].content
             self.assertIn("Active Skills", content)

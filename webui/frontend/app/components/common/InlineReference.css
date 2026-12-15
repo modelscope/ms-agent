@@ -1,0 +1,31 @@
+.msa-inline-reference,
+.msa-stable-sender.ant-sender .ant-sender-slot-tag {
+  background: color-mix(in srgb, var(--msa-text-brand1) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--msa-text-brand1) 6%, transparent);
+  border-radius: 8px;
+  color: var(--msa-text-brand1);
+  padding: 0 4px;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  box-sizing: border-box;
+  display: inline-block;
+}
+
+.msa-inline-reference {
+  vertical-align: baseline;
+  margin: 0 4px;
+  max-width: calc(100% - 8px);
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+button.msa-inline-reference:not(:disabled) {
+  cursor: pointer;
+}
+
+.msa-inline-reference:disabled,
+.msa-inline-reference[aria-disabled='true'] {
+  cursor: not-allowed;
+  opacity: 0.5;
+}

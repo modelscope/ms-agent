@@ -3,6 +3,16 @@
   --dark-bg: var(--msa-fill-1);
 }
 
+.msa-md-body .msa-md-paragraph {
+  color: var(--text-color);
+  margin: var(--margin-block);
+}
+
+/* A desktop chat column can still be narrower than FileCard's 300px floor. */
+.msa-md-body .msa-md-file-card > div > div {
+  min-width: 0;
+}
+
 .msa-md-body .msa-code-highlighter pre code {
   line-height: 1.6;
   overflow-x: auto;

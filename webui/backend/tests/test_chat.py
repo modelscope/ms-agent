@@ -54,6 +54,8 @@ def test_compose_turn_splits_images_from_ordinary_files():
             ChatFile(name="one.png", path="user_files/one.png"),
             ChatFile(name="two.JPG", path="user_files/two.JPG"),
             ChatFile(name="notes.txt", path="user_files/notes.txt"),
+            ChatFile(name="gallery.png", path="gallery.png", type="folder",
+                     reference=True),
         ],
     )
     prompt, attachments = chat._compose_turn(msg)
@@ -67,9 +69,9 @@ def test_compose_turn_splits_images_from_ordinary_files():
     # different pictures the same name ("Image 1" in turn one and again in turn
     # two), which is precisely what the ordinal exists to prevent.
     assert [a["label"] for a in attachments] == ["one.png", "two.JPG"]
-    # Every file still listed, so replay can reconstruct all four cards.
+    # Every file still listed, so replay can reconstruct all cards.
     for path in ("user_files/a.pdf", "user_files/one.png",
-                 "user_files/two.JPG", "user_files/notes.txt"):
+                 "user_files/two.JPG", "user_files/notes.txt", "gallery.png"):
         assert path in prompt
     # Nothing here may claim what the images will look like to the model. This
     # function runs before the switch, the endpoint and the encoder have had any
@@ -84,7 +86,7 @@ def test_compose_turn_splits_images_from_ordinary_files():
         if line.startswith("- "):
             assert line[2:] in (
                 "user_files/a.pdf", "user_files/one.png",
-                "user_files/two.JPG", "user_files/notes.txt"
+                "user_files/two.JPG", "user_files/notes.txt", "gallery.png"
             ), f"path line carries an annotation: {line!r}"
     assert prompt.startswith("compare these")
 
@@ -863,6 +865,8 @@ def test_changed_files_in_rows_includes_plan_write():
             ]
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c1", "c2", "c3"))
     assert changed_files_in_rows(rows) == ["plan.md", "a.md"]
 
 
@@ -940,6 +944,8 @@ def test_changed_files_excludes_out_of_workspace_and_custom_plan(tmp_path):
             ]
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c1", "c3", "c4", "c5"))
     got = changed_files_in_rows(rows, ws)
     assert "report.txt" in got
     assert "roadmap_plan.md" not in got  # custom-named plan, by tool report
@@ -1946,6 +1952,148 @@ def test_reconstruct_appends_plan_snapshot_per_write():
     ]
 
 
+@pytest.fixture
+async def live_runtime_registry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.backends.ms_agent import common, session_models, tool_settings
+
+    project = SimpleNamespace(id='runtime-project', path=str(tmp_path / 'project'))
+    session = SimpleNamespace(id='runtime-session')
+    snapshot = session_models.ModelSnapshot(('offline', 'model'), {}, {})
+    reg = rt_mod.RuntimeRegistry()
+    built = []
+
+    async def run(*args, **kwargs):
+        async def events():
+            await asyncio.Event().wait()
+            yield None
+        return events()
+
+    def build(*args, **kwargs):
+        agent = SimpleNamespace(run=run, cleanup_tools=AsyncMock())
+        built.append(agent)
+        return agent
+
+    monkeypatch.setattr(rt_mod, 'build_agent', build)
+    monkeypatch.setattr(session_models, 'prepare', lambda p, s: (s, snapshot))
+    monkeypatch.setattr(common, 'resolve_project', lambda pid: project)
+    monkeypatch.setattr(tool_settings, 'ensure_tool_settings', lambda root: None)
+    monkeypatch.setattr(reg, '_ensure_sweeper', lambda: None)
+    monkeypatch.setattr(reg, '_resolve_mcp', AsyncMock(return_value={}))
+    monkeypatch.setattr(reg, '_release_project_memory', AsyncMock())
+    monkeypatch.setattr(chat, 'registry', reg)
+    yield reg, project, session, built
+    for sid in list(reg._runtimes):
+        await reg.close(sid)
+
+
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_close_all_drains_other_runtimes_even_after_failure(live_runtime_registry, cancel):
+    from types import SimpleNamespace
+
+    reg, project, session, _ = live_runtime_registry
+    first = await reg.get(project, session)
+    second = await reg.get(project, SimpleNamespace(id='second'))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    close = first.aclose
+
+    async def cleanup():
+        await close()
+        entered.set()
+        await release.wait()
+        if not cancel:
+            raise RuntimeError('cleanup failed')
+
+    first.aclose = cleanup
+    closing = asyncio.create_task(reg.close_all())
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if cancel:
+            closing.cancel()
+            await asyncio.sleep(0)
+            assert not closing.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
+        await asyncio.wait_for(closing, 2)
+    for owner in (first, second):
+        assert owner.run_task.done()
+        assert reg.peek_exact(owner.session.id) is None
+        owner.agent.cleanup_tools.assert_awaited_once()
+    assert await asyncio.wait_for(reg.get(project, session), 2) is not first
+
+
+async def test_cancelling_flagged_retirement_finishes_cleanup_and_releases_its_lock(live_runtime_registry):
+    from unittest.mock import Mock
+
+    reg, project, session, built = live_runtime_registry
+    old = await reg.get(project, session)
+    await old.turn_lock.acquire()
+    queued = asyncio.create_task(chat._acquire_live_runtime(project, session))
+    await asyncio.sleep(0)  # Let the next turn block on the occupied runtime.
+    closing, release = asyncio.Event(), asyncio.Event()
+    lease = Mock()
+
+    async def cleanup():
+        lease.close.assert_not_called()
+        closing.set()
+        await release.wait()
+        lease.close.assert_not_called()
+
+    old.agent.cleanup_tools.side_effect = cleanup
+    old.needs_rebuild = True
+    old.turn_lock.release()
+    old.turn_lock.skill_lease = lease
+    await asyncio.wait_for(closing.wait(), 2)
+    queued.cancel()
+    await asyncio.sleep(0)
+    assert not queued.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(queued, 2)
+    assert reg.peek_exact(session.id) is None
+    assert old.run_task.done() and not old.turn_lock.locked()
+    lease.close.assert_called_once_with()
+    assert old.turn_lock.skill_lease is None
+    fresh = await chat._acquire_live_runtime(project, session)
+    assert fresh is not old
+    fresh.turn_lock.release()
+
+
+async def test_successful_runtime_rebuild_preserves_shared_memory(live_runtime_registry):
+    reg, project, session, built = live_runtime_registry
+    old = await reg.get(project, session)
+    old.needs_rebuild = True
+    fresh = await reg.get(project, session)
+    assert fresh is not old and len(built) == 2
+    old.agent.cleanup_tools.assert_awaited_once()
+    reg._release_project_memory.assert_not_awaited()
+
+
+@pytest.mark.parametrize('removal', ['close', 'evict', 'discard-project', 'interrupt', 'rebuild'])
+async def test_runtime_cleanup_error_still_releases_memory(live_runtime_registry, removal):
+    from unittest.mock import AsyncMock
+
+    reg, project, session, _ = live_runtime_registry
+    old = await reg.get(project, session)
+    await old.aclose()
+    old.aclose = AsyncMock(side_effect=RuntimeError('cleanup failed'))
+    operations = {
+        'close': lambda: reg.close(session.id),
+        'evict': lambda: reg._evict(session.id),
+        'discard-project': lambda: reg._discard_project(project.id),
+        'interrupt': lambda: reg.interrupt(session.id),
+        'rebuild': lambda: reg.get(project, session),
+    }
+    with pytest.raises(RuntimeError, match='cleanup failed'):
+        await operations[removal]()
+    old.aclose.assert_awaited_once()
+    reg._release_project_memory.assert_awaited_once_with(project)
+    assert reg.peek_exact(session.id) is None
+
+
 class _FakeSession:
     id = "sid-1"
     name = "Session sid-1"  # default-style name; autoname is a best-effort no-op here
@@ -2002,6 +2150,7 @@ async def test_compaction_stream_continues_until_the_real_turn_end(monkeypatch, 
         stream = chat.attach("sid-1")
     else:
         async def get_runtime(project, session):
+            monkeypatch.setitem(chat.registry._runtimes, session.id, fake_rt)
             return fake_rt
 
         monkeypatch.setattr(chat.registry, "get", get_runtime)
@@ -2039,6 +2188,7 @@ async def test_stream_maps_and_terminates(monkeypatch):
                         (_FakeProject(), _FakeSession()))
 
     async def _fake_get(project, session):
+        monkeypatch.setitem(chat.registry._runtimes, session.id, fake_rt)
         return fake_rt
 
     monkeypatch.setattr(chat.registry, "get", _fake_get)
@@ -2127,6 +2277,7 @@ async def test_stream_done_carries_generated_title_and_category(tmp_path, monkey
     monkeypatch.setattr(chat, "_resolve_or_create", lambda req: (project, session))
 
     async def _fake_get(project, session):
+        monkeypatch.setitem(chat.registry._runtimes, session.id, fake_rt)
         return fake_rt
 
     monkeypatch.setattr(chat.registry, "get", _fake_get)
@@ -2206,10 +2357,12 @@ async def test_drain_flags_unread_only_when_nobody_watched(monkeypatch):
     conversation just read on screen is noise.
     """
 
-    async def _drain_with(watchers: int) -> list[tuple[str, str, dict]]:
+    async def _drain_with(watchers: int, *, stopped=False) -> list[tuple[str, str, dict]]:
         fake_rt = _FakeRuntime()
         fake_rt.watchers = watchers
         fake_rt.sink.new_turn()
+        if stopped:
+            fake_rt.explicit_stop_turn = fake_rt.sink._events
         await fake_rt.turn_lock.acquire()
         writes: list[tuple[str, str, dict]] = []
         monkeypatch.setattr(
@@ -2224,6 +2377,7 @@ async def test_drain_flags_unread_only_when_nobody_watched(monkeypatch):
     flagged = await _drain_with(0)
     assert [w[:2] for w in flagged] == [("sessions", "sid-1")]
     assert await _drain_with(1) == []
+    assert await _drain_with(0, stopped=True) == []
 
 
 async def test_attach_replays_buffer_then_follows_live_tail(monkeypatch):
@@ -2838,6 +2992,8 @@ def test_list_artifacts_ledger_from_session_log(monkeypatch, tmp_path):
             2
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c1", "c2", "c3", "c4", "c5"))
     (tmp_path / "a.md").write_text("z")  # 1 byte
     (tmp_path / "sub").mkdir()
     (tmp_path / "sub" / "b.txt").write_text("yy")  # 2 bytes
@@ -2925,6 +3081,8 @@ def test_list_artifacts_excludes_plan_and_out_of_workspace(
             3
         },
     ]
+    rows.extend({"role": "tool", "tool_call_id": call_id, "content": "ok"}
+                for call_id in ("c2", "c3", "c4"))
     (tmp_path / "out.txt").write_text("x")
     (tmp_path / "my_plan.md").write_text(
         "# plan")  # exists, but is a plan file
@@ -2938,6 +3096,43 @@ def test_list_artifacts_excludes_plan_and_out_of_workspace(
     arts = sessions.list_artifacts("sid-1")
     paths = [a.path for a in arts]
     assert paths == ["out.txt"]  # only the genuine deliverable
+
+
+def test_file_summaries_keep_completed_writes_in_cancelled_round(
+        monkeypatch, tmp_path):
+    from app.backends.ms_agent import sessions
+    from ms_agent.agent.llm_agent import build_partial_round_records
+
+    rows = [{"role": "user", "content": "make files", "seq": 0}]
+    partial = build_partial_round_records([
+        {"role": "assistant", "tool_calls": [
+            {"id": "saved", "tool_name": "file_system---write_file",
+             "arguments": '{"path": "saved.md", "content": "saved"}'},
+            {"id": "denied", "tool_name": "file_system---edit_file",
+             "arguments": '{"path": "existing.md", "content": "denied"}'},
+            {"id": "pending", "tool_name": "file_system---write_file",
+             "arguments": '{"path": "pending.md", "content": "pending"}'},
+        ]},
+        {"role": "tool", "tool_call_id": "saved", "content": "ok"},
+        {"role": "tool", "tool_call_id": "denied", "content": "denied", "is_error": True},
+    ])
+    (tmp_path / "existing.md").write_text("unchanged")
+    rows.extend({**row, "seq": i} for i, row in enumerate(partial, 1))
+    (tmp_path / "saved.md").write_text("saved")
+    project = type("P", (), {"path": str(tmp_path)})()
+    sm = type("SM", (),
+              {"get_session_log": staticmethod(lambda s: _FakeLog(rows))})()
+    monkeypatch.setattr(sessions, "find_session", lambda sid:
+                        (project, _FakeSession(), sm))
+
+    assert sessions.changed_files_in_rows(rows, str(tmp_path)) == ["saved.md"]
+    assert sessions._reconstruct(rows, project)[1].changed_files == ["saved.md"]
+    artifacts = sessions.list_artifacts("sid-1")
+    assert [(a.path, a.deleted) for a in artifacts] == [("saved.md", False)]
+    (tmp_path / "saved.md").unlink()
+    assert [(a.path, a.deleted) for a in sessions.list_artifacts("sid-1")] == [
+        ("saved.md", True),
+    ]
 
 
 class _FakeSkill:
@@ -3020,6 +3215,7 @@ async def test_stream_message_kind_short_circuits_without_a_turn(monkeypatch):
                         (_FakeProject(), _FakeSession()))
 
     async def _fake_get(project, session):
+        monkeypatch.setitem(chat.registry._runtimes, session.id, fake_rt)
         return fake_rt
 
     monkeypatch.setattr(chat.registry, "get", _fake_get)
@@ -3047,6 +3243,7 @@ async def test_stream_slash_submit_enqueues_expanded_prompt_with_marker(
                         (_FakeProject(), _FakeSession()))
 
     async def _fake_get(project, session):
+        monkeypatch.setitem(chat.registry._runtimes, session.id, fake_rt)
         return fake_rt
 
     monkeypatch.setattr(chat.registry, "get", _fake_get)
@@ -3055,10 +3252,9 @@ async def test_stream_slash_submit_enqueues_expanded_prompt_with_marker(
         chat, "_expand_skill_request", lambda rt, prompt, ids:
         ("submit", "ENRICHED PROMPT", the_marker))
 
-    req = ChatRequest(session_id="sid-1",
-                      message=ChatMessage(role="user",
-                                          content="/writer go",
-                                          skills=["writer"]))
+    reference = ChatFile(name="note.txt", path="note.txt", reference=True)
+    req = ChatRequest(session_id="sid-1", message=ChatMessage(
+        role="user", content="/writer go", skills=["writer"], files=[reference]))
     frames: list[dict] = []
 
     async def _consume():
@@ -3069,7 +3265,10 @@ async def test_stream_slash_submit_enqueues_expanded_prompt_with_marker(
     # The expanded prompt (not the raw "/writer go") is what the agent runs,
     # and the display marker rides alongside for the input source to persist.
     item = await asyncio.wait_for(fake_rt.input_queue.get(), timeout=2)
-    assert item == ("ENRICHED PROMPT", the_marker)
+    assert item == ("ENRICHED PROMPT", {
+        "original_text": "/writer go", "skill_ids": ["writer"],
+        "file_references": ["note.txt"],
+    })
     fake_rt.sink.push({"type": rt_mod.TURN_END})
     await asyncio.wait_for(task, timeout=2)
 

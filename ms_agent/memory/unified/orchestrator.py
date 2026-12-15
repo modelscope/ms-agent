@@ -190,6 +190,8 @@ class MemoryOrchestrator(Memory):
         # normally finishes while the user reads the previous answer, so this
         # rarely actually waits.
         async with _store_lock(self.mem_config.base_dir):
+            if self._closed:
+                return messages
             backend = await self._ensure_started()
             msg_dicts = _messages_to_dicts(messages)
             injected = await backend.inject(msg_dicts)
@@ -215,6 +217,8 @@ class MemoryOrchestrator(Memory):
         if not self.mem_config.enabled or self._closed:
             return ''
         async with _store_lock(self.mem_config.base_dir):
+            if self._closed:
+                return ''
             backend = await self._ensure_started()
             fn = getattr(backend, 'recall_block', None)
             if fn is None:
@@ -290,6 +294,8 @@ class MemoryOrchestrator(Memory):
         self._inflight |= claimed
         try:
             async with _store_lock(self.mem_config.base_dir):
+                if self._closed:
+                    return 0
                 backend = await self._ensure_started()
                 delta = self._ledger_delta(msg_dicts)
                 if not delta:
@@ -448,6 +454,8 @@ class MemoryOrchestrator(Memory):
         if not self.mem_config.enabled or self._closed:
             return 'skipped'
         async with _store_lock(self.mem_config.base_dir):
+            if self._closed:
+                return 'skipped'
             backend = await self._ensure_started()
             msg_dicts = [
                 m for m in _messages_to_dicts(messages)
@@ -468,6 +476,8 @@ class MemoryOrchestrator(Memory):
         # no locking of its own, and this one used to be the single reader that
         # could land in the middle of a background write.
         async with _store_lock(self.mem_config.base_dir):
+            if self._closed:
+                return []
             backend = await self._ensure_started()
             return await backend.search(query, limit)
 
@@ -483,8 +493,11 @@ class MemoryOrchestrator(Memory):
         tool_name: str,
         arguments: Dict[str, Any],
     ) -> str:
-        backend = await self._ensure_started()
-        return await backend.handle_tool_call(tool_name, arguments)
+        async with _store_lock(self.mem_config.base_dir):
+            if self._closed:
+                return 'Memory is closed.'
+            backend = await self._ensure_started()
+            return await backend.handle_tool_call(tool_name, arguments)
 
     # ------------------------------------------------------------------
     # Cache
@@ -534,10 +547,10 @@ class MemoryOrchestrator(Memory):
         await self.flush_pending()
         if retire:
             self._closed = True
-        if self._backend is not None and self._started:
-            async with _store_lock(self.mem_config.base_dir):
+        async with _store_lock(self.mem_config.base_dir):
+            if self._backend is not None and self._started:
                 await self._backend.close()
-            self._started = False
+                self._started = False
 
     async def close(self) -> None:
         await self._shutdown_backend(retire=True)

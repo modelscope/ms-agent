@@ -62,6 +62,10 @@ jobs:
       if: steps.cache.outputs.cache-hit != 'true'
       run: pip install -r requirements/cinema.txt
 
+    - name: Install ACP Dependencies
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: pip install -r requirements/acp.txt
+
     - name: Run tests
       shell: bash
       run: bash .dev_scripts/dockerci.sh

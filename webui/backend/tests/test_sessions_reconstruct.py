@@ -56,27 +56,49 @@ def test_attached_files_exists_flag_and_kind(tmp_path):
     assert gone.size is None
 
 
-def test_reconstruct_user_message_strips_block(tmp_path):
-    (tmp_path / "user_files").mkdir()
-    (tmp_path / "user_files" / "a.txt").write_text("hi")
+def test_replay_does_not_expose_directories_outside_workspace(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (tmp_path / "outside").mkdir()
+    (root / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    files = _attached_files(_project(root), ["../outside", "link"])
+    assert len(files) == 2
+    assert all(not f.exists and f.type != "folder" for f in files)
+
+
+def test_reconstruct_file_references_are_explicit_and_turn_local(tmp_path):
+    user_files = tmp_path / "user_files"
+    user_files.mkdir()
+    for name in ("reference.txt", "upload.txt", "photo.png"):
+        (user_files / name).write_bytes(b"abc")
+    (tmp_path / "gallery.png").mkdir()
+    paths = ["user_files/reference.txt", "user_files/upload.txt", "gallery.png",
+             "user_files/deleted.txt"]
+    references = [paths[0], "gallery.png", "user_files/deleted.txt", "user_files/photo.png"]
+    display = "inspect these\n\n[Attached files]\n" + "\n".join(f"- {p}" for p in paths)
     rows = [
-        {
-            "seq": 0,
-            "role": "user",
-            "content": (
-                "1\n\n[Attached files] (paths are relative to the project "
-                "workspace root; use the file tools to read them):\n"
-                "- user_files/a.txt\n"
-            ),
-        }
+        {"_type": "skill_invocation", "original_text": display,
+         "skill_ids": ["reader"], "file_references": references},
+        {"role": "user", "content": "expanded skill prompt", "attachments": [
+            {"type": "image", "path": "user_files/photo.png", "delivery": "degraded"},
+        ]},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": display + "\n- user_files/photo.png"},
+        {"_type": "skill_invocation", "original_text": display, "skill_ids": []},
+        {"role": "user", "content": display},
     ]
-    msgs = _reconstruct(rows, _project(tmp_path))
-    assert len(msgs) == 1
-    m = msgs[0]
-    assert m.role == "user"
-    assert m.content == "1"  # attachment block stripped from display text
-    assert len(m.files) == 1 and m.files[0].path == "user_files/a.txt"
-    assert m.files[0].exists is True
+    first, _, unmarked, legacy = _reconstruct(rows, _project(tmp_path))
+    assert first.content == "inspect these"
+    assert [file.path for file in first.files] == paths + ["user_files/photo.png"]
+    assert [file.reference for file in first.files] == [True, False, True, True, True]
+    reference, upload, folder, deleted, image = first.files
+    assert reference.type == upload.type == "file"
+    assert reference.size == upload.size == 3
+    assert folder.type == "folder" and folder.exists and folder.size is None
+    assert not deleted.exists and deleted.size is None
+    assert image.type == "image" and image.delivery == "degraded" and image.exists
+    assert not any(file.reference for file in unmarked.files + legacy.files)
+    assert unmarked.files[-1].delivery is None
 
 
 def test_reconstruct_plain_user_message_unchanged(tmp_path):

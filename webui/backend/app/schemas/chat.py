@@ -16,6 +16,7 @@ class ChatFile(BaseModel):
     size: int | None = None
     # 'file' | 'image' | 'audio' | 'video' — drives the user-bubble card render.
     type: str | None = None
+    reference: bool = False
 
 
 class ContentSegment(BaseModel):
@@ -48,6 +49,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     input_id: str | None = Field(default=None, min_length=1, max_length=128)
     expected_turn_id: str | None = None
+    expected_input_id: str | None = Field(default=None, min_length=1, max_length=128)
     delivery: Literal['queue', 'steer'] | None = None
     model_id: str | None = None
     reasoning_effort: ReasoningEffort | None = None

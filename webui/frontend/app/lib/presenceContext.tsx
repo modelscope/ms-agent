@@ -182,7 +182,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
 
   const handleInputsChanged = useCallback(({ sessionId, status }: SessionInputsStatus) => {
     pendingRevision.current += 1
-    if (sessionId in pendingRef.current && pendingRef.current[sessionId] === status) return
+    if (pendingRef.current[sessionId] === status) return
     const next = { ...pendingRef.current, [sessionId]: status }
     pendingRef.current = next
     setPending(next)

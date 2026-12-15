@@ -1,6 +1,8 @@
 """HTTP-host adaptation of the SDK Skill lifecycle. No execution or file copies."""
 from __future__ import annotations
 
+import asyncio
+import logging
 from functools import wraps
 from pathlib import Path
 
@@ -10,7 +12,10 @@ from app.backends.ms_agent.common import home, pm
 from app.core.events import event_bus
 from ms_agent.skill.management import SkillManagementError, SkillManagementService, SkillScope
 from ms_agent.skill.management.operations import SkillOperations
+from ms_agent.skill.management.service import _finish_cleanup
 from ms_agent.skill.management.usage import skill_mutation
+
+logger = logging.getLogger(__name__)
 
 _services = {}
 _operations = {}
@@ -22,26 +27,70 @@ def sdk_scope(scope):
     return SkillScope(_project_path(scope) if scope != 'global' else None)
 
 
+def _notification_scopes(scope):
+    """Return None when dependencies need an unscoped broadcast."""
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.sources import SkillSourceType, parse_skill_source
+
+    try:
+        if not isinstance(scope, SkillScope):
+            scope = sdk_scope(scope)
+        if scope.project_path is None:
+            return ['global']
+        projects = pm().list()
+        config = SkillsConfigManager(home())
+        root = Path(scope.project_path).resolve()
+        trees = [root / name / 'skills' for name in ('.ms_agent', '.ms-agent')]
+        owners = [f'project:{p.id}' for p in projects
+                  if p.path and Path(p.path).expanduser().resolve() == root]
+        consumers = []
+        for value, path in [('global', None), *[
+                (f'project:{p.id}', p.path) for p in projects if p.path]]:
+            data = config.load_project(path) if path else config.load_global()
+            for raw in data.get('sources', []):
+                source = parse_skill_source(str(raw))
+                if source.type != SkillSourceType.LOCAL_DIR or not source.path:
+                    continue
+                dependency = Path(source.path).expanduser().resolve()
+                if any(dependency == tree or dependency in tree.parents
+                       or tree in dependency.parents for tree in trees):
+                    consumers.append(value)
+                    break
+        return list(dict.fromkeys([*owners, *consumers]))
+    except Exception:
+        logger.warning('Skill notification dependencies could not be resolved',
+                       exc_info=True)
+        return None
+
+
+def _all_notification_scopes():
+    return ['global', *[f'project:{p.id}' for p in pm().list()]]
+
+
 def _changed(scope):
     from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
     from app.backends.ms_agent.skill_index import skill_index
-    if isinstance(scope, SkillScope):
-        scopes = ['global'] if scope.project_path is None else [
-            f'project:{p.id}' for p in pm().list()
-            if str(Path(p.path).resolve()) == scope.project_path
-        ]
-    else:
-        scopes = [scope]
-    for value in scopes:
-        skill_change_tracker.mark_dirty(value)
-        skill_index.invalidate(value)
-    event_bus.publish({'path': '/api/skills', 'method': 'PATCH'})
+    scopes = _notification_scopes(scope)
+    event = {'path': '/api/skills', 'method': 'PATCH'}
+    if scopes is not None and 'global' not in scopes:
+        event['scopes'] = scopes
+    try:
+        # Global disabled IDs and globally configured sources feed every runtime.
+        affected = (_all_notification_scopes()
+                    if scopes is None or 'global' in scopes else scopes)
+        for value in affected:
+            skill_change_tracker.mark_dirty(value)
+            skill_index.invalidate(value)
+    finally:
+        # Even unavailable project storage must not suppress the broad refresh.
+        event_bus.publish(event)
 
 
 def service():
     key = home()
     if key not in _services:
-        _services[key] = SkillManagementService(key, on_change=_changed)
+        _services[key] = SkillManagementService(
+            key, on_change=_changed, project_manager=lambda: pm())
     return _services[key]
 
 
@@ -57,16 +106,35 @@ def _completed(scope, kind):
     if kind == 'checking':
         # Checks change metadata only. Previewing a download must not force a
         # running catalog to reload its unchanged files on the next turn.
-        event_bus.publish({'path': '/api/skills', 'method': 'PATCH'})
+        scopes = _notification_scopes(scope)
+        event = {'path': '/api/skills', 'method': 'PATCH'}
+        if scopes is not None and 'global' not in scopes:
+            event['scopes'] = scopes
+        event_bus.publish(event)
 
 
 async def shutdown():
-    for manager in list(_operations.values()):
-        await manager.aclose()
-    for manager in list(_services.values()):
-        await manager.aclose()
-    _operations.clear()
-    _services.clear()
+
+    async def close():
+        try:
+            results = await asyncio.gather(*(
+                manager.aclose() for manager in list(_operations.values())),
+                return_exceptions=True)
+            results.extend(await asyncio.gather(*(
+                manager.aclose() for manager in list(_services.values())),
+                return_exceptions=True))
+            for result in results:
+                if (isinstance(result, BaseException)
+                        and not isinstance(result, asyncio.CancelledError)):
+                    raise result
+            for result in results:
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+        finally:
+            _operations.clear()
+            _services.clear()
+
+    await _finish_cleanup(close())
 
 
 def recover():
@@ -102,7 +170,7 @@ def identify(skill_id):
     sdk = sdk_scope(scope)
     effective = _skill_dir_for(skill_id)
     expected = service().tree(sdk) / runtime_id
-    if effective is None or effective.resolve() != expected:
+    if effective.resolve() != expected:
         raise HTTPException(409,
                             'Another source currently supplies this Skill.')
     for identity, row in service().installations(sdk).items():
@@ -240,7 +308,7 @@ def submit_apply(plan_id, policy, request_id):
     return operation
 
 
-def coordinated_mutation(scope_for):
+def coordinated_mutation(scope_for, *, input_paths_for=None):
     """Keep legacy WebUI import/delete paths in the same SDK mutation gate."""
 
     def decorate(function):
@@ -249,14 +317,32 @@ def coordinated_mutation(scope_for):
         def wrapped(*args, **kwargs):
             scope = scope_for(*args, **kwargs)
             sdk = sdk_scope(scope)
+            from app.backends.ms_agent.skill_index import skill_index
+
+            input_paths = (input_paths_for(*args, **kwargs)
+                           if input_paths_for is not None else ())
             try:
-                with skill_mutation(service().tree(sdk)):
-                    result = function(*args, **kwargs)
-                    service().invalidate_local(sdk)
-                    _changed(scope)
-                    return result
+                # read_scope also holds the project lifecycle. Keep it through
+                # metadata cleanup so deletion cannot leave a recreated folder.
+                with skill_index.read_scope(scope, sdk.project_path,
+                                            input_paths=input_paths):
+                    with skill_mutation(service().tree(sdk)):
+                        result = function(*args, **kwargs)
+                    try:
+                        service().invalidate_local(sdk)
+                    except Exception:
+                        logger.warning("Failed to invalidate committed Skill metadata for %s",
+                                       scope, exc_info=True)
             except SkillManagementError as exc:
                 raise HTTPException(409, str(exc)) from exc
+            else:
+                try:
+                    _changed(sdk)
+                except Exception:
+                    logger.warning(
+                        "Skill mutation committed but change notification "
+                        "failed for %s", scope, exc_info=True)
+            return result
 
         return wrapped
 

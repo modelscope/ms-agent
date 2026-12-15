@@ -65,22 +65,13 @@ class SessionInputController:
         self.stopping = False
         self._hold_generation = 0
         self._preparing: dict[str, tuple[dict, asyncio.Task]] = {}
-        open_task = None
-        for row in log.records():
-            if row.get('_type') == 'input_event':
-                if row.get('input'):
-                    self.inputs[row['input']['input_id']] = deepcopy(row['input'])
-                if 'input_order' in row:
-                    self._apply_input_order(row['input_order'])
-                if row.get('task'):
-                    open_task = row['task'] if row['task'][
-                        'state'] == 'started' else None
-            elif row.get('role') == 'user' and row.get(
-                    'input_id') in self.inputs:
-                self.inputs[row['input_id']].update(
-                    state='delivered',
-                    turn_id=row.get('turn_id'),
-                    message_id=row.get('message_id'))
+
+        def apply_order(inputs, refs):
+            self.inputs = inputs
+            self._apply_input_order(refs)
+            return self.inputs
+
+        self.inputs, open_task = self._scan_journal(log, apply_order)
         # Process restart never replays accepted work without an explicit act.
         # A delivered input is never replayed, even if its task did not finish.
         for item in self.inputs.values():
@@ -159,16 +150,29 @@ class SessionInputController:
         ]
 
     @staticmethod
-    def persisted_pending(log):
+    def _scan_journal(log, apply_order=None):
         inputs = {}
+        open_task = None
         for row in log.records():
-            if row.get('_type') == 'input_event' and row.get('input'):
-                item = row['input']
-                inputs[item['input_id']] = item
+            if row.get('_type') == 'input_event':
+                if row.get('input'):
+                    inputs[row['input']['input_id']] = deepcopy(row['input'])
+                if apply_order is not None and 'input_order' in row:
+                    inputs = apply_order(inputs, row['input_order'])
+                if row.get('task'):
+                    open_task = row['task'] if row['task'][
+                        'state'] == 'started' else None
             elif row.get('role') == 'user' and row.get('input_id') in inputs:
-                inputs.pop(row['input_id'])
-        return [deepcopy(item) for item in inputs.values()
-                if item['state'] == 'pending']
+                inputs[row['input_id']].update(
+                    state='delivered',
+                    turn_id=row.get('turn_id'),
+                    message_id=row.get('message_id'))
+        return inputs, open_task
+
+    @staticmethod
+    def persisted_pending(log):
+        inputs, _ = SessionInputController._scan_journal(log)
+        return [item for item in inputs.values() if item['state'] == 'pending']
 
     def validate_files(self, request):
         if self.workspace is None:
@@ -180,7 +184,9 @@ class SessionInputController:
                 raise ValueError(
                     f'Attachment is outside the workspace: {file["path"]}'
                 ) from None
-            if not path.is_file():
+            available = (path.is_dir() if file.get('type') == 'folder' else
+                         path.is_file())
+            if not available:
                 raise ValueError(
                     f'Attachment is no longer available: {file["path"]}')
 
@@ -192,6 +198,11 @@ class SessionInputController:
                 item['error'] = str(exc)
                 self.hold('unavailable')
                 raise
+
+    @staticmethod
+    def _validate_steering_preparation(prepared):
+        if 'initialization_error' in prepared:
+            raise ValueError(str(prepared['initialization_error']))
 
     async def accept(self,
                      input_id: str,
@@ -224,9 +235,11 @@ class SessionInputController:
             try:
                 self.validate_files(request)
                 prepared = await prepare(request)
-                if mode == 'steer' and target != self.active_turn:
-                    raise InputConflict(
-                        'The target task has ended; submit again')
+                if mode == 'steer':
+                    if target != self.active_turn:
+                        raise InputConflict(
+                            'The target task has ended; submit again')
+                    self._validate_steering_preparation(prepared)
                 held = ('stopped' if self.stopping or
                         hold_generation != self._hold_generation else None)
                 if held is None and mode == 'queue':
@@ -314,6 +327,8 @@ class SessionInputController:
             raise InputConflict('The task is still stopping')
         item = self._editable(input_id, revision)
         self.validate_files(item['request'])
+        if self.active_turn:
+            self._validate_steering_preparation(item['prepared'])
         if self.active_turn and item['prepared'].get('command'):
             raise InputConflict(
                 'Administrative commands are available after the current '
@@ -345,6 +360,8 @@ class SessionInputController:
         self.validate_files(request)
         prepared = await prepare(request)
         item = self._editable(input_id, revision)
+        if self.active_turn and item['delivery'] == 'steer':
+            self._validate_steering_preparation(prepared)
         for key in ('model_id', 'reasoning_effort'):
             if key in item['prepared']:
                 prepared[key] = item['prepared'][key]

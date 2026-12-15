@@ -464,6 +464,7 @@ function ProjectRowActions({
 
   const handleDeleteProject = () => {
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.sidebar.deleteProject,
       content: t.sidebar.confirmDeleteProject,
       okText: t.sidebar.confirmOk,
@@ -954,6 +955,7 @@ function SessionItem({
 
   const handleDeleteSession = () => {
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.sidebar.deleteSession,
       content: t.sidebar.confirmDeleteSession,
       okText: t.sidebar.confirmOk,

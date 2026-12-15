@@ -19,6 +19,7 @@ import SearchIcon from '~/assets/icons/search.svg?react'
 import MemoryIcon from '~/assets/icons/memory.svg?react'
 import JumpIcon from '~/assets/icons/jump.svg?react'
 import GlobeIcon from '~/assets/icons/globe.svg?react'
+import InvokeIcon from '~/assets/icons/invoke.svg?react'
 
 /** File step card ("modified: x" / "read: x") with LIVE existence: a webui
  * rename/delete flips it to the disabled "deleted" card immediately (via the
@@ -40,14 +41,14 @@ function FileStepCard({
   if (!exists) {
     return (
       <StepCardShell icon={icon} disabled note={t.home.fileDeleted}>
-        <span className="align-middle">{label}：</span>
+        <span className="align-middle">{label}{t.common.colon}</span>
         <InlineCode>{path}</InlineCode>
       </StepCardShell>
     )
   }
   return (
     <StepCardShell icon={icon} onClick={onOpen}>
-      <span className="align-middle">{label}：</span>
+      <span className="align-middle">{label}{t.common.colon}</span>
       <InlineCode>{path}</InlineCode>
     </StepCardShell>
   )
@@ -80,7 +81,7 @@ function MultiFileRow({
           exists ? '!text-msa-text-1' : '!text-msa-text-3'
         }`}
       >
-        <span className="align-middle">{label}：</span>
+        <span className="align-middle">{label}{t.common.colon}</span>
         <InlineCode>{path}</InlineCode>
       </Typography.Text>
     </>
@@ -166,11 +167,17 @@ export function StepCard({
   const running = meta.status === 'running'
 
   if (meta.status === 'skipped') {
-    return <button type="button" onClick={open}
-      className="flex min-h-9 items-center gap-2 text-left text-xs text-msa-text-3">
-      <span>{String(meta.tool ?? step.kind)}</span>
-      <span>· {t.followUp.skipped}</span>
-    </button>
+    return (
+      <StepCardShell
+        icon={<InvokeIcon className="h-5 w-5" />}
+        onClick={open}
+        nonInteractive={!onOpenStep}
+        note={t.followUp.skipped}
+        noteTone="muted"
+      >
+        <InlineCode>{String(meta.tool ?? step.kind)}</InlineCode>
+      </StepCardShell>
+    )
   }
 
   switch (step.kind) {

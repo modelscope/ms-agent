@@ -1,7 +1,6 @@
-import assert from 'node:assert/strict'
-import { test } from 'node:test'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../app/lib/api'
-import { getMcpHealthSnapshot, sweepMcpHealth, testMcpHealth } from '../app/lib/mcpHealth'
+import { getMcpHealthSnapshot, invalidateMcpHealth, subscribeMcpHealth, sweepMcpHealth, testMcpHealth } from '../app/lib/mcpHealth'
 import type { McpHealth } from '../app/lib/types'
 
 function deferred<T>() {
@@ -15,49 +14,104 @@ function row(deep: boolean, healthy: boolean | null): McpHealth {
     expires_at: Date.now() / 1000 + (healthy === false ? 10 : 60) }
 }
 
-test('late sweep preserves a deep result, and configuration changes discard pending results', async () => {
-  const oldList = api.listMcpHealth
-  const oldCheck = api.checkMcpHealth
-  try {
+afterEach(() => {
+  invalidateMcpHealth()
+})
+
+describe('MCP health', () => {
+  it('late sweep preserves a deep result, and configuration changes discard pending results', async () => {
     const sweep = deferred<McpHealth[]>()
-    api.listMcpHealth = () => sweep.promise
-    api.checkMcpHealth = async () => row(true, false)
+    const list = vi.spyOn(api, 'listMcpHealth').mockImplementation(() => sweep.promise)
+    const check = vi.spyOn(api, 'checkMcpHealth').mockImplementation(async () => row(true, false))
     const sweeping = sweepMcpHealth(true)
-    assert.equal(sweepMcpHealth(), sweeping, 'concurrent mounts share the request')
+    expect(sweepMcpHealth(), 'concurrent mounts share the request').toBe(sweeping)
     await testMcpHealth('a')
     sweep.resolve([row(false, null)])
     await sweeping
-    assert.equal(getMcpHealthSnapshot().rows.a.healthy, false)
+    expect(getMcpHealthSnapshot().rows.a.healthy).toBe(false)
     const pending = deferred<McpHealth>()
-    api.checkMcpHealth = () => pending.promise
+    check.mockImplementation(() => pending.promise)
     const testing = testMcpHealth('a')
-    api.listMcpHealth = async () => []
+    list.mockResolvedValue([])
     await sweepMcpHealth(true)
     pending.resolve(row(true, true))
     await testing
-    assert.deepEqual(getMcpHealthSnapshot().rows, {})
+    expect(getMcpHealthSnapshot().rows).toStrictEqual({})
 
     const stale = deferred<McpHealth[]>()
-    api.listMcpHealth = () => stale.promise
+    list.mockImplementation(() => stale.promise)
     const request = sweepMcpHealth(true)
-    api.listMcpHealth = async () => []
+    list.mockResolvedValue([])
     await sweepMcpHealth(true)
     stale.resolve([row(true, true)])
     await request
-    assert.deepEqual(getMcpHealthSnapshot().rows, {})
-  } finally {
-    api.listMcpHealth = oldList
-    api.checkMcpHealth = oldCheck
-  }
-})
+    expect(getMcpHealthSnapshot().rows).toStrictEqual({})
+  })
 
-test('failed results expire according to their own expiry, not a fresh 60 seconds', async () => {
-  const previous = api.listMcpHealth
-  let calls = 0
-  api.listMcpHealth = async () => { calls++; return [{ ...row(true, false), expires_at: 1 }] }
-  try {
+  it('failed results expire according to their own expiry, not a fresh 60 seconds', async () => {
+    const list = vi.spyOn(api, 'listMcpHealth').mockImplementation(async () => [{ ...row(true, false), expires_at: 1 }])
     await sweepMcpHealth(true)
     await sweepMcpHealth()
-    assert.equal(calls, 2)
-  } finally { api.listMcpHealth = previous }
+    expect(list).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears invalidated verdicts on forced refresh without merging old-generation results', async () => {
+    vi.spyOn(api, 'checkMcpHealth').mockResolvedValue(row(true, true))
+    await testMcpHealth('a')
+    const pending = deferred<McpHealth[]>()
+    vi.spyOn(api, 'listMcpHealth').mockImplementation(() => pending.promise)
+    const forced = sweepMcpHealth(true)
+    try {
+      expect(getMcpHealthSnapshot().rows.a).toBe(undefined)
+      // Without the forced clear, prefer() would keep the unexpired connection-level verdict.
+      pending.resolve([row(false, false)])
+      await forced
+      expect(getMcpHealthSnapshot().rows.a.healthy).toBe(false)
+    } finally {
+      pending.resolve([])
+      await forced
+    }
+  })
+
+  it('keeps failed and unmounted invalidations empty and retryable', async () => {
+    const list = vi.spyOn(api, 'listMcpHealth').mockResolvedValue([row(true, true)])
+    await sweepMcpHealth(true)
+    list.mockRejectedValue(new Error('Simulated health request failure'))
+    await sweepMcpHealth(true)
+    expect(getMcpHealthSnapshot()).toStrictEqual({ rows: {}, sweeping: false })
+    list.mockResolvedValue([row(true, true)])
+    await sweepMcpHealth()
+    expect(getMcpHealthSnapshot().rows.a.healthy).toBe(true)
+    invalidateMcpHealth()
+    expect(getMcpHealthSnapshot()).toStrictEqual({ rows: {}, sweeping: false })
+    await sweepMcpHealth()
+    expect(getMcpHealthSnapshot().rows.a.healthy).toBe(true)
+  })
+
+  it('finishes with a fresh sweep after remounting during invalidation', async () => {
+    const list = vi.spyOn(api, 'listMcpHealth').mockResolvedValue([row(true, true)])
+    await sweepMcpHealth()
+    const stop = subscribeMcpHealth(() => {})
+    const old = deferred<McpHealth[]>()
+    let calls = 0
+    list.mockImplementation(async () => ++calls === 1 ? old.promise : [row(true, false)])
+    const beforeUnmount = sweepMcpHealth(true)
+    stop()
+    invalidateMcpHealth()
+    const remounted = subscribeMcpHealth(() => {})
+    try {
+      const afterRemount = sweepMcpHealth()
+      old.resolve([row(true, true)])
+      await Promise.all([beforeUnmount, afterRemount])
+      await sweepMcpHealth()
+      expect(calls).toBe(2)
+      expect(getMcpHealthSnapshot().sweeping).toBe(false)
+      expect(getMcpHealthSnapshot().rows.a.healthy).toBe(false)
+    } finally {
+      stop()
+      remounted()
+      old.resolve([row(true, true)])
+      await beforeUnmount
+    }
+  })
 })

@@ -20,7 +20,31 @@ import {
   HolderOutlined as DragIcon
 } from '@ant-design/icons'
 import CloseIcon from '~/assets/icons/close.svg?react'
+import '~/components/common/InlineReference.css'
 import './PendingInputs.css'
+
+function PendingInputMessage({ message }: { message: PendingInput['request']['message'] }) {
+  // Clip without a formatting context so the inline-block retains its text baseline.
+  return (
+    <div className="pi-message line-clamp-2 whitespace-pre-wrap leading-[22px]">
+      {message.files?.map((file) => (
+        <span key={file.path} title={file.path}
+          className={`msa-inline-reference${file.reference ? '' : ' pi-upload'}`}>
+          <span className="block overflow-clip whitespace-nowrap text-ellipsis">{file.reference ? `@${file.path}` : file.name}</span>
+        </span>
+      ))}
+      {typeof message.content === 'string' ? message.content : message.content.map((segment, index) =>
+        segment.type === 'text' ? (
+          <span key={index}>{segment.text}</span>
+        ) : (
+          <span key={index} className="msa-inline-reference" title={segment.name || segment.id}>
+            <span className="block overflow-clip whitespace-nowrap text-ellipsis">/{segment.name || segment.id}</span>
+          </span>
+        )
+      )}
+    </div>
+  )
+}
 
 export function PendingInputs({
   sessionId,
@@ -84,7 +108,6 @@ export function PendingInputs({
   const listRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const rowPositions = useRef(new Map<string, number>())
-  const rowAnimations = useRef(new Map<string, Animation>())
   const reorderable =
     inputs.length > 1 && !pendingInputs.some((item) => !item.revision)
   useLayoutEffect(
@@ -95,40 +118,20 @@ export function PendingInputs({
         '(prefers-reduced-motion: reduce)'
       ).matches
       const nextPositions = new Map<string, number>()
-      const rows = [
-        ...(list?.querySelectorAll<HTMLElement>('.pi-row') ?? [])
-      ].map((row) => ({
-        row,
-        id: row.dataset.inputId!,
-        top: row.offsetTop,
-        translation: rowAnimations.current.has(row.dataset.inputId!)
-          ? new DOMMatrixReadOnly(getComputedStyle(row).transform).m42
-          : 0
-      }))
-      for (const { row, id, top, translation } of rows) {
+      const animations: Animation[] = []
+      for (const row of list?.querySelectorAll<HTMLElement>('.pi-row') ?? []) {
+        const id = row.dataset.inputId!
+        const top = row.offsetTop
         const previousTop = rowPositions.current.get(id)
         nextPositions.set(id, top)
-        if (previousTop === top && !reducedMotion) continue
-        rowAnimations.current.get(id)?.cancel()
-        rowAnimations.current.delete(id)
-        if (reducedMotion || previousTop === undefined) continue
-        const animation = row.animate(
-          [
-            { transform: `translateY(${previousTop + translation - top}px)` },
-            { transform: 'translateY(0)' }
-          ],
-          { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
-        )
-        rowAnimations.current.set(id, animation)
-        animation.onfinish = () => {
-          if (rowAnimations.current.get(id) === animation)
-            rowAnimations.current.delete(id)
-        }
-      }
-      for (const [id, animation] of rowAnimations.current) {
-        if (!nextPositions.has(id)) {
-          animation.cancel()
-          rowAnimations.current.delete(id)
+        if (!reducedMotion && previousTop !== undefined && previousTop !== top) {
+          animations.push(row.animate(
+            [
+              { transform: `translateY(${previousTop - top}px)` },
+              { transform: 'translateY(0)' }
+            ],
+            { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }
+          ))
         }
       }
       rowPositions.current = nextPositions
@@ -151,14 +154,9 @@ export function PendingInputs({
         setDragPoint(null)
         setDragPreview(null)
       }
+      return () => animations.forEach((animation) => animation.cancel())
     },
     [displayedInputs, inputs, visibleInputs, reorderable, dragPreview, disabled, compact]
-  )
-  useLayoutEffect(
-    () => () => {
-      rowAnimations.current.forEach((animation) => animation.cancel())
-    },
-    []
   )
   const held = visibleInputs.some((item) => item.held)
   const locked = disabled || busy || !sessionId || !inputs.length
@@ -276,37 +274,25 @@ export function PendingInputs({
     setDragPoint(null)
   }
   const dragged = inputs.find((item) => item.input_id === dragging)
-  const dragContent =
-    dragged &&
-    (typeof dragged.request.message.content === 'string'
-      ? dragged.request.message.content
-      : dragged.request.message.content
-          .map((segment) =>
-            segment.type === 'text'
-              ? segment.text
-              : `/${segment.name || segment.id}`
-          )
-          .join(' '))
-  const hasDragContent = !!dragContent?.trim()
-  const dragFileNames = dragged?.request.message.files
-    ?.map((file) => `[${file.name}]`)
-    .join(' ')
   if (!visibleInputs.length) return null
   return (
     <AnimatedHeight
       open={inputs.length > 0}
       animateOnMount={hydrated}
       onClosed={() => setExitInputs([])}
+      className={compact ? '-mb-6' : '-mb-3'}
     >
     <section
-      className={`pi-panel mx-3 rounded-t-3xl border border-b-0 border-msa-line-1 bg-msa-bg-1 px-4 pb-6 pt-2 text-sm ${compact ? '-mb-6' : '-mb-3'}`}
+      className="pi-panel mx-3 rounded-t-3xl border border-b-0 border-msa-line-1 bg-msa-bg-1 px-4 pb-6 pt-2 text-sm"
       aria-label={t.followUp.pendingTitle}
     >
       <div className="mb-2 flex min-h-6 flex-wrap items-center justify-between gap-2 text-sm text-msa-text-3">
         <span>
           {t.followUp.pendingTitle}
           {reorderable && (
-            <span className="ml-1">（{t.followUp.reorderHint}）</span>
+            <span className="ml-1">
+              {t.common.parenthesized.replace('{text}', t.followUp.reorderHint)}
+            </span>
           )}
         </span>
         <span className="sr-only" role="status">
@@ -333,20 +319,6 @@ export function PendingInputs({
       >
         <div ref={contentRef} className="relative flex flex-col gap-1.5">
           {visibleInputs.map((item, index) => {
-            const content =
-              typeof item.request.message.content === 'string'
-                ? item.request.message.content
-                : item.request.message.content
-                    .map((segment) =>
-                      segment.type === 'text'
-                        ? segment.text
-                        : `/${segment.name || segment.id}`
-                    )
-                    .join(' ')
-            const hasContent = content.trim().length > 0
-            const fileNames = item.request.message.files
-              ?.map((file) => `[${file.name}]`)
-              .join(' ')
             return (
               <div
                 key={item.input_id}
@@ -475,11 +447,9 @@ export function PendingInputs({
                 />
                 <div className="min-w-0">
                   <div className="flex min-h-6 min-w-0 items-center gap-2">
-                    <p
-                      className={`m-0 min-w-0 flex-1 truncate leading-6 ${hasContent ? '' : 'text-xs text-msa-text-3'}`}
-                    >
-                      {hasContent ? content : fileNames}
-                    </p>
+                    <div className="min-w-0 flex-1">
+                      <PendingInputMessage message={item.request.message} />
+                    </div>
                     {item.error && (
                       <span
                         role="alert"
@@ -490,11 +460,6 @@ export function PendingInputs({
                       </span>
                     )}
                   </div>
-                  {hasContent && fileNames && (
-                    <p className="m-0 mt-1 truncate text-xs text-msa-text-3">
-                      {fileNames}
-                    </p>
-                  )}
                 </div>
                 <div className="pi-actions flex items-center gap-2 text-msa-text-3">
                   <Tooltip title={t.followUp.insert}>
@@ -566,16 +531,7 @@ export function PendingInputs({
               width: dragPoint.width
             }}
           >
-            <p
-              className={`m-0 min-h-6 truncate leading-6 ${hasDragContent ? '' : 'text-xs text-msa-text-3'}`}
-            >
-              {hasDragContent ? dragContent : dragFileNames}
-            </p>
-            {hasDragContent && dragFileNames && (
-              <p className="m-0 mt-1 truncate text-xs text-msa-text-3">
-                {dragFileNames}
-              </p>
-            )}
+            <PendingInputMessage message={dragged.request.message} />
           </div>,
           document.body
         )}
