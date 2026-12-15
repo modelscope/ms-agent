@@ -158,7 +158,10 @@ class Message:
         if raw_dict.get('tool_calls'):
             for idx, tool_call in enumerate(raw_dict['tool_calls']):
                 try:
-                    if tool_call['arguments']:
+                    if isinstance(tool_call['arguments'], dict):
+                        tool_call['arguments'] = json.dumps(
+                            tool_call['arguments'], ensure_ascii=False)
+                    elif tool_call['arguments']:
                         json.loads(tool_call['arguments'])
                 except Exception:
                     tool_call['arguments'] = '{}'
