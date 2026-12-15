@@ -60,7 +60,29 @@ integrations out of imports needed by unrelated SDK features.
 Follow `setup.cfg` for SDK Python formatting and the existing conventions within
 WebUI modules. Development skills are available in `.agents/skills/`.
 
-Use the tests nearest the changed behavior. WebUI commands and checks are in
-`webui/README.md`; installed-package behavior is checked by
-`.dev_scripts/webui/check_webui_install.py`. Keep English and Chinese user
-documentation aligned when changing commands, options or configuration.
+Keep English and Chinese user documentation aligned when changing commands,
+options or configuration.
+
+## Unit tests
+
+- Check existing coverage before adding tests. Extend the nearest suite and
+  reuse its fixtures. For behavior-preserving refactors, run the existing tests.
+- Each new case must catch a distinct, realistic regression. For bug fixes,
+  verify that the test fails before the fix and passes afterward when practical.
+- Assert observable behavior. Avoid coupling tests to private helpers or call
+  order. Never test only that a mock returns the value you configured.
+- Parameterize equivalent cases. Add a new test file only when no existing
+  suite fits. Keep one-off diagnostic scripts out of the repository.
+- Add platform-specific cases for a documented requirement or a reproduced
+  failure. Report which platforms you ran on and which checks were skipped.
+  Simulated paths do not establish native filesystem behavior.
+- Consolidate duplicate coverage as you work. When removing a feature, remove
+  its obsolete tests, fixtures and helpers in the same change.
+- Review the test diff before submitting. For routine production changes, aim
+  for about half as many new test lines as new production lines. Above 1:1,
+  simplify the tests or explain which risks justify the extra coverage.
+  Never sacrifice readability or coverage to meet a ratio. Test counts are
+  not a quality metric.
+
+WebUI test commands are in `webui/README.md`. Check installed-package behavior
+with `.dev_scripts/webui/check_webui_install.py`.
