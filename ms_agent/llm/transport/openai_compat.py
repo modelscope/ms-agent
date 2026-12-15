@@ -30,7 +30,7 @@ from ms_agent.llm.io import (OwnedResponse, create_owned_response,
                              interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
                                    create_with_thinking_fallback)
-from ms_agent.llm.transport.base import Transport
+from ms_agent.llm.transport.base import Transport, unclaimed_tool_ids
 from ms_agent.llm.utils import Message, Tool, ToolCall, normalize_finish_reason
 from ms_agent.llm.vision import create_with_vision_fallback
 from ms_agent.llm.vision import delivery_reason as vision_delivery_reason
@@ -298,6 +298,9 @@ class OpenAICompatTransport(Transport):
                     for tc in (formatted_message.get('tool_calls') or [])
                     if isinstance(tc, dict) and tc.get('id')
                 ]
+                if pending_tool_ids:
+                    pending_tool_ids = unclaimed_tool_ids(
+                        messages, idx + 1, pending_tool_ids)
             elif role == 'tool' and not formatted_message.get('tool_call_id'):
                 if pending_tool_ids:
                     formatted_message['tool_call_id'] = pending_tool_ids.pop(0)
