@@ -455,7 +455,8 @@ async def _accept(req, conversation, started_at):
     target = req.expected_turn_id
     if mode == 'steer' and req.expected_input_id and not known_input:
         anchor = controller.inputs.get(req.expected_input_id)
-        if not anchor or anchor['state'] == 'cancelled':
+        if (not anchor or anchor['state'] == 'cancelled'
+                or (not controller.active_turn and anchor['state'] != 'pending')):
             raise Conflict('The target input is no longer available; submit again')
         if controller.active_turn:
             if (controller.active_input != req.expected_input_id

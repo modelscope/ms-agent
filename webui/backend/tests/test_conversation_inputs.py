@@ -311,7 +311,7 @@ def test_first_model_admission_retry_remains_idempotent_after_task_start(client)
     assert 'different' not in controller.inputs
 
 
-@pytest.mark.parametrize('anchor', ['missing', 'cancelled', 'previous-task', 'wrong-explicit-turn'])
+@pytest.mark.parametrize('anchor', ['missing', 'cancelled', 'finished', 'previous-task', 'wrong-explicit-turn'])
 def test_first_input_binding_rejects_unrelated_tasks(client, anchor):
     sid = send(client).json()['data']['session_id']
     controller = module.get(sid).controller
@@ -321,12 +321,13 @@ def test_first_input_binding_rejects_unrelated_tasks(client, anchor):
         target_input = 'absent'
     elif anchor == 'cancelled':
         controller.withdraw('one', 1)
-    elif anchor == 'previous-task':
+    elif anchor in ('finished', 'previous-task'):
         controller.start_next()
         controller.append_message({'role': 'user', 'content': 'hello'})
         controller.finish()
-        send(client, 'other', sid)
-        controller.start_next()
+        if anchor == 'previous-task':
+            send(client, 'other', sid)
+            controller.start_next()
     else:
         controller.start_next()
         target_turn = 'obsolete'
