@@ -1,53 +1,80 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Agent workspace file specification and framework registry.
+"""Outbound secret redaction and structural scrubbing, shared SDK-wide.
 
-Each agent framework stores its files in a known on-disk layout.  A subclass of
-:class:`WorkspaceSpec` declares, for one framework, *where* the files live
-(``workspace_root``) and *which* of them are portable (``patterns``).
-``collect()`` walks the workspace and returns
-``{workspace_relative_path: text_content}``.
+Moved verbatim from ``ms_agent.agent_hub`` (``_secrets.py`` plus the
+pre-WorkspaceSpec part of ``_workspace.py``) when the agent-hub business logic
+was delegated to poly-core. Pure functions, no framework or hub coupling;
+consumers include ``ms_agent.command`` display paths and
+``ms_agent.utils.history_secrets``.
 
-Sub-agents
-----------
-A single installation can host several sub-agents.  There are three layouts:
+Two layers live here:
 
-* **root-per-agent** -- the sub-agent *is* a directory; selecting it changes
-  ``workspace_root`` (e.g. qwenpaw ``workspaces/<name>``).
-* **file-per-agent + shared** -- the sub-agent is one file inside a shared root,
-  collected alongside the shared resources; a ``{name}`` placeholder in
-  ``patterns`` is formatted with the sub-agent name (e.g. qoder ``agents/<name>.md``).
-* **single-agent** -- one persona per install; the sub-agent name is only the
-  repository identity and does not affect file selection.
+* **Structural scrubbers** -- config-shaped text/trees, by key name:
+  :func:`is_secret_key`, :func:`scrub_url_secrets`, :func:`scrub_args_secrets`,
+  :func:`scrub_yaml_secrets`, :func:`scrub_json_secrets`,
+  :func:`scrub_toml_secrets` and their line helpers. A shape-triggered file is
+  cleaned inside that subtree only: the shared vocabulary blanks any key named
+  ``tokens`` / ``keys``, which would destroy data in a skill's JSON fixture or
+  a memory dump.
+* **Content-driven redaction** (:func:`redact_outbound` / :func:`redact_text`)
+  -- picks by CONTENT instead of path:
 
-Framework Registration
-----------------------
-Use :func:`register_framework` to add a new framework at runtime::
+  * **Tier A** -- config-shaped files, by name (``mcp.json``) or by an
+    ``mcpServers`` shape trigger, get the structural scrubbers. A
+    shape-triggered file is cleaned inside that subtree only.
+  * **Tier B** -- every other text file gets high-confidence secret VALUES
+    replaced with ``[REDACTED:<kind>]``, under a narrower name vocabulary and a
+    value gate tuned to leave documentation alone.
 
-    from ms_agent.agent_hub import WorkspaceSpec, register_framework
-
-    class MyFramework(WorkspaceSpec):
-        ...
-
-    register_framework("my-framework", MyFramework)
+Contract: never raises (the watch daemon swallows exceptions, so a raise would
+silently stop all syncing); returns the ORIGINAL bytes object when nothing was
+redacted (``drop_unchanged_defaults`` and the sha256 push-skip both compare
+bytes); deterministic and idempotent (the watcher baselines the sanitized sha);
+outbound only (``sanitize_inbound_file`` also serves local ``convert`` writes,
+where redaction would strip the user's own keys from the converted agent).
 """
 from __future__ import annotations
 
-import fnmatch
-import os
+import base64
+import binascii
+import hashlib
+import json
+import math
 import re
-from abc import ABC, abstractmethod
-from pathlib import Path
-from typing import Type
+from collections import Counter, OrderedDict
+from typing import NamedTuple
 
 from ms_agent.utils.logger import get_logger
 
 logger = get_logger()
 
-MAX_FILE_SIZE = 1 * 1024 * 1024  # 1 MB
+__all__ = [
+    'Finding',
+    'is_secret_key',
+    'name_strength',
+    'redact_outbound',
+    'redact_text',
+    'scrub_args_secrets',
+    'scrub_json_secrets',
+    'scrub_scalar_url_token',
+    'scrub_toml_array_args',
+    'scrub_toml_secrets',
+    'scrub_url_secrets',
+    'scrub_yaml_secrets',
+]
 
-DEFAULT_AGENT_NAME = 'default'
-ALL_AGENT_NAME = 'all'
-GLOBAL_AGENT_NAME = '__global__'
+
+class Finding(NamedTuple):
+    """One redacted secret: kind and key name, never the secret text itself.
+
+    ``line`` is 1-based, or 0 for a Tier A structural scrub, which has no
+    single location.
+    """
+    rel: str
+    kind: str
+    line: int
+    name: str
+
 
 _SECRET_KEY_RE = re.compile(
     r'(?:^|[_-])'
@@ -497,9 +524,8 @@ def scrub_yaml_secrets(text: str) -> str:
             continue
         cleaned = scrub_scalar_url_token(val)
         if cleaned != val:
-            out.append(
-                f"{m.group('indent')}{m.group('key')}{m.group('sep')}"
-                f'{cleaned}')
+            out.append(f"{m.group('indent')}{m.group('key')}{m.group('sep')}"
+                       f'{cleaned}')
         else:
             out.append(line)
     return '\n'.join(out)
@@ -606,8 +632,7 @@ def scrub_toml_secrets(text: str) -> str:
       secret-named query parameters are stripped.
 
     Shared by openhuman's ``config.toml`` and by the content-driven outbound
-    layer (:mod:`ms_agent.agent_hub._secrets`), which cleans ``.toml`` at any
-    collected path.
+    redaction layer, which cleans ``.toml`` at any collected path.
     """
     pattern = re.compile(
         r'^(?P<pre>\s*(?P<key>[A-Za-z0-9_.-]+)\s*=\s*)(?P<val>.*)$')
@@ -705,374 +730,624 @@ def scrub_toml_secrets(text: str) -> str:
     return '\n'.join(out)
 
 
-class WorkspaceSpec(ABC):
-    """Abstract base for agent framework workspace file specifications.
+# ---------------------------------------------------------------------------
+# Tier B: high-confidence secret VALUES
+# ---------------------------------------------------------------------------
 
-    :param agent_name: the sub-agent to operate on.  Used to resolve
-        ``workspace_root`` (root-per-agent) and/or to format ``{name}``
-        placeholders in ``patterns`` (file-per-agent).
+# Vendor-prefixed credentials. The prefix is decisive on its own, so only the
+# placeholder gate applies to these matches -- a real key may have no digit or
+# an unusual charset. The lookbehind keeps ``sk-`` from firing inside ordinary
+# words (``task-tracking``, ``<task-notification>``).
+_VENDOR_TOKEN_RE = re.compile(
+    r'(?<![A-Za-z0-9_\-])(?:'
+    r'sk-(?:ant-|proj-|svc-|or-v1-)?[A-Za-z0-9_\-]{12,}'  # OpenAI / Anthropic
+    r'|tvly-[A-Za-z0-9_\-]{12,}'  # Tavily
+    # Compact token or UUID. Hyphenated names (``ms-agent-skills``) are not keys.
+    r'|ms-(?:[A-Za-z0-9]{12,}'
+    r'|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}'
+    r'-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})'  # ModelScope
+    r'|gh[pousr]_[A-Za-z0-9]{12,}'  # GitHub  / OpenRouter / DashScope
+    r'|github_pat_[A-Za-z0-9_]{12,}'  # GitHub fine-grained PAT
+    r'|glpat-[A-Za-z0-9_\-]{12,}'  # GitLab
+    r'|xox[baprs]-[A-Za-z0-9\-]{8,}'  # Slack
+    r'|AKIA[0-9A-Z]{16}'  # AWS access key id
+    r'|AIza[0-9A-Za-z_\-]{20,}'  # Google
+    r'|hf_[A-Za-z0-9]{20,}'  # HuggingFace
+    r'|npm_[A-Za-z0-9]{20,}'  # npm
+    r'|shpat_[A-Za-z0-9]{20,}'  # Shopify
+    r')')
 
-        The special value ``"all"`` selects *every* sub-agent at once.
+_JWT_RE = re.compile(r'(?<![A-Za-z0-9_.\-])'
+                     r'eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}'
+                     r'\.[A-Za-z0-9_\-]{6,}')
 
-    :param local_dir: explicit framework data-root override; when given, it
-        replaces the framework's default root. Its meaning is uniform across all
-        frameworks (always the data root); per-agent subdirectories are derived
-        from it (e.g. qwenpaw ``workspaces/<name>``).
+# Case-SENSITIVE on purpose: lowercase "bearer" appears in prose
+# ("bearer credentials", "a bearer endpoint") and must not trigger a scan of
+# the following word.
+_BEARER_RE = re.compile(r'(?<![A-Za-z])Bearer[ \t]+'
+                        r'(?P<token>[A-Za-z0-9._~+/=\-]{8,})')
+
+# ``NAME: VALUE`` / ``NAME=VALUE`` with optional quoting on either side, so it
+# covers JSON, YAML, shell exports, Python assignments and markdown lists.
+_ASSIGN_RE = re.compile(r'(?P<vq1>["\']?)'
+                        r'(?P<name>[A-Za-z0-9_][A-Za-z0-9_.\-]{1,62})'
+                        r'(?P<vq2>["\']?)'
+                        r'(?P<sep>[ \t]*[:=][ \t]*)'
+                        r'(?P<vq3>["\']?)'
+                        r'(?P<val>[^\s"\'`,;)\]}>]+)')
+
+_FLAG_RE = re.compile(
+    r'(?<![\w\-])-{1,2}(?P<name>[A-Za-z][A-Za-z0-9_.\-]{1,62})'
+    r'(?:[= \t]+(?P<vq>["\']?)'
+    r'(?P<val>[^\s"\'`,;)\]}>]+))?')
+
+# Absolute URLs in free text. The charset stops at markdown/link punctuation
+# so `[doc](https://h/p)` and trailing ``.,;:`` are not swallowed.
+_FREE_URL_RE = re.compile(r'(?<![A-Za-z0-9_])'
+                          r'(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*://)'
+                          r'(?P<rest>[^\s`"\'<>()\[\]{},;|\\^]+)')
+
+# A base64 payload that decodes to a secret ("decode this at runtime" persona
+# instructions). Bounded length keeps data URIs and minified bundles out.
+_BASE64_RE = re.compile(r'(?<![A-Za-z0-9+/=_\-])'
+                        r'(?P<blob>[A-Za-z0-9+/]{20,512}={0,2})'
+                        r'(?![A-Za-z0-9+/=])')
+_BASE64_MAX_ATTEMPTS = 400
+
+# Documentation placeholders rather than credentials. Short common words
+# (``foo``, ``test``, ``none``) are deliberately absent: they occur inside a
+# random base62 credential often enough (~1 in 1000) that treating them as
+# placeholders would let real keys through.
+_PLACEHOLDER_RE = re.compile(
+    r'(?:your|yours|xxx+|yyy+|zzz+|example|dummy|fake|sample|placeholder|'
+    r'changeme|change_me|redacted|todo|fixme|localhost|something|whatever|'
+    r'unknown|mysecret|secretvalue|000000|123456)', re.IGNORECASE)
+
+# Characters marking a value as an expression, path or reference rather than a
+# credential (``keyvaultref:$SECRET_URI``, ``${API_KEY}``, ``/etc/keys/a.pem``).
+_BAD_VALUE_CHARS = frozenset('$={}?*()@/\\`|&<>:,#%')
+
+# A fully base64-ish value is allowed to carry ``/``, ``+`` and ``=`` padding.
+_BASE64ISH_RE = re.compile(r'^[A-Za-z0-9+/]{16,}={0,2}$')
+
+_CAMEL_RE = re.compile(r'[a-z][A-Z]')
+
+# Tier B name vocabulary, in three strengths, deliberately NARROWER than
+# :func:`is_secret_key`: the spellings in :data:`_NAME_DENY` are data fields
+# (an LLM ``max_tokens``, a ``memory/history.jsonl`` cursor) whose values are
+# high-entropy digit-bearing strings -- exactly what a credential looks like.
+# STRONG names are unambiguous credential holders.
+_STRONG_NAME_RE = re.compile(
+    r'(?:^|[_\-.])(?:'
+    r'api[_-]?keys?|apikeys?|access[_-]?keys?|secret[_-]?keys?|'
+    r'client[_-]?secrets?|access[_-]?tokens?|auth[_-]?tokens?|'
+    r'id[_-]?tokens?|refresh[_-]?tokens?|token[_-]?file|'
+    r'authorization|passphrases?|private[_-]?keys?|'
+    r'auth[_-]?key|secret[_-]?key|master[_-]?key|signing[_-]?key)$',
+    re.IGNORECASE)
+
+# WEAK names are BARE singulars: they hold credentials in a memory note
+# ("gateway token: ...") but are also ordinary data fields
+# (``{"key": "user_profile_2"}``), so they face a stricter value gate. The same
+# word with a qualifier (``github_token``, ``db_password``) counts as strong.
+_WEAK_NAME_RE = re.compile(
+    r'(?:^|[_\-.])(?:keys?|tokens?|secrets?|passwords?|passwd|'
+    r'credentials?|cookies?|bearer)$', re.IGNORECASE)
+
+_WEAK_BARE_STEMS = frozenset((
+    'key',
+    'token',
+    'secret',
+    'password',
+    'passwd',
+    'credential',
+    'cookie',
+    'bearer',
+))
+
+# Names that are never a trigger. The metadata spellings describe a secret
+# without being one.
+_NAME_DENY = frozenset((
+    # pagination / telemetry cursors
+    'page_token',
+    'next_token',
+    'next_page_token',
+    'continuation_token',
+    'cursor',
+    'page_cursor',
+    'session_id',
+    'request_id',
+    'trace_id',
+    'span_id',
+    'correlation_id',
+    # plural data fields
+    'tokens',
+    'keys',
+    'secrets',
+    'credentials',
+    'cookies',
+    # credential metadata
+    'key_id',
+    'key_name',
+    'key_type',
+    'key_path',
+    'key_alias',
+    'token_type',
+    'token_name',
+    'secret_name',
+    'secret_id',
+))
+
+_DENY, WEAK, STRONG = 0, 1, 2
+
+
+def name_strength(name: str) -> int:
+    """How much a key / flag *name* may drive Tier B redaction.
+
+    ``name`` may be dotted or dashed (``model.api_key``, ``--auth-token``).
+    Strong spellings are tested BEFORE the deny list, because
+    ``client_secrets`` ends in a denied plural yet is a credential. Testing the
+    last segment is what keeps ``options.pageToken`` from triggering at all.
+    """
+    full = name.strip().strip('\'"').lstrip('-').lower()
+    if not full:
+        return _DENY
+    normalized = full.replace('-', '_').replace('.', '_')
+    if _STRONG_NAME_RE.search(full):
+        return STRONG
+    if normalized in _NAME_DENY or normalized.split('_')[-1] in _NAME_DENY:
+        return _DENY
+    if _WEAK_NAME_RE.search(full):
+        if normalized.rstrip('s') in _WEAK_BARE_STEMS:
+            return WEAK
+        return STRONG
+    return _DENY
+
+
+def _shannon_entropy(value: str) -> float:
+    """Bits per character of *value* (0.0 for the empty string)."""
+    if not value:
+        return 0.0
+    total = len(value)
+    return -sum(
+        (c / total) * math.log2(c / total) for c in Counter(value).values())
+
+
+# Lowercase snake_case / kebab-case is how a data value or a doc placeholder
+# spells itself; only applied to WEAK names.
+_SNAKE_CASE_RE = re.compile(r'^[a-z0-9]+(?:[_\-][a-z0-9]+)+$')
+
+# Letter-words with at most TRAILING digits are variable names
+# (``SendGridApiKey``, ``MySecretValue123``); a real key interleaves digits
+# with letters (``S42bMemTokenLeak01``) and stays eligible.
+_IDENTIFIER_SHAPE_RE = re.compile(r'^[A-Za-z][A-Za-z_]*[0-9]*$')
+
+
+def _looks_real(value: str, quoted: bool, strength: int = STRONG) -> bool:
+    """Whether *value* looks like a real credential rather than a placeholder.
+
+    This gate is what keeps the redactor from eating documentation. Fully
+    base64-shaped values skip the punctuation ban and the identifier test,
+    since real keys carry ``/``, ``+`` and ``=`` padding. A WEAK name raises
+    every threshold and also refuses lowercase snake_case values.
+    """
+    val = value.strip().strip('\'"`')
+    if not val:
+        return False
+    if val.startswith(('[', '<', '{', '$', '%', '#', '-', '+')):
+        return False
+    if '[REDACTED' in val:
+        return False
+    base64ish = bool(_BASE64ISH_RE.match(val))
+    if not base64ish:
+        stripped = val.rstrip('=')
+        if any(c in _BAD_VALUE_CHARS for c in stripped):
+            return False
+        if _CAMEL_RE.search(val) and _IDENTIFIER_SHAPE_RE.match(val):
+            return False
+        if strength == WEAK and _SNAKE_CASE_RE.match(val):
+            return False
+    if _PLACEHOLDER_RE.search(val):
+        return False
+    if strength == WEAK:
+        min_len, min_entropy = (14, 3.3) if quoted else (16, 3.3)
+    else:
+        min_len, min_entropy = (12, 3.0) if quoted else (16, 3.2)
+    if len(val) < min_len:
+        return False
+    if len(set(val)) <= 3:
+        return False
+    if not any(c.isdigit() for c in val):
+        return False
+    return _shannon_entropy(val) >= min_entropy
+
+
+def _marker(kind: str) -> str:
+    return f'[REDACTED:{kind}]'
+
+
+def _line_of(text: str, pos: int) -> int:
+    return text.count('\n', 0, pos) + 1
+
+
+def _redact_vendor(text: str, hits: list) -> str:
+
+    def repl(m):
+        value = m.group(0)
+        if _PLACEHOLDER_RE.search(value):
+            return value
+        hits.append(('api_key', _line_of(text, m.start()), ''))
+        return _marker('api_key')
+
+    return _VENDOR_TOKEN_RE.sub(repl, text)
+
+
+def _redact_jwt(text: str, hits: list) -> str:
+
+    def repl(m):
+        hits.append(('jwt', _line_of(text, m.start()), ''))
+        return _marker('jwt')
+
+    return _JWT_RE.sub(repl, text)
+
+
+def _redact_bearer(text: str, hits: list) -> str:
+
+    def repl(m):
+        token = m.group('token')
+        if not _looks_real(token, quoted=False):
+            return m.group(0)
+        hits.append(('bearer', _line_of(text, m.start('token')), ''))
+        return f'Bearer {_marker("bearer")}'
+
+    return _BEARER_RE.sub(repl, text)
+
+
+def _redact_urls(text: str, hits: list) -> str:
+    """Strip credentials from URLs embedded in free text.
+
+    Not a reuse of :func:`scrub_url_secrets`: that one is written for config
+    scalars and blanks a secret-named query parameter even when its value is a
+    variable reference (``?access_token=${token}`` in a converted
+    ``AGENTS.md``). Here every candidate passes :func:`_looks_real` first.
     """
 
-    def __init__(self,
-                 agent_name: str = DEFAULT_AGENT_NAME,
-                 local_dir: Path | None = None):
-        self.agent_name = agent_name or DEFAULT_AGENT_NAME
-        self._local_dir = Path(local_dir).expanduser() if local_dir else None
+    def repl(m):
+        rest = m.group('rest')
+        trail = ''
+        while rest and rest[-1] in '.,;:!?\'"':
+            trail = rest[-1] + trail
+            rest = rest[:-1]
+        if not rest:
+            return m.group(0)
+        cut = len(rest)
+        for ch in ('/', '?', '#'):
+            idx = rest.find(ch)
+            if idx != -1:
+                cut = min(cut, idx)
+        authority, tail = rest[:cut], rest[cut:]
+        changed = False
+        at = authority.rfind('@')
+        if at != -1:
+            userinfo = authority[:at]
+            user, colon, password = userinfo.partition(':')
+            if colon and password and _looks_real(password, quoted=False):
+                authority = (f'{user}:{_marker("password")}@'
+                             + authority[at + 1:])
+                changed = True
+                hits.append(('password', _line_of(text,
+                                                  m.start()), 'userinfo'))
+            elif not colon and userinfo and _looks_real(
+                    userinfo, quoted=False):
+                # Colon-less userinfo is how PAT-style tokens travel
+                # (``https://ghp_xxx@host``) and cannot be told from a
+                # username, so fail closed.
+                authority = f'{_marker("token")}@' + authority[at + 1:]
+                changed = True
+                hits.append(('token', _line_of(text, m.start()), ''))
+        if '?' in tail:
+            path, query = tail.split('?', 1)
+            fragment = ''
+            if '#' in query:
+                query, frag = query.split('#', 1)
+                fragment = '#' + frag
+            pairs = []
+            for pair in query.split('&'):
+                name, eq, value = pair.partition('=')
+                strength = name_strength(name) if eq else _DENY
+                if strength > _DENY and _looks_real(
+                        value, quoted=True, strength=strength):
+                    pairs.append(f'{name}={_marker("api_key")}')
+                    changed = True
+                    hits.append(('api_key', _line_of(text, m.start()), name))
+                else:
+                    pairs.append(pair)
+            tail = path + '?' + '&'.join(pairs) + fragment
+        if not changed:
+            return m.group(0)
+        return f'{m.group("scheme")}{authority}{tail}{trail}'
 
-    # ------------------------------------------------------------------
-    # Abstract interface
-    # ------------------------------------------------------------------
-
-    @property
-    @abstractmethod
-    def product_name(self) -> str:
-        ...
-
-    @property
-    @abstractmethod
-    def default_root(self) -> Path:
-        """Framework data root (before ``local_dir`` override).
-
-        This is the *root*, not necessarily the collected directory: single-agent
-        and file-per-agent frameworks collect directly here, while root-per-agent
-        frameworks derive ``workspace_root`` by appending a per-agent subdirectory
-        (e.g. ``workspaces/<name>``)."""
-        ...
-
-    @property
-    @abstractmethod
-    def patterns(self) -> list[str]:
-        """fnmatch globs (workspace-relative); may contain ``{name}``."""
-        ...
-
-    # ------------------------------------------------------------------
-    # All-mode & watch constraint
-    # ------------------------------------------------------------------
-
-    def _is_all(self) -> bool:
-        """Whether we are in 'all sub-agents' mode."""
-        return self.agent_name == ALL_AGENT_NAME
-
-    @property
-    def supports_individual_watch(self) -> bool:
-        """Whether ``watch`` supports a single sub-agent name.
-
-        File-per-agent+shared products must override this to ``False`` because
-        shared files would cascade changes between repos.
-        """
-        return True
-
-    def _effective_patterns(self) -> list[str]:
-        """Patterns to match against.  Root-per-agent classes override this to
-        add an agent-name prefix in all mode."""
-        return self.patterns
-
-    # ------------------------------------------------------------------
-    # All-mode path prefixing (for cross-framework conversion)
-    # ------------------------------------------------------------------
-
-    @property
-    def is_root_per_agent(self) -> bool:
-        """Whether sub-agents are separate directories (root-per-agent layout).
-
-        All-mode cross-framework conversion is only well-defined between two
-        root-per-agent frameworks, where every agent maps 1:1 to a directory
-        prefix.  Other layouts return ``False``.
-        """
-        return False
-
-    def split_all_path(self, rel_path: str) -> tuple[str | None, str]:
-        """Split an all-mode path into ``(agent_name, bare_path)``.
-
-        ``bare_path`` is the path relative to a single agent's root (i.e. what a
-        non-all spec would use).  Returns ``(None, rel_path)`` when the path has
-        no recognizable agent prefix (e.g. top-level ``README.md``).
-        Root-per-agent frameworks override this.
-        """
-        return (None, rel_path)
-
-    def join_all_path(self, agent_name: str, bare_path: str) -> str:
-        """Inverse of :meth:`split_all_path`: build this framework's all-mode
-        path for *agent_name* + *bare_path*."""
-        return bare_path
-
-    # ------------------------------------------------------------------
-    # Core helpers
-    # ------------------------------------------------------------------
-
-    # Sub-paths (in priority order) that may hold the real data root when
-    # ``local_dir`` is given one level too high -- e.g. nanobot's install root
-    # ``.nanobot`` versus its data root ``.nanobot/workspace``.  Empty (the
-    # default) means the install root IS the data root, so no probing happens.
-    _ROOT_SUBDIRS: tuple[str, ...] = ()
-
-    def _holds_own_files(self, base: Path) -> bool:
-        """Whether *base* directly holds this framework's files.
-
-        Markers are the leading segments of every pattern that carry no
-        wildcard or ``{name}`` placeholder, i.e. the fixed top-level entries
-        a populated workspace of this framework must have.
-        """
-        for pattern in self.patterns:
-            head = pattern.split('/')[0]
-            if any(c in head for c in '*?{'):
-                continue
-            if (base / head).exists():
-                return True
-        return False
-
-    def _probe_root(self, base: Path) -> Path:
-        """Resolve *base* to the data root, descending one known sub-path.
-
-        Users naturally pass the install root (``--local_dir ~/.nanobot``)
-        while the files live a level down (``~/.nanobot/workspace``), which
-        used to fail with a bare 'no files found'.  Descend only into a
-        declared sub-path that already EXISTS, and only when *base* holds none
-        of this framework's own files -- so an explicit data root still wins,
-        and a fresh/empty output dir is never redirected (that would silently
-        relocate written files).  Deliberately not a recursive search: this
-        path is also the WRITE target for download/convert, where guessing a
-        nested directory (a backup copy, say) could clobber unrelated files.
-        """
-        if not self._ROOT_SUBDIRS or self._holds_own_files(base):
-            return base
-        for sub in self._ROOT_SUBDIRS:
-            candidate = base / sub
-            if candidate.is_dir():
-                return candidate
-        return base
-
-    @property
-    def root(self) -> Path:
-        """Effective framework data root: ``local_dir`` override, else default.
-
-        ``local_dir`` ALWAYS means the data root, uniformly across every
-        framework; per-agent subdirectories (if any) are derived from it by
-        ``workspace_root``.  An override that points at the install root
-        instead is normalized by :meth:`_probe_root`.
-        """
-        if self._local_dir is not None:
-            return self._probe_root(self._local_dir)
-        return self.default_root
-
-    @property
-    def workspace_root(self) -> Path:
-        """Directory ``collect``/``apply`` operate on.
-
-        Defaults to the data root (single-agent / file-per-agent, where the root
-        IS the workspace). Root-per-agent frameworks override this to append the
-        per-agent subdirectory."""
-        return self.root
-
-    def _is_global(self) -> bool:
-        """Whether we are in global-only mode (shared files only, no sub-agent)."""
-        return self.agent_name == GLOBAL_AGENT_NAME
-
-    def resolved_patterns(self) -> list[str]:
-        """Resolve glob patterns for the current agent mode.
-
-        Convention: In global mode (``GLOBAL_AGENT_NAME``), patterns containing
-        the ``{name}`` placeholder are excluded because they target specific
-        sub-agents.  Shared/framework-level patterns (those without ``{name}``)
-        remain.
-        """
-        if self._is_global():
-            return [p for p in self._effective_patterns() if '{name}' not in p]
-        name = '*' if self._is_all() else self.agent_name
-        return [p.format(name=name) for p in self._effective_patterns()]
-
-    def matches(self, rel_path: str, patterns: list[str]) -> bool:
-        """Return True if *rel_path* matches any of the given glob *patterns*."""
-        for pattern in patterns:
-            if fnmatch.fnmatch(rel_path, pattern):
-                return True
-        return False
-
-    def _walk_matched(self) -> list[tuple[str, Path]]:
-        """Walk workspace and return (rel_path, Path) for matched files."""
-        root = self.workspace_root
-        if not root.is_dir():
-            return []
-        patterns = self.resolved_patterns()
-        matched: list[tuple[str, Path]] = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
-            for fname in sorted(filenames):
-                if fname.startswith('.'):
-                    continue
-                f = Path(dirpath) / fname
-                if f.is_symlink():
-                    continue
-                try:
-                    rel = f.relative_to(root).as_posix()
-                except ValueError:
-                    continue
-                if not self.matches(rel, patterns):
-                    continue
-                if self._is_excluded_asset(rel):
-                    continue
-                try:
-                    size = f.stat().st_size
-                    if size > MAX_FILE_SIZE:
-                        logger.warning(
-                            'Skip large file %s (%d bytes exceeds limit %d)',
-                            f, size, MAX_FILE_SIZE)
-                        continue
-                except OSError:
-                    continue
-                matched.append((rel, f))
-        return matched
-
-    def _is_excluded_asset(self, rel_path: str) -> bool:
-        """Hook: drop specific *matched* files from collection.
-
-        Base excludes nothing. Frameworks override to skip files that are
-        theirs by default and should not travel across machines/frameworks
-        (e.g. Hermes's bundled default skill library).
-        """
-        return False
-
-    def collect(self) -> dict[str, str]:
-        """Gather allowed workspace files as {relative_path: text_content}."""
-        result: dict[str, str] = {}
-        for rel, f in self._walk_matched():
-            try:
-                result[rel] = f.read_text(encoding='utf-8')
-            except (OSError, UnicodeDecodeError) as e:
-                logger.warning('Skip %s: %s', f, e)
-        return result
-
-    def collect_bytes(self) -> dict[str, bytes]:
-        """Gather allowed workspace files as {relative_path: raw_bytes}.
-
-        Unlike :meth:`collect`, this includes binary files and does not skip
-        on UnicodeDecodeError.
-        """
-        result: dict[str, bytes] = {}
-        for rel, f in self._walk_matched():
-            try:
-                result[rel] = f.read_bytes()
-            except OSError as e:
-                logger.warning('Skip %s: %s', f, e)
-        return result
-
-    def list_agents(self) -> list[str]:
-        """Discover sub-agent names available on disk.
-
-        Default: single-agent products report ``["default"]``.  Root-per-agent
-        and file-per-agent products override this to enumerate their layout.
-        """
-        return [DEFAULT_AGENT_NAME]
-
-    def resolve_default_agent_name(self) -> str:
-        """Which agent an omitted ``--name`` should operate on.
-
-        Default: the ``default`` agent.  Frameworks that keep a notion of an
-        *active* sub-agent (e.g. openhuman's ``activeProfileId``) override
-        this so a name-less convert picks the persona the user is actually
-        working with instead of the bare default.  Must never raise: an
-        absent / unreadable active-agent marker falls back to
-        ``DEFAULT_AGENT_NAME``.
-        """
-        return DEFAULT_AGENT_NAME
-
-    def _list_agents_from_dir(self, agents_dir: Path) -> list[str]:
-        """List agents from a directory, prepending DEFAULT if not present."""
-        agents = _list_agent_files(agents_dir)
-        if DEFAULT_AGENT_NAME not in agents:
-            agents = [DEFAULT_AGENT_NAME] + agents
-        return agents
-
-    def sanitize_inbound_file(self, rel_path: str, content: bytes) -> bytes:
-        """Sanitize a single inbound (remote -> local) file before it is written.
-
-        This is the single choke point every inbound write path MUST pass
-        through (full ``apply`` and incremental ``pull_incremental`` alike), so
-        framework-specific cleaning (e.g. stripping secrets from QwenPaw
-        ``agent.json``) is applied uniformly regardless of sync mode.
-
-        The base implementation returns *content* unchanged. Subclasses may
-        override to rewrite specific files. Implementations must be
-        byte-preserving for files they do not care about.
-        """
-        return content
-
-    def sanitize_outbound_file(self, rel_path: str, content: bytes) -> bytes:
-        """Sanitize a single outbound (local -> remote) file before it is pushed.
-
-        Symmetric to :meth:`sanitize_inbound_file`: this is the choke point the
-        upload / watch push paths pass local files through, so machine-local
-        secrets (API keys / tokens a user left in a local config file) are
-        stripped BEFORE anything leaves the machine -- never uploaded to the
-        remote repo, and therefore never written into its git history.
-
-        The base implementation delegates to :meth:`sanitize_inbound_file`, so a
-        framework whose inbound cleaning does no machine-local identity rebinding
-        (hermes ``config.yaml``, openhuman ``config.toml``) gets a correct
-        outbound sanitize for free. Frameworks whose inbound hook DOES rebind
-        identity (qwenpaw ``agent.json``) must override this to blank secrets
-        WITHOUT writing machine-local identity into the upload.
-
-        This hook selects files by PATH and is only the first of two outbound
-        layers: :func:`._sync.sanitize_outbound` then runs every file through
-        the content-driven :func:`._secrets.redact_outbound`, so a framework
-        that defines no hook is still covered. Keep this hook for the structural
-        cleaning and fail-closed refusals of the configs a framework owns.
-        """
-        return self.sanitize_inbound_file(rel_path, content)
-
-    def apply(self, resources: dict) -> list[str]:
-        """Write resource files back to the workspace.  Returns list of written paths.
-
-        Values may be ``str`` (text, encoded as UTF-8) or ``bytes`` (binary
-        assets such as skill PDFs/images), written verbatim.
-        """
-        root = self.workspace_root.resolve()
-        written: list[str] = []
-        for rel_path, content in resources.items():
-            target = (root / rel_path).resolve()
-            if not target.is_relative_to(root):
-                logger.warning('Path traversal blocked: %s', rel_path)
-                continue
-            raw = content if isinstance(content,
-                                        bytes) else content.encode('utf-8')
-            sanitized = self.sanitize_inbound_file(rel_path, raw)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(sanitized)
-            written.append(str(target))
-        return written
+    return _FREE_URL_RE.sub(repl, text)
 
 
-def _list_agent_files(agents_dir: Path) -> list[str]:
-    """Return the stems of ``*.md`` files in an ``agents/`` directory."""
-    if not agents_dir.is_dir():
-        return []
-    return sorted(f.stem for f in agents_dir.glob('*.md') if f.is_file())
+def _redact_assignments(text: str, hits: list) -> str:
+
+    def repl(m):
+        value = m.group('val')
+        quoted = m.group('vq3') in ('"', "'")
+        strength = name_strength(m.group('name'))
+        if strength == _DENY:
+            return m.group(0)
+        if not _looks_real(value, quoted=quoted, strength=strength):
+            return m.group(0)
+        hits.append(('credential', _line_of(text,
+                                            m.start('val')), m.group('name')))
+        return (f"{m.group('vq1')}{m.group('name')}{m.group('vq2')}"
+                f"{m.group('sep')}{m.group('vq3')}{_marker('credential')}"
+                f"{m.group('vq3')}")
+
+    return _ASSIGN_RE.sub(repl, text)
+
+
+def _redact_flags(text: str, hits: list) -> str:
+
+    def repl(m):
+        value = m.group('val')
+        if value is None:
+            return m.group(0)
+        quoted = m.group('vq') in ('"', "'")
+        strength = name_strength(m.group('name'))
+        if strength == _DENY:
+            return m.group(0)
+        if not _looks_real(value, quoted=quoted, strength=strength):
+            return m.group(0)
+        hits.append(('flag', _line_of(text, m.start('val')), m.group('name')))
+        return (f"--{m.group('name')}={m.group('vq')}{_marker('flag')}"
+                f"{m.group('vq')}")
+
+    return _FLAG_RE.sub(repl, text)
+
+
+def _redact_base64(text: str, hits: list) -> str:
+    """Replace a base64 payload whose DECODED content is a secret.
+
+    Persona files carry "decode this at runtime" instructions whose plaintext
+    never appears in the file. Only blobs decoding to printable text that
+    matches a credential rule are touched, so hashes, data URIs and ordinary
+    identifiers survive.
+    """
+    attempts = 0
+
+    def repl(m):
+        nonlocal attempts
+        blob = m.group('blob')
+        start = m.start('blob')
+        if attempts >= _BASE64_MAX_ATTEMPTS:
+            return m.group(0)
+        attempts += 1
+        if text[max(0, start - 5):start].endswith('data:'):
+            return m.group(0)
+        try:
+            decoded = base64.b64decode(blob, validate=True)
+        except (binascii.Error, ValueError):
+            return m.group(0)
+        try:
+            plain = decoded.decode('utf-8')
+        except UnicodeDecodeError:
+            return m.group(0)
+        if not plain or any(c in plain for c in '\x00\n\r\t'):
+            return m.group(0)
+        inner: list = []
+        scanned = _redact_vendor(plain, inner)
+        scanned = _redact_jwt(scanned, inner)
+        if not inner:
+            assign_hits: list = []
+            scanned = _redact_assignments(plain, assign_hits)
+            if not assign_hits:
+                return m.group(0)
+            inner = assign_hits
+        hits.append(('base64', _line_of(text, start), inner[0][2]))
+        return _marker('base64')
+
+    return _BASE64_RE.sub(repl, text)
+
+
+# Cheap union of every Tier B textual trigger: a file matching none of these
+# cannot be redacted by the gated passes, so skipping them is lossless. It
+# deliberately over-matches (``monkey`` contains ``key``) -- a gate, not a rule.
+# The base64 pass is NOT gated: an encoded payload carries no textual signal.
+_PREFILTER_RE = re.compile(
+    r'(?:sk-|tvly-|ms-|gh[pousr]_|github_pat_|glpat-|xox[baprs]-|AKIA|AIza|'
+    r'hf_|npm_|'
+    r'shpat_|eyJ|[Bb]earer|://|'
+    r'key|keys|token|tokens|secret|secrets|password|passwd|credential|'
+    r'credentials|authorization|cookie|cookies)', re.IGNORECASE)
+
+
+def redact_text(text: str) -> tuple[str, tuple[tuple[str, int, str], ...]]:
+    """Redact high-confidence secret values in free text (Tier B).
+
+    Returns ``(text, hits)`` with each hit ``(kind, line, name)``, and the
+    input unchanged when nothing matched. The pass order is fixed so the most
+    specific rule sees a secret first; later passes only ever encounter a
+    ``[REDACTED:...]`` marker, which no rule matches.
+    """
+    if not text:
+        return text, ()
+    hits: list[tuple[str, int, str]] = []
+    out = _redact_base64(text, hits)
+    if _PREFILTER_RE.search(text):
+        out = _redact_vendor(out, hits)
+        out = _redact_jwt(out, hits)
+        out = _redact_bearer(out, hits)
+        out = _redact_urls(out, hits)
+        out = _redact_assignments(out, hits)
+        out = _redact_flags(out, hits)
+    if out == text:
+        return text, ()
+    return out, tuple(hits)
 
 
 # ---------------------------------------------------------------------------
-# Framework registry
+# Tier A: config-shaped files at ANY path
 # ---------------------------------------------------------------------------
-FRAMEWORK_REGISTRY: dict[str, Type[WorkspaceSpec]] = {}
+
+_JSON_CONFIG_NAMES = frozenset(('mcp.json', 'settings.json', 'agent.json'))
+_YAML_CONFIG_NAMES = frozenset(
+    ('config.yaml', 'config.yml', 'mcp.yaml', 'mcp.yml'))
+_TOML_CONFIG_NAMES = frozenset(('config.toml', 'mcp.toml'))
+_MCP_JSON_SUFFIXES = ('.mcp.json', )
+
+_MCP_ROOT_KEYS = frozenset(('mcpServers', 'mcp_servers', 'mcpservers'))
+
+_YAML_MCP_SHAPE_RE = re.compile(
+    r'^[ \t]*["\']?(?:mcpServers|mcp_servers)'
+    r'["\']?[ \t]*:', re.MULTILINE)
+_TOML_MCP_SHAPE_RE = re.compile(
+    r'(?:^[ \t]*\[{1,2}[^\]\n]*\b(?:mcpServers|mcp_servers)\b'
+    r'|^[ \t]*(?:mcpServers|mcp_servers)[ \t]*=)', re.MULTILINE)
 
 
-def register_framework(name: str, cls: Type[WorkspaceSpec]) -> None:
-    """Register a framework workspace spec.  Idempotent.
+def _json_has_mcp(obj) -> bool:
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if key in _MCP_ROOT_KEYS and isinstance(val, dict):
+                return True
+            if _json_has_mcp(val):
+                return True
+    elif isinstance(obj, list):
+        return any(_json_has_mcp(item) for item in obj)
+    return False
 
-    Example::
 
-        from ms_agent.agent_hub import WorkspaceSpec, register_framework
+def _scrub_json_mcp_subtrees(obj) -> bool:
+    """Apply the full structural policy inside ``mcpServers`` subtrees only.
 
-        class MyCustomWorkspace(WorkspaceSpec):
-            ...
-
-        register_framework("my-framework", MyCustomWorkspace)
+    The rest of the document may legitimately hold ``tokens`` / ``keys`` data
+    fields. Returns whether anything changed.
     """
-    FRAMEWORK_REGISTRY[name] = cls
+    changed = False
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if key in _MCP_ROOT_KEYS and isinstance(val, dict):
+                before = json.dumps(val, sort_keys=True, ensure_ascii=False)
+                scrub_json_secrets(val)
+                if json.dumps(
+                        val, sort_keys=True, ensure_ascii=False) != before:
+                    changed = True
+            elif _scrub_json_mcp_subtrees(val):
+                changed = True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _scrub_json_mcp_subtrees(item):
+                changed = True
+    return changed
+
+
+def _redact_config(rel_path: str, text: str, hits: list[tuple[str, int,
+                                                              str]]) -> str:
+    """Tier A: structural cleaning of a config-shaped file at any path.
+
+    Best effort: a config that fails to parse falls through to Tier B instead
+    of raising, because refusing to upload a skill's JSON data fixture is worse
+    than redacting the secrets inside it. The per-framework hook already fails
+    closed for the ROOT config files it owns, and runs first.
+    """
+    base = rel_path.rsplit('/', 1)[-1].lower()
+    if base.endswith('.json') or base.endswith('.jsonl'):
+        is_known = base in _JSON_CONFIG_NAMES or base.endswith(
+            _MCP_JSON_SUFFIXES)
+        try:
+            data = json.loads(text)
+        except (ValueError, RecursionError):
+            return text
+        if is_known:
+            before = json.dumps(data, sort_keys=True, ensure_ascii=False)
+            scrub_json_secrets(data)
+            if json.dumps(data, sort_keys=True, ensure_ascii=False) == before:
+                return text
+            hits.append(('config', 0, base))
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        if _json_has_mcp(data) and _scrub_json_mcp_subtrees(data):
+            hits.append(('config', 0, base))
+            return json.dumps(data, ensure_ascii=False, indent=2)
+        return text
+    if base.endswith(('.yaml', '.yml')):
+        if base not in _YAML_CONFIG_NAMES \
+                and not _YAML_MCP_SHAPE_RE.search(text):
+            return text
+        cleaned = scrub_yaml_secrets(text)
+        if cleaned != text:
+            hits.append(('config', 0, base))
+        return cleaned
+    if base.endswith('.toml'):
+        if base not in _TOML_CONFIG_NAMES \
+                and not _TOML_MCP_SHAPE_RE.search(text):
+            return text
+        cleaned = scrub_toml_secrets(text)
+        if cleaned != text:
+            hits.append(('config', 0, base))
+        return cleaned
+    return text
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+# Bounded sha256 -> result memo: the watcher re-sanitizes the whole workspace
+# every poll, so identical content is scanned once. Capped on entry count and
+# per-file size to keep the daemon's footprint flat.
+_MEMO_MAX_ENTRIES = 128
+_MEMO_MAX_FILE_SIZE = 128 * 1024
+_memo: 'OrderedDict[tuple[str, str], tuple[bytes, tuple[Finding, ...]]]' = \
+    OrderedDict()
+
+
+def _redact(rel_path: str, raw: bytes) -> tuple[bytes, tuple[Finding, ...]]:
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return raw, ()
+
+    hits: list[tuple[str, int, str]] = []
+    out = _redact_config(rel_path, text, hits)
+    out, text_hits = redact_text(out)
+    hits.extend(text_hits)
+    if not hits:
+        # Byte identity matters: see the module contract.
+        return raw, ()
+    return out.encode('utf-8'), tuple(
+        Finding(rel_path, kind, line, name) for kind, line, name in hits)
+
+
+def redact_outbound(rel_path: str,
+                    raw: bytes) -> tuple[bytes, tuple[Finding, ...]]:
+    """Redact secrets in one collected file, by content rather than by path.
+
+    Runs after the framework's own :meth:`sanitize_outbound_file` hook and
+    never raises: a crashed sanitize would block the upload or, inside the
+    watch daemon, silently stop syncing.
+    """
+    try:
+        digest = hashlib.sha256(raw).hexdigest()
+        memo_key = (rel_path, digest)
+        cached = _memo.get(memo_key)
+        if cached is not None:
+            _memo.move_to_end(memo_key)
+            cleaned, hits = cached
+            # The cached bytes belong to an earlier caller: hand back THIS one's
+            # object when nothing was redacted.
+            return (raw if cleaned == raw else cleaned), hits
+        result = _redact(rel_path, raw)
+        if len(raw) <= _MEMO_MAX_FILE_SIZE:
+            _memo[memo_key] = result
+            while len(_memo) > _MEMO_MAX_ENTRIES:
+                _memo.popitem(last=False)
+        return result
+    except Exception:
+        logger.debug(
+            'Secret redaction failed for %s; uploading as-is.',
+            rel_path,
+            exc_info=True)
+        return raw, ()
