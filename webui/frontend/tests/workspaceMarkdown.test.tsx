@@ -114,6 +114,14 @@ describe('workspace Markdown preview', () => {
     expect(state.images).toHaveLength(0)
   })
 
+  it.each([['audio', 'wav'], ['video', 'mp4']])('preserves native controls on raw %s tags', (tag, ext) => {
+    const html = render(`<${tag} controls src="user_files/repo.${ext}"></${tag}>`)
+    expect(html).toContain(`<${tag}`)
+    expect(html).toContain(`src="/api/projects/project%20one/workspace/raw/user_files/repo.${ext}"`)
+    expect(html).toContain('controls=""')
+    expect(html).toContain('class="max-w-full')
+  })
+
   it.each([
     'https://example.com/image.png', '//example.com/image.png',
     'data:image/png;base64,AA==', 'blob:preview',

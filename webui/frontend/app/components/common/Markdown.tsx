@@ -62,12 +62,20 @@ function useReference(ref: unknown): {
   const resolve = useContext(RefResolver)
   const workspace = useContext(WorkspaceRefs)
   const raw = typeof ref === 'string' ? ref : undefined
-  if (!workspace || raw == null || isExternalRef(raw) || raw.startsWith('/api/')) {
-    return { url: raw == null ? undefined : resolve?.(raw) ?? raw }
+  if (
+    !workspace ||
+    raw == null ||
+    isExternalRef(raw) ||
+    raw.startsWith('/api/')
+  ) {
+    return { url: raw == null ? undefined : (resolve?.(raw) ?? raw) }
   }
   const file = resolveFileRef('', raw)
   return {
-    url: file && workspace.projectId ? api.workspaceFileRawUrl(workspace.projectId, file.path) + file.suffix : undefined,
+    url:
+      file && workspace.projectId
+        ? api.workspaceFileRawUrl(workspace.projectId, file.path) + file.suffix
+        : undefined,
     path: file?.path,
     workspace
   }
@@ -261,12 +269,27 @@ function Anchor(props: ComponentProps) {
   const ref = useReference(rest.href)
   return (
     <LinkedMedia.Provider value>
-      <a {...rest} href={ref.url} target="_blank" rel="noopener noreferrer"
+      <a
+        {...rest}
+        href={ref.url}
+        target="_blank"
+        rel="noopener noreferrer"
         onClick={(event) => {
-          if (!ref.url || !ref.path || !ref.workspace?.onOpenFile || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+          if (
+            !ref.url ||
+            !ref.path ||
+            !ref.workspace?.onOpenFile ||
+            event.button !== 0 ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.altKey ||
+            event.shiftKey
+          )
+            return
           event.preventDefault()
           ref.workspace.onOpenFile(ref.path)
-        }}>
+        }}
+      >
         {props.children}
       </a>
     </LinkedMedia.Provider>
@@ -284,8 +307,15 @@ function Image(props: ComponentProps) {
   const ref = useReference(rest.src)
   const linked = useContext(LinkedMedia)
   if (ref.path && ref.url && ref.workspace) {
-    return <WorkspaceFilePreview path={ref.path} src={ref.url} name={rest.alt}
-      linked={linked} onOpenFile={ref.workspace.onOpenFile} />
+    return (
+      <WorkspaceFilePreview
+        path={ref.path}
+        src={ref.url}
+        name={rest.alt}
+        linked={linked}
+        onOpenFile={ref.workspace.onOpenFile}
+      />
+    )
   }
   const src = ref.url
   const kind = rest.src ? mediaKindFor(rest.src.split(/[?#]/)[0]) : null
@@ -305,7 +335,12 @@ function Media(tag: 'video' | 'audio') {
     const src = useResolved(rest.src)
     const Tag = tag
     return (
-      <Tag {...rest} src={src}>
+      <Tag
+        {...rest}
+        src={src}
+        controls
+        className={`max-w-full ${props.className ?? ''}`}
+      >
         {props.children}
       </Tag>
     )
@@ -331,7 +366,12 @@ const COMPONENTS = {
 const WORKSPACE_COMPONENTS = {
   ...COMPONENTS,
   div: (props: ComponentProps) => (
-    <div {...domProps(props)} className={`msa-md-paragraph ${props.className ?? ''}`}>{props.children}</div>
+    <div
+      {...domProps(props)}
+      className={`msa-md-paragraph ${props.className ?? ''}`}
+    >
+      {props.children}
+    </div>
   )
 }
 const CONFIG = { extensions: Latex() }
@@ -360,8 +400,10 @@ export function Markdown({
 }: Props) {
   const { theme } = useTheme()
   const projectId = useWorkspaceProjectId()
-  const workspaceRefs = useMemo(() => workspace ? { projectId, onOpenFile } : null,
-    [workspace, projectId, onOpenFile])
+  const workspaceRefs = useMemo(
+    () => (workspace ? { projectId, onOpenFile } : null),
+    [workspace, projectId, onOpenFile]
+  )
   return (
     <RefResolver.Provider value={resolveRef ?? null}>
       <WorkspaceRefs.Provider value={workspaceRefs}>
