@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +25,7 @@ class ScopeSkillSnapshot:
     state_token: str
     generation: int
     trusted: bool
+    scanned_at: float
 
     def find(self, skill_id: str):
         # Catalog registration is last-source-wins.  Resolve ids in the same
@@ -50,6 +52,8 @@ class SkillIndex:
     support-tree walk.  The native tracker generation covers arbitrary
     visible support-file changes between calls.
     """
+
+    _UNVERIFIED_RESCAN_SECONDS = 0.5
 
     def __init__(self, tracker: SkillChangeTracker = skill_change_tracker):
         self._tracker = tracker
@@ -100,7 +104,10 @@ class SkillIndex:
         for _runtime_id, skill, _enabled in rows:
             root = Path(str(getattr(skill, "skill_path", "") or ""))
             marker = root if root.name == "SKILL.md" else root / "SKILL.md"
-            markers.append((str(marker), cls._path_marker(marker)))
+            # An adjacent Skill can appear under a grouping directory
+            # without changing the top-level source or this SKILL.md.
+            markers.append((str(marker), cls._path_marker(marker),
+                            cls._path_marker(marker.parent.parent)))
         return tuple(markers)
 
     @staticmethod
@@ -224,9 +231,13 @@ class SkillIndex:
                     separators=(",", ":"),
                 ).encode()
             ).hexdigest()
+            # Before the first watcher event, coalesce bursts of identical
+            # requests. Keep the snapshot untrusted and periodically discover
+            # additions in previously empty subtrees even without an event.
             if (cached is not None and cached.state_token == state_token
-                    and change.ready and not change.fail_safe
-                    and not has_untracked_source):
+                    and change.ready and not has_untracked_source
+                    and (not change.fail_safe
+                         or time.monotonic() - cached.scanned_at < self._UNVERIFIED_RESCAN_SECONDS)):
                 return cached
 
             disabled = set(disabled_values)
@@ -295,6 +306,7 @@ class SkillIndex:
                 token=token,
                 state_token=state_token,
                 generation=change.generation,
+                scanned_at=time.monotonic(),
                 trusted=(
                     change.ready and not change.fail_safe and not has_untracked_source
                 ),

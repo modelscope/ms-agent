@@ -322,22 +322,20 @@ def coordinated_mutation(scope_for, *, input_paths_for=None):
             input_paths = (input_paths_for(*args, **kwargs)
                            if input_paths_for is not None else ())
             try:
-                # Input and configured gates precede config, mutation and index.
+                # read_scope also holds the project lifecycle. Keep it through
+                # metadata cleanup so deletion cannot leave a recreated folder.
                 with skill_index.read_scope(scope, sdk.project_path,
                                             input_paths=input_paths):
                     with skill_mutation(service().tree(sdk)):
                         result = function(*args, **kwargs)
+                    try:
+                        service().invalidate_local(sdk)
+                    except Exception:
+                        logger.warning("Failed to invalidate committed Skill metadata for %s",
+                                       scope, exc_info=True)
             except SkillManagementError as exc:
                 raise HTTPException(409, str(exc)) from exc
-
-            # Metadata cleanup failure cannot undo committed content or its notice.
-            try:
-                service().invalidate_local(sdk)
-            except Exception:
-                logger.warning(
-                    "Skill mutation committed but installation metadata "
-                    "invalidation failed for %s", scope, exc_info=True)
-            finally:
+            else:
                 try:
                     _changed(sdk)
                 except Exception:

@@ -277,8 +277,10 @@ class ProjectManager:
                 return
             project_dir = self._projects_root / project_id
             config = SkillsConfigManager(str(self._base))
-            trees = (scope_skill_trees(config, [], project.path)
-                     | scope_skill_trees(config, [], str(project_dir)))
+            trees = scope_skill_trees(config, [], str(project_dir))
+            # Unregistering an offline mount must not recreate it to take a lock.
+            if Path(project.path).is_dir():
+                trees.update(scope_skill_trees(config, [], project.path))
             # Include managed ancestors when a mounted project's metadata lives
             # inside another project's skill directory.
             trees |= managed_skill_trees([project_dir], global_dir=self._base)

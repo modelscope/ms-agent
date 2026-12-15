@@ -377,7 +377,8 @@ class LLMAgent(Agent):
         sources = getattr(skills, 'sources', None)
         if sources:
             paths.extend(source.path for source in sources
-                         if source.type == SkillSourceType.LOCAL_DIR.value
+                         if getattr(source, 'enabled', True)
+                         and source.type == SkillSourceType.LOCAL_DIR.value
                          and getattr(source, 'path', None))
         else:
             raw_paths = getattr(skills, 'path', None) or []

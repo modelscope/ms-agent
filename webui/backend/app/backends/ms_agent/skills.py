@@ -776,14 +776,20 @@ def _materialize_bundle(body: SkillCreate) -> Skill:
     if existed and (skill_dir.is_symlink() or not skill_dir.is_dir()):
         raise BadRequest("The skill folder to replace must be a regular directory.")
 
+    # A slug may also name a grouping directory. Overwrite only a single
+    # Skill, never its siblings or arbitrary files that happen to share a slug.
+    if existed and (not (skill_dir / "SKILL.md").is_file()
+                    or any(p.parent != skill_dir for p in skill_dir.rglob("SKILL.md"))):
+        raise BadRequest("This folder is not a single Skill and cannot be replaced.")
+
     # Replace via a side directory so a failed overwrite cannot destroy the
     # skill that was already there: the old one stays untouched until the new
     # tree is written AND loads, and is restored if anything raises.
     write_dir = skill_dir if not existed else skill_dir.parent / f".{skill_dir.name}.incoming"
     backup_dir = skill_dir.parent / f".{skill_dir.name}.backup" if existed else None
-    shutil.rmtree(write_dir, ignore_errors=True)
-    if backup_dir is not None:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+    if existed and (write_dir.exists() or backup_dir.exists()
+                    or write_dir.is_symlink() or backup_dir.is_symlink()):
+        raise BadRequest("A previous Skill import needs attention before replacing this folder.")
     write_dir.mkdir(parents=True, exist_ok=False)
     installed = False
     try:

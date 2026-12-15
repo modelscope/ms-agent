@@ -405,6 +405,7 @@ def _bundle_tree_bytes(tree):
     ('FOO', 'bar', 'foo', False),
     ('foo bar', 'bar', 'foo-bar', True),
     ('foo', None, 'foo', False),
+    ('my group', None, 'my-group', True),
     ('foo', '', 'foo', True),
 ])
 def test_bundle_requires_overwrite_for_actual_directory_collision(
@@ -419,14 +420,18 @@ def test_bundle_requires_overwrite_for_actual_directory_collision(
         content = (f'---\nname: {json.dumps(declared_name)}\n'
                    'description: Original\n---\nOld' if declared_name else '# User instructions')
         (target / 'SKILL.md').write_text(content)
+    elif overwrite:
+        for name in ('alpha', 'beta'):
+            (target / name).mkdir()
+            (target / name / 'SKILL.md').write_text(f'---\nname: {name}\ndescription: Old\n---\n')
     (target / 'support.txt').write_bytes(b'Original\x00\xff\r\n')
     before = _bundle_tree_bytes(tree)
     response = client.post('/api/skills', json={
         'name': incoming_name, 'kind': 'bundle',
         'content': _bundle_content(incoming_name), 'overwrite': overwrite, 'scope': 'global',
     })
-    if not overwrite:
-        assert response.status_code == 409, response.text
+    if not overwrite or declared_name is None:
+        assert response.status_code == (400 if overwrite else 409), response.text
         assert _bundle_tree_bytes(tree) == before
     else:
         assert response.status_code == 201, response.text
