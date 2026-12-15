@@ -850,9 +850,9 @@ export function SessionRightRail({
 
   const deleteEntry = (path: string, isDir: boolean) =>
     modal.confirm({
-      title: `${t.workspace.deleteConfirm} ${
-        isDir ? t.workspace.folderLabel : t.workspace.fileLabel
-      } “${baseName(path)}”？`,
+      title: t.workspace.deleteConfirm
+        .replace('{type}', isDir ? t.workspace.folderLabel : t.workspace.fileLabel)
+        .replace('{name}', () => baseName(path)),
       okText: t.workspace.delete,
       okButtonProps: { danger: true },
       cancelText: t.workspace.cancel,
@@ -921,7 +921,7 @@ export function SessionRightRail({
 
   const deleteMany = (items: { path: string; isDir: boolean }[]) => {
     return modal.confirm({
-      title: `${t.workspace.deleteConfirm} ${items.length} ${t.workspace.selectedItems}？`,
+      title: t.workspace.deleteManyConfirm.replace('{count}', String(items.length)),
       okText: t.workspace.delete,
       okButtonProps: { danger: true },
       cancelText: t.workspace.cancel,

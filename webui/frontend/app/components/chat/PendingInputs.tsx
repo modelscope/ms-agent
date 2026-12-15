@@ -306,7 +306,9 @@ export function PendingInputs({
         <span>
           {t.followUp.pendingTitle}
           {reorderable && (
-            <span className="ml-1">（{t.followUp.reorderHint}）</span>
+            <span className="ml-1">
+              {t.common.parenthesized.replace('{text}', t.followUp.reorderHint)}
+            </span>
           )}
         </span>
         <span className="sr-only" role="status">

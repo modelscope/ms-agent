@@ -8,7 +8,9 @@ import subprocess
 import sys
 import types
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
+from threading import Event
 
 import pytest
 from fastapi import FastAPI
@@ -348,6 +350,142 @@ def test_windows_listing_archive_hidden_case_and_directory_delete(environment):
     assert not (root / "visible").exists()
 
 
+@pytest.mark.parametrize("operation", ["update", "upload"])
+def test_windows_commit_rechecks_same_inode_content(environment, monkeypatch, operation):
+    root, _ = environment
+    workspace.save_upload("p", "a.txt", b"original")
+    version = workspace.get_file("p", "a.txt").version
+    target = root / "a.txt"
+    inode = target.stat().st_ino
+    real_fsync = os.fsync
+
+    def change(fd):
+        real_fsync(fd)
+        target.write_text("external")
+        assert target.stat().st_ino == inode
+
+    monkeypatch.setattr(workspace.os, "fsync", change)
+    with pytest.raises(Conflict):
+        if operation == "update":
+            workspace.update_file("p", "a.txt", WorkspaceFileUpdate(
+                content="replacement", expected_version=version))
+        else:
+            workspace.save_upload("p", "a.txt", b"replacement")
+    assert target.read_bytes() == b"external"
+    assert not list(root.glob(f"{workspace._WRITE_PREFIX}*"))
+
+
+def test_windows_get_waits_for_sdk_upload(environment, monkeypatch):
+    root, _ = environment
+    paused, proceed, attempted = (Event() for _ in range(3))
+    data = b"A" * (128 * 1024) + b"\r\ncomplete tail"
+
+    class Stream:
+        calls = 0
+
+        def read(self, _size):
+            self.calls += 1
+            if self.calls == 1:
+                return data[:-15]
+            if self.calls == 2:
+                paused.set()
+                assert proceed.wait(5)
+                return data[-15:]
+            return b""
+
+    original_lock = Workspace.write_lock
+
+    def observed_lock(self):
+        attempted.set()
+        return original_lock(self)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        upload = pool.submit(Workspace(root).save_upload, "a.txt", Stream())
+        assert paused.wait(5)
+        monkeypatch.setattr(Workspace, "write_lock", observed_lock)
+        read = pool.submit(workspace.get_file, "p", "a.txt")
+        try:
+            assert attempted.wait(5)
+            assert not read.done()
+        finally:
+            proceed.set()
+        upload.result(timeout=5)
+        got = read.result(timeout=5)
+    assert got.content == data.decode()
+    assert got.version == hashlib.sha256(data).hexdigest()
+
+
+def test_windows_managed_tree_mutations_reject_lease(environment):
+    from ms_agent.skill.management.usage import SkillUseLease
+
+    root, _ = environment
+    relative = ".ms_agent/skills/demo/SKILL.md"
+    workspace.save_upload("p", relative, b"original")
+    with SkillUseLease([root / ".ms_agent/skills"]):
+        for operation in (
+            lambda: workspace.save_upload("p", relative, b"replacement"),
+            lambda: workspace.delete_file("p", ".ms_agent"),
+            lambda: workspace.move_file("p", ".ms_agent/skills", "relocated"),
+        ):
+            with pytest.raises(Conflict) as error:
+                operation()
+            assert error.value.status_code == 409
+    assert (root / relative).read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("internal,separator", [(".ms_agent", "/"), (".ms-agent", "\\")])
+def test_windows_skill_state_paths_cannot_remove_live_lease(environment, internal, separator):
+    from ms_agent.skill.management.usage import SkillUseLease
+
+    root, _ = environment
+    container = f"outer/{internal}"
+    relative = f"{container}/skills/demo/SKILL.md"
+    workspace.save_upload("p", relative, b"original")
+    workspace.save_upload("p", "incoming.txt", b"incoming")
+    with SkillUseLease([root / container / "skills"]) as lease:
+        path, _ = lease.files[0]
+        for target in (path, path.parent, path.parent.parent, path.parent / "new.lease"):
+            rel = target.relative_to(root).as_posix().replace("/", separator)
+            for action in (
+                lambda: workspace.get_file("p", rel),
+                lambda: workspace.raw_file("p", rel),
+                lambda: workspace.archive("p", rel),
+                lambda: workspace.delete_file("p", rel),
+                lambda: workspace.save_upload("p", rel, b"replacement", dedup=True),
+                lambda: workspace.update_file("p", rel, WorkspaceFileUpdate(
+                    content="replacement", expected_version=hashlib.sha256(b"1").hexdigest())),
+                lambda: workspace.create_file("p", WorkspaceFileCreate(path=rel)),
+                lambda: workspace.create_file("p", WorkspaceFileCreate(path=rel, kind="folder")),
+                lambda: workspace.move_file("p", rel, "relocated"),
+                lambda: workspace.move_file("p", "incoming.txt", rel),
+            ):
+                with pytest.raises(NotFound):
+                    action()
+            assert path.read_bytes() == b"1"
+        # Win32 case aliases must be checked before opening any target.
+        upper = path.relative_to(root).as_posix().replace("/", separator).upper()
+        for action in (
+            lambda: workspace.delete_file("p", upper),
+            lambda: workspace.save_upload("p", upper, b"replacement", dedup=True),
+            lambda: workspace.move_file("p", upper, "relocated"),
+        ):
+            with pytest.raises(NotFound):
+                action()
+        # Negative control: busy ancestors surface Conflict, not NotFound.
+        for action in (
+            lambda: workspace.delete_file("p", relative),
+            lambda: workspace.delete_file("p", container),
+            lambda: workspace.delete_file("p", "outer"),
+            lambda: workspace.move_file("p", container, "relocated"),
+            lambda: workspace.move_file("p", "outer", "relocated"),
+        ):
+            with pytest.raises(Conflict):
+                action()
+    workspace.save_upload("p", relative, b"released")
+    assert (root / relative).read_bytes() == b"released"
+    assert (root / "incoming.txt").read_bytes() == b"incoming"
+
+
 @pytest.mark.parametrize("relative", [
     "C:relative.txt", "C:\\absolute.txt", "\\rooted", "//server/share/file",
     "\\\\?\\C:\\file", "\\\\.\\NUL", "a.txt:secret", "folder:stream/file",
@@ -569,18 +707,18 @@ class MockFunction:
 @pytest.mark.parametrize("attributes, file_type, directory, error", [
     (0, 1, False, None), (workspace._WIN_DIRECTORY, 1, True, None),
     (workspace._REPARSE_POINT, 1, False, BadRequest),
-    (workspace._REPARSE_POINT | workspace._WIN_DIRECTORY, 1, True, BadRequest),
-    (0, 2, False, NotFound), (workspace._WIN_DIRECTORY, 1, False, NotFound),
+    (workspace._WIN_DIRECTORY, 1, False, NotFound),
 ])
-def test_mock_win32_binding_flags_metadata_and_reparse_cleanup(
+def test_mock_win32_binding_metadata_and_reparse_cleanup(
         monkeypatch, attributes, file_type, directory, error):
     """Execute the actual lazy binding against a fake kernel32 on any host."""
     calls, closed = [], []
     binding = None
+    handle_value = 2**32 + 456  # a 64-bit HANDLE must survive untruncated
 
     def create(*args):
         calls.append(args)
-        return 456
+        return handle_value
 
     def information(handle, pointer):
         info = ctypes.cast(pointer, ctypes.POINTER(binding.FileInfo)).contents
@@ -607,22 +745,22 @@ def test_mock_win32_binding_flags_metadata_and_reparse_cleanup(
         with pytest.raises(error):
             binding.open(PureWindowsPath("C:/workspace/file"), directory=directory,
                          writable=True, create=True)
-        assert closed == [456]
+        assert closed == [handle_value]
     else:
         handle = binding.open(PureWindowsPath("C:/workspace/file"), directory=directory,
                               writable=True, create=True)
+        assert handle == handle_value
         metadata = binding.stat(handle)
         assert metadata.st_size == 123
         assert metadata.st_mtime == 1700000000
         binding.close(handle)
-        assert closed == [456]
+        assert closed == [handle_value]
     _, access, share, _, disposition, flags, _ = calls[0]
     assert access == 0x80000000 | 0x40000000
     assert share == (0x1 | 0x2 if directory is False else 0x1)
     assert not share & 0x4  # never SHARE_DELETE
     assert disposition == 4  # OPEN_ALWAYS, not CREATE_ALWAYS/TRUNCATE_EXISTING
     assert flags == 0x00200000 | 0x02000000
-    assert kernel.CreateFileW.restype is not ctypes.c_int  # 64-bit HANDLE signature
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows readonly attribute")

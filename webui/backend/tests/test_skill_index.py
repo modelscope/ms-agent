@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import watchfiles.main as watchfiles_main
 
 from app.backends.ms_agent import skill_index as skill_index_module
 from app.backends.ms_agent.skill_change_tracker import (
@@ -26,13 +25,23 @@ def _make_skill(root: Path, skill_id: str):
     return skill
 
 
-def _wait_for_scope_generation(
-    tracker, scope: str, previous: int, timeout: float = 3.0, *, received=None
-):
+def _home(tmp_path, monkeypatch, name='home'):
+    home_dir = tmp_path / name
+    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    return home_dir
+
+
+def _idle_watch(*_args, **kwargs):
+    yield set()
+    kwargs['stop_event'].wait()
+
+
+def _wait_for_scope_generation(tracker, scope: str, previous: int, timeout: float = 3.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         snapshot = tracker.snapshot(scope)
-        if snapshot.generation > previous and (received is None or received()):
+        if snapshot.generation > previous:
             return snapshot
         time.sleep(0.02)
     raise AssertionError("skill watcher did not publish the change")
@@ -121,19 +130,16 @@ def test_skill_marker_sees_edit_and_delete_without_watcher_event(tmp_path, monke
 @pytest.mark.parametrize('failed', [False, True])
 def test_untrusted_scope_rediscovers_nested_additions_and_removals(
         tmp_path, monkeypatch, failed):
-    home_dir = tmp_path / 'home'
+    home_dir = _home(tmp_path, monkeypatch)
     tree = home_dir / 'skills'
     alpha = _make_skill(tree / 'group', 'alpha')
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
     monkeypatch.setattr('ms_agent.config.skills_manager.global_standard_skills_tree',
                         lambda: tmp_path / 'missing-standard')
 
-    def unavailable_watch(*_args, **kwargs):
+    def unavailable_watch(*args, **kwargs):
         if failed:
             raise OSError('watch unavailable')
-        yield set()
-        kwargs['stop_event'].wait()
+        yield from _idle_watch(*args, **kwargs)
 
     tracker = SkillChangeTracker(watch_fn=unavailable_watch)
     index = SkillIndex(tracker)
@@ -163,20 +169,14 @@ def test_deleted_external_project_releases_project_and_runtime_watchers(
     from app.backends.ms_agent.bootstrap import bootstrap
     from app.schemas.project import ProjectCreate
 
-    home_dir = tmp_path / 'home'
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    _home(tmp_path, monkeypatch)
     monkeypatch.setattr('ms_agent.config.skills_manager.global_standard_skills_tree',
                         lambda: tmp_path / 'missing-standard')
     monkeypatch.setattr('ms_agent.skill.catalog.BUILTIN_SKILLS_DIR', tmp_path / 'missing-builtins')
     monkeypatch.setattr('ms_agent.skill.catalog.USER_SKILLS_DIR', tmp_path / 'missing-user')
     bootstrap()
 
-    def idle_watch(*_args, **kwargs):
-        yield set()
-        kwargs['stop_event'].wait()
-
-    tracker = SkillChangeTracker() if native else SkillChangeTracker(watch_fn=idle_watch)
+    tracker = SkillChangeTracker() if native else SkillChangeTracker(watch_fn=_idle_watch)
     index = SkillIndex(tracker)
     monkeypatch.setattr(skill_index_module, 'skill_index', index)
     try:
@@ -214,9 +214,7 @@ def test_started_snapshot_cannot_recreate_deleted_project(
     from app.backends.ms_agent import projects
     from ms_agent.skill.management.models import SkillManagementError
 
-    home_dir = tmp_path / 'home'
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
+    _home(tmp_path, monkeypatch)
     manager = skill_index_module.pm()
     project = manager.create('snapshot-delete', init_workspace=False)
     project_dir = Path(project.path)
@@ -287,15 +285,13 @@ def test_release_rejects_inflight_project_and_runtime_snapshots(
         tmp_path, monkeypatch, phase, release_prefix, warm):
     from ms_agent.project import ProjectManager
 
-    home_dir = tmp_path / 'home'
+    home_dir = _home(tmp_path, monkeypatch)
     _make_skill(home_dir / 'skills', 'global-skill')
     external = tmp_path / 'external'
     _make_skill(external / '.ms_agent/skills', 'alpha')
     other_dir = tmp_path / 'other'
     _make_skill(other_dir / '.ms_agent/skills', 'other-skill')
     source = _make_skill(tmp_path / 'yaml-skills', 'beta')
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
     monkeypatch.setattr('ms_agent.skill.catalog.BUILTIN_SKILLS_DIR',
                         tmp_path / 'missing-builtins')
     monkeypatch.setattr('ms_agent.skill.catalog.USER_SKILLS_DIR',
@@ -306,11 +302,7 @@ def test_release_rejects_inflight_project_and_runtime_snapshots(
     config = SimpleNamespace(sources=[SimpleNamespace(
         type='local', path=str(source.parent), enabled=True)], auto_discover=False)
 
-    def idle_watch(*_args, **kwargs):
-        yield set()
-        kwargs['stop_event'].wait()
-
-    tracker = SkillChangeTracker(watch_fn=idle_watch)
+    tracker = SkillChangeTracker(watch_fn=_idle_watch)
     index = SkillIndex(tracker)
     scope, runtime_scope = f'project:{project.id}', f'runtime:{project.id}'
     waiting, proceed, released = (threading.Event() for _ in range(3))
@@ -407,12 +399,10 @@ def test_released_scope_can_reactivate_only_a_matching_live_project(
         tmp_path, monkeypatch, release_prefix, reopen):
     from ms_agent.project import ProjectManager
 
-    home_dir = tmp_path / 'home'
+    home_dir = _home(tmp_path, monkeypatch)
     _make_skill(home_dir / 'skills', 'global-skill')
     external = tmp_path / 'external'
     _make_skill(external / '.ms_agent/skills', 'alpha')
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
     manager = ProjectManager(str(home_dir), auto_initialize=False)
     project = manager.open_folder(str(external))
     tracker = _StaticTracker()
@@ -477,69 +467,35 @@ def test_unchanged_scope_has_one_builder_for_concurrent_reads(tmp_path, monkeypa
 
 
 def test_runtime_tracks_local_sources_outside_managed_scope(tmp_path, monkeypatch):
-    home_dir = tmp_path / "home"
+    _home(tmp_path, monkeypatch)
     project_dir = tmp_path / "project"
     source = _make_skill(tmp_path / "yaml-skills", "alpha")
     project_dir.mkdir()
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    # Deterministic event delivery without observing watchfiles internals.
+    monkeypatch.setenv('WATCHFILES_FORCE_POLLING', 'true')
     project = skill_index_module.pm().open_folder(str(project_dir))
-    monkeypatch.setattr(skill_index_module, "home", lambda: str(home_dir))
-
-    from ms_agent.skill import catalog as catalog_module
-
-    monkeypatch.setattr(
-        catalog_module, "BUILTIN_SKILLS_DIR", tmp_path / "missing-builtins"
-    )
-    monkeypatch.setattr(
-        catalog_module, "USER_SKILLS_DIR", tmp_path / "missing-user-skills"
-    )
-    config = SimpleNamespace(
-        sources=[
-            SimpleNamespace(
-                type="local",
-                path=str(source.parent),
-                enabled=True,
-            )
-        ],
-        auto_discover=False,
-    )
-    backends = []
-    paths = set()
-    original_notify = watchfiles_main.RustNotify
-    original_prepare = watchfiles_main._prep_changes
-
-    def _observe_notify(*args, **kwargs):
-        watcher = original_notify(*args, **kwargs)
-        backends.append(repr(watcher))
-        return watcher
-
-    def _observe_changes(*args, **kwargs):
-        changes = original_prepare(*args, **kwargs)
-        paths.update(path for _change, path in changes)
-        return changes
-
-    monkeypatch.setattr(watchfiles_main, "RustNotify", _observe_notify)
-    monkeypatch.setattr(watchfiles_main, "_prep_changes", _observe_changes)
+    monkeypatch.setattr('ms_agent.skill.catalog.BUILTIN_SKILLS_DIR',
+                        tmp_path / 'missing-builtins')
+    monkeypatch.setattr('ms_agent.skill.catalog.USER_SKILLS_DIR',
+                        tmp_path / 'missing-user-skills')
+    config = SimpleNamespace(sources=[SimpleNamespace(
+        type='local', path=str(source.parent), enabled=True)], auto_discover=False)
     tracker = SkillChangeTracker()
     index = SkillIndex(tracker)
     try:
         first = index.runtime_snapshot(project.id, str(project_dir), config)
         initial = tracker.snapshot(f"runtime:{project.id}")
         assert initial.ready
+        # Until an event verifies delivery the snapshot stays untrusted, so
+        # consumers keep the full-sync fail-safe instead of trusting the cache.
         assert not first.trusted or not initial.fail_safe
-        backend = (
-            "Poll(" if watchfiles_main._default_force_polling(None) else "Recommended("
-        )
-        assert backends and all(backend in value for value in backends)
 
-        reference = source / "reference.md"
-        reference.write_text("changed", encoding="utf-8")
+        (source / "reference.md").write_text("changed", encoding="utf-8")
         changed = _wait_for_scope_generation(
-            tracker, f"runtime:{project.id}", initial.generation,
-            received=lambda: str(reference.resolve()) in paths,
-        )
+            tracker, f"runtime:{project.id}", initial.generation)
         second = index.runtime_snapshot(project.id, str(project_dir), config)
 
+        assert changed.events >= 1
         assert not changed.fail_safe
         assert second.trusted
         assert second.token != first.token
@@ -552,24 +508,18 @@ def test_unverified_runtime_watch_keeps_full_sync_for_unchanged_tokens(tmp_path,
     from ms_agent.skill import catalog
     from ms_agent.tui import managed_config
 
-    home_dir = tmp_path / "home"
+    _home(tmp_path, monkeypatch)
     project_dir = tmp_path / "project"
     source = _make_skill(tmp_path / "yaml-skills", "alpha")
     project_dir.mkdir()
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
     project = skill_index_module.pm().open_folder(str(project_dir))
-    monkeypatch.setattr(skill_index_module, "home", lambda: str(home_dir))
     monkeypatch.setattr(catalog, "BUILTIN_SKILLS_DIR", tmp_path / "missing-builtins")
     monkeypatch.setattr(catalog, "USER_SKILLS_DIR", tmp_path / "missing-user-skills")
     monkeypatch.setattr(managed_config, "merge_skills_into_config", lambda *_args: None)
     config = SimpleNamespace(sources=[SimpleNamespace(type="local", path=str(source.parent),
                                                       enabled=True)], auto_discover=False)
 
-    def idle_watch(*_args, **kwargs):
-        yield set()
-        kwargs["stop_event"].wait()
-
-    tracker = SkillChangeTracker(watch_fn=idle_watch)
+    tracker = SkillChangeTracker(watch_fn=_idle_watch)
     index = SkillIndex(tracker)
     monkeypatch.setattr(skill_index_module, "skill_index", index)
     forced = []
@@ -590,12 +540,10 @@ def test_unverified_runtime_watch_keeps_full_sync_for_unchanged_tokens(tmp_path,
 
 
 def test_remote_runtime_source_keeps_legacy_full_sync_mode(tmp_path, monkeypatch):
-    home_dir = tmp_path / "home"
+    _home(tmp_path, monkeypatch)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
     project = skill_index_module.pm().open_folder(str(project_dir))
-    monkeypatch.setattr(skill_index_module, "home", lambda: str(home_dir))
     config = SimpleNamespace(
         sources=[
             SimpleNamespace(
@@ -640,8 +588,7 @@ def test_snapshot_waits_for_content_without_holding_index(
     from ms_agent.project import manager as project_manager_module
     from ms_agent.skill.management import usage
 
-    home_dir = tmp_path / 'home'
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    home_dir = _home(tmp_path, monkeypatch)
     project_path = None if layout == 'global' else str(tmp_path / 'project')
     project = (skill_index_module.pm().open_folder(project_path)
                if project_path is not None else None)
@@ -655,8 +602,6 @@ def test_snapshot_waits_for_content_without_holding_index(
         tree.mkdir(parents=True)
     if initially_present:
         _make_skill(tree, 'old')
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
     index = SkillIndex(_StaticTracker())
     index.snapshot(scope, project_path)
     holding, waiting, proceed = (threading.Event() for _ in range(3))
@@ -725,8 +670,7 @@ def test_install_and_index_share_real_multisource_gate_order(
                                            SkillManagementService, SkillScope)
     from ms_agent.skill.management import usage
 
-    home_dir = tmp_path / 'm-home'
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
+    home_dir = _home(tmp_path, monkeypatch, 'm-home')
     project_path = None if layout == 'global' else str(tmp_path / 'm-project')
     project = (skill_index_module.pm().open_folder(project_path)
                if project_path is not None else None)
@@ -740,8 +684,6 @@ def test_install_and_index_share_real_multisource_gate_order(
     _make_skill(source_z, 'zeta')
     upstream = tmp_path / 'upstream'
     _make_skill(upstream, 'installed')
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
     monkeypatch.setattr(
         'ms_agent.config.skills_manager.global_standard_skills_tree',
         lambda: tmp_path / 'missing-standard')
@@ -809,12 +751,10 @@ def test_index_reads_ordinary_readonly_skills_without_creating_state(
     from ms_agent.config.skills_manager import SkillsConfigManager
     from ms_agent.skill.management import usage
 
-    home_dir = tmp_path / 'home'
+    home_dir = _home(tmp_path, monkeypatch)
     parent = tmp_path / parent_name
     tree = parent / 'skills'
     _make_skill(tree, 'ordinary')
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
     monkeypatch.setattr(
         'ms_agent.config.skills_manager.global_standard_skills_tree',
         lambda: tree if parent_name == '.agents' else tmp_path / 'missing')
@@ -846,11 +786,9 @@ def test_snapshot_rechecks_new_configured_source_before_index(tmp_path, monkeypa
     from ms_agent.config.skills_manager import SkillsConfigManager
     from ms_agent.skill.management import usage
 
-    home_dir = tmp_path / 'home'
+    home_dir = _home(tmp_path, monkeypatch)
     extra = tmp_path / 'extra/.ms_agent/skills'
     _make_skill(extra, 'extra')
-    monkeypatch.setenv('MS_AGENT_HOME', str(home_dir))
-    monkeypatch.setattr(skill_index_module, 'home', lambda: str(home_dir))
     index = SkillIndex(_StaticTracker())
     original_read = usage.skill_read
     calls = []

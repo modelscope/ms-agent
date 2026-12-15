@@ -58,7 +58,10 @@
   "common": {
     "noData": "暂无数据",
     "viewPreview": "预览",
-    "viewCode": "源码"
+    "viewCode": "源码",
+    "colon": "：",
+    "listSeparator": "、",
+    "parenthesized": "（{text}）"
   },
   "nav": {
     "newChat": "开启新对话",
@@ -495,7 +498,8 @@
     "downloadUnauthorized": "下载未获授权，请刷新页面后重试",
     "downloadEmpty": "没有可下载的文件",
     "delete": "删除",
-    "deleteConfirm": "确认删除",
+    "deleteConfirm": "确认删除{type}“{name}”？",
+    "deleteManyConfirm": "确认删除 {count} 项？",
     "fileLabel": "文件",
     "folderLabel": "文件夹",
     "cancel": "取消",

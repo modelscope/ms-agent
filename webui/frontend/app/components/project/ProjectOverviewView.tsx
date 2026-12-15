@@ -889,7 +889,9 @@ function WorkspacePanel({
                         {t.workspace.download}
                       </button>
                       <Popconfirm
-                        title={`${t.workspace.deleteConfirm}${record.kind === 'folder' ? t.workspace.folderLabel : t.workspace.fileLabel} ${record.path.slice(currentPath.length)}?`}
+                        title={t.workspace.deleteConfirm
+                          .replace('{type}', record.kind === 'folder' ? t.workspace.folderLabel : t.workspace.fileLabel)
+                          .replace('{name}', () => record.path.slice(currentPath.length))}
                         onConfirm={async () => {
                           if (record.kind === 'folder') {
                             // Delete all files under this folder

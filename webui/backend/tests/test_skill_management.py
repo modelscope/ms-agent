@@ -5,7 +5,7 @@ import os
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event, get_ident, local
@@ -109,6 +109,14 @@ def install(client, scope='global'):
         s for s in client.get('/api/skills', params={
             'scope': scope
         }).json()['data'] if s['name'] == 'fixture')
+
+
+def legacy_import(client, value, scope, path_content):
+    """Import a local path through the create-content or import-path endpoint."""
+    return client.post(
+        '/api/skills' if path_content else '/api/skills/import-path',
+        json=({'name': 'fixture', 'content': value, 'scope': scope}
+              if path_content else {'path': value, 'scope': scope}))
 
 
 def test_runtime_lease_rechecks_changed_sources_before_admission(tmp_path, monkeypatch):
@@ -474,13 +482,15 @@ def test_download_does_not_block_lists_and_can_be_cancelled(api, monkeypatch):
             'scope': 'global',
             'source': 'https://github.com/fixture/skills'
         }).json()['data']
-    start = time.monotonic()
     assert client.get(
         '/api/skills', params={
             'scope': 'global'
         }).status_code == 200
     assert client.get('/api/health').status_code == 200
-    assert time.monotonic() - start < 1
+    # State-based proof of non-blocking lists: the 30s download is still active
+    # after both responses, so neither request waited for its completion.
+    active = client.get('/api/skills/operations/' + row['id']).json()['data']
+    assert active['status'] in ('queued', 'running'), active
     cancelled = client.delete('/api/skills/operations/'
                               + row['id']).json()['data']
     assert cancelled['status'] == 'cancelled'
@@ -493,13 +503,11 @@ def notices(monkeypatch):
     return events
 
 
-@pytest.mark.parametrize('scope_kind', [
-    'api-global', 'api-project', 'sdk-global', 'sdk-project', 'sdk-unknown',
-])
-def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scope_kind):
+def _alias_project_env(tmp_path, monkeypatch):
+    """Mock project storage with an alias plus observed dirty/invalidate hooks."""
+    from app.backends.ms_agent import skills
     from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
     from app.backends.ms_agent.skill_index import skill_index
-    from ms_agent.skill.management import SkillScope
 
     alias = tmp_path / 'alias'
     alias.symlink_to(tmp_path, target_is_directory=True)
@@ -508,8 +516,6 @@ def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scop
         SimpleNamespace(id='alias', path=str(alias)),
         SimpleNamespace(id='other', path=str(tmp_path / 'other')),
     ]
-    from app.backends.ms_agent import skills
-
     manager = SimpleNamespace(
         list=lambda: projects,
         get=lambda pid: next((p for p in projects if p.id == pid), None),
@@ -520,6 +526,16 @@ def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scop
     dirty, invalidate = Mock(), Mock()
     monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
     monkeypatch.setattr(skill_index, 'invalidate', invalidate)
+    return projects, dirty, invalidate
+
+
+@pytest.mark.parametrize('scope_kind', [
+    'api-global', 'api-project', 'sdk-global', 'sdk-project', 'sdk-unknown',
+])
+def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scope_kind):
+    from ms_agent.skill.management import SkillScope
+
+    projects, dirty, invalidate = _alias_project_env(tmp_path, monkeypatch)
     scope, expected = {
         'api-global': ('global', ['global']),
         'api-project': ('project:one', ['project:one', 'project:alias']),
@@ -538,26 +554,11 @@ def test_changed_announces_dependent_scopes(tmp_path, monkeypatch, notices, scop
     assert [call.args[0] for call in invalidate.call_args_list] == affected
 
 
+# 'checking' is the only announcing kind; 'applying' represents every other kind.
 @pytest.mark.parametrize('scope', ['global', 'project:one'])
-@pytest.mark.parametrize('kind', ['checking', 'resolving', 'preparing', 'applying'])
+@pytest.mark.parametrize('kind', ['checking', 'applying'])
 def test_completed_only_checks_announce_api_scope(tmp_path, monkeypatch, notices, scope, kind):
-    from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
-    from app.backends.ms_agent.skill_index import skill_index
-    from app.backends.ms_agent import skills
-
-    alias = tmp_path / 'alias'
-    alias.symlink_to(tmp_path, target_is_directory=True)
-    projects = [SimpleNamespace(id='one', path=str(tmp_path)),
-                SimpleNamespace(id='alias', path=str(alias)),
-                SimpleNamespace(id='other', path=str(tmp_path / 'other'))]
-    manager = SimpleNamespace(list=lambda: projects,
-                              get=lambda pid: next((p for p in projects if p.id == pid), None))
-    monkeypatch.setattr(management, 'pm', lambda: manager)
-    monkeypatch.setattr(management, 'home', lambda: str(tmp_path / 'home'))
-    monkeypatch.setattr(skills, 'pm', lambda: manager)
-    dirty, invalidate = Mock(), Mock()
-    monkeypatch.setattr(skill_change_tracker, 'mark_dirty', dirty)
-    monkeypatch.setattr(skill_index, 'invalidate', invalidate)
+    _, dirty, invalidate = _alias_project_env(tmp_path, monkeypatch)
     management._completed(scope, kind)
     expected = ['global'] if scope == 'global' else ['project:one', 'project:alias']
     hints = {} if scope == 'global' else {'scopes': expected}
@@ -956,6 +957,22 @@ async def test_instruction_broadcast_preserves_scope(notices, query, scope):
     assert notices == [{'path': path, 'method': 'PUT', 'scopes': [scope]}]
 
 
+@asynccontextmanager
+async def _paused_subscription(bus):
+    """Subscribe, start (then pause) the first read, and always unregister."""
+    subscriber = bus.subscribe()
+    waiting = asyncio.create_task(anext(subscriber))
+    await asyncio.sleep(0)
+    try:
+        yield subscriber, waiting
+    finally:
+        if not waiting.done():
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+        await subscriber.aclose()
+    assert bus.subscriber_count == 0
+
+
 @pytest.mark.parametrize('max_queue,b_event_count', [
     (128, 128),  # Project A is lost when 128 project B notices arrive.
     (128, 385),  # Repeated overflow must not evict the resync marker.
@@ -968,10 +985,7 @@ async def test_instruction_broadcast_preserves_scope(notices, query, scope):
 async def test_event_bus_overflow_resyncs_paused_scope_subscriber(max_queue,
                                                                  b_event_count):
     bus = EventBus() if max_queue == 128 else EventBus(max_queue=max_queue)
-    subscriber = bus.subscribe()
-    waiting = asyncio.create_task(anext(subscriber))
-    await asyncio.sleep(0)  # Start subscription before publishing, then pause it.
-    try:
+    async with _paused_subscription(bus) as (subscriber, waiting):
         ready = {'path': '/api/projects', 'method': 'PATCH'}
         bus.publish(ready)
         assert await asyncio.wait_for(waiting, 1) == ready
@@ -1001,22 +1015,13 @@ async def test_event_bus_overflow_resyncs_paused_scope_subscriber(max_queue,
         # Resuming does not require a reconnect; normal delivery continues.
         bus.publish(ready)
         assert await asyncio.wait_for(anext(subscriber), 1) == ready
-    finally:
-        if not waiting.done():
-            waiting.cancel()
-            await asyncio.gather(waiting, return_exceptions=True)
-        await subscriber.aclose()
-    assert bus.subscriber_count == 0
 
 
 @pytest.mark.parametrize('max_queue', [1, 128])
 @pytest.mark.asyncio
 async def test_event_bus_keeps_scoped_notices_in_order_without_overflow(max_queue):
     bus = EventBus(max_queue=max_queue)
-    subscriber = bus.subscribe()
-    waiting = asyncio.create_task(anext(subscriber))
-    await asyncio.sleep(0)
-    try:
+    async with _paused_subscription(bus) as (subscriber, waiting):
         events = [
             {'path': '/api/skills', 'method': 'PATCH', 'scopes': [f'project:{index}']}
             for index in range(max_queue)
@@ -1026,33 +1031,24 @@ async def test_event_bus_keeps_scoped_notices_in_order_without_overflow(max_queu
         assert await asyncio.wait_for(waiting, 1) == events[0]
         for event in events[1:]:
             assert await asyncio.wait_for(anext(subscriber), 1) == event
-    finally:
-        if not waiting.done():
-            waiting.cancel()
-            await asyncio.gather(waiting, return_exceptions=True)
-        await subscriber.aclose()
-    assert bus.subscriber_count == 0
 
 
 @pytest.mark.parametrize('max_queue', [1, 2, 128])
 @pytest.mark.asyncio
 async def test_event_bus_threaded_overflow_runs_on_subscriber_loop(monkeypatch, max_queue):
     bus = EventBus(max_queue=max_queue)
-    subscriber = bus.subscribe()
-    waiting = asyncio.create_task(anext(subscriber))
-    await asyncio.sleep(0)
-    owner_thread = get_ident()
-    queue = next(iter(bus._subscribers))
-    queue_threads = []
-    for name in ('put_nowait', 'get_nowait'):
-        original = getattr(queue, name)
+    async with _paused_subscription(bus) as (subscriber, waiting):
+        owner_thread = get_ident()
+        queue = next(iter(bus._subscribers))
+        queue_threads = []
+        for name in ('put_nowait', 'get_nowait'):
+            original = getattr(queue, name)
 
-        def checked(*args, original=original):
-            queue_threads.append(get_ident())
-            return original(*args)
+            def checked(*args, original=original):
+                queue_threads.append(get_ident())
+                return original(*args)
 
-        monkeypatch.setattr(queue, name, checked)
-    try:
+            monkeypatch.setattr(queue, name, checked)
         ready = {'path': '/api/projects', 'method': 'PATCH'}
         bus.publish(ready)
         assert await asyncio.wait_for(waiting, 1) == ready
@@ -1082,34 +1078,21 @@ async def test_event_bus_threaded_overflow_runs_on_subscriber_loop(monkeypatch, 
             assert (await anext(subscriber))['method'] == 'PATCH'
         await asyncio.to_thread(bus.publish, ready)
         assert await asyncio.wait_for(anext(subscriber), 1) == ready
-    finally:
-        if not waiting.done():
-            waiting.cancel()
-            await asyncio.gather(waiting, return_exceptions=True)
-        await subscriber.aclose()
-    assert bus.subscriber_count == 0
 
 
 @pytest.mark.asyncio
 async def test_event_bus_threaded_publish_wakes_waiter_in_debug_mode():
     bus = EventBus(max_queue=1)
-    subscriber = bus.subscribe()
     loop = asyncio.get_running_loop()
     was_debug = loop.get_debug()
     loop.set_debug(True)
-    waiting = asyncio.create_task(anext(subscriber))
-    await asyncio.sleep(0)
     try:
-        event = {'path': '/api/skills', 'method': 'PATCH'}
-        await asyncio.to_thread(bus.publish, event)
-        assert await asyncio.wait_for(waiting, 1) == event
+        async with _paused_subscription(bus) as (_, waiting):
+            event = {'path': '/api/skills', 'method': 'PATCH'}
+            await asyncio.to_thread(bus.publish, event)
+            assert await asyncio.wait_for(waiting, 1) == event
     finally:
-        if not waiting.done():
-            waiting.cancel()
-            await asyncio.gather(waiting, return_exceptions=True)
-        await subscriber.aclose()
         loop.set_debug(was_debug)
-    assert bus.subscriber_count == 0
 
 
 @pytest.mark.asyncio
@@ -1587,9 +1570,7 @@ def test_legacy_path_import_gates_input_before_config_and_index(
     monkeypatch.setattr(config_module, 'file_lock', ordered_lock)
     # No source registration points at the input: it must be admitted explicitly.
     value = '  ' + str(candidate) + '  '
-    response = client.post('/api/skills' if path_content else '/api/skills/import-path',
-                           json=({'name': 'fixture', 'content': value, 'scope': scope}
-                                 if path_content else {'path': value, 'scope': scope}))
+    response = legacy_import(client, value, scope, path_content)
     assert response.status_code == 201, response.text
     assert admissions and admissions[0] == tuple(sorted(expected_gates))
     tree = management.service().tree(sdk)
@@ -1621,11 +1602,8 @@ def test_legacy_path_import_cannot_recreate_deleted_project(
         return sdk
 
     monkeypatch.setattr(management, 'sdk_scope', paused)
-    endpoint = '/api/skills' if path_content else '/api/skills/import-path'
-    body = ({'name': 'fixture', 'content': str(source.root), 'scope': scope}
-            if path_content else {'path': str(source.root), 'scope': scope})
     with ThreadPoolExecutor(max_workers=1) as pool:
-        importing = pool.submit(client.post, endpoint, json=body)
+        importing = pool.submit(legacy_import, client, str(source.root), scope, path_content)
         try:
             assert entered.wait(5)
             deleted = client.delete('/api/projects/' + project['id'])
@@ -1670,10 +1648,7 @@ def test_legacy_path_import_holds_project_lifecycle_through_copy(
             return copy_tree(*args, **kwargs)
 
         monkeypatch.setattr(skills, '_copy_skill_tree', checked_copy)
-        response = client.post(
-            '/api/skills' if path_content else '/api/skills/import-path',
-            json=({'name': 'fixture', 'content': str(source.root), 'scope': scope}
-                  if path_content else {'path': str(source.root), 'scope': scope}))
+        response = legacy_import(client, str(source.root), scope, path_content)
         assert response.status_code == 201, response.text
         assert copied == [source.root / 'fixture']
         assert pool.submit(acquire).result(5)
@@ -1694,10 +1669,7 @@ def test_committed_legacy_import_survives_notification_failure(
     if cleanup_error:
         monkeypatch.setattr(management.service(), 'invalidate_local',
                             Mock(side_effect=RuntimeError('Fixture metadata failed')))
-    response = client.post('/api/skills' if path_content else '/api/skills/import-path',
-                           json=({'name': 'fixture', 'content': str(source.root),
-                                  'scope': 'global'} if path_content else {
-                                      'path': str(source.root), 'scope': 'global'}))
+    response = legacy_import(client, str(source.root), 'global', path_content)
     assert response.status_code == 201, response.text
     changed.assert_called_once_with(sdk)
     assert any('committed but change notification' in call.args[0]

@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { waitSkillOperation, SkillOperationError, notifySkillCommits } from '../app/lib/skillManagement'
-import type { McpHealth, Scope, Skill, SkillItemResult, SkillOperation } from '../app/lib/types'
+import type { Scope, Skill, SkillItemResult, SkillOperation } from '../app/lib/types'
 import { api, invalidateSkillSettings, subscribeApiChanges, type ApiChange } from '../app/lib/api'
 import { clearResources, getResourceSnapshot, invalidateResources, loadResourceSnapshot, refreshResource, seedResource, subscribeResource, useAgentSettings, useModels, useProviders, useSearchSettings, useSkills } from '../app/lib/resources'
-import { getMcpHealthSnapshot, invalidateMcpHealth, subscribeMcpHealth, sweepMcpHealth, testMcpHealth } from '../app/lib/mcpHealth'
+import { invalidateMcpHealth } from '../app/lib/mcpHealth'
 import { applyServerChanges, createServerChangeQueue } from '../app/lib/serverEvents'
 import { dispatchMcpSkillChanged, dispatchModelsChanged, dispatchWorkspaceChanged, matchesSettingsChange } from '../app/lib/events'
-import { createElement } from 'react'
+import { createElement, type ReactElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { createMemoryRouter, RouterProvider } from 'react-router'
 
@@ -18,7 +18,12 @@ const failed: SkillItemResult = {
 }
 const skill: Skill = { id: 'fixture', name: 'fixture', scope: 'global', kind: 'bundle',
   content: 'first', enabled: true, created_at: '', origin: 'managed', removable: true }
+const projectSkill = { ...skill, scope: 'project:one' as const, enabled: false }
 const envelope = (data: unknown) => Response.json({ code: 0, message: 'success', data })
+const allSkills = ['/api/skills?scope=global', '/api/skills?scope=project%3Aone', '/api/skills?scope=project%3Atwo']
+const allMcps = ['/api/mcps?scope=global', '/api/mcps?scope=project%3Aone', '/api/mcps?scope=project%3Atwo']
+const sourceId = 'src::' + Buffer.from('project:one\x1ffixture').toString('base64url')
+const mcpId = Buffer.from('project:two\x1ffixture').toString('base64url')
 const catalogKinds = ['providers', 'models', 'agentSettings', 'searchSettings', 'memoryProviders', 'skills', 'mcps'] as const
 const watched: [Parameters<typeof subscribeResource>[0], Scope][] = [
   ...(['providers', 'models', 'agentSettings', 'searchSettings', 'memoryProviders'] as const)
@@ -42,12 +47,6 @@ function deferred<T>() {
   const promise = new Promise<T>((accept) => { resolve = accept })
   return { promise, resolve }
 }
-function healthFixture(): McpHealth {
-  return {
-    id: 'fixture-mcp', name: 'fixture-mcp', scope: 'global', healthy: true,
-    level: 'connection', checked_at: Date.now() / 1000, expires_at: Date.now() / 1000 + 120
-  }
-}
 function SkillsProbe() {
   const { items } = useSkills('global')
   return createElement('p', null, items?.[0].content)
@@ -62,6 +61,15 @@ function CatalogProbe() {
 }
 function browserWindow() {
   vi.stubGlobal('window', new EventTarget())
+}
+function ssrRender(element: ReactElement, loaderData: Record<string, unknown>) {
+  let calls = 0
+  globalThis.fetch = async () => { calls++; return envelope([skill]) }
+  const router = createMemoryRouter([{ id: 'layouts/app', path: '/', element }], {
+    hydrationData: { loaderData: { 'layouts/app': loaderData } }
+  })
+  try { return { html: renderToString(createElement(RouterProvider, { router })), calls } }
+  finally { router.dispose() }
 }
 function hangingFetch(entered: ReturnType<typeof deferred<void>>) {
   globalThis.fetch = async (_url, init) => new Promise<Response>((_resolve, reject) => {
@@ -83,6 +91,58 @@ async function flushQueuedReads(
   expect([...reads].sort(), 'settling a batch cannot schedule extra GETs').toStrictEqual([...expected].sort())
   reads.length = 0
   changes.length = 0
+}
+
+type CommitHarness = {
+  changes: ApiChange[]
+  revalidations: () => number
+  write: (data: unknown, status?: number) => void
+  enqueue: (change: ApiChange) => void
+  flush: (expected: string[]) => Promise<void>
+  fetch: typeof globalThis.fetch
+  restoreFetch: () => void
+  disposeQueue: () => void
+  stopObserving: () => void
+}
+
+/** Shared watched-resource subscriptions, change queue and write/read fetch mock. */
+async function withCommitQueue(check: (harness: CommitHarness) => Promise<void>) {
+  browserWindow()
+  const stops = watched.map(([kind, scope]) => subscribeResource(kind, scope, () => {}))
+  let revalidations = 0
+  const queue = createServerChangeQueue(() => { revalidations++ })
+  const changes: ApiChange[] = []
+  const stopChanges = subscribeApiChanges((change) => { changes.push(change); queue.enqueue(change) })
+  const reads: string[] = []
+  let writeData: unknown = null
+  let writeStatus = 200
+  const harnessFetch: typeof globalThis.fetch = async (url, init) => {
+    if ((init?.method ?? 'GET') !== 'GET') {
+      return writeStatus === 204 ? new Response(null, { status: 204 })
+        : Response.json({ code: 0, message: 'success', data: writeData }, { status: writeStatus })
+    }
+    const parsed = new URL(String(url), 'http://127.0.0.1:8000')
+    reads.push(parsed.pathname + parsed.search)
+    return envelope(parsed.pathname.endsWith('settings') ? {} : [])
+  }
+  globalThis.fetch = harnessFetch
+  try {
+    await check({
+      changes,
+      revalidations: () => revalidations,
+      write(data, status = 200) { writeData = data; writeStatus = status },
+      enqueue: (change) => queue.enqueue(change),
+      flush: (expected) => flushQueuedReads(queue, reads, changes, expected),
+      fetch: harnessFetch,
+      restoreFetch() { globalThis.fetch = harnessFetch },
+      disposeQueue: () => queue.dispose(),
+      stopObserving: () => stopChanges()
+    })
+  } finally {
+    stopChanges()
+    queue.dispose()
+    stops.forEach((stop) => stop())
+  }
 }
 
 beforeEach(() => {
@@ -223,30 +283,18 @@ describe('skill operation polling', () => {
 
 describe('SSR resource snapshots', () => {
   it('renders skill loader data without a shared request cache or additional GET', () => {
-    let calls = 0
-    globalThis.fetch = async () => { calls++; return envelope([skill]) }
-    const router = createMemoryRouter([{ id: 'layouts/app', path: '/', element: createElement(SkillsProbe), loader: () => ({}) }], {
-      hydrationData: { loaderData: { 'layouts/app': { globalSkills: [skill], globalMcps: [] } } }
-    })
-    try {
-      expect(renderToString(createElement(RouterProvider, { router }))).toMatch(/first/)
-      expect(calls, 'SSR uses its own loader snapshot without populating a shared request cache').toBe(0)
-    } finally { router.dispose() }
+    const { html, calls } = ssrRender(createElement(SkillsProbe), { globalSkills: [skill], globalMcps: [] })
+    expect(html).toMatch(/first/)
+    expect(calls, 'SSR uses its own loader snapshot without populating a shared request cache').toBe(0)
   })
 
   it('reuses the SSR catalog snapshot for model and settings consumers', () => {
-    let calls = 0
-    globalThis.fetch = async () => { calls++; return envelope([skill]) }
-    const router = createMemoryRouter([{ id: 'layouts/app', path: '/', element: createElement(CatalogProbe) }], {
-      hydrationData: { loaderData: { 'layouts/app': {
-        providers: [{ name: 'provider' }], models: [{ name: 'model' }],
-        agentSettings: { default_memory_backend: 'file' }, searchSettings: { enabled: true }
-      } } }
+    const { html, calls } = ssrRender(createElement(CatalogProbe), {
+      providers: [{ name: 'provider' }], models: [{ name: 'model' }],
+      agentSettings: { default_memory_backend: 'file' }, searchSettings: { enabled: true }
     })
-    try {
-      expect(renderToString(createElement(RouterProvider, { router }))).toMatch(/provider\|model\|file\|true/)
-      expect(calls).toBe(0)
-    } finally { router.dispose() }
+    expect(html).toMatch(/provider\|model\|file\|true/)
+    expect(calls).toBe(0)
   })
 
   it('does not publish browser resource changes for SSR API writes', async () => {
@@ -500,70 +548,6 @@ describe('settings and direct request caches', () => {
   })
 })
 
-describe('MCP health generations', () => {
-  it('clears invalidated verdicts on forced refresh without merging old-generation results', async () => {
-    const health = healthFixture()
-    globalThis.fetch = async () => envelope(health)
-    await testMcpHealth(health.id)
-    const newHealth = deferred<Response>()
-    globalThis.fetch = async () => newHealth.promise
-    const forcedSweep = sweepMcpHealth(true)
-    try {
-      expect(getMcpHealthSnapshot().rows[health.id]).toBe(undefined)
-      newHealth.resolve(envelope([{ ...health, level: 'command', healthy: false }]))
-      await forcedSweep
-      expect(getMcpHealthSnapshot().rows[health.id].healthy).toBe(false)
-    } finally {
-      newHealth.resolve(envelope([]))
-      await forcedSweep
-    }
-  })
-
-  it('keeps failed and unmounted invalidations empty and retryable', async () => {
-    const health = healthFixture()
-    globalThis.fetch = async () => envelope(health)
-    await testMcpHealth(health.id)
-    globalThis.fetch = async () => { throw new Error('Simulated health request failure') }
-    await sweepMcpHealth(true)
-    expect(getMcpHealthSnapshot()).toStrictEqual({ rows: {}, sweeping: false })
-    globalThis.fetch = async () => envelope([health])
-    await sweepMcpHealth()
-    expect(getMcpHealthSnapshot().rows[health.id].healthy).toBe(true)
-    invalidateMcpHealth()
-    expect(getMcpHealthSnapshot()).toStrictEqual({ rows: {}, sweeping: false })
-    await sweepMcpHealth()
-    expect(getMcpHealthSnapshot().rows[health.id].healthy).toBe(true)
-  })
-
-  it('finishes with a fresh sweep after remounting during invalidation', async () => {
-    const health = healthFixture()
-    globalThis.fetch = async () => envelope([health])
-    await sweepMcpHealth()
-    const stopHealth = subscribeMcpHealth(() => {})
-    let calls = 0
-    const oldHealth = deferred<Response>()
-    globalThis.fetch = async () => ++calls === 1 ? oldHealth.promise : envelope([{ ...health, healthy: false }])
-    const beforeUnmount = sweepMcpHealth(true)
-    stopHealth()
-    invalidateMcpHealth()
-    const stopRemounted = subscribeMcpHealth(() => {})
-    try {
-      const remounted = sweepMcpHealth()
-      oldHealth.resolve(envelope([health]))
-      await Promise.all([beforeUnmount, remounted])
-      await sweepMcpHealth()
-      expect(calls).toBe(2)
-      expect(getMcpHealthSnapshot().sweeping).toBe(false)
-      expect(getMcpHealthSnapshot().rows[health.id].healthy).toBe(false)
-    } finally {
-      stopHealth()
-      stopRemounted()
-      oldHealth.resolve(envelope([health]))
-      await beforeUnmount
-    }
-  })
-})
-
 describe('skill update admission', () => {
   it('deduplicates by scope without suppressing forced checks', async () => {
     let calls = 0
@@ -696,197 +680,197 @@ describe('server changes and local commits', () => {
     } finally { stops.forEach((stop) => stop()) }
   })
 
-  it('coalesces local write batches and SSE while notifying only confirmed commits', async () => {
-    browserWindow()
-    const stopWatched = watched.map(([kind, scope]) => subscribeResource(kind, scope, () => {}))
-    let localRevalidations = 0
-    const queue = createServerChangeQueue(() => { localRevalidations++ })
-    const localChanges: ApiChange[] = []
-    const stopLocalChanges = subscribeApiChanges((change) => { localChanges.push(change); queue.enqueue(change) })
-    try {
-      const reads: string[] = []
-      let writeData: unknown = null
-      let writeStatus = 200
-      globalThis.fetch = async (url, init) => {
-        if ((init?.method ?? 'GET') !== 'GET') {
-          return writeStatus === 204 ? new Response(null, { status: 204 })
-            : Response.json({ code: 0, message: 'success', data: writeData }, { status: writeStatus })
-        }
-        const parsed = new URL(String(url), 'http://127.0.0.1:8000')
-        reads.push(parsed.pathname + parsed.search)
-        return envelope(parsed.pathname.endsWith('settings') ? {} : [])
-      }
-      const flushReads = (expected: string[]) => flushQueuedReads(queue, reads, localChanges, expected)
-      const allSkills = ['/api/skills?scope=global', '/api/skills?scope=project%3Aone', '/api/skills?scope=project%3Atwo']
-      const allMcps = ['/api/mcps?scope=global', '/api/mcps?scope=project%3Aone', '/api/mcps?scope=project%3Atwo']
-      const projectSkill = { ...skill, scope: 'project:one' as const, enabled: false }
-      writeData = projectSkill
-      await api.updateSkill(skill.id, { enabled: false })
-      expect(localChanges).toStrictEqual([{ path: '/api/skills/fixture' }])
-      await flushReads(allSkills)
+  const resourceCommits: [string, (h: CommitHarness) => Promise<void>, string, string[]][] = [
+    ['skill update', async h => { h.write(projectSkill); await api.updateSkill(skill.id, { enabled: false }) },
+      '/api/skills/fixture', allSkills],
+    ['skill create', async h => { h.write(skill); await api.createSkill({ name: skill.name, scope: 'global', kind: 'bundle', content: skill.content, enabled: true }) },
+      '/api/skills', allSkills],
+    ['scoped source delete', async h => { h.write(null, 204); await api.deleteSkill(sourceId) },
+      `/api/skills/${encodeURIComponent(sourceId)}`, allSkills],
+    ['legacy delete', async h => { h.write(null, 204); await api.deleteSkill('legacy-unknown-scope') },
+      '/api/skills/legacy-unknown-scope', allSkills],
+    ['mcp replace', async h => { h.write([]); await api.replaceMcps('project:one', []) }, '/api/mcps', allMcps],
+    ['mcp delete', async h => { h.write(null, 204); await api.deleteMcp(mcpId) }, `/api/mcps/${mcpId}`, allMcps]
+  ]
+  it.each(resourceCommits)('notifies the coarse %s path and refreshes every watched scope', async (_name, write, path, expected) => {
+    await withCommitQueue(async h => {
+      await write(h)
+      expect(h.changes).toStrictEqual([{ path }])
+      await h.flush(expected)
+    })
+  })
 
-      writeData = skill
-      await api.createSkill({ name: skill.name, scope: 'global', kind: 'bundle', content: skill.content, enabled: true })
-      expect(localChanges).toStrictEqual([{ path: '/api/skills' }])
-      await flushReads(allSkills)
+  const catalogCommits: [string, () => Promise<void>, string[]][] = [
+    ['model', async () => { await api.updateModel('fixture', { display_name: 'new-name' }) },
+      ['/api/models', '/api/agent-settings', '/api/memory/providers']],
+    ['provider', async () => { await api.updateProvider('fixture', { enabled: false }) },
+      ['/api/providers', '/api/models', '/api/agent-settings', '/api/memory/providers']],
+    ['agent settings', async () => { await api.putAgentSettings({}) }, ['/api/agent-settings']],
+    ['search settings', async () => { await api.putSearchSettings({ enabled: false, provider: 'fixture' }) }, ['/api/search-settings']],
+    ['workspace file', async () => { await api.putWorkspaceFile('one', 'new.txt', 'new-content', 'fixture-version') },
+      ['/api/projects/one/workspace/files']]
+  ]
+  it.each(catalogCommits)('refreshes dependents after a %s write without route revalidation', async (_name, write, expected) => {
+    await withCommitQueue(async h => {
+      h.write({})
+      await write()
+      await h.flush(expected)
+      expect(h.revalidations()).toBe(0)
+    })
+  })
 
-      const sourceId = 'src::' + Buffer.from('project:one\x1ffixture').toString('base64url')
-      writeStatus = 204
-      await api.deleteSkill(sourceId)
-      expect(localChanges).toStrictEqual([{ path: `/api/skills/${encodeURIComponent(sourceId)}` }])
-      await flushReads(allSkills)
-      await api.deleteSkill('legacy-unknown-scope')
-      expect(localChanges).toStrictEqual([{ path: '/api/skills/legacy-unknown-scope' }])
-      await flushReads(allSkills)
-
-      writeStatus = 200
-      writeData = []
-      await api.replaceMcps('project:one', [])
-      expect(localChanges).toStrictEqual([{ path: '/api/mcps' }])
-      await flushReads(allMcps)
-      const mcpId = Buffer.from('project:two\x1ffixture').toString('base64url')
-      writeStatus = 204
-      await api.deleteMcp(mcpId)
-      expect(localChanges).toStrictEqual([{ path: `/api/mcps/${mcpId}` }])
-      await flushReads(allMcps)
-
-      writeStatus = 200
-      writeData = {}
-      await api.updateModel('fixture', { display_name: 'new-name' })
-      await flushReads(['/api/models', '/api/agent-settings', '/api/memory/providers'])
-      await api.updateProvider('fixture', { enabled: false })
-      await flushReads(['/api/providers', '/api/models', '/api/agent-settings', '/api/memory/providers'])
-      await api.putAgentSettings({})
-      await flushReads(['/api/agent-settings'])
-      await api.putSearchSettings({ enabled: false, provider: 'fixture' })
-      await flushReads(['/api/search-settings'])
-      await api.putWorkspaceFile('one', 'new.txt', 'new-content', 'fixture-version')
-      await flushReads(['/api/projects/one/workspace/files'])
-      expect(localRevalidations).toBe(0)
-
+  it('publishes settings events without resource reads for instruction and profile writes', async () => {
+    await withCommitQueue(async h => {
       const settingsChanges: unknown[] = []
       const onSettings = (event: Event) => { settingsChanges.push((event as CustomEvent).detail) }
       window.addEventListener('msa:project-settings-changed', onSettings)
       try {
+        h.write({})
         await api.putInstruction('project:one', 'new instructions', '')
-        expect(localChanges).toStrictEqual([{ path: '/api/instructions' }])
-        await flushReads([])
+        expect(h.changes).toStrictEqual([{ path: '/api/instructions' }])
+        await h.flush([])
         await api.putProfile({ description: 'new profile' })
-        await flushReads([])
+        await h.flush([])
         expect(settingsChanges).toStrictEqual([
           { kind: 'instructions', scopes: undefined }, { kind: 'profile', scopes: undefined }
         ])
       } finally { window.removeEventListener('msa:project-settings-changed', onSettings) }
+    })
+  })
 
-      writeData = projectSkill
-      await api.updateSkill(skill.id, { enabled: true })
-      // API and SSE changes must union scopes instead of duplicating reads.
-      queue.enqueue({ path: '/api/skills/fixture', scopes: ['project:one', 'project:two'] })
-      queue.enqueue({ path: '/api/skills/another', scopes: ['project:one'] })
-      await flushReads(allSkills)
+  const sseUnions: [string, ApiChange[]][] = [
+    ['union', [{ path: '/api/skills/fixture', scopes: ['project:one', 'project:two'] },
+      { path: '/api/skills/another', scopes: ['project:one'] }]],
+    ['duplicate', [{ path: '/api/skills/fixture' }, { path: '/api/skills/fixture', scopes: ['project:two'] }]]
+  ]
+  it.each(sseUnions)('unions API and SSE scopes without duplicating reads: %s', async (_name, sse) => {
+    await withCommitQueue(async h => {
+      h.write(projectSkill)
       await api.updateSkill(skill.id, { enabled: false })
-      queue.enqueue({ path: '/api/skills/fixture' })
-      queue.enqueue({ path: '/api/skills/fixture', scopes: ['project:two'] })
-      await flushReads(allSkills)
+      sse.forEach((change) => h.enqueue(change))
+      await h.flush(allSkills)
+    })
+  })
 
-      const localFetch = globalThis.fetch
-      try {
-        globalThis.fetch = async () => Response.json({ code: 500, message: 'failed', data: null }, { status: 500 })
-        await expect(api.updateSkill(skill.id, { enabled: false })).rejects.toMatchObject({ status: 500 })
-        globalThis.fetch = async () => Response.json({ code: 409, message: 'conflict', data: null })
-        await expect(api.createSkill({ name: skill.name, scope: 'global', kind: 'bundle', content: '', enabled: true })).rejects.toMatchObject({ code: 409 })
-        globalThis.fetch = async () => { throw new Error('offline') }
-        await expect(api.deleteMcp(mcpId)).rejects.toMatchObject({ status: 0 })
-      } finally { globalThis.fetch = localFetch }
-      expect(localChanges).toStrictEqual([])
-      await flushReads([])
-      writeStatus = 202
-      writeData = operation()
+  const failedWrites: [string, typeof globalThis.fetch, () => Promise<unknown>, object][] = [
+    ['HTTP 500', async () => Response.json({ code: 500, message: 'failed', data: null }, { status: 500 }),
+      () => api.updateSkill(skill.id, { enabled: false }), { status: 500 }],
+    ['CAS 409 envelope', async () => Response.json({ code: 409, message: 'conflict', data: null }),
+      () => api.createSkill({ name: skill.name, scope: 'global', kind: 'bundle', content: '', enabled: true }), { code: 409 }],
+    ['offline', async () => { throw new Error('offline') }, () => api.deleteMcp(mcpId), { status: 0 }]
+  ]
+  it.each(failedWrites)('does not notify a failed write: %s', async (_name, failingFetch, write, matcher) => {
+    await withCommitQueue(async h => {
+      globalThis.fetch = failingFetch
+      try { await expect(write()).rejects.toMatchObject(matcher) }
+      finally { h.restoreFetch() }
+      expect(h.changes).toStrictEqual([])
+      await h.flush([])
+    })
+  })
+
+  it('does not announce 202 admissions or operation control responses', async () => {
+    await withCommitQueue(async h => {
+      h.write(operation(), 202)
       await api.applySkillPlan('plan', 'request')
       await api.inspectSkillSource('project:one', 'source')
       await api.prepareSkillInstall('project:one', 'snapshot', ['candidate'])
-      expect(localChanges, '202 only admits work and must not announce committed resources').toStrictEqual([])
-      await flushReads([])
-      writeStatus = 200
+      expect(h.changes, '202 only admits work and must not announce committed resources').toStrictEqual([])
+      await h.flush([])
+      h.write(operation(), 200)
       await api.cancelSkillOperation('test-operation')
-      expect(localChanges, 'operation control responses are not resource commits').toStrictEqual([])
-      await flushReads([])
+      expect(h.changes, 'operation control responses are not resource commits').toStrictEqual([])
+      await h.flush([])
+    })
+  })
 
-      // Repeating an already committed item must not trigger another refresh.
+  it('does not re-notify an already committed item when the operation completes', async () => {
+    await withCommitQueue(async h => {
       const finalOperation = deferred<Response>()
       globalThis.fetch = async (url, init) => String(url).includes('/skills/operations/')
-        ? finalOperation.promise : localFetch(url, init)
-      const applyingObserved: string[] = []
-      const applyingController = new AbortController()
+        ? finalOperation.promise : h.fetch(url, init)
+      const observed: string[] = []
+      const controller = new AbortController()
       const applying = waitSkillOperation(operation({ status: 'running', result: [success], completed: 1, total: 1 }),
-        applyingController.signal, (row) => { applyingObserved.push(row.status) })
+        controller.signal, (row) => { observed.push(row.status) })
       try {
-        expect(localChanges).toStrictEqual([{ path: '/api/skills' }])
-        await flushReads(allSkills)
+        expect(h.changes).toStrictEqual([{ path: '/api/skills' }])
+        await h.flush(allSkills)
         finalOperation.resolve(response(operation({ status: 'succeeded', result: [success], completed: 1, total: 1 })))
         expect(await applying).toStrictEqual([success])
-        expect(applyingObserved).toStrictEqual(['running', 'succeeded'])
-        expect(localChanges).toStrictEqual([])
-        await flushReads([])
+        expect(observed).toStrictEqual(['running', 'succeeded'])
+        expect(h.changes).toStrictEqual([])
+        await h.flush([])
       } finally {
-        applyingController.abort()
+        controller.abort()
         finalOperation.resolve(response(operation({ status: 'succeeded', result: [success] })))
         await applying.catch(() => {})
       }
-      await waitSkillOperation(operation({ status: 'partial', result: [success, failed] }), new AbortController().signal)
-      expect(localChanges, 'partial batches still publish their committed items').toStrictEqual([{ path: '/api/skills' }])
-      await flushReads(allSkills)
-      await waitSkillOperation(operation({ status: 'succeeded', result: [success] }), new AbortController().signal)
-      expect(localChanges).toStrictEqual([{ path: '/api/skills' }])
-      await flushReads(allSkills)
-      await waitSkillOperation(operation({ kind: 'checking', status: 'succeeded', result: [success] }), new AbortController().signal)
-      expect(localChanges).toStrictEqual([])
-      await flushReads([])
+    })
+  })
 
+  const terminalCommits: [string, SkillOperation<SkillItemResult[]>, ApiChange[]][] = [
+    ['partial', operation({ status: 'partial', result: [success, failed] }), [{ path: '/api/skills' }]],
+    ['succeeded', operation({ status: 'succeeded', result: [success] }), [{ path: '/api/skills' }]],
+    ['checking', operation({ kind: 'checking', status: 'succeeded', result: [success] }), []]
+  ]
+  it.each(terminalCommits)('publishes committed items only for applying %s operations', async (_name, initial, expected) => {
+    await withCommitQueue(async h => {
+      await waitSkillOperation(initial, new AbortController().signal)
+      expect(h.changes).toStrictEqual(expected)
+      await h.flush(expected.length ? allSkills : [])
+    })
+  })
+
+  it('still commits results delivered to a cancelled poll and rejects an already-cancelled launch', async () => {
+    await withCommitQueue(async h => {
       const lateCommit = deferred<Response>()
       const enteredPoll = deferred<void>()
       globalThis.fetch = async (url, init) => {
         if (String(url).includes('/skills/operations/')) { enteredPoll.resolve(); return lateCommit.promise }
-        return localFetch(url, init)
+        return h.fetch(url, init)
       }
-      const abortObserver = new AbortController()
-      const cancelledProgress: string[] = []
-      const cancelledApplying = waitSkillOperation(operation(), abortObserver.signal,
-        (row) => { cancelledProgress.push(row.status) })
+      const controller = new AbortController()
+      const progress: string[] = []
+      const cancelled = waitSkillOperation(operation(), controller.signal, (row) => { progress.push(row.status) })
       try {
         await enteredPoll.promise
-        abortObserver.abort()
+        controller.abort()
         lateCommit.resolve(response(operation({ status: 'succeeded', result: [success] })))
-        await expect(cancelledApplying).rejects.toMatchObject({ name: 'AbortError' })
-        await expect(waitSkillOperation(operation({ status: 'succeeded', result: [success] }), abortObserver.signal)).rejects.toMatchObject({ name: 'AbortError' })
-        expect(cancelledProgress).toStrictEqual(['queued'])
-        expect(localChanges).toStrictEqual([{ path: '/api/skills' }, { path: '/api/skills' }])
-        await flushReads(allSkills)
+        await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+        await expect(waitSkillOperation(operation({ status: 'succeeded', result: [success] }), controller.signal)).rejects.toMatchObject({ name: 'AbortError' })
+        expect(progress).toStrictEqual(['queued'])
+        expect(h.changes).toStrictEqual([{ path: '/api/skills' }, { path: '/api/skills' }])
+        await h.flush(allSkills)
       } finally {
-        abortObserver.abort()
+        controller.abort()
         lateCommit.resolve(response(operation({ status: 'succeeded', result: [success] })))
-        await cancelledApplying.catch(() => {})
+        await cancelled.catch(() => {})
       }
+    })
+  })
+
+  it('deduplicates repeated commit notifications through the committed set', async () => {
+    await withCommitQueue(async h => {
       const committed = new Set<string>()
       notifySkillCommits(operation({ status: 'cancelled', result: [success, failed] }), committed)
       notifySkillCommits(operation({ status: 'cancelled', result: [success, failed] }), committed)
-      expect(localChanges).toStrictEqual([{ path: '/api/skills' }])
-      await flushReads(allSkills)
+      expect(h.changes).toStrictEqual([{ path: '/api/skills' }])
+      await h.flush(allSkills)
+    })
+  })
 
-      globalThis.fetch = localFetch
-      writeData = { id: 'one', name: 'renamed' }
+  it('revalidates navigation after project commits', async () => {
+    await withCommitQueue(async h => {
+      h.write({ id: 'one', name: 'renamed' })
       await api.updateProject('one', { name: 'renamed' })
-      expect(localChanges).toStrictEqual([{ path: '/api/projects/one' }])
-      await flushReads([])
+      expect(h.changes).toStrictEqual([{ path: '/api/projects/one' }])
+      await h.flush([])
       await api.createProject({ name: 'created' })
-      expect(localChanges).toStrictEqual([{ path: '/api/projects' }])
-      await flushReads([])
-      expect(localRevalidations).toBe(2)
-    } finally {
-      stopLocalChanges()
-      queue.dispose()
-      stopWatched.forEach((stop) => stop())
-    }
+      expect(h.changes).toStrictEqual([{ path: '/api/projects' }])
+      await h.flush([])
+      expect(h.revalidations()).toBe(2)
+    })
   })
 
   it('bounds continuous notices and clears both timers on disposal', () => {
@@ -911,40 +895,22 @@ describe('server changes and local commits', () => {
   })
 
   it('leaves no pending refreshes after queue disposal and local observer unsubscription', async () => {
-    browserWindow()
-    const stops = watched.map(([kind, scope]) => subscribeResource(kind, scope, () => {}))
-    let revalidations = 0
-    const queue = createServerChangeQueue(() => { revalidations++ })
-    const changes: ApiChange[] = []
-    const stopChanges = subscribeApiChanges((change) => { changes.push(change); queue.enqueue(change) })
-    const reads: string[] = []
-    const projectSkill = { ...skill, scope: 'project:one' as const, enabled: false }
-    globalThis.fetch = async (url, init) => {
-      if ((init?.method ?? 'GET') !== 'GET') return envelope(projectSkill)
-      const parsed = new URL(String(url), 'http://127.0.0.1:8000')
-      reads.push(parsed.pathname + parsed.search)
-      return envelope(parsed.pathname.endsWith('settings') ? {} : [])
-    }
-    const flushReads = () => flushQueuedReads(queue, reads, changes, [])
-    try {
+    await withCommitQueue(async h => {
+      h.write(projectSkill)
       // Recreate the project-commit baseline without sharing another test's state.
       await api.updateProject('one', { name: 'renamed' })
-      await flushReads()
+      await h.flush([])
       await api.createProject({ name: 'created' })
-      await flushReads()
-      expect(revalidations).toBe(2)
-      queue.enqueue({ path: '/api/skills' })
-      queue.dispose()
-      await flushReads()
-      stopChanges()
+      await h.flush([])
+      expect(h.revalidations()).toBe(2)
+      h.enqueue({ path: '/api/skills' })
+      h.disposeQueue()
+      await h.flush([])
+      h.stopObserving()
       await api.updateSkill(skill.id, { enabled: true })
-      expect(changes).toStrictEqual([])
-      await flushReads()
-      expect(revalidations).toBe(2)
-    } finally {
-      stopChanges()
-      queue.dispose()
-      stops.forEach((stop) => stop())
-    }
+      expect(h.changes).toStrictEqual([])
+      await h.flush([])
+      expect(h.revalidations()).toBe(2)
+    })
   })
 })

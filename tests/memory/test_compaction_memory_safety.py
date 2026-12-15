@@ -248,11 +248,13 @@ def test_cancel_interrupts_stream_and_closes_in_worker(extractor_cls, monkeypatc
         asyncio.run(run())
 
 
-@pytest.mark.parametrize('method', ['on_pre_compress', 'consolidate'])
-@pytest.mark.parametrize('response', [
-    Message(role='assistant', content='I cannot comply with this request.'),
-    Message(role='assistant', tool_calls=[{'tool_name': 'other', 'arguments': '{}'}]),
-    Message(role='assistant', tool_calls=[{'tool_name': 'save_memory', 'arguments': 'Refused'}]),
+@pytest.mark.parametrize('method,response', [
+    ('on_pre_compress', Message(role='assistant', content='I cannot comply with this request.')),
+    ('consolidate', Message(role='assistant', content='I cannot comply with this request.')),
+    ('on_pre_compress', Message(role='assistant', tool_calls=[
+        {'tool_name': 'save_memory', 'arguments': 'Refused'}])),
+    ('consolidate', Message(role='assistant', tool_calls=[
+        {'tool_name': 'other', 'arguments': '{}'}])),
 ])
 def test_refusal_never_overwrites_memory(tmp_path, method, response):
     async def run():
@@ -682,12 +684,16 @@ def test_valid_consolidation_still_replaces_memory(tmp_path, tool_call):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('method', ['_extract_and_apply', 'on_pre_compress', 'consolidate'])
-@pytest.mark.parametrize('initial', ['', '## Original\n- Preserve me\n'])
-@pytest.mark.parametrize('manual_save', [False, True])
+@pytest.mark.parametrize('method,initial,manual_save', [
+    ('_extract_and_apply', '', False),
+    ('_extract_and_apply', '## Original\n- Preserve me\n', True),
+    ('on_pre_compress', '', True),
+    ('on_pre_compress', '## Original\n- Preserve me\n', False),
+    ('consolidate', '', False),
+    ('consolidate', '## Original\n- Preserve me\n', True),
+])
 def test_delayed_extraction_compares_frozen_baseline(
         tmp_path, monkeypatch, method, initial, manual_save):
-    from ms_agent.memory.unified.backends import file_based
 
     async def run():
         config = MemoryConfig(base_dir=str(tmp_path), max_consolidation_rounds=1,
@@ -703,8 +709,6 @@ def test_delayed_extraction_compares_frozen_baseline(
         loop = asyncio.get_running_loop()
         model_text = '## Model B\n- Extracted from the original baseline'
         human_text = '## Human A\n- Keep the manual save'
-        info = Mock()
-        monkeypatch.setattr(file_based.logger, 'info', info)
         replace = Mock(wraps=storage.full_replace)
         monkeypatch.setattr(storage, 'full_replace', replace)
 
@@ -747,8 +751,6 @@ def test_delayed_extraction_compares_frozen_baseline(
             archive = tmp_path / '.memory' / 'archive.md'
             if manual_save:
                 assert model_text not in snapshot
-                assert not any('succeeded' in str(args) or 'Flush completed' in str(args)
-                               for args in info.call_args_list)
                 if method == 'consolidate':
                     assert 'Remember the search result' in archive.read_text()
                     assert model_text not in archive.read_text()

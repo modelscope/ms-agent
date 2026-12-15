@@ -237,7 +237,7 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
               <div key={q.id} className="space-y-1 text-sm">
                 <p className="m-0 break-words font-medium text-msa-text-1">{q.question}</p>
                 <p className="m-0 whitespace-pre-wrap break-words text-msa-text-3">
-                  {state === 'answered' ? resolvedLabels(step, qs, questions, i).join('、') || '—' : '—'}
+                  {state === 'answered' ? resolvedLabels(step, qs, questions, i).join(t.common.listSeparator) || '—' : '—'}
                 </p>
               </div>
             ))}
@@ -306,7 +306,7 @@ function outcomeNote(
   const raw = step.meta.answers
   if (Array.isArray(raw) && raw.length) {
     return (raw as AnswerRecord[])
-      .map((a) => (a?.labels ?? []).join('、'))
+      .map((a) => (a?.labels ?? []).join(t.common.listSeparator))
       .filter(Boolean)
       .join(' · ')
   }

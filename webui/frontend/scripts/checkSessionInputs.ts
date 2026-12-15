@@ -14,6 +14,10 @@ const delivered = (id: string): AgentChunk => ({ type: 'input', content: '', met
   input_id: id, turn_id: 'task', segment_id: `assistant-${id}`,
   message: { role: 'user', content: id, files: [{ name: 'note.txt', path: 'note.txt' }] }
 } })
+function deliver(state: ChatState, id: string, message: AgentInput['message']): ChatState {
+  const frame = delivered(id)
+  return reduceConversation(state, chunk({ ...frame, meta: { ...frame.meta, message } }))
+}
 
 function prepareLive() {
   const frames: AgentChunk[] = [
@@ -67,8 +71,7 @@ function prepareStarting() {
   const waiting = reduceConversation(initialChatState(), { type: 'state', cursor: 'epoch:43',
     pending: [dispatching, { ...input('waiting'), delivery: 'queue' }], running: false, turn_id: null })
   const begun = reduceConversation(waiting, { type: 'begin', cursor: 'epoch:44', turn_id: 'task' })
-  const starting = reduceConversation(begun, chunk({ ...delivered('direct'),
-    meta: { ...delivered('direct').meta, message: dispatching.request.message } }))
+  const starting = deliver(begun, 'direct', dispatching.request.message)
   return { dispatching, waiting, begun, starting }
 }
 
@@ -81,8 +84,7 @@ function prepareProcessing() {
   const processingBegin = reduceConversation(acknowledged, { type: 'begin', cursor: 'epoch:46', turn_id: 'task', elapsed_ms: 4000 })
   const processingReplay = reduceConversation(processingBegin, { type: 'snapshot', cursor: 'epoch:46', history: [],
     pending: [dispatching], running: true, turn_id: 'task', frames: [{ type: 'turn', content: '', meta: { elapsed_ms: 7000 } }] })
-  const processingDelivery = reduceConversation(processingReplay, chunk({ ...delivered('direct'),
-    meta: { ...delivered('direct').meta, message: dispatching.request.message } }))
+  const processingDelivery = deliver(processingReplay, 'direct', dispatching.request.message)
   const nextQueued = { ...sending, input_id: 'next-queued', delivery: 'queue' as const }
   const nextSteer = { ...nextQueued, input_id: 'next-steer', delivery: 'steer' as const, expected_turn_id: 'task' }
   return { dispatching, sending, acknowledged, optimisticBegin, optimisticReplay,
@@ -206,12 +208,13 @@ describe('session event replay', () => {
   })
 
   it('replays the live messages and accepts authoritative turn timing and attachments', () => {
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
     const { live } = prepareLive()
     const replay = prepareReplay()
     expect(replay.active.map(i => ({ ...i.message, turnStartedAt: undefined }))).toStrictEqual(
       live.active.map(i => ({ ...i.message, turnStartedAt: undefined })))
     const timed = reduceConversation(replay, chunk({ type: 'turn', content: '', meta: { elapsed_ms: 12000 } }))
-    expect(Math.abs(Date.now() - timed.active.at(-1)!.message.turnStartedAt! - 12000) < 100).toBeTruthy()
+    expect(timed.active.at(-1)!.message.turnStartedAt).toBe(Date.now() - 12000)
     expect(timed.active[0].message.files?.[0].name).toBe('note.txt')
   })
 
@@ -265,8 +268,7 @@ describe('queue promotion', () => {
   it('does not resurrect delivered promotions or duplicate canonical history', () => {
     const prepared = preparePromotion()
     const promoted = prepared.promoted
-    const inputFrame: AgentChunk = { ...delivered('promoted'), meta: { ...delivered('promoted').meta, message: promoted.request.message } }
-    const inserting = reduceConversation(prepared.inserting, chunk(inputFrame))
+    const inserting = deliver(prepared.inserting, 'promoted', promoted.request.message)
     expect(conversationMessages(inserting).filter(item => item.id === promoted.input_id).length).toBe(1)
     expect(inserting.active.at(-1)!.id).toBe('assistant-promoted')
     expect(acknowledgePromotion(inserting, promoted), 'late acknowledgment must not resurrect a delivered input').toBe(inserting)
@@ -393,22 +395,16 @@ describe('input receipts and processing timing', () => {
   })
 
   it('preserves the processing row and server timing through replay, delivery and done', () => {
-    const dispatching = prepareDispatching()
-    const sending = { ...dispatching.request, input_id: dispatching.input_id }
-    const acknowledged = acknowledgeInput(initialChatState(), dispatching)
+    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'))
+    const { sending, processingBegin, processingReplay, processingDelivery } = prepareProcessing()
     const optimistic = conversationMessages(initialChatState(), [sending])
-    const processingBegin = reduceConversation(acknowledged, { type: 'begin', cursor: 'epoch:46', turn_id: 'task', elapsed_ms: 4000 })
     const processingRow = conversationMessages(processingBegin, [sending])[1]
     expect(processingRow.id).toBe(optimistic[1].id)
-    expect(Math.abs(Date.now() - processingRow.message.turnStartedAt! - 4000) < 100).toBeTruthy()
-    const processingReplay = reduceConversation(processingBegin, { type: 'snapshot', cursor: 'epoch:46', history: [],
-      pending: [dispatching], running: true, turn_id: 'task', frames: [{ type: 'turn', content: '', meta: { elapsed_ms: 7000 } }] })
+    expect(processingRow.message.turnStartedAt).toBe(Date.now() - 4000)
     expect(conversationMessages(processingReplay)[1].id).toBe(optimistic[1].id)
-    expect(Math.abs(Date.now() - conversationMessages(processingReplay)[1].message.turnStartedAt! - 7000) < 100).toBeTruthy()
-    const processingDelivery = reduceConversation(processingReplay, chunk({ ...delivered('direct'),
-      meta: { ...delivered('direct').meta, message: dispatching.request.message } }))
+    expect(conversationMessages(processingReplay)[1].message.turnStartedAt).toBe(Date.now() - 7000)
     expect(conversationMessages(processingDelivery, [sending]).map(item => item.id)).toStrictEqual(['direct', 'assistant-direct'])
-    expect(Math.abs(Date.now() - processingDelivery.active[1].message.turnStartedAt! - 7000) < 100).toBeTruthy()
+    expect(processingDelivery.active[1].message.turnStartedAt).toBe(Date.now() - 7000)
     const processingDone = reduceConversation(processingDelivery, chunk({ type: 'done', content: '', meta: { duration_ms: 9000 } }))
     expect(conversationMessages(processingDone, [sending])[1].message.loopDurationMs).toBe(9000)
     expect(conversationMessages(processingDone, [sending])[1].status).toBe('success')
@@ -416,8 +412,7 @@ describe('input receipts and processing timing', () => {
 
   it('does not resurrect inputs delivered or committed before HTTP receipts', () => {
     const { dispatching, sending, optimisticReplay } = prepareProcessing()
-    const inputBeforeReceipt = reduceConversation(optimisticReplay, chunk({ ...delivered('direct'),
-      meta: { ...delivered('direct').meta, message: dispatching.request.message } }))
+    const inputBeforeReceipt = deliver(optimisticReplay, 'direct', dispatching.request.message)
     expect(conversationMessages(inputBeforeReceipt, [sending]).filter(item => item.id === 'direct').length).toBe(1)
     expect(acknowledgeInput(inputBeforeReceipt, dispatching)).toBe(inputBeforeReceipt)
     const historyBeforeReceipt = reduceConversation(inputBeforeReceipt, { type: 'snapshot', cursor: 'epoch:47',
@@ -533,10 +528,8 @@ describe('pending queue previews', () => {
     expect(conversationMessages(burstHTTPFirst, idleBurst).map(item => item.id),
       'HTTP admission deduplicates only the matching local submission').toStrictEqual(['burst-first', 'burst-first-processing'])
     expect(conversationPendingInputs(burstHTTPFirst, idleBurst).map(item => item.input_id)).toStrictEqual(['burst-first', 'burst-second', 'burst-third'])
-    const burstFrame = chunk({ ...delivered('burst-first'),
-      meta: { ...delivered('burst-first').meta, message: idleBurst[0].message } })
-    for (const canonical of [reduceConversation(initialChatState(), burstFrame),
-      reduceConversation(burstHTTPFirst, burstFrame)]) {
+    const burstFrame = (state: ChatState) => deliver(state, 'burst-first', idleBurst[0].message)
+    for (const canonical of [burstFrame(initialChatState()), burstFrame(burstHTTPFirst)]) {
       expect(conversationMessages(canonical, idleBurst).map(item => item.id),
         'canonical delivery deduplicates before or after HTTP').toStrictEqual(['burst-first', 'assistant-burst-first'])
       expect(conversationPendingInputs(canonical, idleBurst).map(item => item.input_id),
@@ -568,11 +561,8 @@ describe('composer drafts and authorization replay', () => {
   it('restores submitted drafts only at exactly the same revision', () => {
     const submittedRevision = 7
     expect(shouldRestoreSubmittedDraft(submittedRevision, submittedRevision), 'an unchanged draft may be restored').toBe(true)
-    for (const change of ['text edit', 'attachment change', 'another submission']) {
-      let currentRevision = submittedRevision
-      currentRevision += 1
-      expect(shouldRestoreSubmittedDraft(submittedRevision, currentRevision), `${change} prevents restoring an older draft`).toBe(false)
-    }
+    expect(shouldRestoreSubmittedDraft(submittedRevision, submittedRevision + 1),
+      'a text edit, attachment change or another submission prevents restoring an older draft').toBe(false)
     expect(shouldRestoreSubmittedDraft(submittedRevision, submittedRevision - 1), 'restoration requires strict revision equality').toBe(false)
   })
 
@@ -657,8 +647,7 @@ describe('serial input admission', () => {
       await second
       expect(control.sending.map(item => item.input_id)).toStrictEqual(ids.slice(2))
       const thirdCall = await control.call(2)
-      control.state = reduceConversation(control.state, chunk({ ...delivered(thirdCall.request.input_id!),
-        meta: { ...delivered(thirdCall.request.input_id!).meta, message: thirdCall.request.message } }))
+      control.state = deliver(control.state, thirdCall.request.input_id!, thirdCall.request.message)
       expect(control.sending.map(item => item.input_id), 'canonical delivery deduplicates the projection before HTTP settles').toStrictEqual(ids.slice(2))
       expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toStrictEqual(ids.slice(0, 2))
       expect(conversationMessages(control.state, control.sending).filter(item => item.id === ids[2]).length).toBe(1)
@@ -786,8 +775,7 @@ describe('serial input admission', () => {
       expect(control.sending.map(item => item.input_id)).toStrictEqual(ids.slice(1))
       expect(conversationMessages(control.state, control.sending).map(item => item.id)).toStrictEqual([ids[0], `${ids[0]}-processing`])
       control.state = reduceConversation(control.state, { type: 'begin', cursor: 'burst:begin', turn_id: 'created-turn' })
-      control.state = reduceConversation(control.state, chunk({ ...delivered(firstCall.request.input_id!),
-        meta: { ...delivered(firstCall.request.input_id!).meta, message: firstCall.request.message } }))
+      control.state = deliver(control.state, firstCall.request.input_id!, firstCall.request.message)
       const secondCall = await control.call(1)
       expect(secondCall.request.session_id, 'later new-chat submissions bind to the first receipt session').toBe('created-once')
       expect(secondCall.request.expected_turn_id, 'session binding must not recapture the turn').toBe(null)

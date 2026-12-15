@@ -40,14 +40,14 @@ function FileStepCard({
   if (!exists) {
     return (
       <StepCardShell icon={icon} disabled note={t.home.fileDeleted}>
-        <span className="align-middle">{label}：</span>
+        <span className="align-middle">{label}{t.common.colon}</span>
         <InlineCode>{path}</InlineCode>
       </StepCardShell>
     )
   }
   return (
     <StepCardShell icon={icon} onClick={onOpen}>
-      <span className="align-middle">{label}：</span>
+      <span className="align-middle">{label}{t.common.colon}</span>
       <InlineCode>{path}</InlineCode>
     </StepCardShell>
   )
@@ -80,7 +80,7 @@ function MultiFileRow({
           exists ? '!text-msa-text-1' : '!text-msa-text-3'
         }`}
       >
-        <span className="align-middle">{label}：</span>
+        <span className="align-middle">{label}{t.common.colon}</span>
         <InlineCode>{path}</InlineCode>
       </Typography.Text>
     </>

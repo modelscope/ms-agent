@@ -550,10 +550,10 @@ function ProviderDetail({
       </div>
       <div className="mb-6 flex flex-col gap-1.5">
         <div className="text-[13px] leading-5 text-msa-text-3">
-          {t.modelsAdmin.baseUrl}：{provider.base_url || '—'}
+          {t.modelsAdmin.baseUrl}{t.common.colon}{provider.base_url || '—'}
         </div>
         <div className="text-[13px] leading-5 text-msa-text-3">
-          {t.modelsAdmin.protocol}：
+          {t.modelsAdmin.protocol}{t.common.colon}
           {provider.protocol === 'openai'
             ? t.modelsAdmin.protocolOpenAI
             : t.modelsAdmin.protocolAnthropic}
@@ -563,7 +563,7 @@ function ProviderDetail({
             Same tag and wording as that modal's field label — it reports the
             same fact, so it should not read as a second, different signal. */}
         <div className="flex items-center gap-1 text-[13px] leading-5 text-msa-text-3">
-          {t.modelsAdmin.apiKey}：
+          {t.modelsAdmin.apiKey}{t.common.colon}
           <KeyStatusTag set={hasKey}>
             {provider.api_key_status === 'unavailable'
               ? t.modelsAdmin.apiKeyUnavailable

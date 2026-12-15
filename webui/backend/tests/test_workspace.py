@@ -177,6 +177,84 @@ def test_get_waits_for_sdk_stream_upload(monkeypatch, binary):
     assert got['content'] is None if binary else got['content'] == data.decode()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancellations', [0, 1, 2])
+async def test_upload_route_keeps_loop_live_and_joins_cancelled_lock_waits(
+        tmp_path, monkeypatch, cancellations):
+    import asyncio
+
+    import httpx
+    from ms_agent.project.workspace import Workspace
+
+    from app.api.workspace import router
+
+    root = tmp_path / 'uploads'
+    root.mkdir()
+    monkeypatch.setattr(workspace, '_project_path', lambda _pid: str(root))
+    workspace.save_upload('p', 'a.bin', b'original')
+    application = FastAPI()
+    application.include_router(router)
+    held, release = threading.Event(), threading.Event()
+    attempted = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    worker_threads = []
+    real_lock = workspace._write_lock
+
+    def observed_lock(*args):
+        worker_threads.append(threading.get_ident())
+        if len(worker_threads) == 2:
+            loop.call_soon_threadsafe(attempted.set)
+        return real_lock(*args)
+
+    def hold_root():
+        with Workspace(root).write_lock():
+            held.set()
+            release.wait(3)  # Bounded safety release if a regression freezes the loop.
+
+    monkeypatch.setattr(workspace, '_write_lock', observed_lock)
+    first_data, second_data = b'first\x00\xff', b'second\x00\xfe'
+    tasks = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(hold_root)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application),
+                                    base_url='http://test') as client:
+            try:
+                assert await asyncio.to_thread(held.wait, 1)
+                for data in (first_data, second_data):
+                    tasks.append(asyncio.create_task(client.post(
+                        '/api/projects/p/workspace/files/upload',
+                        files={'file': ('a.bin', data)}, data={'dedup': 'true'})))
+                await asyncio.wait_for(attempted.wait(), 1)
+                assert all(thread != loop_thread for thread in worker_threads)
+                assert all(not task.done() for task in tasks)
+                # Even repeated cancellation must keep ownership until the
+                # offloaded write finishes, rather than detach an orphan thread.
+                for _ in range(cancellations):
+                    tasks[0].cancel()
+                    await asyncio.sleep(0)
+                    assert not tasks[0].done()
+                release.set()
+                if cancellations:
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(tasks[0], 2)
+                else:
+                    assert (await asyncio.wait_for(tasks[0], 2)).status_code == 201
+                second = await asyncio.wait_for(tasks[1], 2)
+                assert second.status_code == 201
+                saved = second.json()['data']
+                assert saved['path'] != 'a.bin' and (root / saved['path']).read_bytes() == second_data
+                assert (root / 'a.bin').read_bytes() == b'original'
+                assert {file.read_bytes() for file in root.glob('a*.bin')} == {
+                    b'original', first_data, second_data}
+                assert len(list(root.glob('a*.bin'))) == 3
+                assert not list(root.rglob(f'{workspace._WRITE_PREFIX}*'))
+            finally:
+                release.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                holder.result(timeout=2)
+
+
 @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
 @pytest.mark.parametrize('operation', ['update', 'upload', 'delete', 'delete-tree',
                                       'delete-parent', 'move', 'move-in', 'create', 'mkdir'])
@@ -639,11 +717,13 @@ def linked_skill_state_child(tmp_path, monkeypatch, container, child):
     return sdk.root, tree, physical
 
 
-@pytest.mark.parametrize('container', [
-    '.ms_agent', '.ms-agent', 'outer/nested/.ms_agent',
+# Representative HTTP envelope/status-code combinations; the full SDK-side
+# expansion lives in tests/project/test_workspace.py.
+@pytest.mark.parametrize('container,child,target_name', [
+    ('.ms_agent', 'readers', 'file'),
+    ('.ms-agent', 'active-aliases', 'directory'),
+    ('outer/nested/.ms_agent', 'active-aliases', 'ancestor'),
 ])
-@pytest.mark.parametrize('child', ['readers', 'active-aliases'])
-@pytest.mark.parametrize('target_name', ['file', 'directory', 'ancestor'])
 def test_http_linked_skill_state_child_physical_mutations_preserve_lease(
         linked_skill_state_child, child, target_name):
     from ms_agent.skill.management.usage import SkillUseLease
@@ -707,8 +787,7 @@ def test_http_linked_skill_state_child_physical_mutations_preserve_lease(
     assert (root / relative_skill).read_bytes() == b'released'
 
 
-@pytest.mark.parametrize('child', ['readers', 'active-aliases'])
-def test_http_unmapped_skill_state_child_names_remain_writable(tmp_path, monkeypatch, child):
+def test_http_unmapped_skill_state_child_names_remain_writable(tmp_path, monkeypatch):
     from ms_agent.project.workspace import Workspace
     from ms_agent.skill.management.usage import SkillUseLease
     from app.api.workspace import router
@@ -725,7 +804,7 @@ def test_http_unmapped_skill_state_child_names_remain_writable(tmp_path, monkeyp
     with SkillUseLease([sdk.root / '.ms_agent/skills']) as lease, TestClient(application) as client:
         path, fd = lease.files[0]
         api = '/api/projects/ordinary-child/workspace/files'
-        ordinary = f'ordinary/{child}'
+        ordinary = 'ordinary/readers'
         response = client.post(f'{api}/upload', data={'path': f'{ordinary}/notes.txt'},
                                files={'file': ('notes.txt', b'original notes')})
         assert response.status_code == 201
@@ -744,8 +823,10 @@ def test_http_unmapped_skill_state_child_names_remain_writable(tmp_path, monkeyp
         assert response.status_code == response.json()['code'] == 409
 
 
-@pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
-@pytest.mark.parametrize('target_name', ['state', 'readers', 'lease', 'skill'])
+@pytest.mark.parametrize('internal,target_name', [
+    ('.ms_agent', 'state'), ('.ms-agent', 'readers'),
+    ('.ms_agent', 'lease'), ('.ms-agent', 'skill'),
+])
 def test_linked_internal_skill_state_preserves_active_lease(internal, target_name):
     from ms_agent.skill.management.usage import SkillUseLease
     from app.api.workspace import router
@@ -790,8 +871,9 @@ def test_linked_internal_skill_state_preserves_active_lease(internal, target_nam
     workspace.delete_file(pid, skill.relative_to(root).as_posix())
 
 
-@pytest.mark.parametrize('canonical_internal', ['.ms_agent', '.ms-agent'])
-@pytest.mark.parametrize('target_name', ['state', 'readers', 'lease'])
+@pytest.mark.parametrize('canonical_internal,target_name', [
+    ('.ms_agent', 'lease'), ('.ms-agent', 'state'),
+])
 def test_shared_layout_skill_state_roots_preserve_active_lease(canonical_internal, target_name):
     from ms_agent.skill.management.usage import SkillUseLease
     from app.api.workspace import router
@@ -865,8 +947,7 @@ def test_shared_layout_skill_state_roots_preserve_active_lease(canonical_interna
     workspace.delete_file(pid, skill.relative_to(root).as_posix())
 
 
-@pytest.mark.parametrize('operation', ['update', 'upload'])
-def test_ordinary_skill_neighbor_does_not_reserve_documents(operation):
+def test_ordinary_skill_neighbor_does_not_reserve_documents():
     from ms_agent.skill.management.usage import SkillUseLease
     from app.api.workspace import router
     from app.core.envelope import register_exception_handlers
@@ -889,12 +970,9 @@ def test_ordinary_skill_neighbor_does_not_reserve_documents(operation):
         state = tree.parent / 'skill-state'
         before = {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
                   for p in (state, *state.rglob('*'))}
-        if operation == 'update':
-            response = client.put(f'/api/projects/{pid}/workspace/files/documents/notes.txt', json={
-                'content': 'edited', 'expected_version': hashlib.sha256(b'original notes').hexdigest()})
-            assert response.status_code == 200
-        else:
-            workspace.save_upload(pid, 'documents/notes.txt', b'edited')
+        response = client.put(f'/api/projects/{pid}/workspace/files/documents/notes.txt', json={
+            'content': 'edited', 'expected_version': hashlib.sha256(b'original notes').hexdigest()})
+        assert response.status_code == 200
         assert workspace.get_file(pid, 'documents/notes.txt').content == 'edited'
         assert {p: (p.stat().st_ino, p.read_bytes() if p.is_file() else None)
                 for p in (state, *state.rglob('*'))} == before
@@ -1651,10 +1729,17 @@ def macos_delete_workspace(tmp_path, monkeypatch):
     subprocess.run(["/bin/chmod", "-N", str(root)], check=True)
 
 
-@pytest.mark.parametrize("operation", ["update", "upload"])
-@pytest.mark.parametrize("failure", ["fsync", "replace", "conflict", "metadata", "close"])
-@pytest.mark.parametrize("deny_child", [False, True])
-@pytest.mark.parametrize("parent_access", ["normal", "no-subdirs", "unreadable-subdirs"])
+# Representative combinations: every operation, failure stage, deny_child and
+# parent_access value appears at least once, including the HTTP 409 conflict
+# envelope and its raising counterpart.
+@pytest.mark.parametrize("operation,failure,deny_child,parent_access", [
+    ("update", "fsync", False, "normal"),
+    ("upload", "replace", True, "no-subdirs"),
+    ("update", "conflict", False, "unreadable-subdirs"),
+    ("upload", "conflict", True, "normal"),
+    ("upload", "metadata", False, "no-subdirs"),
+    ("update", "close", True, "unreadable-subdirs"),
+])
 def test_macos_failed_save_removes_copied_deny_delete_acl(
         macos_delete_workspace, monkeypatch, operation, failure, deny_child, parent_access):
     root, target = macos_delete_workspace

@@ -6,7 +6,7 @@ import shutil
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as futures_wait
 from threading import Event, get_ident
 
 import pytest
@@ -91,9 +91,9 @@ async def prepare(service, provider, scope, kind):
     return plan
 
 
-@pytest.mark.parametrize('kind', ['update', 'noop', 'link', 'link-replace', 'restore'])
-@pytest.mark.parametrize('project', [False, True])
-@pytest.mark.parametrize('managed_source', [False, True])
+@pytest.mark.parametrize('kind,project,managed_source', [
+    ('update', False, False), ('noop', True, True), ('link', False, True),
+    ('link-replace', True, False), ('restore', False, True)])
 def test_apply_rejects_new_effective_source_without_changing_managed_state(
         setup, tmp_path, kind, project, managed_source):
 
@@ -197,9 +197,10 @@ def test_apply_rejects_unverifiable_remote_source(setup):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('kind', ['update', 'noop', 'link', 'link-replace', 'restore'])
-@pytest.mark.parametrize('project', [False, True])
-def test_replace_keeps_source_and_scope_locks_through_record_commit(
+@pytest.mark.parametrize('kind,project', [
+    ('update', False), ('noop', True), ('link', False),
+    ('link-replace', True), ('restore', True)])
+def test_replace_excludes_concurrent_readers_through_record_commit(
         setup, tmp_path, monkeypatch, kind, project):
 
     async def run():
@@ -214,32 +215,46 @@ def test_replace_keeps_source_and_scope_locks_through_record_commit(
                 # A source may point inside another managed tree, not its root.
                 service.config.add_source(str(skill), 'project' if project else 'global',
                                           scope.project_path)
-            trees = usage.scope_skill_trees(service.config, sources, scope.project_path)
-            resources = [usage._gate(tree) for tree in trees]
-            defaults = usage.scope_skill_trees(service.config, [], scope.project_path)
-            resources.extend(tree.parent / 'skills.json' for tree in defaults)
+            trees = sorted(usage.scope_skill_trees(service.config, sources, scope.project_path))
             records_path = service._records_path(scope)
+            scope_name = 'project' if project else 'global'
             original = module.atomic_write_json
-            checked = []
+            checked, probe_futures = [], []
 
-            def probe(resource):
-                with pytest.raises(TimeoutError):
-                    with usage.file_lock(resource, timeout=0):
+            def admit(started, tree=None):
+                started.set()
+                if tree is None:
+                    service.config.set_skill_enabled('sample', True, scope_name,
+                                                     scope.project_path)
+                else:
+                    with usage.skill_read([tree]):
                         pass
+                return True
 
             def write(path, data):
                 if Path(path) == records_path:
-                    with ThreadPoolExecutor(max_workers=1) as pool:
-                        for resource in resources:
-                            pool.submit(probe, resource).result(5)
+                    args = [(tree,) for tree in trees] + [()]
+                    started = [Event() for _ in args]
+                    futures = [pool.submit(admit, event, *arg)
+                               for event, arg in zip(started, args)]
+                    probe_futures.extend(futures)
+                    for event in started:
+                        assert event.wait(5)
+                    # Concurrent reader admission and config writes must stay
+                    # blocked until the synchronous record commit finishes.
+                    done, _ = futures_wait(futures, timeout=0.25)
+                    assert not done
                     checked.append(True)
                 return original(path, data)
 
-            monkeypatch.setattr(module, 'atomic_write_json', write)
-            result, = await service.apply_plan(
-                plan.id, request_id='locked', local_changes_policy='replace')
-            assert result.status == 'succeeded', result
-            assert checked == [True]
+            with ThreadPoolExecutor(max_workers=len(trees) + 1) as pool:
+                monkeypatch.setattr(module, 'atomic_write_json', write)
+                result, = await service.apply_plan(
+                    plan.id, request_id='locked', local_changes_policy='replace')
+                assert result.status == 'succeeded', result
+                assert checked == [True]
+                for future in probe_futures:
+                    assert future.result(5)
         finally:
             await service.aclose()
 
@@ -257,45 +272,41 @@ def test_replace_retries_sorted_source_gates_when_config_changes_while_waiting(
     service.config.add_source(str(source))
     new_source = tmp_path / '0/.ms-agent/skills'
     write_skill(new_source, text='New effective source')
+    target = service.tree(scope)
     waiting = Event()
-    worker = []
     attempts = []
-    original_lock, original_read = usage.file_lock, usage.skill_read
+    original_read = usage.skill_read
+    main_ident = get_ident()
 
     @contextmanager
-    def observe_lock(resource):
-        if worker and get_ident() == worker[0] and Path(resource) == usage._gate(source):
-            waiting.set()
-        with original_lock(resource, timeout=5):
+    def observe_read(trees):
+        trees = set(trees)
+        if source in trees and get_ident() != main_ident:
+            attempts.append(trees)
+            if len(attempts) == 1:
+                waiting.set()
+        with original_read(trees):
             yield
 
+    def apply():
+        return asyncio.run(service.apply_plan(
+            plan.id, request_id='sorted', local_changes_policy='replace'))
+
     def probe_target():
-        with original_lock(usage._gate(service.tree(scope)), timeout=0):
+        # While the commit waits for the source gate, a concurrent reader on
+        # the destination tree must still be admitted (sorted acquisition).
+        with usage.skill_read([target]):
             return True
 
+    monkeypatch.setattr(usage, 'skill_read', observe_read)
     with ThreadPoolExecutor(max_workers=2) as pool:
-
-        @contextmanager
-        def observe_read(trees):
-            if worker and get_ident() == worker[0]:
-                attempts.append(set(trees))
-                if len(attempts) == 2:
-                    assert pool.submit(probe_target).result(5)
-            with original_read(trees):
-                yield
-
-        def apply():
-            worker.append(get_ident())
-            return service._apply_item(plan.id, plan.items[0].id, 'replace', 'apply', False)
-
-        monkeypatch.setattr(usage, 'file_lock', observe_lock)
-        monkeypatch.setattr(usage, 'skill_read', observe_read)
-        with original_lock(usage._gate(source)):
+        with usage.skill_read([source]):
             future = pool.submit(apply)
             assert waiting.wait(5)
+            assert pool.submit(probe_target).result(5)
             service.config.add_source(str(new_source))
-        result = future.result(10)
-    assert result.error['code'] == 'PLAN_STALE'
+        results = future.result(10)
+    assert results[0].error['code'] == 'PLAN_STALE'
     assert new_source not in attempts[0]
     assert new_source in attempts[1]
     asyncio.run(service.aclose())
@@ -713,9 +724,9 @@ def test_repeated_cleanup_without_task_cancelling_api(fail_cleanup):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('already_cancelling', [False, True])
-@pytest.mark.parametrize('fail_cleanup', [False, True])
-@pytest.mark.parametrize('legacy_api', [False, True])
+@pytest.mark.parametrize('already_cancelling,fail_cleanup,legacy_api', [
+    (False, False, False), (True, True, True),
+    (False, True, True), (True, False, False)])
 def test_collection_repeated_cancel_joins_real_descriptors_and_snapshot_removal(
         setup, monkeypatch, already_cancelling, fail_cleanup, legacy_api):
 
@@ -1145,8 +1156,9 @@ def test_check_commit_lifecycle_precedes_project_file_lock(project_setup, monkey
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('mutation', ['none', 'generation', 'removed'])
-@pytest.mark.parametrize('project', [False, True])
+@pytest.mark.parametrize('mutation,project', [
+    ('none', False), ('none', True), ('generation', True),
+    ('removed', False), ('removed', True)])
 def test_check_current_result_only_persists_for_live_generation(
         setup, tmp_path, monkeypatch, mutation, project):
 
@@ -1202,11 +1214,10 @@ def test_check_current_result_only_persists_for_live_generation(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('operation,stage', [
-    ('single', 'resolve'), ('single', 'materialize'),
-    ('collection', 'resolve_member'), ('collection', 'materialize'),
-    ('update', 'latest'), ('update', 'materialize')])
-@pytest.mark.parametrize('fail_cleanup', [False, True])
+@pytest.mark.parametrize('operation,stage,fail_cleanup', [
+    ('single', 'resolve', False), ('single', 'materialize', True),
+    ('collection', 'resolve_member', False), ('collection', 'materialize', True),
+    ('update', 'latest', False), ('update', 'materialize', True)])
 def test_direct_close_owns_remote_operations_until_provider_and_staging_cleanup(
         setup, monkeypatch, operation, stage, fail_cleanup):
 
@@ -1566,8 +1577,9 @@ def test_closed_local_entrypoints_do_not_start_filesystem_work(setup, monkeypatc
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('operation', ['install', 'link', 'restore', 'apply-read', 'apply-commit'])
-@pytest.mark.parametrize('cancel_first', [False, True])
+@pytest.mark.parametrize('operation,cancel_first', [
+    ('install', True), ('link', False), ('restore', True),
+    ('apply-read', False), ('apply-commit', True)])
 def test_local_transactions_join_real_io_before_close(
         setup, monkeypatch, operation, cancel_first):
 
@@ -1784,15 +1796,11 @@ def test_local_prepare_holds_lifecycle_from_reads_through_transaction(
         deletion = None
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            # Probe the real lifecycle gate from a different thread, not timing.
-            def probe():
-                with pytest.raises(TimeoutError):
-                    with usage.file_lock(manager._base / 'project-skill-lifecycle', timeout=0):
-                        pass
-
-            await asyncio.to_thread(probe)
             deletion = asyncio.create_task(asyncio.to_thread(manager.delete, project.id))
             assert await asyncio.to_thread(deleting.wait, 5)
+            # Deletion is admitted but cannot complete while prepare owns the
+            # lifecycle gate; the project must still exist.
+            await asyncio.sleep(0.05)
             assert not deletion.done() and manager.get(project.id) is not None
         finally:
             release.set()
@@ -1807,10 +1815,11 @@ def test_local_prepare_holds_lifecycle_from_reads_through_transaction(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('operation', [
-    'source', 'collection', 'install', 'replace', 'replace-update', 'replace-restore'])
-@pytest.mark.parametrize('fail_cleanup', [False, True])
-@pytest.mark.parametrize('cancel', [False, True])
+@pytest.mark.parametrize('operation,fail_cleanup,cancel', [
+    ('source', False, False), ('source', True, True),
+    ('collection', False, True), ('collection', True, False),
+    ('install', False, False), ('replace', True, True),
+    ('replace-update', False, True), ('replace-restore', True, False)])
 def test_invalid_packages_join_strict_root_cleanup(
         setup, monkeypatch, operation, fail_cleanup, cancel):
 

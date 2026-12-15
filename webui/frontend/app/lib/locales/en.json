@@ -58,7 +58,10 @@
   "common": {
     "noData": "No data",
     "viewPreview": "Preview",
-    "viewCode": "Source"
+    "viewCode": "Source",
+    "colon": ": ",
+    "listSeparator": ", ",
+    "parenthesized": "({text})"
   },
   "nav": {
     "newChat": "Start new chat",
@@ -495,7 +498,8 @@
     "downloadUnauthorized": "Download not authorized — refresh the page and try again",
     "downloadEmpty": "No files to download",
     "delete": "Delete",
-    "deleteConfirm": "Confirm to delete",
+    "deleteConfirm": "Delete {type} \"{name}\"?",
+    "deleteManyConfirm": "Delete {count} selected items?",
     "fileLabel": "file",
     "folderLabel": "folder",
     "cancel": "Cancel",
