@@ -1642,8 +1642,8 @@ dependencies = [
 requires-dist = [
     { name = "a2a-sdk", extras = ["http-server"], marker = "extra == 'a2a'", specifier = ">=0.3.25,<1.0.0" },
     { name = "a2a-sdk", extras = ["http-server"], marker = "extra == 'all'", specifier = ">=0.3.25,<1.0.0" },
-    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.9.0" },
-    { name = "agent-client-protocol", marker = "extra == 'all'", specifier = ">=0.9.0" },
+    { name = "agent-client-protocol", marker = "extra == 'acp'", specifier = ">=0.9.0,<1.0" },
+    { name = "agent-client-protocol", marker = "extra == 'all'", specifier = ">=0.9.0,<1.0" },
     { name = "aiohttp" },
     { name = "aiohttp", marker = "extra == 'all'" },
     { name = "anthropic", marker = "extra == 'all'", specifier = ">=0.117.0,<1" },
