@@ -19,6 +19,7 @@ from ms_agent.utils import get_logger
 from ms_agent.utils.artifact_manager import ArtifactManager
 from ms_agent.utils.constants import DEFAULT_INDEX_DIR
 from ms_agent.utils.workspace_context import WorkspaceContext
+from ms_agent.utils.workspace_policy import matches_deny_glob
 
 logger = get_logger()
 
@@ -436,7 +437,10 @@ class FileSystemTool(ToolBase):
         lines: List[str] = []
         try:
             rg = shutil.which('rg')
-            if rg and root.is_file():
+            if root.is_file() and _is_denied_path(
+                    root.resolve(), self._ws.root, self._ws.deny_globs):
+                lines = []
+            elif rg and root.is_file():
                 lines = await self._grep_rg_file(rg, pattern, root,
                                                  case_insensitive, output_mode,
                                                  head_limit, offset, glob)
@@ -490,6 +494,8 @@ class FileSystemTool(ToolBase):
         args = [rg, '--no-heading', '--color', 'never']
         if case_insensitive:
             args.append('-i')
+        for deny_pat in self._ws.deny_globs:
+            args.extend(['--glob', f'!{deny_pat}'])
         if glob_pat:
             args.extend(['--glob', glob_pat])
         if output_mode == 'files_with_matches':
@@ -527,6 +533,8 @@ class FileSystemTool(ToolBase):
         args = [rg, '--no-heading', '--color', 'never']
         if case_insensitive:
             args.append('-i')
+        for deny_pat in self._ws.deny_globs:
+            args.extend(['--glob', f'!{deny_pat}'])
         if glob_pat:
             args.extend(['--glob', glob_pat])
         if output_mode == 'files_with_matches':
@@ -886,16 +894,24 @@ class FileSystemTool(ToolBase):
                     size = os.path.getsize(target_path_real)
                     if self._images_reach_the_model():
                         image_refs.append({
-                            'type': 'image',
-                            'path': path,
-                            'media_type': media_type,
-                            'label': f'Image: {os.path.basename(path)}',
+                            'type':
+                            'image',
+                            'path':
+                            path,
+                            'media_type':
+                            media_type,
+                            'label':
+                            f'Image: {os.path.basename(path)}',
                         })
                         results[path] = {
-                            'type': 'image',
-                            'media_type': media_type,
-                            'bytes': size,
-                            'shown_as_image': True,
+                            'type':
+                            'image',
+                            'media_type':
+                            media_type,
+                            'bytes':
+                            size,
+                            'shown_as_image':
+                            True,
                             'message':
                             (f'This {media_type} image ({size} bytes) is '
                              'attached below as an image. Read it from the '
@@ -908,10 +924,14 @@ class FileSystemTool(ToolBase):
                         # pictures it never received. Producing no attachment
                         # also saves encoding bytes nobody will look at.
                         results[path] = {
-                            'type': 'image',
-                            'media_type': media_type,
-                            'bytes': size,
-                            'shown_as_image': False,
+                            'type':
+                            'image',
+                            'media_type':
+                            media_type,
+                            'bytes':
+                            size,
+                            'shown_as_image':
+                            False,
                             'message':
                             ('Image understanding is off for the current '
                              'model, so this file cannot enter the '
@@ -1201,10 +1221,7 @@ def _is_denied_path(path: Path, root: Path, deny: tuple[str, ...]) -> bool:
         rel = path.relative_to(root).as_posix()
     except ValueError:
         rel = path.as_posix()
-    for pat in deny:
-        if fnmatch.fnmatch(rel, pat):
-            return True
-    return False
+    return matches_deny_glob(rel, deny)
 
 
 def _walk_files_limited(root: Path, deny: tuple[str, ...],
@@ -1220,13 +1237,20 @@ def _walk_files_limited(root: Path, deny: tuple[str, ...],
                 rel = child.relative_to(root).as_posix()
             except ValueError:
                 rel = child.as_posix()
-            skip = any(fnmatch.fnmatch(rel, p) for p in deny)
-            if skip:
+            if matches_deny_glob(rel, deny, for_dir_prune=True):
                 continue
             pruned.append(d)
         dirnames[:] = pruned
         for name in filenames:
-            out.append(dp / name)
+            fp = dp / name
+            if deny:
+                try:
+                    rel_fp = fp.relative_to(root).as_posix()
+                except ValueError:
+                    rel_fp = fp.as_posix()
+                if matches_deny_glob(rel_fp, deny):
+                    continue
+            out.append(fp)
             if len(out) >= max_files:
                 return out
     return out
