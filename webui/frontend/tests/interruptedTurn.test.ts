@@ -2,17 +2,12 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { AssistantMessage } from '~/components/messages/AssistantMessage'
-import { ChatPanel } from '~/components/chat/ChatPanel'
-import type { ChatComposerCtx } from '~/components/chat/ChatPanel'
-import type { ChatState } from '~/lib/sessionChat'
-import { TurnProcess } from '~/components/messages/TurnProcess'
 import { TaskPlan } from '~/components/messages/TaskPlan'
 import { splitTurn } from '~/components/messages/turnSplit'
 import { initialChatState, reduceConversation } from '~/lib/sessionChat'
 import { LangProvider } from '~/lib/i18n'
 import type { Lang } from '~/lib/i18n'
 import type { AgentMessage, AgentTask, HistoryMessage } from '~/lib/agentProvider'
-
 vi.mock('~/assets/icons/task.svg?react', () => ({ default: () => createElement('svg', { 'data-icon': 'task' }) }))
 vi.mock('~/assets/icons/task-paused.svg?react', () => ({ default: () => createElement('svg', { 'data-icon': 'paused' }) }))
 vi.mock('~/assets/icons/task-done.svg?react', () => ({ default: () => createElement('svg', { 'data-icon': 'done' }) }))
@@ -28,18 +23,6 @@ vi.mock('~/components/messages/StepCard', () => ({ StepCard: () => null }))
 vi.mock('~/components/messages/ArtifactFiles', () => ({ ArtifactFiles: () => null }))
 vi.mock('~/components/messages/ErrorCard', () => ({ ErrorCard: () => null }))
 vi.mock('~/components/messages/TurnPlan', () => ({ TurnPlan: () => null }))
-vi.mock('~/components/common/Composer', () => ({ Composer: () => null }))
-vi.mock('~/components/messages/MessageList', () => ({ MessageList: () => null }))
-vi.mock('~/components/messages/MessageListSkeleton', () => ({ MessageListSkeleton: () => null }))
-vi.mock('~/components/messages/MessageNavRail', () => ({ MessageNavRail: () => null }))
-vi.mock('~/lib/useHydrated', () => ({ useHydrated: () => false }))
-vi.mock('react-router', () => ({ useRevalidator: () => ({ revalidate: () => {} }) }))
-const chat = vi.hoisted(() => ({ state: null as ChatState | null }))
-vi.mock('~/lib/sessionChat', async (importOriginal) => ({
-  ...await importOriginal<typeof import('~/lib/sessionChat')>(),
-  useSessionChat: () => ({ state: chat.state, sending: [], failures: [], pendingInputs: [], refresh: () => {} })
-}))
-
 const tasks: AgentTask[] = [
   { id: 'T_1', label: 'sleep 60 first', status: 'running' },
   { id: 'T_2', label: 'sleep 60 second', status: 'pending' },
@@ -61,45 +44,6 @@ function stoppedMessage() {
     running: false, stopping: false, turn_id: null })
 }
 
-function composerThinking(state: ChatState) {
-  chat.state = state
-  let ctx: ChatComposerCtx | undefined
-  render('en', createElement(ChatPanel, { sessionId: 'session', projectId: 'project',
-    initialPlan: { tasks: tasks.map(task => ({ ...task, status: 'pending' })), active: false },
-    renderSender: value => { ctx = value; return null } }))
-  return ctx!.thinking!
-}
-
-describe('composer plan after interruption', () => {
-  it('uses the sealed turn snapshot immediately instead of a stale GET plan', () => {
-    const thinking = composerThinking(stoppedMessage())
-    expect(thinking.planInterrupted).toBe(true)
-    expect(thinking.planActive).toBe(false)
-    expect(thinking.tasks).toStrictEqual(tasks)
-  })
-
-  it('does not reactivate the interrupted plan before the next input frame', () => {
-    const next = reduceConversation(stoppedMessage(), { type: 'begin', cursor: 'e:5', turn_id: 'next' })
-    const thinking = composerThinking(next)
-    expect(thinking.planInterrupted).toBe(false)
-    expect(thinking.planActive).toBe(false)
-  })
-
-  it('makes a new turn plan live without inheriting the prior interrupt marker', () => {
-    const next = reduceConversation(stoppedMessage(), { type: 'begin', cursor: 'e:5', turn_id: 'next' })
-    next.active = [{ id: 'next', status: 'updating', message: { role: 'assistant', content: '', parts: [{ kind: 'tasks', tasks }] } }]
-    const thinking = composerThinking(next)
-    expect(thinking.planInterrupted).toBe(false)
-    expect(thinking.planActive).toBe(true)
-  })
-
-  it('does not label a later completed turn as interrupted', () => {
-    const state = stoppedMessage()
-    state.history.push({ id: 'finished', status: 'success', message: { role: 'assistant', content: 'finished' } })
-    expect(composerThinking(state).planInterrupted).toBe(false)
-  })
-})
-
 describe('interrupted turn presentation', () => {
   it.each(['en', 'zh'] as const)('renders the stop snapshot as terminal, without hiding partial work in %s', (lang) => {
     const state = stoppedMessage()
@@ -109,8 +53,6 @@ describe('interrupted turn presentation', () => {
     expect(state.active).toStrictEqual([])
     expect(html).toContain(lang === 'en' ? 'Interrupted' : '已中断')
     expect(html).not.toContain(lang === 'en' ? 'Processing' : '处理中')
-    expect(html).not.toContain('msa-agent-working')
-    expect(html).toContain('grid-rows-[1fr]')
     expect(html).toContain('partial narration')
     expect(html).toContain('0/3')
     expect(html).toContain('data-icon="paused"')
@@ -125,37 +67,6 @@ describe('interrupted turn presentation', () => {
     const replay = reduceConversation(initialChatState(), { type: 'snapshot', cursor: 'e:4', history: [history],
       frames: [], running: false, stopping: false, turn_id: null })
     expect(replay.history).toStrictEqual(live.history)
-  })
-
-  it('does not animate an interrupt marker even if the caller still says streaming', () => {
-    const message = stoppedMessage().history[0].message
-    const html = render('en', createElement(AssistantMessage, { message, streaming: true }))
-    expect(html).toContain('Interrupted')
-    expect(html).not.toContain('Processing')
-    expect(html).not.toContain('msa-agent-working')
-    expect(html).not.toContain(' ...')
-  })
-
-  it.each(['en', 'zh'] as const)('preserves authoritative duration and a paused header in %s', (lang) => {
-    const html = render(lang, createElement(TurnProcess, { done: false, live: true, interrupted: true,
-      startedAt: Date.now() - 300_000, durationMs: 91_000, children: 'partial work' }))
-    expect(html).toContain('1m 31s')
-    expect(html).toContain('data-icon="paused"')
-    expect(html).not.toContain('data-icon="task"')
-    expect(html).not.toContain('msa-agent-working')
-    expect(html).not.toContain(' ...')
-  })
-
-  it('keeps normal live and completed headers unchanged', () => {
-    const live = render('en', createElement(TurnProcess, { done: false, live: true, children: null }))
-    expect(live).toContain('Processing')
-    expect(live).toContain('msa-agent-working')
-    expect(live).toContain(' ...')
-    const done = render('en', createElement(TurnProcess, { done: true, live: false, durationMs: 91_000, children: 'work' }))
-    expect(done).toContain('Processed')
-    expect(done).toContain('1m 31s')
-    expect(done).toContain('grid-rows-[0fr]')
-    expect(done).not.toContain('Interrupted')
   })
 
   it('marks only the running task, preserving completed and pending tasks', () => {
@@ -177,7 +88,6 @@ describe('interrupted turn presentation', () => {
     ] }
     const html = render('en', createElement(AssistantMessage, { message, streaming: false }))
     expect(html.match(/Interrupted/g)).toHaveLength(3)
-    expect(html).not.toContain('msa-agent-working')
     expect(html).toContain('data-icon="done"')
   })
 

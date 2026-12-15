@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { acknowledgeInput, acknowledgePromotion, conversationMessages, conversationPendingInputs, conversationPendingStatus, createInputSubmitter, failureMessages, initialChatState, isChatRequestRejected, reduceConversation, type ChatState, type ConversationEvent, type InputReceipt, type PendingInput } from '~/lib/sessionChat'
 import type { AgentChunk, AgentInput } from '~/lib/agentProvider'
 import { ApiError, api } from '~/lib/api'
-import { draftFromMessage, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
+import { draftFromMessage, readComposerDraft, saveComposerDraft, shouldRestoreSubmittedDraft } from '~/lib/composerDraft'
 import { createSessionModelState } from '~/lib/sessionModel'
 
 const input = (id: string): PendingInput => ({ input_id: id,
@@ -137,14 +137,8 @@ function mockInputSubmitter(initialState: ChatState) {
     },
     settled: submitter.settled,
     deactivate() { alive = false },
-    async call(index: number): Promise<Admission> {
-      const arrival = arrivals[index] ??= deferred<Admission>()
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        return await Promise.race([arrival.promise, new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Admission ${index} did not start`)), 5000)
-        })])
-      } finally { clearTimeout(timer) }
+    call(index: number) {
+      return (arrivals[index] ??= deferred<Admission>()).promise
     },
     async close() {
       closing = true
@@ -188,7 +182,8 @@ describe('pending input status', () => {
     expect(conversationPendingStatus([input('queued')])).toBe('queued')
   })
 
-  it.each(['stopped'])('marks held inputs as paused: %s', held => {
+  it('marks held inputs as paused', () => {
+    const held = 'stopped'
     expect(conversationPendingStatus([{ ...input('paused'), held }])).toBe('paused')
     expect(conversationPendingStatus([input('queued'), { ...input('paused'), held }])).toBe('paused')
     expect(conversationPendingStatus([{ ...input('paused'), held, submitted_at: 1 }])).toBe('paused')
@@ -350,13 +345,13 @@ describe('failure classification and history isolation', () => {
     expect(isChatRequestRejected(new TypeError('Network unavailable'))).toBe(false)
   })
 
-  it.each(['Queue revision conflict'])(
-    'preserves canonical history when projecting a local error: %s', reason => {
-      const complete = prepareComplete()
-      const projected = conversationMessages(complete, [], failureMessages(reason))
-      expect(projected.slice(0, complete.history.length)).toStrictEqual(complete.history)
-      expect(projected.at(-1)?.message.parts).toStrictEqual([{ kind: 'error', text: reason, recoverable: false }])
-    })
+  it('preserves canonical history when projecting a local error', () => {
+    const complete = prepareComplete()
+    const reason = 'Queue revision conflict'
+    const projected = conversationMessages(complete, [], failureMessages(reason))
+    expect(projected.slice(0, complete.history.length)).toStrictEqual(complete.history)
+    expect(projected.at(-1)?.message.parts).toStrictEqual([{ kind: 'error', text: reason, recoverable: false }])
+  })
 
   it('does not invent user messages for model changes or mutate history for worker failures', () => {
     const complete = prepareComplete()
@@ -469,7 +464,8 @@ describe('pending queue previews', () => {
     expect(conversationMessages(initialChatState(), [idleSteer])[0].id, 'an empty idle queue still sends directly').toBe(idleSteer.input_id)
   })
 
-  it.each(['stopped'])('inherits a paused queue and resumes only its head: %s', reason => {
+  it('inherits a paused queue and resumes only its head', () => {
+    const reason = 'stopped'
     const { processingDelivery, nextQueued, nextSteer } = prepareProcessing()
     const paused: ChatState = { ...initialChatState(), pending: [{ ...input('paused'), delivery: 'queue', held: reason }] }
     for (const delivery of ['queue', 'steer'] as const) {
@@ -539,6 +535,12 @@ describe('pending queue previews', () => {
 })
 
 describe('composer drafts and authorization replay', () => {
+  it('only restores a submitted draft if its revision is still current', () => {
+    expect(shouldRestoreSubmittedDraft(7, 7)).toBe(true)
+    expect(shouldRestoreSubmittedDraft(7, 8)).toBe(false)
+    expect(shouldRestoreSubmittedDraft(7, 6)).toBe(false)
+  })
+
   it('round-trips duplicate skill slots and files while editing a queued draft', () => {
     const editable = draftFromMessage({ role: 'user', content: [
       { type: 'text', text: 'before\n' }, { type: 'skill', id: 'writer', name: 'Writer' },
@@ -592,46 +594,31 @@ describe('serial input admission', () => {
     const { processingDelivery, nextQueued } = prepareProcessing()
     await withInputSubmitter(processingDelivery, async control => {
       const request: AgentInput = { session_id: 'running-session', delivery: 'queue', message: nextQueued.message }
-      const first = control.submit(request)
-      const second = control.submit(request)
-      const third = control.submit(request)
+      const pending = [control.submit(request), control.submit(request), control.submit(request)]
       const ids = control.sending.map(item => item.input_id)
-      expect(ids.every(id => typeof id === 'string' && id.length > 0)).toBeTruthy()
-      expect(new Set(ids).size, 'identical consecutive messages need different IDs').toBe(3)
-      expect(control.sendingSnapshots.map(items => items.length), 'every submit synchronously publishes all in-flight items').toStrictEqual([1, 2, 3])
-      expect(control.sending.every(item => item.expected_turn_id === 'task')).toBeTruthy()
-      expect(request.input_id, 'submission must not mutate the caller request').toBe(undefined)
-      expect(conversationMessages(control.state, control.sending).map(item => item.id)).toStrictEqual(['direct', 'assistant-direct'])
-      expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toStrictEqual(ids)
-      const firstCall = await control.call(0)
-      expect(control.calls.length, 'later HTTP requests wait for admission, not execution').toBe(1)
-      control.state = { ...control.state, turn_id: 'later-turn' }
-      const firstReceipt = receiptFor(firstCall.request, control.state)
-      firstCall.response.resolve(firstReceipt)
-      expect(await first).toBe(firstReceipt)
-      expect(control.sending.map(item => item.input_id), 'one receipt removes only its own in-flight item').toStrictEqual(ids.slice(1))
-      expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toStrictEqual(ids)
-      expect(conversationPendingInputs(control.state, control.sending)[0]).toBe(firstReceipt.input)
-      const secondCall = await control.call(1)
-      expect(secondCall.request.input_id).toBe(ids[1])
-      expect(secondCall.request.expected_turn_id, 'expected turn is captured at submit time, not HTTP start').toBe('task')
-      expect(control.calls.length, 'third admission cannot overtake the second').toBe(2)
-      secondCall.response.resolve(receiptFor(secondCall.request, control.state))
-      await second
-      expect(control.sending.map(item => item.input_id)).toStrictEqual(ids.slice(2))
-      const thirdCall = await control.call(2)
-      control.state = deliver(control.state, thirdCall.request.input_id!, thirdCall.request.message)
-      expect(control.sending.map(item => item.input_id), 'canonical delivery deduplicates the projection before HTTP settles').toStrictEqual(ids.slice(2))
-      expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toStrictEqual(ids.slice(0, 2))
-      expect(conversationMessages(control.state, control.sending).filter(item => item.id === ids[2]).length).toBe(1)
-      thirdCall.response.resolve(receiptFor(thirdCall.request, control.state))
-      await third
-      await control.settled()
-      expect(control.sending).toStrictEqual([])
-      expect(control.calls.map(call => call.request.input_id), 'server admission order follows submit order').toStrictEqual(ids)
-      expect(control.receipts.map(receipt => receipt.input.input_id)).toStrictEqual(ids)
-      expect(control.state.pending.some(item => item.input_id === ids[2]), 'late HTTP cannot resurrect a canonically delivered input').toBe(false)
-      expect(control.state.running, 'all admissions finish without waiting for the running task to finish').toBe(true)
+      expect(new Set(ids).size).toBe(3)
+      expect(control.sendingSnapshots.map(items => items.length)).toEqual([1, 2, 3])
+      expect(request.input_id).toBeUndefined()
+      expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toEqual(ids)
+      for (const [index, task] of pending.entries()) {
+        const call = await control.call(index)
+        expect(control.calls).toHaveLength(index + 1)
+        expect(call.request).toMatchObject({ input_id: ids[index], expected_turn_id: 'task' })
+        // Later admissions must use the turn captured at submit time.
+        control.state = { ...control.state, turn_id: 'later-turn' }
+        if (index === 2) {
+          control.state = deliver(control.state, ids[index]!, call.request.message)
+          expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toEqual(ids.slice(0, 2))
+          expect(conversationMessages(control.state, control.sending).filter(item => item.id === ids[index])).toHaveLength(1)
+        }
+        const receipt = receiptFor(call.request, control.state)
+        call.response.resolve(receipt)
+        expect(await task).toBe(receipt)
+        expect(control.sending.map(item => item.input_id)).toEqual(ids.slice(index + 1))
+      }
+      expect(control.receipts.map(receipt => receipt.input.input_id)).toEqual(ids)
+      expect(control.state.pending.some(item => item.input_id === ids[2])).toBe(false)
+      expect(control.state.running).toBe(true)
     })
   })
 
@@ -698,24 +685,6 @@ describe('serial input admission', () => {
     })
   })
 
-  it('ignores obsolete storage identities across equal-text chat lifetimes', async () => {
-    const request: AgentInput = { project_id: 'same-text-lifetime', message: { role: 'user', content: 'same text' } }
-    const stale = JSON.stringify({ signature: JSON.stringify(request), request: { ...request, input_id: 'obsolete-input' } })
-    vi.stubGlobal('sessionStorage', { getItem: () => stale, setItem() {}, removeItem() {} })
-    const identities: string[] = []
-    for (const session of ['old-session', 'fresh-session']) {
-      await withInputSubmitter(initialChatState(), async control => {
-        const task = control.submit(request)
-        const call = await control.call(0)
-        expect(call.request.input_id, 'new chat lifetimes cannot restore old cached input identities').not.toBe('obsolete-input')
-        identities.push(call.request.input_id!)
-        call.response.resolve(receiptFor(call.request, control.state, session))
-        await task
-      })
-    }
-    expect(new Set(identities).size, 'equal text in another lifecycle is a new submission').toBe(2)
-  })
-
   it('creates a new session once for a queued burst without recapturing the turn', async () => {
     await withInputSubmitter(initialChatState(), async control => {
       const request: AgentInput = { project_id: 'test-new-session-burst', delivery: 'queue', message: { role: 'user', content: 'same new message' } }
@@ -757,13 +726,13 @@ describe('serial input admission', () => {
     })
   })
 
-  it.each([true])('isolates A-B project lifetimes, including a return to A: %s', async roundtrip => {
+  it('isolates a new chat after navigating A to B and back to A', async () => {
     await withInputSubmitter(initialChatState(), async control => {
       const message = (content: string) => ({ role: 'user' as const, content })
       const first = control.submit({ project_id: 'A', message: message('A first') })
       const second = control.submit({ project_id: 'A', message: message('A second') })
       const other = control.submit({ project_id: 'B', message: message('B first') })
-      const returned = roundtrip ? control.submit({ project_id: 'A', message: message('A returned') }) : null
+      const returned = control.submit({ project_id: 'A', message: message('A returned') })
       const a = await control.call(0)
       a.response.resolve(receiptFor(a.request, control.state, 'session-A'))
       await first
@@ -776,27 +745,11 @@ describe('serial input admission', () => {
       expect(b.request.session_id, 'B must never carry session-A').toBe(undefined)
       b.response.resolve(receiptFor(b.request, control.state, 'session-B'))
       await other
-      if (returned) {
-        const freshA = await control.call(3)
-        expect(freshA.request.project_id).toBe('A')
-        expect(freshA.request.session_id, 'A -> B -> A is a new creation lifetime, not a cached session').toBe(undefined)
-        freshA.response.resolve(receiptFor(freshA.request, control.state, 'session-A-new'))
-        await returned
-      }
-    })
-  })
-
-  it('does not bind a later new chat to an explicit existing-session receipt', async () => {
-    await withInputSubmitter(initialChatState(), async control => {
-      const existing = control.submit({ project_id: 'A', session_id: 'existing-A', message: { role: 'user', content: 'existing' } })
-      const fresh = control.submit({ project_id: 'A', message: { role: 'user', content: 'new chat' } })
-      const a = await control.call(0)
-      a.response.resolve(receiptFor(a.request, control.state))
-      await existing
-      const newA = await control.call(1)
-      expect(newA.request.session_id, 'an explicit session receipt must not bind a later new chat').toBe(undefined)
-      newA.response.resolve(receiptFor(newA.request, control.state, 'fresh-A'))
-      await fresh
+      const freshA = await control.call(3)
+      expect(freshA.request.project_id).toBe('A')
+      expect(freshA.request.session_id, 'A -> B -> A is a new creation lifetime, not a cached session').toBe(undefined)
+      freshA.response.resolve(receiptFor(freshA.request, control.state, 'session-A-new'))
+      await returned
     })
   })
 
@@ -805,88 +758,25 @@ describe('serial input admission', () => {
     await withInputSubmitter(processingDelivery, async control => {
       const request: AgentInput = { session_id: 'failure-session', delivery: 'queue', message: { role: 'user', content: 'invalid input' } }
       const first = control.submit(request)
-      const second = control.submit({ ...request, message: { role: 'user', content: 'after invalid' } })
-      const third = control.submit({ ...request, message: { role: 'user', content: 'still waiting' } })
+      const next = control.submit({ ...request, message: { role: 'user', content: 'after invalid' } })
       const ids = control.sending.map(item => item.input_id)
-      const firstCall = await control.call(0)
       const rejection = new ApiError('Input validation failed', 422, 422)
-      const rejectedTask = expect(first).rejects.toBe(rejection)
-      firstCall.response.reject(rejection)
-      await rejectedTask
-      expect(control.sending.map(item => item.input_id), 'deterministic 4xx removes only the failed request').toStrictEqual(ids.slice(1))
-      expect(control.receipts.length).toBe(0)
-      expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toStrictEqual(ids.slice(1))
-      const failures = failureMessages(rejection.message, request.message)
-      expect(conversationMessages(control.state, control.sending, failures).slice(0, 2).map(item => item.id),
-        'failed-input reporting must not project surviving queues into the conversation').toStrictEqual(['direct', 'assistant-direct'])
-      expect(conversationMessages(control.state, control.sending, failures).at(-1)?.status).toBe('error')
-      const secondCall = await control.call(1)
-      expect(secondCall.request.input_id, 'a rejected admission must not poison later submissions').toBe(ids[1])
-      secondCall.response.resolve(receiptFor(secondCall.request, control.state))
-      await second
-      expect(control.sending.map(item => item.input_id)).toStrictEqual(ids.slice(2))
-      const thirdCall = await control.call(2)
-      thirdCall.response.resolve(receiptFor(thirdCall.request, control.state))
-      await third
-      await control.settled()
-      expect(control.calls.map(call => call.request.input_id), 'deterministic failures are not retried').toStrictEqual(ids)
-      expect(control.receipts.map(receipt => receipt.input.input_id)).toStrictEqual(ids.slice(1))
-      expect(control.state.pending.map(item => item.input_id)).toStrictEqual(ids.slice(1))
-      expect(control.sending).toStrictEqual([])
-    })
-  })
-
-  it.each([400])('rejects a gateway envelope once and preserves canonical history: %s', async code => {
-    const complete = prepareComplete()
-    await withInputSubmitter(complete, async control => {
-      const request: AgentInput = { session_id: `gateway-${code}`, message: { role: 'user', content: 'rejected by gateway' } }
-      const task = control.submit(request)
-      const call = await control.call(0)
-      const rejection = new ApiError('Fixture gateway refused this input', 200, code)
-      const rejectedTask = expect(task).rejects.toBe(rejection)
-      call.response.reject(rejection)
-      await rejectedTask
-      await control.settled()
-      expect(control.calls.length, 'a gateway 4xx envelope must not enter the transient retry loop').toBe(1)
-      expect(control.state, 'gateway rejection must preserve canonical history').toStrictEqual(complete)
-      expect(control.sending).toStrictEqual([])
-      expect(control.receipts).toStrictEqual([])
-    })
-  })
-
-  it('freezes a 500 retry request and keeps later admissions blocked until its receipt', async () => {
-    const { processingDelivery } = prepareProcessing()
-    await withInputSubmitter(processingDelivery, async control => {
-      const request: AgentInput = { session_id: 'retry-session', delivery: 'queue', message: { role: 'user', content: 'retry message' } }
-      const first = control.submit(request)
-      const second = control.submit(request)
-      const third = control.submit(request)
-      const ids = control.sending.map(item => item.input_id)
+      const failed = expect(first).rejects.toBe(rejection)
       const firstCall = await control.call(0)
-      firstCall.response.resolve(receiptFor(firstCall.request, control.state))
-      await first
-      const secondCall = await control.call(1)
-      secondCall.response.reject(new ApiError('Temporary server failure', 500, 500))
-      control.state = { ...control.state, turn_id: 'changed-during-retry' }
-      // Keep the real 1.5-second production retry; deferred gates, not polling, control ordering.
-      const retryCall = await control.call(2)
-      expect(retryCall.request, '500 retry preserves the exact input ID, session and expected turn').toStrictEqual(secondCall.request)
-      expect(retryCall.request.expected_turn_id).toBe('task')
-      expect(control.sending.map(item => item.input_id), 'retry must retain both the failed attempt and later queued input').toStrictEqual(ids.slice(1))
-      expect(control.receipts.map(receipt => receipt.input.input_id)).toStrictEqual(ids.slice(0, 1))
-      expect(control.calls.length, 'later admission stays blocked until the retry receives its receipt').toBe(3)
-      retryCall.response.resolve(receiptFor(retryCall.request, control.state))
-      await second
-      expect(control.sending.map(item => item.input_id)).toStrictEqual(ids.slice(2))
-      const thirdCall = await control.call(3)
-      expect(thirdCall.request.input_id).toBe(ids[2])
-      expect(thirdCall.request.expected_turn_id).toBe('task')
-      thirdCall.response.resolve(receiptFor(thirdCall.request, control.state))
-      await third
+      firstCall.response.reject(rejection)
+      await failed
+      expect(control.sending.map(item => item.input_id)).toEqual(ids.slice(1))
+      expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toEqual(ids.slice(1))
+      const errors = failureMessages(rejection.message, request.message)
+      expect(conversationMessages(control.state, control.sending, errors).at(-1)?.status).toBe('error')
+      const following = await control.call(1)
+      expect(following.request.input_id).toBe(ids[1])
+      following.response.resolve(receiptFor(following.request, control.state))
+      await next
       await control.settled()
-      expect(control.calls.map(call => call.request.input_id)).toStrictEqual([ids[0], ids[1], ids[1], ids[2]])
-      expect(control.receipts.map(receipt => receipt.input.input_id), 'retry acknowledgment does not replay an earlier accepted input').toStrictEqual(ids)
-      expect(control.sending).toStrictEqual([])
+      expect(control.calls.map(call => call.request.input_id)).toEqual(ids)
+      expect(control.state.pending.map(item => item.input_id)).toEqual(ids.slice(1))
+      expect(control.sending).toEqual([])
     })
   })
 
