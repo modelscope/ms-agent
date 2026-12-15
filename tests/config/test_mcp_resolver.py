@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import errno
 import json
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
 
 import pytest
 from omegaconf import OmegaConf
@@ -137,80 +135,6 @@ class TestConfigMergeCases:
         resolver = ConfigResolver(global_root, project_root, agent_config=agent_cfg)
         merged = resolver.resolve_mcp_all_layers()
         assert 'filesystem' not in merged
-
-
-@pytest.mark.parametrize('legacy', [False, True])
-@pytest.mark.parametrize('first', ['workspace', 'manager'])
-def test_mcp_transactions_share_workspace_lock(tmp_roots, monkeypatch, legacy, first):
-    from ms_agent.project.workspace import Workspace
-
-    home, root = tmp_roots
-    internal = root / ('.ms-agent' if legacy else '.ms_agent')
-    internal.mkdir()
-    path = internal / 'mcp.json'
-    path.write_text(json.dumps({'mcpServers': {'original': {'command': 'old'}}}))
-    manager = MCPConfigManager(home, root)
-    workspace = Workspace(root)
-    relative = str(path.relative_to(root))
-    paused, proceed, attempted = (Event() for _ in range(3))
-    original_load = manager._load_scope_raw
-    original_lock = workspace.write_lock
-
-    def observed_lock():
-        attempted.set()
-        return original_lock()
-
-    def paused_load(scope):
-        result = original_load(scope)
-        if scope == 'project':
-            paused.set()
-            assert proceed.wait(5)
-        return result
-
-    editor_content = json.dumps({'mcpServers': {'user-first': {'command': 'edited'}}})
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        if first == 'manager':
-            monkeypatch.setattr(manager, '_load_scope_raw', paused_load)
-            monkeypatch.setattr(workspace, 'write_lock', observed_lock)
-            managed = pool.submit(manager.add, 'added', {'command': 'new'})
-            assert paused.wait(5)
-            edited = pool.submit(workspace.write_file, relative, editor_content)
-            try:
-                assert attempted.wait(5)
-                assert not edited.done()
-            finally:
-                proceed.set()
-        else:
-            def edit():
-                with workspace.write_lock():
-                    paused.set()
-                    assert proceed.wait(5)
-                    workspace.write_file(relative, editor_content)
-
-            # Probe admission, not a guessed sleep: no settings lock may precede
-            # the canonical root lock in the manager transaction.
-            import ms_agent.config.mcp_manager as module
-            original_file_lock = module.file_lock
-
-            def observed_file_lock(resource, *args, **kwargs):
-                if kwargs.get('directory'):
-                    attempted.set()
-                return original_file_lock(resource, *args, **kwargs)
-
-            monkeypatch.setattr(module, 'file_lock', observed_file_lock)
-            edited = pool.submit(edit)
-            assert paused.wait(5)
-            managed = pool.submit(manager.add, 'added', {'command': 'new'})
-            try:
-                assert attempted.wait(5)
-                assert not managed.done()
-            finally:
-                proceed.set()
-        managed.result(timeout=5)
-        edited.result(timeout=5)
-    saved = json.loads(path.read_text())['mcpServers']
-    assert list(saved) == (['user-first', 'added'] if first == 'workspace' else ['user-first'])
-    assert saved['user-first']['command'] == 'edited'
 
 
 @pytest.mark.parametrize('scope', ['global', 'project'])

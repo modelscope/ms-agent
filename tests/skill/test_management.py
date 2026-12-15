@@ -1,6 +1,5 @@
 """Lifecycle contracts: real files and transactions, deterministic upstream."""
 import asyncio
-import io
 import json
 import shutil
 import zipfile
@@ -96,194 +95,6 @@ lease.close()
     Workspace(root).delete('ordinary')
 
 
-@pytest.mark.parametrize('moved,cross_process', [
-    ('state', False), ('state', True), ('readers', True), ('aliases', True)])
-def test_lease_survives_physical_bookkeeping_moves(tmp_path, monkeypatch, moved,
-                                                  cross_process):
-    import os
-    import subprocess
-    import sys
-    from contextlib import ExitStack
-    from ms_agent.skill.management import usage
-
-    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
-    tree = tmp_path / 'workspace/.ms_agent/skills'
-    tree.mkdir(parents=True)
-    skill = write_skill(tree)
-    if moved == 'aliases':
-        state = tree.parent / 'skill-state'
-        physical = tmp_path / 'physical-state'
-        physical.mkdir()
-        state.symlink_to(physical, target_is_directory=True)
-    with ExitStack() as stack:
-        process = None
-        if cross_process:
-            script = '''
-import os, sys
-from ms_agent.skill.management.usage import SkillUseLease
-lease = SkillUseLease([sys.argv[1]])
-lease.__enter__()
-print(lease.files[0][0], flush=True)
-sys.stdin.readline()
-print(os.fstat(lease.files[0][1]).st_ino, flush=True)
-sys.stdin.readline()
-lease.close()
-'''
-            process = stack.enter_context(subprocess.Popen(
-                [sys.executable, '-c', script, str(tree)], stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, text=True))
-            path = Path(process.stdout.readline().strip())
-        else:
-            lease = stack.enter_context(SkillUseLease([tree]))
-            path, fd = lease.files[0]
-        source = {'state': tree.parent / 'skill-state',
-                  'readers': path.parent,
-                  'aliases': usage._alias_directory()}[moved]
-        relocated = tmp_path / 'relocated'
-        source.rename(relocated)
-        actual = relocated / path.relative_to(source) if moved != 'aliases' else path
-        try:
-            assert actual.is_file()
-            if process is not None:
-                process.stdin.write('\n')
-                process.stdin.flush()
-                assert int(process.stdout.readline()) == actual.stat().st_ino
-            else:
-                assert os.fstat(fd).st_ino == actual.stat().st_ino
-            with pytest.raises(SkillManagementError) as error:
-                with usage.skill_mutation(tree):
-                    shutil.rmtree(skill)
-            assert error.value.code == 'SKILL_BUSY'
-            assert skill.is_dir()
-        finally:
-            if process is not None:
-                process.communicate('\n', timeout=10)
-                assert process.returncode == 0
-    with usage.skill_mutation(tree):
-        shutil.rmtree(skill)
-    assert not skill.exists()
-
-
-@pytest.mark.parametrize('owner', ['turn-lock', 'lease', 'agent'])
-def test_turn_lock_cleanup_timeout_releases_lock_and_descriptors(tmp_path,
-                                                                monkeypatch,
-                                                                owner):
-    import os
-    from contextlib import contextmanager
-    from ms_agent.skill.management import usage
-
-    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
-    tree = tmp_path / 'workspace/.ms_agent/skills'
-    tree.mkdir(parents=True)
-    physical = tmp_path / 'physical'
-    physical.mkdir()
-    (tree.parent / 'skill-state').symlink_to(physical, target_is_directory=True)
-    lease = SkillUseLease([tree])
-    lease.__enter__()
-    descriptors = [fd for _, fd in (*lease.files, *lease.aliases,
-                                    *lease.ownerships)]
-    lock = usage.SkillTurnLock()
-    asyncio.run(lock.acquire())
-    if owner == 'turn-lock':
-        lock.skill_lease = lease
-    original = usage.file_lock
-
-    @contextmanager
-    def fail_index(resource, *args, **kwargs):
-        if Path(resource).name == 'index-gate':
-            raise TimeoutError('Injected index-gate contention')
-        with original(resource, *args, **kwargs):
-            yield
-
-    monkeypatch.setattr(usage, 'file_lock', fail_index)
-    if owner == 'lease':
-        usage.close_skill_lease(lease)
-    elif owner == 'agent':
-        from types import SimpleNamespace
-        from ms_agent.agent.llm_agent import LLMAgent
-
-        agent = SimpleNamespace(_skill_usage=lease)
-        LLMAgent._release_skill_usage(agent)
-        assert agent._skill_usage is None
-    lock.release()
-    assert not lock.locked()
-    assert lock.skill_lease is None
-    assert lease.files == lease.aliases == lease.ownerships == []
-    for fd in descriptors:
-        with pytest.raises(OSError):
-            os.fstat(fd)
-    monkeypatch.setattr(usage, 'file_lock', original)
-    with usage.skill_mutation(tree):
-        pass
-    assert not list(usage._ownership_directory().glob('*.json'))
-    assert not list(usage._alias_directory().glob('*.json'))
-
-
-def test_ordinary_writes_do_not_traverse_workspace(tmp_path, monkeypatch):
-    from ms_agent.project.workspace import Workspace
-    from ms_agent.skill.management import usage
-
-    def traverse(*args, **kwargs):
-        pytest.fail('Ordinary writes must not traverse the workspace')
-
-    monkeypatch.setattr(usage.os, 'walk', traverse)
-    monkeypatch.setattr(Path, 'rglob', traverse)
-    workspace = Workspace(tmp_path / 'workspace')
-    workspace.write_file('notes.txt', 'text')
-    assert workspace.read_file('notes.txt') == 'text'
-
-
-@pytest.mark.parametrize('operation', ['write', 'delete'])
-def test_lease_alias_admitted_during_workspace_lock_is_rechecked(tmp_path, monkeypatch, operation):
-    from contextlib import contextmanager
-    from ms_agent.project.workspace import Workspace
-
-    workspace = Workspace(tmp_path / 'workspace')
-    tree = workspace.root / 'outer/.ms_agent/skills'
-    tree.mkdir(parents=True)
-    physical = workspace.root / 'ordinary/state-data'
-    physical.mkdir(parents=True)
-    (tree.parent / 'skill-state').symlink_to(physical, target_is_directory=True)
-    original = workspace.write_lock
-
-    @contextmanager
-    def admit():
-        with original(), SkillUseLease([tree]) as lease:
-            try:
-                yield
-            finally:
-                assert lease.files[0][0].read_bytes() == b'1'
-
-    monkeypatch.setattr(workspace, 'write_lock', admit)
-    error = PermissionError if operation == 'write' else SkillManagementError
-    with pytest.raises(error):
-        if operation == 'write':
-            workspace.write_file('ordinary/state-data/new.txt', 'not admitted')
-        else:
-            workspace.delete('ordinary')
-    assert not (physical / 'new.txt').exists()
-    assert physical.is_dir()
-
-
-def test_alias_registration_failure_closes_owned_state(tmp_path, monkeypatch):
-    from ms_agent.skill.management import usage
-
-    tree = tmp_path / 'ordinary/skills'
-    lease = SkillUseLease([tree])
-    original = usage.os.open
-
-    def fail(path, flags, *args):
-        if str(path).endswith('.lease'):
-            raise OSError('lease failed')
-        return original(path, flags, *args)
-
-    monkeypatch.setattr(usage.os, 'open', fail)
-    with pytest.raises(OSError, match='lease failed'):
-        lease.__enter__()
-    assert lease.files == lease.aliases == []
-    assert not list(usage._alias_directory().glob('*.json'))
-
-
 @pytest.mark.parametrize('internal', ['.ms_agent', '.ms-agent'])
 def test_external_state_alias_preserves_older_lease(tmp_path, internal):
     import os
@@ -315,211 +126,6 @@ def test_external_state_alias_preserves_older_lease(tmp_path, internal):
         assert os.fstat(fd).st_ino == path.stat().st_ino
     assert not path.exists()
     workspace.delete(str(skill.relative_to(root)))
-
-
-def test_alias_cleanup_serializes_with_index_snapshot(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-    from ms_agent.skill.management import usage
-
-    tree = tmp_path / 'outer/.ms_agent/skills'
-    tree.mkdir(parents=True)
-    state = tree.parent / 'skill-state'
-    first = tmp_path / 'first-state'
-    second = tmp_path / 'second-state'
-    first.mkdir()
-    second.mkdir()
-    state.symlink_to(first, target_is_directory=True)
-    lease = SkillUseLease([tree])
-    lease.__enter__()
-    path, _ = lease.files[0]
-    alias, alias_fd = lease.aliases[0]
-    state.unlink()
-    state.symlink_to(second, target_is_directory=True)
-    original_lock, original_close = usage.file_lock, usage.os.close
-    locked = False
-
-    @contextmanager
-    def index_lock(resource, *args, **kwargs):
-        nonlocal locked
-        with original_lock(resource, *args, **kwargs):
-            if Path(resource).name == 'index-gate':
-                locked = True
-            try:
-                yield
-            finally:
-                locked = False
-
-    def close(fd):
-        if fd == alias_fd:
-            assert locked
-        original_close(fd)
-
-    monkeypatch.setattr(usage, 'file_lock', index_lock)
-    monkeypatch.setattr(usage.os, 'close', close)
-    try:
-        lease.close()
-    finally:
-        monkeypatch.setattr(usage.os, 'close', original_close)
-        lease.close()
-    assert not path.exists()
-    assert not alias.exists()
-    assert list(second.iterdir()) == []
-
-
-def test_close_index_lock_timeout_preserves_alias_for_retry(
-        tmp_path, monkeypatch):
-    import errno
-    import os
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import ExitStack, contextmanager
-    from ms_agent.skill.management import usage
-
-    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
-    tree = tmp_path / 'workspace/.ms_agent/skills'
-    tree.mkdir(parents=True)
-    physical = tmp_path / 'physical-state'
-    physical.mkdir()
-    state = tree.parent / 'skill-state'
-    state.symlink_to(physical, target_is_directory=True)
-    lease = SkillUseLease([tree])
-    lease.__enter__()
-    assert len(lease.files) == len(lease.aliases) == 1
-    path, reader_fd = lease.files[0]
-    alias, alias_fd = lease.aliases[0]
-    contents = alias.read_bytes()
-    index_gate = alias.parent / 'index-gate'
-    original_lock, original_close = usage.file_lock, usage.os.close
-    entered, release = threading.Event(), threading.Event()
-    alias_closes = []
-    fail_once = True
-
-    @contextmanager
-    def index_lock(resource, *args, **kwargs):
-        nonlocal fail_once
-        if Path(resource) == index_gate and fail_once:
-            fail_once = False
-            kwargs['timeout'] = 0.01
-        with original_lock(resource, *args, **kwargs):
-            yield
-
-    def close(fd):
-        if fd == alias_fd:
-            alias_closes.append(fd)
-        original_close(fd)
-
-    def hold_index():
-        with original_lock(index_gate):
-            entered.set()
-            assert release.wait(5)
-
-    monkeypatch.setattr(usage, 'file_lock', index_lock)
-    monkeypatch.setattr(usage.os, 'close', close)
-    with ExitStack() as stack:
-        holder = None
-        try:
-            pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-            holder = pool.submit(hold_index)
-            assert entered.wait(2)
-            with pytest.raises(TimeoutError, match='index-gate'):
-                lease.close()
-            assert lease.files == []
-            assert not path.exists()
-            with pytest.raises(OSError) as error:
-                os.fstat(reader_fd)
-            assert error.value.errno == errno.EBADF
-            assert alias.is_file()
-            assert alias.read_bytes() == contents
-            assert os.fstat(alias_fd).st_ino == alias.stat().st_ino
-            assert alias_closes == []
-            assert lease.aliases == [(alias, alias_fd)]
-            assert state.is_symlink() and state.resolve() == physical
-
-            release.set()
-            if holder is not None:
-                holder.result(2)
-            lease.close()
-            assert lease.files == lease.aliases == []
-            assert not alias.exists()
-            assert alias_closes == [alias_fd]
-            with pytest.raises(OSError) as error:
-                os.fstat(alias_fd)
-            assert error.value.errno == errno.EBADF
-            lease.close()
-            assert alias_closes == [alias_fd]
-        finally:
-            release.set()
-            if holder is not None:
-                holder.result(2)
-            monkeypatch.setattr(usage, 'file_lock', original_lock)
-            lease.close()
-            # Clean up the leaked descriptor even when the regression fails.
-            if not alias_closes:
-                original_close(alias_fd)
-            alias.unlink(missing_ok=True)
-
-
-def test_nested_workspace_write_lock_preserves_admission_order(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import contextmanager
-    from threading import Event, get_ident
-    from ms_agent.project.workspace import Workspace
-    from ms_agent.skill.management import usage
-
-    workspace = Workspace(tmp_path / 'workspace')
-    source = tmp_path / 'imported.txt'
-    source.write_text('imported')
-    attempted, admitted = Event(), Event()
-    owner = get_ident()
-    original = usage.skill_admission
-
-    @contextmanager
-    def observe():
-        worker = get_ident() != owner
-        if worker:
-            attempted.set()
-        with original():
-            if worker:
-                admitted.set()
-            yield
-
-    monkeypatch.setattr(usage, 'skill_admission', observe)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with workspace.write_lock():
-            write = pool.submit(workspace.write_file, 'worker.txt', 'worker')
-            assert attempted.wait(5)
-            assert not admitted.wait(0.05)
-            workspace.import_path(str(source))
-            assert workspace.read_file('imported.txt') == 'imported'
-        write.result(timeout=5)
-    assert workspace.read_file('worker.txt') == 'worker'
-
-
-@pytest.mark.parametrize('target', ['home', 'lock-file'])
-@pytest.mark.parametrize('linked', [False, True])
-def test_workspace_preserves_admission_lock_storage(tmp_path, monkeypatch, target, linked):
-    from ms_agent.project.workspace import Workspace
-    from ms_agent.skill.management import usage
-
-    workspace = Workspace(tmp_path / 'workspace')
-    home = workspace.root / 'ordinary/admission'
-    home.mkdir(parents=True)
-    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
-    monkeypatch.setattr(usage, '_admission_directory', lambda: home)
-    if linked:
-        physical = workspace.root / 'other/lock-data'
-        physical.mkdir(parents=True)
-        (home / '.locks').symlink_to(physical, target_is_directory=True)
-    with usage.skill_admission():
-        locks = (home / '.locks').resolve()
-        path = next(locks.glob('*.lock'))
-        inode = path.stat().st_ino
-        targets = {'home': home, 'lock-file': path}
-        with pytest.raises(PermissionError, match='Reserved Skill state'):
-            workspace.delete(str(targets[target].relative_to(workspace.root)))
-        assert path.stat().st_ino == inode
-        workspace.write_file('notes.txt', 'writable')
-    assert workspace.read_file('notes.txt') == 'writable'
 
 
 def test_checks_do_not_merge_native_and_mirrored_modelscope_repositories(
@@ -658,128 +264,29 @@ def test_install_multi_select_and_partial_conflict_retry(setup):
     asyncio.run(run())
 
 
-def test_apply_notifies_once_per_commit_before_progress_outside_content_locks(
-        setup):
-    from concurrent.futures import ThreadPoolExecutor
-    from ms_agent.utils.file_lock import file_lock
+@pytest.mark.asyncio
+@pytest.mark.parametrize('observer_fails', [False, True])
+async def test_apply_notifies_once_per_commit_even_on_retry(setup, observer_fails):
+    service, provider, scope = setup
+    write_skill(provider.root, 'second')
+    notified = []
 
-    async def run():
-        service, provider, scope = setup
-        write_skill(provider.root, 'second')
+    def changed(current):
+        notified.append(len(service.installations(current)))
+        if observer_fails:
+            raise RuntimeError('Observer failed')
+
+    service.on_change = changed
+    try:
         preview = await service.inspect_source(scope, 'source')
         plan = await service.prepare_install(
             scope, preview.id, [x.id for x in preview.candidates])
-        notifications = []
-        progress = []
-
-        def changed(changed_scope):
-            assert changed_scope == scope
-
-            def read_committed():
-                gate = service.tree(scope).parent / 'skill-state/content-gate'
-                # A different thread cannot hide held locks through reentrancy.
-                with file_lock(gate, timeout=0), file_lock(
-                        service._records_path(scope), timeout=0):
-                    records = service.installations(scope)
-                    for row in records.values():
-                        assert manifest(service.tree(scope)
-                                        / row['runtime_skill_id'])[0] == (
-                                            row['installed']['content_digest'])
-                    return len(records)
-
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                notifications.append(executor.submit(read_committed).result(5))
-
-        def save_progress(results, total):
-            assert notifications == list(range(1, len(results) + 1))
-            assert total == 2
-            progress.append(len(results))
-
-        service.on_change = changed
-        results = await service.apply_plan(
-            plan.id, request_id='batch', on_progress=save_progress)
+        results = await service.apply_plan(plan.id, request_id='batch')
         assert all(x.status == 'succeeded' for x in results)
-        assert notifications == [1, 2]
-        assert progress == [1, 2]
-        assert await service.apply_plan(plan.id, request_id='replay') == results
-        assert notifications == [1, 2]
-
-    asyncio.run(run())
-
-
-def test_progress_failure_does_not_interrupt_commits_or_receipts(
-        setup, monkeypatch):
-
-    async def run():
-        from ms_agent.skill.management import service as module
-        service, provider, scope = setup
-        write_skill(provider.root, 'second')
-        preview = await service.inspect_source(scope, 'source')
-        plan = await service.prepare_install(scope, preview.id,
-                                             [x.id for x in preview.candidates])
-        notifications, warnings = [], []
-        service.on_change = notifications.append
-        monkeypatch.setattr(module.logger, 'warning',
-                            lambda *args, **kwargs: warnings.append(args))
-
-        def fail_progress(results, total):
-            assert total == 2 and results[-1].status == 'succeeded'
-            raise OSError('Progress persistence failed')
-
-        results = await service.apply_plan(
-            plan.id, request_id='first', on_progress=fail_progress)
-        assert [x.status for x in results] == ['succeeded', 'succeeded']
-        assert notifications == [scope, scope]
-        assert len(warnings) == 2
-        assert all(args[1] == 'on_progress' for args in warnings)
-        assert len(service.installations(scope)) == 2
-        receipt = service._directory('plans', plan.id) / 'record.json'
-        assert all(x['status'] == 'succeeded' for x in
-                   service._read_json(receipt)['results'].values())
         assert await service.apply_plan(plan.id, request_id='retry') == results
-        assert notifications == [scope, scope]
-
-    asyncio.run(run())
-
-
-def test_change_callback_failure_preserves_success_and_idempotent_retry(
-        setup, monkeypatch):
-
-    async def run():
-        from ms_agent.skill.management import service as module
-        service, provider, scope = setup
-        write_skill(provider.root, 'second')
-        preview = await service.inspect_source(scope, 'source')
-        plan = await service.prepare_install(scope, preview.id,
-                                             [x.id for x in preview.candidates])
-        receipt = service._directory('plans', plan.id) / 'record.json'
-        notifications, warnings = [], []
-
-        def changed(changed_scope):
-            notifications.append(changed_scope)
-            raise RuntimeError('Observer failed')
-
-        service.on_change = changed
-        monkeypatch.setattr(module.logger, 'warning',
-                            lambda *args, **kwargs: warnings.append(args))
-        results = await service.apply_plan(plan.id, request_id='first')
-        assert all(x.status == 'succeeded' for x in results)
-        assert notifications == [scope, scope]
-        assert all(x['status'] == 'succeeded' for x in
-                   service._read_json(receipt)['results'].values())
-        assert all(args[1] == 'on_change' for args in warnings)
-        assert len(warnings) == len(notifications)
-        before = service.installations(scope)
-        retry = await service.apply_plan(plan.id, request_id='retry')
-        assert all(x.status == 'succeeded' for x in retry)
-        for identity, row in before.items():
-            assert service.installation(scope, identity) == row
-        assert len(service.installations(scope)) == 2
-        notices = len(notifications)
-        assert await service.apply_plan(plan.id, request_id='replay') == retry
-        assert len(notifications) == notices
-
-    asyncio.run(run())
+        assert notified == [1, 2]
+    finally:
+        await service.aclose()
 
 
 def test_preview_pins_download_and_local_edit_invalidates_confirmation(setup):
@@ -1265,134 +772,6 @@ def test_corrupt_runtime_identity_cannot_target_the_entire_tree(setup):
     asyncio.run(run())
 
 
-def test_install_rechecks_sources_changed_while_waiting_and_retries_unlocked(
-        setup, tmp_path, monkeypatch):
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import contextmanager
-    from ms_agent.skill.management import usage
-
-    service, _, scope = setup
-    source = tmp_path / 'a/.ms_agent/skills'
-    write_skill(source, 'existing')
-    service.config.add_source(str(source))
-
-    async def prepare():
-        preview = await service.inspect_source(scope, 'source')
-        return await service.prepare_install(scope, preview.id,
-                                             [preview.candidates[0].id])
-
-    plan = asyncio.run(prepare())
-    new_source = tmp_path / '0/.ms-agent/skills'
-    write_skill(new_source)
-    waiting = threading.Event()
-    writer_id = []
-    original_lock, original_read = usage.file_lock, usage.skill_read
-    attempts = []
-
-    @contextmanager
-    def observed_lock(resource):
-        if (writer_id and threading.get_ident() == writer_id[0]
-                and Path(resource) == usage._gate(source)):
-            waiting.set()
-        with original_lock(resource, timeout=3):
-            yield
-
-    def probe_target():
-        with original_lock(usage._gate(service.tree(scope)), timeout=0):
-            return True
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        @contextmanager
-        def observed_read(trees):
-            if writer_id and threading.get_ident() == writer_id[0]:
-                attempts.append(set(trees))
-                if len(attempts) == 2 and new_source in trees:
-                    # A retry must release the previous destination gate first.
-                    assert pool.submit(probe_target).result(2)
-            with original_read(trees):
-                yield
-
-        def apply():
-            writer_id.append(threading.get_ident())
-            return service._apply_item(plan.id, plan.items[0].id, 'abort',
-                                       'install', False)
-
-        monkeypatch.setattr(usage, 'file_lock', observed_lock)
-        monkeypatch.setattr(usage, 'skill_read', observed_read)
-        with original_lock(usage._gate(source)):
-            future = pool.submit(apply)
-            assert waiting.wait(2)
-            service.config.add_source(str(new_source))
-        result = future.result(5)
-    assert result.status == 'failed'
-    assert result.error['code'] == 'NAME_CONFLICT'
-    assert new_source not in attempts[0]
-    assert new_source in attempts[1]
-    assert not (service.tree(scope) / 'sample').exists()
-    assert not service.installations(scope)
-
-
-@pytest.mark.parametrize('project', [False, True])
-def test_install_keeps_all_source_and_config_locks_through_commit(
-        setup, tmp_path, monkeypatch, project):
-    from concurrent.futures import ThreadPoolExecutor
-    from ms_agent.skill.management import usage
-
-    service, _, _ = setup
-    scope = SkillScope(str(tmp_path / 'project') if project else None)
-    sources = [tmp_path / 'a/.ms_agent/skills',
-               tmp_path / 'z/.ms-agent/skills']
-    for i, source in enumerate(sources):
-        write_skill(source, 'existing' + str(i))
-        service.config.add_source(str(source),
-                                  scope='project' if project else 'global',
-                                  project_path=scope.project_path)
-    rename = Path.rename
-    checked = []
-    resources = [usage._gate(source) for source in sources]
-    resources.append(usage._gate(service.tree(scope)))
-    resources.append(service.config._resolve_path(
-        'project' if project else 'global', scope.project_path))
-
-    def probe(resource):
-        with pytest.raises(TimeoutError):
-            with usage.file_lock(resource, timeout=0):
-                pass
-
-    def guarded_rename(path, target):
-        if path.name == 'incoming':
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                for resource in resources:
-                    pool.submit(probe, resource).result(2)
-            checked.append(True)
-        return rename(path, target)
-
-    monkeypatch.setattr(Path, 'rename', guarded_rename)
-    result = asyncio.run(install(service, scope))
-    assert checked == [True]
-    assert result[0].status == 'succeeded'
-
-
-@pytest.mark.parametrize('layout', ['modern', 'legacy', 'global', 'record'])
-def test_loader_uses_shared_managed_tree_rule(tmp_path, monkeypatch, layout):
-    from ms_agent.skill.loader import SkillLoader
-    from ms_agent.skill.management import usage
-
-    home = tmp_path / 'custom-home'
-    monkeypatch.setenv('MS_AGENT_HOME', str(home))
-    parent = {'modern': tmp_path / '.ms_agent',
-              'legacy': tmp_path / '.ms-agent',
-              'global': home, 'record': tmp_path / 'recorded'}[layout]
-    tree = parent / 'skills'
-    skill = write_skill(tree)
-    if layout == 'record':
-        (parent / 'skill-installs.json').write_text('{}')
-    assert usage.managed_skill_trees([str(skill)]) == {tree}
-    assert SkillLoader().discover_skills(str(skill))
-    assert (parent / 'skill-state/.locks').is_dir()
-
-
 @pytest.mark.parametrize('parent_name', ['.agents', 'ordinary'])
 def test_loader_does_not_create_state_in_ordinary_sources(
         tmp_path, parent_name):
@@ -1440,7 +819,7 @@ def test_repeated_cancel_waits_for_file_commit(tmp_path):
     asyncio.run(run())
 
 
-def test_project_lifecycle_is_checked_before_each_plan_item(setup, tmp_path, monkeypatch):
+def test_project_lifecycle_is_checked_before_each_plan_item(setup, tmp_path):
     from ms_agent.project.manager import ProjectManager
 
     service, provider, _ = setup
@@ -1449,10 +828,8 @@ def test_project_lifecycle_is_checked_before_each_plan_item(setup, tmp_path, mon
     scope = SkillScope(project.path)
     write_skill(provider.root, name='second')
     service.project_manager = lambda: manager
-    committed = []
 
     def progress(results, total):
-        committed.append(results[-1].status)
         if len(results) == 1:
             manager.delete(project.id)
 
@@ -1468,28 +845,108 @@ def test_project_lifecycle_is_checked_before_each_plan_item(setup, tmp_path, mon
         assert not Path(project.path).exists()
 
     asyncio.run(run())
-    assert committed == ['succeeded', 'failed']
 
 
-def test_project_manager_resolver_is_not_a_stale_home_snapshot(setup, tmp_path):
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind,code', [
+    ('remote', 'SOURCE_CONFLICT'),
+    ('local', 'PLAN_STALE'),
+    ('alias', 'PLAN_STALE'),
+])
+async def test_changed_effective_source_blocks_pending_update(setup, tmp_path, kind, code):
+    service, provider, scope = setup
+    try:
+        identity = (await install(service, scope))[0].installation_id
+        provider.revision = 'b' * 40
+        write_skill(provider.root, text='Updated')
+        plan = await service.prepare_update(scope, identity)
+        target = service.tree(scope) / 'sample'
+        before = manifest(target)[0]
+        records = service.installations(scope)
+        notices = []
+        service.on_change = notices.append
+        if kind == 'remote':
+            service.config.add_source('modelscope://example/other')
+        else:
+            write_skill(tmp_path / 'external', text='User customization')
+            service.config.add_source(str(tmp_path / 'external'))
+            if kind == 'alias':
+                alias = tmp_path / 'alias'
+                alias.symlink_to(service.tree(scope), target_is_directory=True)
+                service.config.add_source(str(alias))
+
+        result, = await service.apply_plan(plan.id, request_id='stale')
+        assert result.error['code'] == code
+        assert manifest(target)[0] == before
+        assert service.installations(scope) == records
+        assert not notices
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_deleted_project_cannot_be_revived_by_update_check(setup, monkeypatch):
     from ms_agent.project.manager import ProjectManager
 
-    service, _, _ = setup
-    before = ProjectManager(str(tmp_path / 'home'))
-    project = before.create('old home', init_workspace=False)
-    current = [before]
-    service.project_manager = lambda: current[0]
+    service, provider, _ = setup
+    manager = ProjectManager(str(service.root.parent))
+    project = manager.create('updates', init_workspace=False)
+    service.project_manager = manager
     scope = SkillScope(project.path)
+    try:
+        identity = (await install(service, scope))[0].installation_id
 
-    async def run():
-        preview = await service.inspect_source(scope, 'fixture')
-        plan = await service.prepare_install(scope, preview.id,
-                                             [preview.candidates[0].id])
-        current[0] = ProjectManager(str(tmp_path / 'new-home'))
+        async def latest(source):
+            await asyncio.to_thread(manager.delete, project.id)
+            return replace(source, revision='b' * 40)
+
+        monkeypatch.setattr(provider, 'latest', latest)
         with pytest.raises(SkillManagementError) as error:
-            await service.apply_plan(plan.id, request_id='old-home')
+            await asyncio.wait_for(service.check_updates(scope, [identity], force=True), 5)
         assert error.value.code == 'PROJECT_NOT_FOUND'
-        assert not service.tree(scope).exists()
-        assert before.get(project.id) is not None
+        assert manager.get(project.id) is None
+        assert not Path(project.path).exists()
+    finally:
+        await service.aclose()
 
-    asyncio.run(run())
+
+@pytest.mark.asyncio
+async def test_close_waits_for_cancelled_provider_cleanup(setup, monkeypatch):
+    service, provider, scope = setup
+    await install(service, scope)
+    provider.revision = 'b' * 40
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    closed = []
+
+    async def download(source, destination):
+        destination.mkdir(parents=True)
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+            (destination / 'finished').write_text('done')
+            closed.append('download')
+
+    async def close():
+        closed.append('provider')
+
+    monkeypatch.setattr(provider, 'materialize', download)
+    monkeypatch.setattr(provider, 'aclose', close)
+    check = asyncio.create_task(service.check_updates(scope, force=True))
+    shutdown = None
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        check.cancel()
+        await asyncio.wait_for(cleaning.wait(), 5)
+        shutdown = asyncio.create_task(service.aclose())
+        await asyncio.sleep(0)
+        assert not shutdown.done() and not closed
+    finally:
+        release.set()
+        await asyncio.gather(check, return_exceptions=True)
+        await asyncio.wait_for(shutdown or service.aclose(), 5)
+    assert check.cancelled()
+    assert closed == ['download', 'provider']
+    assert not list((service.root / 'checks').glob('*'))

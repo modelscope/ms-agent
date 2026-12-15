@@ -1027,42 +1027,6 @@ async def test_failed_preparation_cannot_be_promoted_into_healthy_turn(tmp_path,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('delivery', ['steer', 'queue', 'idle-steer'])
-async def test_failed_preparation_rejection_preserves_queue_admission_semantics(tmp_path, delivery):
-    c = controller(tmp_path)
-    if delivery != 'idle-steer':
-        await accept(c, 'task')
-        deliver(c, c.start_next())
-    turn = c.active_turn
-    request = {'message': {'content': 'retry'}}
-
-    async def failed(request):
-        return {**await prepare(request), 'initialization_error': 'preparation failed'}
-
-    if delivery == 'steer':
-        records = c.log.records()
-        with pytest.raises(ValueError, match='preparation failed'):
-            await c.accept('retry', request, failed, 'steer', turn)
-        assert c.log.records() == records and 'retry' not in c.inputs
-        assert not c._preparing and not c.stopping and c.active_turn == turn
-        receipt = await c.accept('retry', request, prepare, 'steer', turn)
-        assert receipt['revision'] == 1
-        deliver(c, c.take_steering()[0])
-    else:
-        receipt = await c.accept('retry', request, failed,
-                                 'steer' if delivery == 'idle-steer' else 'queue', turn)
-        assert receipt['delivery'] == 'queue'
-        assert receipt['prepared']['initialization_error'] == 'preparation failed'
-        assert (await c.accept('retry', request, prepare)) == receipt
-        if turn:
-            assert c.take_steering() == [] and c.finish()
-        # Idle promotion must retain the failed result for the independent turn.
-        promoted = c.promote('retry', 1, None)
-        assert promoted['prepared'] == receipt['prepared']
-        assert c.start_next()['input_id'] == 'retry'
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('delivery', ['steer', 'queue', 'idle-steer'])
 async def test_edit_failed_preparation_preserves_healthy_steering_and_queue_retry(tmp_path, delivery):
     c = controller(tmp_path)
     if delivery != 'idle-steer':

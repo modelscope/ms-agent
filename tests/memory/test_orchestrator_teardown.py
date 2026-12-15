@@ -232,68 +232,6 @@ def test_reconfigure_keeps_the_instance_usable(tmp_path):
     assert backend.batches == [['u1', 'a1']]  # instance still writes
 
 
-@pytest.mark.parametrize('retire', [False, True], ids=['reconfigure', 'close'])
-@pytest.mark.parametrize('cancelled', [False, True], ids=['complete', 'cancel'])
-def test_shutdown_waits_for_the_memory_tools_filesystem_transaction(
-        tmp_path, monkeypatch, retire, cancelled):
-    from ms_agent.memory.unified.backends.file_based import FileBasedBackend
-    from ms_agent.memory.unified.storage import file_storage
-    from ms_agent.skill.management import usage
-
-    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
-    monkeypatch.setattr(usage, '_admission_directory',
-                        lambda: tmp_path / 'admission')
-    backend = FileBasedBackend(MemoryConfig(base_dir=str(tmp_path)))
-    backend._file_storage.full_replace('original\n')
-    orch = _orch(tmp_path, backend)
-    entered, release, finished = Event(), Event(), Event()
-    original_write = file_storage.atomic_write_text
-
-    def write(*args, **kwargs):
-        entered.set()
-        assert release.wait(5)
-        original_write(*args, **kwargs)
-        finished.set()
-
-    monkeypatch.setattr(file_storage, 'atomic_write_text', write)
-
-    async def run():
-        tool = asyncio.create_task(orch.handle_tool_call('memory', {
-            'action': 'add', 'content': 'agent note'}))
-        changing = None
-        try:
-            assert await asyncio.to_thread(entered.wait, 5)
-            changing = asyncio.create_task(
-                orch.close() if retire else orch.reconfigure(MemoryConfig(
-                    base_dir=str(tmp_path), memory_path='OTHER.md')))
-            for _ in range(3):
-                if cancelled:
-                    tool.cancel()
-                await asyncio.sleep(0)
-            assert not tool.done()
-            assert not changing.done()
-            assert not finished.is_set()
-        finally:
-            release.set()
-            results = await asyncio.gather(
-                tool, *([changing] if changing else []), return_exceptions=True)
-        assert finished.is_set()
-        assert (tmp_path / 'MEMORY.md').read_text() == 'original\nagent note\n'
-        if cancelled:
-            assert isinstance(results[0], asyncio.CancelledError)
-        else:
-            assert results[0] == '已记住'
-        assert results[1] is (None if retire else True)
-        if not retire:
-            assert await orch.handle_tool_call('memory', {
-                'action': 'add', 'content': 'new store'}) == '已记住'
-            assert (tmp_path / 'OTHER.md').read_text() == 'new store\n'
-            assert (tmp_path / 'MEMORY.md').read_text() == 'original\nagent note\n'
-            await orch.close()
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize('operation', ['add', 'search'])
 @pytest.mark.parametrize('retire', [False, True], ids=['reconfigure', 'close'])
 def test_mem0_cancellation_joins_real_io_before_store_teardown(

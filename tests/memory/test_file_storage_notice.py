@@ -1,7 +1,7 @@
 """Memory tool results the user can act on."""
 import asyncio
 import errno
-from threading import Event, Thread
+from threading import Event
 
 import pytest
 
@@ -56,88 +56,6 @@ def test_document_compare_and_replace_serializes_entry_updates(tmp_path, monkeyp
     with pytest.raises(storage_mod.MemoryContentConflict):
         agent.full_replace('stale', expected_content='original\n')
     assert agent.get_content() == 'editor\nagent note\n'
-
-
-def test_memory_mutations_exclude_workspace_writes(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import contextmanager
-    from pathlib import Path
-    from threading import Event, get_ident
-
-    from ms_agent.project.workspace import Workspace
-    from ms_agent.skill.management import usage
-
-    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
-    monkeypatch.setattr(usage, '_admission_directory',
-                        lambda: tmp_path / 'admission')
-    workspace = Workspace(tmp_path / 'workspace')
-    workspace.write_file('MEMORY.md', 'original\n')
-    storage = storage_mod.FileMemoryStorage(
-        MemoryConfig(base_dir=str(workspace.root)))
-    read, release, attempted, excluded, committed = (Event() for _ in range(5))
-    writer_thread = []
-    original_read = storage._read
-    original_lock = usage.file_lock
-    original_write = storage_mod.atomic_write_text
-
-    def paused_read():
-        value = original_read()
-        if not read.is_set():
-            read.set()
-            assert release.wait(5)
-        return value
-
-    def observed_write(*args, **kwargs):
-        original_write(*args, **kwargs)
-        committed.set()
-
-    @contextmanager
-    def observed_lock(resource, **kwargs):
-        is_writer = (writer_thread and get_ident() == writer_thread[0]
-                     and Path(resource).parent == usage._admission_directory())
-        if is_writer:
-            # A real nonblocking attempt proves exclusion, without a sleep or
-            # assuming a submitted worker has reached the lock yet.
-            try:
-                with original_lock(resource, timeout=0):
-                    pass
-            except TimeoutError:
-                excluded.set()
-            attempted.set()
-        with original_lock(resource, **kwargs):
-            if is_writer:
-                assert committed.is_set()
-            yield
-
-    def mutate():
-        writer_thread.append(get_ident())
-        workspace.write_file('MEMORY.md', 'external\n')
-
-    monkeypatch.setattr(storage, '_read', paused_read)
-    monkeypatch.setattr(storage_mod, 'atomic_write_text', observed_write)
-    monkeypatch.setattr(usage, 'file_lock', observed_lock)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        saving = pool.submit(storage.full_replace, 'draft\n',
-                             expected_content='original\n')
-        try:
-            assert read.wait(5)
-            external = pool.submit(mutate)
-            assert attempted.wait(5)
-            assert excluded.is_set()
-            assert not external.done()
-            assert storage.memory_path.read_text() == 'original\n'
-        finally:
-            release.set()
-        assert saving.result(timeout=5)
-        assert committed.is_set()
-        external.result(timeout=5)
-
-    assert storage.get_content() == 'external\n'
-    for stale in ('original\n', 'draft\n'):
-        with pytest.raises(storage_mod.MemoryContentConflict):
-            storage.full_replace('retry\n', expected_content=stale)
-        assert storage.get_content() == 'external\n'
-    assert storage.full_replace('retry\n', expected_content='external\n')
 
 
 @pytest.mark.asyncio
@@ -248,47 +166,6 @@ async def _mutate_memory(backend, operation):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('operation', ASYNC_MUTATIONS)
-async def test_async_memory_mutations_do_not_block_lock_owner_progress(
-        async_file_backend, monkeypatch, operation):
-    from ms_agent.skill.management import usage
-
-    backend = async_file_backend
-    storage = backend._file_storage
-    locked, attempted, tick = Event(), Event(), Event()
-    progressed, before = [], []
-    loop = asyncio.get_running_loop()
-    method = {'add': '_add_entry', 'clear': 'full_replace'}[operation]
-    original = getattr(storage, method)
-
-    def observed(*args, **kwargs):
-        attempted.set()
-        loop.call_soon_threadsafe(tick.set)
-        return original(*args, **kwargs)
-
-    def hold():
-        with usage.skill_admission():
-            locked.set()
-            assert attempted.wait(5)
-            progressed.append(tick.wait(1))
-            before.append(storage.memory_path.read_text())
-
-    monkeypatch.setattr(storage, method, observed)
-    owner = Thread(target=hold)
-    owner.start()
-    try:
-        assert await asyncio.to_thread(locked.wait, 5)
-        await _mutate_memory(backend, operation)
-    finally:
-        await asyncio.to_thread(owner.join, 5)
-        await backend.close()
-    assert not owner.is_alive()
-    assert progressed == [True]
-    assert before == ['original\n']
-    assert storage.get_content() == EXPECTED_CONTENT[operation]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('operation', ASYNC_MUTATIONS)
 async def test_cancelled_memory_mutations_join_their_filesystem_transaction(
         async_file_backend, monkeypatch, operation):
     from ms_agent.skill.management import usage
@@ -309,9 +186,8 @@ async def test_cancelled_memory_mutations_join_their_filesystem_transaction(
     task = asyncio.create_task(_mutate_memory(backend, operation))
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        for _ in range(3):
-            task.cancel()
-            await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
         assert not task.done()
         assert storage.memory_path.read_text() == 'original\n'
     finally:

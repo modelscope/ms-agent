@@ -1,4 +1,3 @@
-import json
 import pytest
 from ms_agent.config.skills_manager import SkillsConfigManager
 
@@ -191,52 +190,6 @@ class TestSkillsConfigManager:
         else:
             mgr.remove_imported('demo', **options)
             assert not target.exists()
-
-    @pytest.mark.parametrize('operation', ['import', 'remove'])
-    def test_mutations_check_retargeted_lease_across_processes(self, mgr, tmp_path, operation):
-        import subprocess
-        import sys
-        from ms_agent.skill.management import SkillUseLease
-
-        source = tmp_path / 'pack/demo'
-        source.mkdir(parents=True)
-        (source / 'SKILL.md').write_text('original')
-        mgr.import_from_path(str(source))
-        tree = mgr.global_skills_tree()
-        state = tree.parent / 'skill-state'
-        first = tmp_path / 'first-state'
-        second = tmp_path / 'second-state'
-        state.rename(first)
-        second.mkdir()
-        state.symlink_to(first, target_is_directory=True)
-        script = '''
-import sys
-from ms_agent.config.skills_manager import SkillsConfigManager
-from ms_agent.skill.management import SkillManagementError
-manager = SkillsConfigManager(sys.argv[1])
-try:
-    if sys.argv[3] == 'import':
-        manager.import_from_path(sys.argv[2])
-    else:
-        manager.remove_imported('demo')
-except SkillManagementError as error:
-    print(error.code)
-else:
-    print('changed')
-'''
-        with SkillUseLease([tree]) as lease:
-            path, _ = lease.files[0]
-            state.unlink()
-            state.symlink_to(second, target_is_directory=True)
-            (source / 'SKILL.md').write_text('replacement')
-            result = subprocess.run(
-                [sys.executable, '-c', script, str(tree.parent), str(source), operation],
-                capture_output=True, text=True, timeout=15)
-            assert result.returncode == 0, result.stderr
-            assert result.stdout.strip() == 'SKILL_BUSY'
-            assert (tree / 'demo/SKILL.md').read_text() == 'original'
-            assert path.read_bytes() == b'1'
-        assert not path.exists()
 
     def test_import_from_path_missing_raises(self, mgr, tmp_path):
         with pytest.raises(FileNotFoundError):

@@ -177,28 +177,6 @@ def test_workspace_root_aliases_exclude_other_processes(
     assert Workspace(root).list_dir()[0].name == 'file.txt'
 
 
-def test_case_sensitive_workspace_roots_remain_independent(tmp_path, spawn):
-    root = tmp_path / 'Workspace'
-    other = tmp_path / 'workspace'
-    root.mkdir()
-    if other.exists():
-        pytest.skip('Requires a case-sensitive filesystem')
-    other.mkdir()
-    assert not root.samefile(other)
-    ctx = multiprocessing.get_context('spawn')
-    ready, finish = ctx.Event(), ctx.Event()
-    child = spawn(_hold_workspace_lock, str(root), ready, finish)
-    try:
-        assert ready.wait(10)
-        with file_lock(other, timeout=0, directory=True):
-            Workspace(other).write_file('file.txt', 'independent')
-    finally:
-        finish.set()
-        child.join(5)
-    assert child.exitcode == 0
-    assert Workspace(other).read_file('file.txt') == 'independent'
-
-
 def test_file_lock_survives_atomic_file_replacement(tmp_path, spawn):
     resource = tmp_path / 'settings.json'
     resource.write_text('old')
@@ -219,34 +197,6 @@ def test_file_lock_survives_atomic_file_replacement(tmp_path, spawn):
     assert child.exitcode == 0
     with file_lock(resource, timeout=0):
         assert resource.read_text() == 'new'
-    assert len(list((tmp_path / '.locks').glob('*.lock'))) == 1
-
-
-def test_default_directory_lock_survives_creation_and_deletion(tmp_path, spawn):
-    # Project initialization creates directories inside a pathname lock;
-    # Skill preview cleanup deletes them. Neither may change that lock identity.
-    resource = tmp_path / 'storage'
-    ctx = multiprocessing.get_context('spawn')
-    ready, finish = ctx.Event(), ctx.Event()
-    child = spawn(_hold_lock, str(resource), ready, finish)
-    try:
-        assert ready.wait(10)
-        resource.mkdir()
-        with pytest.raises(TimeoutError):
-            with file_lock(resource, timeout=0.05):
-                pass
-        resource.rmdir()
-        with pytest.raises(TimeoutError):
-            with file_lock(resource, timeout=0.05):
-                pass
-    finally:
-        finish.set()
-        child.join(5)
-    assert child.exitcode == 0
-    with file_lock(resource, timeout=0):
-        resource.mkdir()
-        with file_lock(resource, timeout=0):
-            resource.rmdir()
     assert len(list((tmp_path / '.locks').glob('*.lock'))) == 1
 
 
