@@ -8,11 +8,14 @@ Registered as ``"file"`` in the backend_registry.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from copy import deepcopy
+from functools import partial
 from typing import Any, Dict, List, Optional
 
+from ms_agent.skill.management.io import complete_io
 from ms_agent.utils.logger import get_logger
 from ..config import MemoryConfig
 from ..extraction.llm_merge import LLMMergeExtractor, apply_fact_updates
@@ -93,6 +96,7 @@ class FileBasedBackend(BaseMemoryBackend):
         self._llm: Any = None
 
         self._file_storage = FileMemoryStorage(config)
+        self._write_lock = asyncio.Lock()
         self._facts_storage = FactsStorage(config)
         self._retriever = self._build_retriever()
         self._extractor = self._build_extractor()
@@ -233,6 +237,15 @@ class FileBasedBackend(BaseMemoryBackend):
         tool_name: str,
         arguments: Dict[str, Any],
     ) -> str:
+        async with self._write_lock:
+            return await complete_io(self._handle_tool_call, tool_name,
+                                     arguments)
+
+    def _handle_tool_call(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+    ) -> str:
         if tool_name == 'memory_read':
             content = self._file_storage.get_content()
             return content if content.strip() else '(MEMORY.md is empty)'
@@ -333,10 +346,12 @@ class FileBasedBackend(BaseMemoryBackend):
               and entries[0].id == 'consolidation'):
             if entries[0].content == current_memory:
                 return False
-            if not self._file_storage.full_replace(
-                    entries[0].content, expected_content=current_memory):
-                raise ValueError(
-                    'Memory storage rejected the extracted update')
+            async with self._write_lock:
+                if not await complete_io(partial(
+                        self._file_storage.full_replace, entries[0].content,
+                        expected_content=current_memory)):
+                    raise ValueError(
+                        'Memory storage rejected the extracted update')
         else:
             return False
         self._snapshot_dirty = True

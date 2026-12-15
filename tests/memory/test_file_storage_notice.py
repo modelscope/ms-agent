@@ -1,8 +1,10 @@
 """Memory tool results the user can act on."""
+import asyncio
 import errno
 import os
 import stat
-from unittest.mock import Mock
+from threading import Event, Thread
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -10,6 +12,7 @@ from ms_agent.utils import file_lock as lock_mod
 
 from ms_agent.memory.unified.backends.file_based import FileBasedBackend
 from ms_agent.memory.unified.config import MemoryConfig
+from ms_agent.memory.unified.protocols import MemoryEntry
 from ms_agent.memory.unified.storage import file_storage as storage_mod
 from ms_agent.memory.unified.user_notice import (
     CHAR_LIMIT_NOTICE,
@@ -58,7 +61,7 @@ def test_document_compare_and_replace_serializes_entry_updates(tmp_path, monkeyp
     assert agent.get_content() == 'editor\nagent note\n'
 
 
-@pytest.mark.parametrize('operation', ['full', 'add', 'replace', 'remove'])
+@pytest.mark.parametrize('operation', ['full', 'add', 'replace', 'remove', 'clear'])
 @pytest.mark.parametrize('mutation', ['write', 'import', 'delete'])
 @pytest.mark.parametrize('interrupted', [False, True], ids=['commit', 'interrupt'])
 def test_memory_mutations_exclude_workspace_writes(
@@ -99,6 +102,8 @@ def test_memory_mutations_exclude_workspace_writes(
         return value
 
     def observed_write(*args, **kwargs):
+        if operation == 'clear':
+            storage._read()
         original_write(*args, **kwargs)
         committed.set()
 
@@ -136,6 +141,8 @@ def test_memory_mutations_exclude_workspace_writes(
             return storage.replace_entry('original', 'agent note')
         if operation == 'remove':
             return storage.remove_entry('original')
+        if operation == 'clear':
+            return asyncio.run(storage.clear())
         return storage.full_replace('draft\n', expected_content='original\n')
 
     monkeypatch.setattr(storage, '_read', paused_read)
@@ -171,7 +178,7 @@ def test_memory_mutations_exclude_workspace_writes(
     assert storage.full_replace('retry\n', expected_content=latest)
 
 
-@pytest.mark.parametrize('operation', ['full', 'add', 'replace', 'remove'])
+@pytest.mark.parametrize('operation', ['full', 'add', 'replace', 'remove', 'clear'])
 def test_memory_admission_precedes_entry_pathname_lock(
         tmp_path, monkeypatch, operation):
     from concurrent.futures import ThreadPoolExecutor
@@ -203,6 +210,8 @@ def test_memory_admission_precedes_entry_pathname_lock(
             return storage.replace_entry('original', 'agent note')
         if operation == 'remove':
             return storage.remove_entry('original')
+        if operation == 'clear':
+            return asyncio.run(storage.clear())
         return storage.full_replace('draft\n', expected_content='original\n')
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -218,7 +227,8 @@ def test_memory_admission_precedes_entry_pathname_lock(
                 saving.result(timeout=5)
         else:
             assert saving.result(timeout=5) is (operation != 'replace')
-    expected = 'external\nagent note\n' if operation == 'add' else 'external\n'
+    expected = {'add': 'external\nagent note\n', 'clear': ''}.get(
+        operation, 'external\n')
     assert storage.get_content() == expected
 
 
@@ -399,3 +409,228 @@ async def test_security_rejections_do_not_become_disk_notices(tmp_path, action):
     assert ('安全检查' in result if action == 'add' else result == '更新失败')
     assert NO_SPACE_NOTICE not in result
     assert backend._file_storage.get_content() == 'original\n'
+
+
+@pytest.mark.asyncio
+async def test_storage_save_only_returns_ids_for_persisted_entries(tmp_path):
+    storage = storage_mod.FileMemoryStorage(MemoryConfig(
+        base_dir=str(tmp_path), char_limit=20))
+    entries = [
+        MemoryEntry(id='over', content='x' * 40),
+        MemoryEntry(id='saved', content='agent note'),
+        MemoryEntry(id='later', content='y' * 40),
+    ]
+    assert await storage.save(entries) == ['saved']
+    assert storage.get_content() == 'agent note\n'
+    assert storage.user_notice == CHAR_LIMIT_NOTICE
+
+
+ASYNC_MUTATIONS = ('add', 'replace', 'remove', 'extract', 'save', 'clear')
+EXPECTED_CONTENT = {
+    'add': 'original\nagent note\n',
+    'replace': 'updated\n',
+    'remove': '',
+    'extract': 'updated\n',
+    'save': 'original\nagent note\n',
+    'clear': '',
+}
+
+
+@pytest.fixture
+def async_file_backend(tmp_path, monkeypatch):
+    from ms_agent.skill.management import usage
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    monkeypatch.setattr(usage, '_admission_directory',
+                        lambda: tmp_path / 'admission')
+    backend = FileBasedBackend(MemoryConfig(
+        base_dir=str(tmp_path / 'workspace'), char_limit=20))
+    backend._file_storage.full_replace('original\n')
+    monkeypatch.setattr(backend._extractor, 'extract', AsyncMock(return_value=[
+        MemoryEntry(id='consolidation', source='consolidation',
+                    content='updated\n')]))
+    return backend
+
+
+async def _mutate_memory(backend, operation):
+    if operation in ('add', 'replace', 'remove'):
+        return await backend.handle_tool_call('memory', {
+            'action': operation,
+            'content': 'agent note' if operation == 'add' else 'original',
+            'new_content': 'updated',
+        })
+    if operation == 'extract':
+        return await backend._extract_and_apply([])
+    if operation == 'save':
+        return await backend._file_storage.save([
+            MemoryEntry(id='note', content='agent note')])
+    return await backend._file_storage.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ASYNC_MUTATIONS)
+async def test_async_memory_mutations_do_not_block_lock_owner_progress(
+        async_file_backend, monkeypatch, operation):
+    from ms_agent.skill.management import usage
+
+    backend = async_file_backend
+    storage = backend._file_storage
+    locked, attempted, tick = Event(), Event(), Event()
+    progressed, before = [], []
+    loop = asyncio.get_running_loop()
+    method = {'add': '_add_entry', 'replace': 'replace_entry',
+              'remove': 'remove_entry', 'extract': 'full_replace',
+              'save': '_add_entry', 'clear': 'full_replace'}[operation]
+    original = getattr(storage, method)
+
+    def observed(*args, **kwargs):
+        attempted.set()
+        loop.call_soon_threadsafe(tick.set)
+        return original(*args, **kwargs)
+
+    def hold():
+        with usage.skill_admission():
+            locked.set()
+            assert attempted.wait(5)
+            progressed.append(tick.wait(1))
+            before.append(storage.memory_path.read_text())
+
+    monkeypatch.setattr(storage, method, observed)
+    owner = Thread(target=hold)
+    owner.start()
+    try:
+        assert await asyncio.to_thread(locked.wait, 5)
+        await _mutate_memory(backend, operation)
+    finally:
+        await asyncio.to_thread(owner.join, 5)
+        await backend.close()
+    assert not owner.is_alive()
+    assert progressed == [True]
+    assert before == ['original\n']
+    assert storage.get_content() == EXPECTED_CONTENT[operation]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', ASYNC_MUTATIONS)
+async def test_cancelled_memory_mutations_join_their_filesystem_transaction(
+        async_file_backend, monkeypatch, operation):
+    from ms_agent.skill.management import usage
+
+    backend = async_file_backend
+    storage = backend._file_storage
+    entered, release, finished = Event(), Event(), Event()
+    original = storage_mod.atomic_write_text
+    backend._get_or_build_snapshot()
+
+    def write(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        original(*args, **kwargs)
+        finished.set()
+
+    monkeypatch.setattr(storage_mod, 'atomic_write_text', write)
+    task = asyncio.create_task(_mutate_memory(backend, operation))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        for _ in range(3):
+            task.cancel()
+            await asyncio.sleep(0)
+        assert not task.done()
+        assert storage.memory_path.read_text() == 'original\n'
+    finally:
+        release.set()
+        result, = await asyncio.gather(task, return_exceptions=True)
+        await backend.close()
+    assert isinstance(result, asyncio.CancelledError)
+    assert finished.is_set()
+    expected = EXPECTED_CONTENT[operation]
+    assert storage.get_content() == expected
+    snapshot = backend._get_or_build_snapshot()
+    if expected:
+        assert expected.strip() in snapshot
+    else:
+        assert not snapshot
+    with usage.skill_admission(), lock_mod.file_lock(
+            storage.memory_path, timeout=0):
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('second_operation', ['replace', 'extract'])
+async def test_async_memory_writes_preserve_each_operations_notice(
+        async_file_backend, monkeypatch, second_operation):
+    backend = async_file_backend
+    storage = backend._file_storage
+    noticed, release, second_entered = Event(), Event(), Event()
+    original_add = storage._add_entry
+    method = 'replace_entry' if second_operation == 'replace' else 'full_replace'
+    original_second = getattr(storage, method)
+
+    def add(content):
+        result = original_add(content)
+        noticed.set()
+        assert release.wait(5)
+        return result
+
+    def following(*args, **kwargs):
+        second_entered.set()
+        return original_second(*args, **kwargs)
+
+    monkeypatch.setattr(storage, '_add_entry', add)
+    monkeypatch.setattr(storage, method, following)
+    first = asyncio.create_task(backend.handle_tool_call('memory', {
+        'action': 'add', 'content': 'x' * 40}))
+    second = None
+    try:
+        assert await asyncio.to_thread(noticed.wait, 5)
+        second = asyncio.create_task(_mutate_memory(backend, second_operation))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert not second_entered.is_set()
+    finally:
+        release.set()
+        results = await asyncio.gather(first, *([second] if second else []),
+                                       return_exceptions=True)
+        await backend.close()
+    assert results == [CHAR_LIMIT_NOTICE, '已更新' if second_operation == 'replace' else True]
+    assert second_entered.is_set()
+    assert storage.get_content() == 'updated\n'
+    assert storage.user_notice is None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_queued_memory_tool_does_not_start_its_write(
+        async_file_backend, monkeypatch):
+    backend = async_file_backend
+    entered, release = Event(), Event()
+    queued = asyncio.Event()
+    original = storage_mod.atomic_write_text
+
+    def write(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        original(*args, **kwargs)
+
+    async def remove():
+        queued.set()
+        return await _mutate_memory(backend, 'remove')
+
+    monkeypatch.setattr(storage_mod, 'atomic_write_text', write)
+    first = asyncio.create_task(_mutate_memory(backend, 'add'))
+    second = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        second = asyncio.create_task(remove())
+        await asyncio.wait_for(queued.wait(), 5)
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        assert not first.done()
+        assert backend._file_storage.get_content() == 'original\n'
+    finally:
+        release.set()
+        results = await asyncio.gather(first, *([second] if second else []),
+                                       return_exceptions=True)
+        await backend.close()
+    assert results[0] == '已记住'
+    assert backend._file_storage.get_content() == 'original\nagent note\n'

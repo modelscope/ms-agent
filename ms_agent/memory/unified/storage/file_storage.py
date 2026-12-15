@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ms_agent.skill.management.io import complete_io
 from ms_agent.skill.management.usage import skill_admission
 from ms_agent.utils.atomic_file import atomic_write_text
 from ms_agent.utils.file_lock import locked
@@ -62,8 +63,8 @@ class FileMemoryStorage:
                 if not safe:
                     logger.warning(f'[file_storage] Skipped entry: {reason}')
                     continue
-            self._add_entry(entry.content)
-            ids.append(entry.id)
+            if await complete_io(self._add_entry, entry.content):
+                ids.append(entry.id)
         return ids
 
     async def load(self, ids: List[str]) -> List[MemoryEntry]:
@@ -94,7 +95,7 @@ class FileMemoryStorage:
         return []
 
     async def clear(self) -> bool:
-        self._write('')
+        await complete_io(self.full_replace, '')
         return True
 
     # ------------------------------------------------------------------
