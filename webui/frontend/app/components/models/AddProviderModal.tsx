@@ -1,8 +1,9 @@
-import { App, Form, Input, Modal, Select, Typography } from 'antd'
+import { App, Form, Input, Modal, Select } from 'antd'
 import { useEffect, useState } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { KeyResetButton, KeyStatusTag } from '~/components/common/KeyStatus'
-import { api } from '~/lib/api'
+import { api, ApiError } from '~/lib/api'
+import { parseParams } from './ModelCapabilities'
 import { useT } from '~/lib/i18n'
 import type { Protocol, Provider } from '~/lib/types'
 
@@ -78,16 +79,16 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
   }
 
   const submit = async () => {
-    const v = await form.validateFields()
-    let advanced: Record<string, unknown> = {}
+    let v: FormValues
     try {
-      const parsed = JSON.parse(advancedJson || '{}')
-      if (typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Must be a JSON object')
-      }
-      advanced = parsed
-    } catch (e) {
-      message.error(`${t.resources.jsonInvalid} (${(e as Error).message})`)
+      v = await form.validateFields()
+    } catch {
+      // Field errors are already shown inline.
+      return
+    }
+    const advanced = parseParams(advancedJson)
+    if (!advanced) {
+      message.error(t.modelsAdmin.advancedInvalid)
       return
     }
     setSubmitting(true)
@@ -115,7 +116,7 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
           base_url: v.base_url,
           protocol: v.protocol,
           default_generation_params: advanced
-        })
+        }, { silent: [409] })
         // Custom providers are created with no API key. If the user typed one
         // in the optional field, push it as a follow-up update so it lands on
         // the mask.
@@ -124,8 +125,10 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
         }
       }
       onSaved(saved)
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
+    } catch (error) {
+      if (!provider && error instanceof ApiError && error.status === 409) {
+        form.setFields([{ name: 'id', errors: [t.modelsAdmin.providerExists] }])
+      }
     } finally {
       setSubmitting(false)
     }
@@ -148,50 +151,41 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
       width={520}
     >
       <Form form={form} layout="vertical">
-        <Form.Item
-          label={t.modelsAdmin.providerId}
-          name="id"
-          rules={[
-            // One rule per constraint: a single rule with both `required` and
-            // `pattern` would tag the pattern message onto an empty field too
-            // (rule-level message, not check-level). And splitting the character
-            // set from the length so the error names the ACTUAL violation — a
-            // combined regex would tell users their 40-char valid id uses
-            // forbidden characters when the real issue is length.
-            { required: true },
-            {
-              pattern: /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
-              message: t.modelsAdmin.providerIdChars
-            },
-            { max: 64, message: t.modelsAdmin.providerIdTooLong }
-          ]}
-          extra={
-            // Same treatment as the model id hint: antd's extra slot already
-            // paints the description colour, only the size is overridden.
-            // Worth spelling out that this is the permanent key rather than a
-            // label — it explains both why it cannot be edited later and why a
-            // blank display name still shows something.
-            <span className="text-[11px]">{t.modelsAdmin.providerIdHint}</span>
-          }
-        >
-          <Input placeholder="e.g. openai-compat" disabled={isEdit} />
-        </Form.Item>
+        {!isBuiltin && (
+          <Form.Item
+            label={t.modelsAdmin.providerName}
+            name="id"
+            rules={[
+              { required: true, message: t.modelsAdmin.providerRequired },
+              {
+                pattern: /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
+                message: t.modelsAdmin.providerIdChars
+              },
+              { max: 64, message: t.modelsAdmin.providerIdTooLong }
+            ]}
+          >
+            <Input placeholder="openai-compat" disabled={isEdit} />
+          </Form.Item>
+        )}
         <Form.Item
           label={t.modelsAdmin.displayName}
           name="name"
           // Optional: the backend falls back to the id (or, for a built-in, its
           // registry display name), so an empty one still renders a sane label.
-          rules={[{ max: 80 }]}
+          rules={[{ max: 80, message: t.modelsAdmin.displayNameTooLong }]}
         >
           <Input placeholder={t.modelsAdmin.displayNamePlaceholder} />
         </Form.Item>
         <Form.Item
-          label={t.modelsAdmin.defaultBaseUrl}
+          label={t.modelsAdmin.baseUrl}
           name="base_url"
-          rules={[{ required: true, type: 'url' }]}
+          rules={[
+            { required: true, message: t.modelsAdmin.baseUrlRequired },
+            { type: 'url', message: t.modelsAdmin.baseUrlInvalid }
+          ]}
         >
           <Input
-            placeholder={t.modelsAdmin.defaultBaseUrlPlaceholder}
+            placeholder={t.modelsAdmin.baseUrlPlaceholder}
             disabled={isBuiltin}
           />
         </Form.Item>
@@ -255,13 +249,6 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
             }
           />
         </Form.Item>
-        {/* Same wording as the search settings page. The masked value the API
-            returns is deliberately NOT echoed — showing which key is stored is
-            not worth putting a credential fragment on screen; the tag above
-            already answers "is one set?". */}
-        <div className="-mt-4 mb-4 text-xs text-msa-text-3">
-          {t.modelsAdmin.apiKeyNote}
-        </div>
         <Form.Item label={t.modelsAdmin.advancedJson}>
           <div className="overflow-hidden rounded-md border border-msa-line-1">
             <CodeEditor
@@ -271,12 +258,6 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
               height={140}
             />
           </div>
-          <Typography.Paragraph
-            type="secondary"
-            className="!mt-1 !mb-0 !text-[11px]"
-          >
-            {t.modelsAdmin.generationParamsHint}
-          </Typography.Paragraph>
         </Form.Item>
       </Form>
     </Modal>

@@ -1,10 +1,14 @@
 import { AutoComplete, Button, InputNumber, Radio, Select } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router'
 import { api } from '~/lib/api'
 import { useMemoryProviders, useModels, useProviders } from '~/lib/resources'
-import { useT } from '~/lib/i18n'
-import type { MemoryModelCheckResult } from '~/lib/types'
+import { type Dict, useT } from '~/lib/i18n'
+import type { MemoryErrorInfo, MemoryModelCheckResult } from '~/lib/types'
+
+export function memoryErrorMessage(error: MemoryErrorInfo, labels: Dict['personalization']) {
+  const messages: Record<string, string> = labels.embeddingErrors
+  return Object.hasOwn(messages, error.code) ? messages[error.code] : labels.memoryCheckFailed
+}
 
 /** The per-project (or default) memory-model group, API field names. */
 export interface MemoryModelValue {
@@ -154,6 +158,7 @@ export function MemoryModelConfig({ value, onChange, errors, disabled = false }:
     const controller = new AbortController()
     request.current = controller
     setChecking(true)
+    setCheck(null)
     setCheckFailed(false)
     try {
       const result = await api.checkMemoryModels({ ...value, probe: true }, controller.signal)
@@ -191,9 +196,10 @@ export function MemoryModelConfig({ value, onChange, errors, disabled = false }:
       .map((m) => ({ value: m.name, label: m.display_name || m.name }))
   const embeddingOptions = (availability.find((p) => p.id === value.memory_embed_provider_id)
     ?.embedding_models ?? []).map((name) => ({ value: name }))
-  const missingCredentials = availability.some((p) =>
-    !p.credentials_available && (p.id === value.memory_llm_provider_id ||
-      (value.memory_embed_mode === 'provider' && p.id === value.memory_embed_provider_id)))
+  const missingKey = (id: string | null) =>
+    availability.some((p) => p.id === id && !p.credentials_available)
+  const missingLlmKey = missingKey(value.memory_llm_provider_id)
+  const missingEmbedKey = value.memory_embed_mode === 'provider' && missingKey(value.memory_embed_provider_id)
 
   const llmChoice = value.memory_llm_provider_id ? 'custom' : 'follow'
   // Two choices only. "Follow the conversation provider" is deliberately gone:
@@ -206,16 +212,9 @@ export function MemoryModelConfig({ value, onChange, errors, disabled = false }:
 
   return (
     <div className={`space-y-4 ${disabled ? 'opacity-50' : ''}`} inert={disabled}>
-      <div className="text-xs text-msa-text-3">
-        {t.personalization.memoryDirectInput}{' '}
-        <Link to="/settings/models" target="_blank" rel="noreferrer">
-          {t.personalization.memoryConfigureProviders}
-        </Link>
-        {loadFailed && <div role="alert">{t.personalization.memoryCatalogFailed}</div>}
-        {missingCredentials && <div role="alert" className="text-msa-text-danger">
-          {t.personalization.memoryCredentialsMissing}
-        </div>}
-      </div>
+      {loadFailed && <div role="alert" className="text-xs text-msa-text-danger">
+        {t.personalization.memoryCatalogFailed}
+      </div>}
       {/* Fact-extraction model — which LLM turns conversation into memory rows. */}
       <div>
         <div className="flex flex-wrap items-center gap-3">
@@ -343,15 +342,22 @@ export function MemoryModelConfig({ value, onChange, errors, disabled = false }:
         </div>
       </div>
 
-      {/* Recall count — how many recalled memories are injected per turn. */}
       <div className="space-y-1 text-xs text-msa-text-3">
         <Button size="small" disabled={disabled} loading={checking} onClick={verify}>
           {t.personalization.memoryVerify}
         </Button>
-        <div>{check?.verified ? t.personalization.memoryVerified : t.personalization.memoryUnverified}</div>
-        {check?.errors.map((error) => <div key={error.code} role="alert" className="text-msa-text-danger">{error.message}</div>)}
+        {check?.verified && <div role="status">{t.personalization.memoryVerified}</div>}
+        {check?.errors.map((error) => {
+          const needsKey = (error.code === 'embed_unavailable' && missingEmbedKey) ||
+            (error.code === 'llm_unavailable' && missingLlmKey)
+          return <div key={error.code} role="alert" className="text-msa-text-danger">
+            {needsKey ? t.personalization.memoryCredentialsMissing
+              : memoryErrorMessage(error, t.personalization)}
+          </div>
+        })}
         {checkFailed && <div role="alert">{t.personalization.memoryCheckFailed}</div>}
       </div>
+      {/* Recall count — how many recalled memories are injected per turn. */}
       <div className="flex items-center gap-3">
         <span className="text-sm text-msa-text-2">
           {t.personalization.memoryRecallLabel}

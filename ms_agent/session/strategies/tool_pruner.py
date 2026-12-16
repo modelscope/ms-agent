@@ -40,12 +40,14 @@ def invalidate_usage(messages):
 
 def compression_threshold(config):
     context = config.get('context_limit', 128000)
-    threshold = (
-        context - config['reserved_buffer']
-        if config.get('reserved_buffer') is not None else int(context * 0.85))
-    return min(
-        config.get('input_limit', context),
-        config.get('compression_threshold', threshold))
+    threshold = config.get('compression_threshold')
+    if threshold is None:
+        # Direct SDK strategy callers can pass a partial budget.
+        from ms_agent.llm.context_budget import compression_trigger
+        threshold = compression_trigger(context,
+                                        config.get('compression_ratio'),
+                                        config.get('reserved_buffer'))
+    return min(config.get('input_limit', context), threshold)
 
 
 def protected_indices(messages):
@@ -60,7 +62,12 @@ def protected_indices(messages):
     if users:
         protected.add(users[-1])
     if messages:
-        protected.add(len(messages) - 1)
+        # A failed request can have a synthetic close after its last tool
+        # result. Manual compaction must still keep that exchange for retry.
+        for index in range(len(messages) - 1, -1, -1):
+            protected.add(index)
+            if not messages[index].get('content_placeholder'):
+                break
     # An assistant tool call and all consecutive results form one atomic group.
     for i, msg in enumerate(messages):
         if not msg.get('tool_calls'):
@@ -81,7 +88,7 @@ class ToolOutputPruner:
     Configuration keys (in ``config`` dict):
     - ``prune_protect``:  token budget to protect from the end (default 40000)
     - ``context_limit``:  max context tokens (default 128000)
-    - ``reserved_buffer``: buffer before triggering (default 20000)
+    - ``reserved_buffer``: legacy override for the ratio-based threshold
     """
 
     name = 'tool_output_pruner'
@@ -93,8 +100,8 @@ class ToolOutputPruner:
         config: Dict[str, Any],
     ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         protect = config.get('prune_protect', 40000)
-        tokens_before = _estimate_total_tokens(visible,
-                                               config.get('tool_tokens', 0))
+        fixed = config.get('tool_tokens', 0) + config.get('injected_tokens', 0)
+        tokens_before = _estimate_total_tokens(visible, fixed)
         if tokens_before < compression_threshold(config):
             return visible, None
 
@@ -120,8 +127,7 @@ class ToolOutputPruner:
             return visible, None
 
         invalidate_usage(visible)
-        tokens_after = _estimate_total_tokens(visible,
-                                              config.get('tool_tokens', 0))
+        tokens_after = _estimate_total_tokens(visible, fixed)
         logger.info(f'[tool_pruner] Pruned {pruned_count} tool outputs '
                     f'({tokens_before} -> {tokens_after} tokens)')
 

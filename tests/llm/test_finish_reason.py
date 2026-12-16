@@ -163,11 +163,13 @@ def test_continuation_reports_last_call_not_previous_truncation(
     factory = _stream if stream else _completion
     calls = [factory('A', 'length', 'r1'), factory('B', 'length', 'r2'),
              factory('C', last_reason, 'r3')]
-    with patch.object(engine, '_call_llm', side_effect=calls[1:]) as call:
+    tools = [dict(tool_name='search', description='Search', parameters={})]
+    with patch.object(engine, '_call_llm', side_effect=calls) as call:
+        result = engine.generate(messages, tools=tools, stream=stream,
+                                 max_continue_runs=3)
         if stream:
             snapshots = []
-            for message in engine._stream_continue_generate(
-                    messages, calls[0], max_runs=2):
+            for message in result:
                 snapshots.append(deepcopy(message))
                 # The agent replaces history with every streamed snapshot.
                 if messages[-1].role == 'user':
@@ -176,9 +178,8 @@ def test_continuation_reports_last_call_not_previous_truncation(
                     messages[-1] = message
             result = snapshots[-1]
             assert all(m.finish_reason == '' for m in snapshots[:-1])
-        else:
-            result = engine._continue_generate(messages, calls[0], max_runs=2)
-    assert call.call_count == 2
+    assert call.call_count == 3
+    assert all(c.args[1] == engine.format_tools(tools) for c in call.call_args_list)
     assert result.content == 'ABC'
     assert result.finish_reason == (last_reason or '')
     assert result.completion_tokens == 3 * 2048
@@ -291,6 +292,6 @@ def test_responses_failed_stream_still_raises():
         type='response.failed',
         response=NS(status='failed', error=NS(message='failure')))]))
     engine._responses_client = NS(responses=NS(create=create))
-    with pytest.raises(RuntimeError, match='Responses API call failed: failure'):
+    with pytest.raises(RuntimeError, match='^Responses API call failed$'):
         collect_response(engine._responses_stream_generate([Message('user', 'hi')]))
     create.assert_called_once()

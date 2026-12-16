@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { getResourceSnapshot, refreshResource, seedResource } from '~/lib/resources'
 import { api } from '~/lib/api'
 import { dispatchWorkspaceChanged } from '~/lib/events'
 import { folderToAttached, prepareWorkspaceReferences, uploadComposerFile } from '~/lib/composerFiles'
@@ -50,6 +51,26 @@ describe('workspace references', () => {
     expect(result.added.map(file => [file.path, file.type])).toEqual([['a.md', 'file'], ['photos.png', 'folder']])
     expect(result.limited).toBe(true)
   })
+})
+
+it('keeps a confirmed upload when an earlier listing arrives late', async () => {
+  const scope = 'project:one'
+  const old = [entry('user_files/old.csv')]
+  const added = entry('user_files/new.csv')
+  seedResource('workspace', scope, old)
+  let finish!: (files: WorkspaceFile[]) => void
+  vi.spyOn(api, 'listWorkspaceFiles')
+    .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(old)
+  const pending = refreshResource('workspace', scope)
+  vi.spyOn(api, 'uploadWorkspaceFile').mockResolvedValueOnce(added)
+  const file = local('new.csv')
+  await uploadComposerFile({ id: 'new', name: file.name, file, sourceFile: file, type: 'file', byte: file.size }, 'one')
+  finish(old)
+  await pending
+  expect(getResourceSnapshot('workspace', scope).items).toContainEqual(added)
+  await refreshResource('workspace', scope)
+  expect(getResourceSnapshot('workspace', scope).items).toEqual(old)
 })
 
 describe('folder uploads', () => {

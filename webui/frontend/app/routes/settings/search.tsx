@@ -244,9 +244,6 @@ export default function SearchSettingsPage() {
                   ) : null
                 }
               />
-              <div className="mt-1.5 text-xs text-msa-text-3">
-                {t.settings.searchKeyNote}
-              </div>
             </div>
           ) : (
             <div className="text-xs text-msa-text-3">

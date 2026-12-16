@@ -102,6 +102,20 @@ function publish<K extends Kind>(entry: Entry<K>, snapshot: Snapshot<K>) {
   entry.listeners.forEach((listener) => listener())
 }
 
+// Commit the server's actual paths (including deduplicated names) before
+// notifying consumers. A listing started before upload can no longer replace
+// them, even if the chat remounts before the workspace change event arrives.
+export function recordWorkspaceUploads(projectId: string, uploads: WorkspaceFile[]) {
+  const entry = entryFor('workspace', `project:${projectId}`)
+  entry.generation++
+  if (entry.pending) entry.stale = true
+  const { items } = entry.snapshot
+  if (!items) return // Never promote a partial listing to a complete one.
+  const files = new Map(items.map(file => [file.path, file]))
+  for (const file of uploads) files.set(file.path, file)
+  publish(entry, { ...entry.snapshot, items: [...files.values()] })
+}
+
 export function refreshResource<K extends Kind>(
   kind: K,
   scope: Scope

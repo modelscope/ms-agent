@@ -3,6 +3,7 @@ import type { AttachedFile } from '~/components/common/FileCard'
 import { api } from './api'
 import { clientId } from './clientId'
 import { dispatchWorkspaceChanged } from './events'
+import { recordWorkspaceUploads } from './resources'
 import { mediaKindFor } from './mediaKind'
 import type { WorkspaceFile } from './types'
 
@@ -70,7 +71,7 @@ export async function uploadComposerFile(
   projectId: string,
   onFolderCreated?: (path: string) => void
 ) {
-  const created: string[] = []
+  const created: WorkspaceFile[] = []
   try {
     if (att.type === 'folder') {
       if (!att.sourceFiles?.length) throw new Error('Missing folder files')
@@ -79,23 +80,26 @@ export async function uploadComposerFile(
         const folder = await api.createWorkspaceFile(projectId,
           { path: `user_files/${att.name}`, kind: 'folder', dedup: true }, { silent: true })
         root = folder.path
-        created.push(root)
+        created.push(folder)
         onFolderCreated?.(root)
       }
       for (const file of att.sourceFiles) {
         const relative = file.webkitRelativePath.split('/').slice(1).join('/')
         const result = await api.uploadWorkspaceFile(projectId, file,
           `${root}/${relative}`, { dedup: true, silent: true })
-        created.push(result.path)
+        created.push(result)
       }
       return { path: root, url: undefined }
     }
     if (!att.sourceFile) throw new Error('Missing file bytes')
     const result = await api.uploadWorkspaceFile(projectId, att.sourceFile,
       `user_files/${att.file.name}`, { dedup: true, silent: true })
-    created.push(result.path)
+    created.push(result)
     return { path: result.path, url: api.workspaceFileRawUrl(projectId, result.path) }
   } finally {
-    if (created.length) dispatchWorkspaceChanged(created, projectId, false)
+    if (created.length) {
+      recordWorkspaceUploads(projectId, created)
+      dispatchWorkspaceChanged(created.map(file => file.path), projectId, false)
+    }
   }
 }

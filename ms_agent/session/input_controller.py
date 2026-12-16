@@ -80,6 +80,7 @@ class SessionInputController:
                 item['held'] = item.get('held') or 'restart'
                 self._record(item)
         self._seal_restarted_task(open_task)
+        self.log.recover_pending_context()
 
     def _seal_restarted_task(self, open_task):
         rows = self.log.get_visible_messages()
@@ -184,8 +185,9 @@ class SessionInputController:
                 raise ValueError(
                     f'Attachment is outside the workspace: {file["path"]}'
                 ) from None
-            available = (path.is_dir() if file.get('type') == 'folder' else
-                         path.is_file())
+            available = (
+                path.is_dir()
+                if file.get('type') == 'folder' else path.is_file())
             if not available:
                 raise ValueError(
                     f'Attachment is no longer available: {file["path"]}')
@@ -240,12 +242,13 @@ class SessionInputController:
                         raise InputConflict(
                             'The target task has ended; submit again')
                     self._validate_steering_preparation(prepared)
-                held = ('stopped' if self.stopping or
-                        hold_generation != self._hold_generation else None)
+                held = ('stopped' if self.stopping
+                        or hold_generation != self._hold_generation else None)
                 if held is None and mode == 'queue':
-                    held = next((item['held'] for item in self.inputs.values()
-                                 if item['state'] == 'pending' and
-                                 item.get('held')), None)
+                    held = next(
+                        (item['held'] for item in self.inputs.values()
+                         if item['state'] == 'pending' and item.get('held')),
+                        None)
                 item = dict(
                     input_id=input_id,
                     request=deepcopy(request),
@@ -302,8 +305,8 @@ class SessionInputController:
         if len(set(identities)) != len(identities):
             raise InputConflict('The input order contains duplicate messages')
         current = {
-            item['input_id'] for item in self.inputs.values()
-            if item['state'] == 'pending'
+            item['input_id']
+            for item in self.inputs.values() if item['state'] == 'pending'
         }
         if set(identities) != current:
             raise InputConflict(
@@ -311,7 +314,8 @@ class SessionInputController:
         for ref in inputs:
             self._editable(ref['input_id'], ref['revision'])
         refs = [{
-            'input_id': ref['input_id'], 'revision': ref['revision'] + 1
+            'input_id': ref['input_id'],
+            'revision': ref['revision'] + 1
         } for ref in inputs]
         self.log.record_input_event({'input_order': refs})
         self._apply_input_order(refs)
@@ -322,7 +326,8 @@ class SessionInputController:
                 expected_turn_id: str | None) -> dict:
         """Promote to steering or lead the idle queue without re-preparing."""
         if expected_turn_id != self.active_turn:
-            raise InputConflict('The target task has changed; refresh the queue')
+            raise InputConflict(
+                'The target task has changed; refresh the queue')
         if self.stopping:
             raise InputConflict('The task is still stopping')
         item = self._editable(input_id, revision)
@@ -336,19 +341,26 @@ class SessionInputController:
         updated = {
             **item, 'revision': revision + 1,
             'delivery': 'steer' if self.active_turn else 'queue',
-            'target_turn_id': self.active_turn, 'held': None,
+            'target_turn_id': self.active_turn,
+            'held': None,
             'submitted_at': time.time()
         }
         updated.pop('error', None)
-        pending = [updated if item['input_id'] == input_id else item
-                   for item in self.inputs.values() if item['state'] == 'pending']
+        pending = [
+            updated if item['input_id'] == input_id else item
+            for item in self.inputs.values() if item['state'] == 'pending'
+        ]
         if self.active_turn is None:
-            pending = [updated] + [item for item in pending
-                                   if item['input_id'] != input_id]
-        refs = [{'input_id': item['input_id'], 'revision': item['revision']}
-                for item in pending]
+            pending = [updated] + [
+                item for item in pending if item['input_id'] != input_id
+            ]
+        refs = [{
+            'input_id': item['input_id'],
+            'revision': item['revision']
+        } for item in pending]
         self.log.record_input_event({
-            'input': deepcopy(updated), 'input_order': refs
+            'input': deepcopy(updated),
+            'input_order': refs
         })
         self.inputs[input_id] = updated
         self._apply_input_order(refs)
@@ -386,8 +398,10 @@ class SessionInputController:
     def start_next(self):
         if self.active_turn or self.stopping:
             return None
-        pending = [item for item in self.inputs.values()
-                   if item['state'] == 'pending' and not item.get('held')]
+        pending = [
+            item for item in self.inputs.values()
+            if item['state'] == 'pending' and not item.get('held')
+        ]
         if not pending:
             return None
         item = pending[0]
@@ -411,9 +425,9 @@ class SessionInputController:
         if not self.active_turn or self.stopping:
             return []
         items = [
-            item for item in self.inputs.values() if item['state'] == 'pending'
-            and not item.get('claimed') and not item.get('held')
-            and item['delivery'] == 'steer'
+            item for item in self.inputs.values()
+            if item['state'] == 'pending' and not item.get('claimed')
+            and not item.get('held') and item['delivery'] == 'steer'
             and item['target_turn_id'] == self.active_turn
         ]
         self._validate_delivery(items)

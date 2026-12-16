@@ -2,6 +2,17 @@ import { Tooltip } from 'antd'
 import { useT, type Dict } from '~/lib/i18n'
 import type { GenerationDefaults, Model } from '~/lib/types'
 
+export function parseParams(json: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(json || '{}')
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : null
+  } catch {
+    return null
+  }
+}
+
 export function effortLabel(effort: string, t: Dict): string {
   const labels = t.modelsAdmin.effortLabels
   return Object.hasOwn(labels, effort)
@@ -21,7 +32,7 @@ export function thinkingLabel(defaults: GenerationDefaults | null | undefined, t
 
 export function thinkingHint(defaults: GenerationDefaults | null | undefined, t: Dict): string {
   if (!defaults) return t.modelsAdmin.thinkingUnknown
-  if (defaults.configuration_error) return t.modelsAdmin.configurationError.replace('{error}', defaults.configuration_error)
+  if (defaults.configuration_error) return t.modelsAdmin.configurationError
   if (defaults.reasoning === false) return t.modelsAdmin.thinkingUnsupportedHint
   if (defaults.reasoning === true && defaults.reasoning_control === 'none') {
     return t.modelsAdmin.thinkingFixedHint

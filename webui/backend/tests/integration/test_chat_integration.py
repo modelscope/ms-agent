@@ -23,13 +23,14 @@ async def _turn(session_id, content):
     from app.backends.ms_agent import chat
     from app.schemas.chat import ChatMessage, ChatRequest
 
-    req = ChatRequest(session_id=session_id, messages=[ChatMessage(role="user", content=content)])
+    req = ChatRequest(session_id=session_id, message=ChatMessage(role="user", content=content))
     text, sid = "", session_id
     async for frame in chat.stream(req):
         d = json.loads(frame["data"])
-        if d["type"] == "done":
+        if d["type"] == "error":
+            pytest.fail("Chat stream returned an error")
+        if d["type"] == "session":
             sid = d["meta"]["session_id"]
-            break
         if d["type"] == "text":
             text += d["content"]
     return sid, text

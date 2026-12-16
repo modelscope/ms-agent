@@ -305,6 +305,50 @@ def _store_embedder_identity(project, identity: dict) -> None:
                        _embedder_identity_path(project), e)
 
 
+def _embedding_error(exc: Exception) -> MemoryConfigError:
+    """Map provider evidence to safe messages, never echo an HTTP body."""
+    from openai import APIConnectionError
+
+    status = getattr(exc, "status_code", None)
+    # ModelScope sends errors.message, while the OpenAI client normally
+    # unwraps error.message. Classify explicit signals without echoing the body.
+    body = getattr(exc, "body", None)
+    error = body if isinstance(body, dict) else {}
+    if isinstance(error.get("errors"), dict):
+        error = error["errors"]
+    code = str(getattr(exc, "code", None) or error.get("code", "")).lower().replace("_", "").replace("-", "")
+    detail = str(error.get("message", "")).strip().lower() if status in (400, 404, 422) else ""
+    if status == 401:
+        return MemoryConfigError("embed_auth_failed", "Check the provider API key.")
+    if status == 403:
+        return MemoryConfigError("embed_access_denied",
+            "Check this account's access to the embedding model.")
+    if status == 429:
+        return MemoryConfigError("embed_rate_limit",
+            "Embedding quota or rate limit reached. Check quota or try later.")
+    if code == "invalidmodelid" or detail.startswith("invalid model id"):
+        return MemoryConfigError("embed_invalid_model",
+            "This embedding endpoint does not accept the model ID. Check the ID or choose a different provider.")
+    if (code in {"modelnotfound", "modelnotexist", "invalidparameter.modelnotfound"}
+            or any(token in detail for token in ("model not found", "model does not exist", "模型不存在"))):
+        return MemoryConfigError("embed_model_not_found",
+            "Model not found on this endpoint. Check the model ID and account access.")
+    if (code in {"unsupportedmodel", "modelnotsupported", "unsupportedtask", "unsupportedmodeltype"}
+            or any(token in detail for token in ("does not support embedding", "not an embedding model",
+                                                 "not supported for embedding", "不支持向量", "不支持嵌入"))):
+        return MemoryConfigError("embed_model_type",
+            "The provider does not support this model for embeddings. Choose an embedding model.")
+    if isinstance(exc, APIConnectionError) or status in (404, 405, 408) or (status and status >= 500):
+        return MemoryConfigError("embed_endpoint",
+            "Embedding endpoint unavailable. Check the base URL and service status.")
+    if status in (400, 422):
+        return MemoryConfigError("embed_bad_request",
+            "The provider rejected the embedding request. Verify that this endpoint serves "
+            "the model through /embeddings for your account.")
+    return MemoryConfigError("embed_probe_failed",
+        "Could not verify embeddings. Check the provider's embedding API and response format.")
+
+
 def _probe_embed_dimension(desc: dict) -> tuple[int, bool]:
     """``(dimension, provider_accepts_dimensions_param)`` for the resolved
     embedder — measured, not assumed (mempalace's RFC 001 approach): the
@@ -349,10 +393,7 @@ def _probe_embed_dimension(desc: dict) -> tuple[int, bool]:
             except Exception:
                 return native, False
     except Exception as exc:
-        # Do not return raw HTTP bodies: gateways can echo credentials there.
-        raise MemoryConfigError("embed_probe_failed",
-            f"Embedding check failed for {desc.get('provider')}/{desc['model']} "
-            f"({type(exc).__name__}). Check the model, endpoint and credentials.") from exc
+        raise _embedding_error(exc) from exc
 
 
 def _openai_compat_base_url(provider: str) -> str | None:
@@ -931,8 +972,7 @@ def _webui_generation_params(provider: str, model: str) -> dict:
 def _webui_supports_vision(provider: str, model: str) -> bool | None:
     """The model's "image understanding" switch, or None when never set.
 
-    Tri-state is load-bearing: None means the SDK decides (provider capability,
-    then learning from a refusal), which is why this cannot collapse to a bool.
+    None delegates to the SDK's offline model input modalities.
     """
     if not provider or not model:
         return None

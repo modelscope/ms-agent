@@ -217,7 +217,7 @@ async def generate_title_and_category(text: str) -> tuple[str, str] | None:
         except (httpx.HTTPError, KeyError, ValueError, IndexError,
                 TypeError) as exc:
             logger.warning("titler request failed (attempt %d, %s %s): %s",
-                           attempt, protocol, model, exc)
+                           attempt, protocol, model, type(exc).__name__)
             content = ""
         if content:
             parsed = _parse(str(content))

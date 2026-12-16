@@ -1,5 +1,18 @@
 import { ExclamationCircleFilled } from '@ant-design/icons'
-import { useT } from '~/lib/i18n'
+import { type Dict, useT } from '~/lib/i18n'
+
+// Match only the SDK's sanitized provider errors, including replayed turns.
+// Unrelated tool and application errors keep their own diagnostics.
+function errorDetail(text: string, t: Dict): string {
+  if (text === 'RuntimeError: Responses API call failed' || /^\w+: Provider request failed$/.test(text)) {
+    return t.chat.providerFailed
+  }
+  const status = /^\w+: HTTP ([1-5]\d{2})$/.exec(text)?.[1]
+  if (!status) return text
+  if (status === '429') return t.chat.providerRateLimit
+  const label = status === '401' || status === '403' ? t.chat.providerAuth : t.chat.providerStatus
+  return label.replace('{status}', status)
+}
 
 /**
  * ErrorCard — a turn/API failure as its own alert block.
@@ -15,14 +28,21 @@ import { useT } from '~/lib/i18n'
  */
 export function ErrorCard({
   text,
+  answered = false,
   recoverable = false
 }: {
   text: string
+  answered?: boolean
   /** Whether the error re-entered the model context (the turn continued). */
   recoverable?: boolean
 }) {
   const { t } = useT()
   if (!text) return null
+  // The SDK persists the exception name on both live and replayed errors.
+  const overflow = text.startsWith('ContextBudgetExceeded:')
+  // A successful retry appends the answer to this same turn. Keep the
+  // failure in the log without asking the user to retry it a second time.
+  if (overflow && answered) return null
   return (
     <div
       role="alert"
@@ -33,10 +53,10 @@ export function ErrorCard({
         <ExclamationCircleFilled className="mt-px shrink-0 text-sm text-msa-text-danger" />
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium text-msa-text-danger">
-            {recoverable ? t.chat.errorRecoverable : t.chat.errorTitle}
+            {overflow ? t.context.exceeded : recoverable ? t.chat.errorRecoverable : t.chat.errorTitle}
           </div>
           <div className="mt-1 break-words whitespace-pre-wrap text-xs leading-relaxed text-msa-text-2">
-            {text}
+            {overflow ? t.context.adjust : errorDetail(text, t)}
           </div>
         </div>
       </div>

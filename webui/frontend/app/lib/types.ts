@@ -564,10 +564,15 @@ export interface CatalogStatus {
 }
 
 export interface ContextStatus {
+  manual_threshold?: number | null
+  compact_reason?: 'below_threshold' | 'protected' | 'no_history' | 'unavailable' | null
   pending?: { id: string; status: string } | null
   resuming?: boolean
   snapshot: {
     estimated: boolean
+    reported_usage?: { input: number; output: number } | null
+    estimated_breakdown?: Record<string, number> | null
+    auto_compaction?: boolean
     input_tokens: number
     context_limit: number
     input_limit: number | null
@@ -577,7 +582,7 @@ export interface ContextStatus {
     buckets: Record<string, number>
     measured_at: string
   } | null
-  operation: { id?: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'interrupted' | 'not_needed'; trigger?: string; memory_status?: string; error?: string; error_type?: string } | null
+  operation: { id?: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'interrupted' | 'not_needed'; trigger?: string; memory_status?: string; error_type?: string } | null
   can_compact: boolean
   busy?: boolean
 }

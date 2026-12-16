@@ -458,6 +458,7 @@ async def test_context_operation_releases_runtime_before_next_input_is_claimed(t
     # The admission/claim window must also block a new manual operation,
     # before the SDK runtime has acquired its execution lock.
     monkeypatch.setitem(module.conversations, 'context-boundary', c)
+    monkeypatch.setattr(module, 'find_session', lambda _: (c.project, c.session, None))
     from app.backends.errors import Conflict
     with pytest.raises(Conflict):
         context._check_input_owner('context-boundary')
@@ -856,6 +857,22 @@ async def test_timing_runtime(timed_conversation, managed, boundary):
 
 
 @pytest.mark.asyncio
+async def test_turn_frame_displays_only_typed_text_with_attachments(timed_conversation):
+    from app.backends.ms_agent import chat
+    from app.schemas.chat import ChatMessage
+
+    c = timed_conversation.conversation
+    msg = ChatMessage(role='user', content='Read this', files=[{'name': 'a.csv', 'path': 'user_files/a.csv'}])
+    prompt, attachments = chat._compose_turn(msg)
+    rt, _, _, sent = await chat._start_turn(c.project, c.session, msg, prompt, attachments)
+    try:
+        assert 'user_files/a.csv' in sent
+        assert json.loads(chat._turn_frame(rt)['data'])['meta']['user']['content'] == msg.content
+    finally:
+        rt.turn_lock.release()
+
+
+@pytest.mark.asyncio
 async def test_timing_stop(timed_conversation, monkeypatch):
     from app.backends.ms_agent import chat, runtime
     from app.backends.ms_agent.sessions import _reconstruct
@@ -936,6 +953,7 @@ async def test_stop_cancels_startup_before_closing_runtime(isolated_conversation
 async def test_stop_manual_compaction_releases_owner_after_cleanup(
         isolated_conversation, monkeypatch, phase):
     from app.backends.ms_agent import context, runtime
+    monkeypatch.setattr(context, 'status', lambda _: {'can_compact': True})
     registry = runtime.RuntimeRegistry()
     monkeypatch.setattr(runtime, 'registry', registry)
     monkeypatch.setattr(context, 'registry', registry)

@@ -14,6 +14,7 @@ import time
 
 from app.backends.ms_agent.config import build_agent
 from ms_agent.skill.management.usage import SkillTurnLock
+from ms_agent.utils.llm_utils import exception_summary
 
 logger = logging.getLogger("app.ms_agent.runtime")
 
@@ -501,8 +502,9 @@ class SessionRuntime:
         except (EOFError, asyncio.CancelledError):
             self.sink.push({"type": DRIVER_DONE})
         except Exception as exc:  # noqa: BLE001 — surface, don't crash the server
-            logger.warning("agent loop error", exc_info=True)
-            self.sink.push({"type": DRIVER_ERROR, "message": f"{type(exc).__name__}: {exc}"})
+            detail = exception_summary(exc)
+            logger.warning("agent loop error: %s", detail)
+            self.sink.push({"type": DRIVER_ERROR, "message": detail})
         else:
             self.sink.push({"type": DRIVER_DONE})
 

@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -35,6 +36,13 @@ def test_attachment_and_inline_representation_are_not_double_counted():
     msg['content'] = [{'type': 'text', 'text': 'picture'},
                       {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}]
     assert token_budget.estimate_message_tokens(msg) == cost
+
+
+def test_tool_call_arguments_are_counted_as_text_without_unicode_escapes():
+    calls = [{'function': {'name': 'read_file', 'arguments': '{"path":"项目资料/使用说明.md"}'}}]
+    row = {'role': 'assistant', 'content': '', 'tool_calls': calls}
+    expected = token_budget.estimate_text_tokens(json.dumps(calls, ensure_ascii=False))
+    assert token_budget.estimate_message_tokens(row) == 4 + expected
 
 
 def test_usage_anchor_covers_prefix_but_not_new_images():

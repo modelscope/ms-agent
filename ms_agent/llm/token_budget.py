@@ -41,7 +41,14 @@ def estimate_message_tokens(message: Any) -> int:
                                                    estimate_text_tokens)
     calls = field(message, 'tool_calls')
     if calls:
-        total += estimate_text_tokens(json.dumps(calls))
+        total += estimate_text_tokens(json.dumps(calls, ensure_ascii=False))
+    # Hooks expand into separate user messages just before the model call.
+    # Expansion clears the attachments, so this also works after expansion.
+    hooks = field(message, 'hook_attachments')
+    if hooks:
+        from ms_agent.hooks.context import hook_attachment_text
+        total += sum(4 + estimate_text_tokens(hook_attachment_text(att))
+                     for att in hooks)
     total += estimate_text_tokens(
         field(message, 'reasoning_content', '') or '')
     return 4 + total
@@ -51,7 +58,8 @@ def estimate_total_tokens(messages: list, tool_tokens: int = 0) -> int:
     heuristic = tool_tokens + sum(estimate_message_tokens(m) for m in messages)
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
-        if field(msg, 'role') != 'assistant' or field(msg, '_usage_invalidated'):
+        if field(msg, 'role') != 'assistant' or field(msg,
+                                                      '_usage_invalidated'):
             continue
         # Continuation totals are billing evidence; only the latest request
         # describes the current context. Tool schemas are already in its usage.

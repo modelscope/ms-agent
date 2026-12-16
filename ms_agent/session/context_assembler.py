@@ -56,13 +56,28 @@ def check_context_budget(messages, config, tools=None):
         tool_tokens = max(
             tool_tokens,
             _estimate_tokens(json.dumps(tools, ensure_ascii=False)))
-    tokens = _estimate_total_tokens(messages, tool_tokens)
+    fixed = tool_tokens + config.get('injected_tokens', 0)
+    tokens = _estimate_total_tokens(messages, fixed)
     if limit is not None and tokens > limit:
+        system = sum(
+            _estimate_message_tokens(m) for m in messages
+            if m.get('role') == 'system')
+        if limit <= 0:
+            advice = 'Reduce the output reservation or increase the context limit.'
+        elif system + fixed >= limit:
+            advice = (
+                'System instructions, tools and runtime context alone '
+                f'need about {system + fixed} tokens. Disable unused tools, '
+                'reduce memory or instructions, or increase the context limit.'
+            )
+        else:
+            advice = ('Shorten the latest message/attachments, reduce tool '
+                      'results or choose a larger context.')
         raise ContextBudgetExceeded(
             f'Context budget exceeded: estimated input {tokens} > {limit} tokens '
             f'(context={config.get("context_limit")}, '
             f'output reserve={config.get("output_reserve")}). '
-            'Shorten the latest message/attachments or choose a larger context. '
+            f'{advice} '
             'Original session records were retained.')
 
 

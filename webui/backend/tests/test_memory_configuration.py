@@ -78,6 +78,34 @@ def test_embedding_model_rejected_for_extraction(configured, monkeypatch):
     assert [e.code for e in result.errors] == ["llm_model_type"]
 
 
+@pytest.mark.parametrize("status,code,detail,expected", [
+    (400, None, "Invalid model id: example", "embed_invalid_model"),
+    (400, "ModelNotFound", "", "embed_model_not_found"),
+    (400, "UnsupportedModel", "", "embed_model_type"),
+    (400, "BadRequest", "Model not found", "embed_model_not_found"),
+    (400, "BadRequest", "This model does not support embeddings", "embed_model_type"),
+    (400, "BadRequest", "The request is invalid", "embed_bad_request"),
+    (401, "Unauthorized", "", "embed_auth_failed"),
+    (403, "Forbidden", "", "embed_access_denied"),
+    (404, "NotFound", "", "embed_endpoint"),
+    (429, "Throttling", "", "embed_rate_limit"),
+    (503, "Unavailable", "", "embed_endpoint"),
+])
+def test_embedding_rejections_are_actionable_and_safe(configured, monkeypatch, status, code, detail, expected):
+    import httpx
+
+    def reject(self, request):
+        error = {"message": detail + " secret"}
+        body = {"errors": error} if code is None else {"error": dict(error, code=code)}
+        return httpx.Response(status, json=body)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reject)
+    result = MC.check_models(MemoryModelCheck(
+        memory_embed_provider_id="gateway", memory_embed_model="embed", probe=True))
+    assert result.errors[0].code == expected
+    assert "secret" not in result.model_dump_json()
+
+
 def test_probe_errors_are_safe_and_typed(configured, monkeypatch):
     import openai
 

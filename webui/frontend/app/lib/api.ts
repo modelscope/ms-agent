@@ -838,11 +838,11 @@ export const api = {
     base_url?: string
     protocol?: 'openai' | 'anthropic'
     default_generation_params?: Record<string, unknown>
-  }) =>
+  }, opts?: ApiCallOpts) =>
     json<Provider>('/api/providers', {
       method: 'POST',
       body: JSON.stringify(body)
-    }),
+    }, opts),
   updateProvider: (
     id: string,
     body: Partial<{

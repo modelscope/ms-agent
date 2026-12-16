@@ -1,14 +1,46 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react'
 import { App, Popover, Tooltip } from 'antd'
 import { IconButton } from './IconButton'
 import { MsaButton } from './MsaButton'
-import { api } from '~/lib/api'
-import { useT } from '~/lib/i18n'
+import { api, ApiError } from '~/lib/api'
+import { type Dict, useT } from '~/lib/i18n'
 import type { ContextStatus } from '~/lib/types'
 
 export type ContextActivity = 'running' | 'stopping' | 'resuming' | null
 
-/** Server estimates describe the last assembled request; the browser never tokenizes. */
+// Conflicts include a stale meter and a paused request already resumed elsewhere.
+export function contextActionError(error: unknown, t: Dict): Error {
+  if (error instanceof ApiError) {
+    if (error.status === 0) return new Error(t.errors.network)
+    if (error.status === 404) return new Error(t.context.notFound)
+    if (error.status === 409) return new Error(t.context.conflict)
+  }
+  return new Error(t.context.requestFailed)
+}
+
+const categories = [
+  ['system', 'bg-msa-icon-neutral'],
+  ['tools', 'bg-msa-purple-5'],
+  ['instructions', 'bg-msa-green-5'],
+  ['skills', 'bg-msa-deco-orange'],
+  ['messages', 'bg-msa-blue-5']
+] as const
+
+const tokens = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 })
+
+// Disabled buttons don't receive pointer or keyboard events.
+function DisabledHint({ reason, children }: { reason?: string; children: ReactElement }) {
+  if (!reason) return children
+  return (
+    <Tooltip title={reason} trigger={['hover', 'focus']}>
+      <span tabIndex={0} aria-label={reason} className="block cursor-not-allowed rounded-lg [&_button]:pointer-events-none">
+        {children}
+      </span>
+    </Tooltip>
+  )
+}
+
+/** Only a completed protocol response supplies the total. */
 export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onStop, onComplete, onActivityChange, onError }: {
   sessionId: string
   loading: boolean
@@ -50,22 +82,20 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
         const memoryFailed = status === 'completed' && operation.memory_status === 'failed'
         const content = memoryFailed ? labels.memoryFailed : operation.trigger === 'retry' && status === 'not_needed' ? labels.resumed : labels.status[status]
         const type = memoryFailed || status === 'blocked' || status === 'interrupted' ? 'warning' : status === 'failed' ? 'error' : status === 'completed' ? 'success' : 'info'
-        if (status === 'failed') onError(new Error(operation.error || operation.error_type || content))
-        else void message[type](content)
+        void message[type](content)
       }
       complete.current?.()
     }
     observedBusy.current = busy
-  }, [sessionId, onBusy, labels, message, onError])
+  }, [sessionId, onBusy, labels, message])
   useEffect(() => {
     let active = true
     epoch.current += 1
-    // Only a changed model/thinking selection invalidates the last snapshot.
     if (previousSelection.current !== selectionKey) {
-      setState(null)
+      setState(current => current && { ...current, snapshot: null, can_compact: false })
       previousSelection.current = selectionKey
     }
-    const run = () => { if (active) void refresh().catch(() => {}) }
+    const run = () => { if (active) void refresh(true).catch(() => {}) }
     run()
     window.addEventListener('focus', run)
     return () => { active = false; epoch.current += 1; window.removeEventListener('focus', run) }
@@ -83,8 +113,10 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     return () => window.clearInterval(timer)
   }, [open, busy, loading, refresh])
   const snapshot = state?.snapshot
-  const ratio = snapshot?.ratio
-  const percent = ratio == null ? null : Math.round(ratio * 100)
+  // Rounding up at 19.99% would show 20% while manual compression is disabled.
+  const usage = snapshot?.reported_usage
+  const used = usage ? usage.input + usage.output : null
+  const percent = used != null && snapshot?.context_limit ? Math.floor(used * 1000 / snapshot.context_limit) / 10 : null
   const fill = Math.min(100, percent ?? 0)
   const compact = async (retry = false) => {
     setSending(true)
@@ -94,43 +126,76 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
       else await api.compactContext(sessionId, { silent: true })
       observedBusy.current = true
       await refresh(true)
-    } catch (error) { onBusy(false); onError(error) } finally { setSending(false) }
+    } catch (error) {
+      onBusy(false)
+      onError(contextActionError(error, t))
+      if (error instanceof ApiError && error.status === 409) void refresh(true).catch(() => {})
+    } finally {
+      setSending(false)
+    }
   }
-  const format = (value: number) => value.toLocaleString('en', { notation: 'compact', maximumFractionDigits: 1 })
+  const reason = state?.compact_reason
+  const paused = state?.pending?.status === 'paused'
+  const disabledReason = loading ? labels.disabled.busy
+    : !state?.can_compact ? labels.disabled[reason ?? 'unavailable'] : undefined
+  const retryReason = loading ? labels.disabled.busy
+    : reason === 'protected' ? labels.disabled.protected : undefined
+  const parts = categories.flatMap(([key, color]) => {
+    const count = snapshot?.estimated_breakdown?.[key]
+    return count && count > 0 ? [{ key, count, color }] : []
+  })
+  const showParts = parts.length > 1 && parts.reduce((sum, p) => sum + p.count, 0) === used
   return (
     <Popover trigger="click" placement="top" open={open}
-      onOpenChange={(value) => { setOpen(value); setTooltipOpen(false) }}
+      onOpenChange={(value) => {
+        setOpen(value)
+        setTooltipOpen(false)
+        if (value) void refresh(true).catch(() => {})
+      }}
       classNames={{ container: 'rounded-lg! p-4!' }}
-      content={<div className="flex w-[204px] max-w-[calc(100vw-64px)] flex-col gap-2 text-msa-text-1">
+      content={<div className="flex w-[260px] max-w-[calc(100vw-64px)] flex-col gap-2 text-msa-text-1">
         <div className="flex items-center justify-between text-xs font-semibold">
           <span>{labels.title}</span><span className="tabular-nums">{percent == null ? '—' : `${percent}%`}</span>
         </div>
-        {snapshot ? <>
-          <div className="text-xs tabular-nums text-msa-text-2">{labels.input.replace('{used}', format(snapshot.input_tokens)).replace('{limit}', format(snapshot.context_limit))}</div>
-          <div className="h-1 overflow-hidden rounded-full bg-msa-fill-3">
-            <div className="h-full rounded-full bg-msa-icon-neutral" style={{ width: `${Math.min(100, percent ?? 0)}%` }} />
+        {snapshot && used != null && percent != null ? <>
+          <div className="text-xs tabular-nums text-msa-text-2">
+            {labels.input.replace('{used}', tokens.format(used)).replace('{limit}', tokens.format(snapshot.context_limit))}
           </div>
-          <div className="space-y-1.5 text-xs text-msa-text-2">
-            {Object.entries(snapshot.buckets).map(([key, value]) => <div key={key} className="flex justify-between gap-4">
-              <span>{labels.buckets[key as keyof typeof labels.buckets] ?? key}</span><span className="shrink-0 whitespace-nowrap tabular-nums">{format(value)}</span>
-            </div>)}
+          <div aria-hidden="true" className="flex h-1.5 overflow-hidden rounded-full bg-msa-fill-3">
+            {showParts ? parts.map(({ key, color, count }) => (
+              <span key={key} className={color} style={{ width: `${count / snapshot.context_limit * 100}%` }} />
+            )) : <span className="bg-msa-icon-neutral" style={{ width: `${fill}%` }} />}
           </div>
-          <div className="border-x-0 border-b-0 border-t border-solid border-msa-line-1 pt-2 text-xs text-msa-text-2">
-            {labels.reserve.replace('{tokens}', format(snapshot.output_reserve))}
-          </div>
-        </> : <p className="m-0 text-xs text-msa-text-2">{labels.unavailable}</p>}
+          {showParts && <Tooltip title={labels.estimated} mouseEnterDelay={0.5}>
+            <dl aria-label={labels.estimated} className="m-0 grid grid-cols-[1fr_auto] gap-x-3 gap-y-1.5 py-1 text-xs text-msa-text-2">
+              {parts.map(({ key, color, count }) => (
+                <div key={key} className="contents">
+                  <dt className="flex items-center gap-2">
+                    <span className={`size-2 rounded-full ${color}`} />
+                    {labels.parts[key]}
+                  </dt>
+                  <dd className="m-0 text-right tabular-nums">{tokens.format(count)}</dd>
+                </div>
+              ))}
+            </dl>
+          </Tooltip>}
+        </> : <p className="m-0 text-xs text-msa-text-2">{paused ? labels.paused : labels.unavailable}</p>}
         {!stopping && busy && <div role="status" className="flex min-h-6 items-center justify-center rounded-md bg-msa-fill-2 px-2 text-xs leading-5 text-msa-text-3">
           {state?.resuming ? labels.resuming : labels.running}
         </div>}
-        {!busy && state?.pending?.status === 'paused' && <MsaButton block variant="outlined"
-          className="h-auto! min-h-6! rounded-md! bg-msa-fill-4 px-2! py-0.5! text-xs! leading-4! whitespace-normal! hover:bg-msa-fill-3 disabled:hover:bg-msa-fill-4"
-          disabled={loading} onClick={() => { void compact(true) }}>{labels.retry}</MsaButton>}
+        {!busy && paused && <DisabledHint reason={retryReason}>
+          <MsaButton block variant="outlined"
+            className="h-auto! min-h-6! rounded-md! bg-msa-fill-4 px-2! py-0.5! text-xs! leading-4! whitespace-normal! hover:bg-msa-fill-3 disabled:hover:bg-msa-fill-4"
+            disabled={!!retryReason} onClick={() => { void compact(true) }}>{labels.retry}</MsaButton>
+        </DisabledHint>}
         {busy ? <MsaButton block variant="primary"
           className="h-7! rounded-lg! px-3! text-xs!"
           disabled={stopping} onClick={() => { void onStop() }}>{stopping ? labels.stopping : labels.stop}</MsaButton>
-          : <MsaButton block variant="primary"
-            className="h-7! rounded-lg! px-3! text-xs!"
-            disabled={loading || !state?.can_compact} onClick={() => { void compact() }}>{labels.compact}</MsaButton>}
+          : <DisabledHint reason={disabledReason}>
+            <MsaButton block variant="primary"
+              className="h-7! rounded-lg! px-3! text-xs!"
+              disabled={!!disabledReason} onClick={() => { void compact() }}>{labels.compact}</MsaButton>
+          </DisabledHint>}
       </div>}>
       <Tooltip title={labels.title} open={!open && tooltipOpen}
         onOpenChange={(value) => setTooltipOpen(value && !open)}>

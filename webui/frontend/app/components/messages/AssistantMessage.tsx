@@ -287,7 +287,7 @@ export function AssistantMessage({
       ))}
       {/* Alert cards sit outside the fold, before the summary. */}
       {errorParts.map((p, i) => (
-        <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} />
+        <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} answered={!!summary} />
       ))}
       {summary && <Markdown content={summary.text} streaming={false} workspace onOpenFile={onOpenFile} />}
       {renderParts(trailingNotices, true)}

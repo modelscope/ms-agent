@@ -644,6 +644,105 @@ async def test_cancel_as_strategy_returns_never_flushes_or_commits(tmp_path):
     flush.assert_not_awaited()
 
 
+def test_corrupt_sidecar_and_missing_final_status_keep_committed_window(tmp_path):
+    log = SessionLog(tmp_path, 'recover')
+    log.append({'role': 'user', 'content': 'old'})
+    log.record_context_operation({'id': 'op', 'status': 'running', 'trigger': 'manual'})
+    log.commit_compaction([{'role': 'user', 'content': 'latest'}],
+                          {'operation_id': 'op', 'trigger': 'manual'})
+    log._meta_path.write_bytes(b'{"pending_context":')
+    restored = SessionLog(tmp_path, 'recover')
+    assert [m['content'] for m in restored.get_visible_messages()] == ['latest']
+    assert restored.get_context_operations()[-1]['status'] == 'completed'
+    assert next(tmp_path.glob('recover.meta.corrupt-*')).read_bytes() == b'{"pending_context":'
+    restored.set_metadata_field('pending_context', {'status': 'resuming'})
+    restored.recover_pending_context()
+    assert not restored.get_metadata()['pending_context']
+
+
+def test_concurrent_metadata_updates_preserve_paused_context(tmp_path):
+    log = SessionLog(tmp_path, 'shared')
+    title_writer = SessionLog(tmp_path, 'shared')
+    pending = {'id': 'r', 'status': 'paused', 'tail_seq': 0}
+    log.set_metadata_field('pending_context', pending)
+    title_writer.set_metadata_field('title', 'new title')
+    log.round = 3
+    restored = SessionLog(tmp_path, 'shared').get_metadata()
+    assert restored['title'] == 'new title'
+    assert restored['pending_context'] == pending
+
+
+@pytest.mark.parametrize('source', ['memory', 'steering'])
+@run_async
+async def test_late_input_crossing_limit_compacts_before_model_step(tmp_path, source):
+    log = SessionLog(tmp_path, 'memory-pressure')
+    log.append_messages([{'role': 'system', 'content': 'instructions'},
+                         {'role': 'user', 'content': 'old ' * 3000},
+                         {'role': 'assistant', 'content': 'done'},
+                         {'role': 'user', 'content': 'latest'}])
+    llm = NS(generate=Mock(return_value=Message('assistant', 'Prior task completed.')))
+    agent = make_agent(log, [SummaryCompactor(llm)])
+
+    async def inject(messages):
+        messages[0].content += 'memory ' * 600
+        return messages
+
+    async def steer(messages):
+        message = Message('user', 'correction ' * 400)
+        messages.append(message)
+        log.append(message.to_dict())
+        return True
+
+    if source == 'memory':
+        agent.condense_memory = inject
+    else:
+        agent._consume_steering = steer
+    await run_agent(agent)
+    sent = agent.step_started.call_args.args[0]
+    if source == 'memory':
+        assert sent[0].content.count('memory') == 600
+        assert sent[-1].content == 'latest'
+    else:
+        assert sent[-1].content == 'correction ' * 400
+        assert sum(m['content'] == sent[-1].content for m in log.get_visible_messages()) == 1
+    assert log.get_visible_messages()[0]['content'] == 'instructions'
+    assert log.get_metadata()['context_snapshot']['input_tokens'] < CONFIG['input_limit']
+    assert len(log.get_compaction_events()) == 1
+
+
+def test_paused_request_survives_manual_summary_and_restart(tmp_path):
+    log = SessionLog(tmp_path, 'manual')
+    tail = log.append({'role': 'user', 'content': 'latest'})
+    log.set_metadata_field('pending_context', {'id': 'r', 'status': 'paused', 'tail_seq': tail})
+    log.commit_compaction([{'role': 'user', 'content': 'summary', 'context_summary': True},
+                           {'role': 'user', 'content': 'latest', '_origin_seq': tail},
+                           {'role': 'assistant', 'content': '', 'errored': True}], {})
+    restored = SessionLog(tmp_path, 'manual')
+    restored.resume_pending_context()
+    assert restored.get_visible_messages()[-1]['content'] == 'latest'
+
+
+@pytest.mark.parametrize('answered', [False, True])
+def test_restarted_retry_never_replays_new_output(tmp_path, answered):
+    from ms_agent.session.input_controller import SessionInputController
+    log = SessionLog(tmp_path, 'retry')
+    log.append({'role': 'user', 'content': 'request'})
+    log.pause_context('original')
+    log.append({'role': 'assistant', 'content': '', 'errored': True})
+    log.resume_pending_context()
+    if answered:
+        log.append({'role': 'assistant', 'content': 'already answered'})
+    else:
+        log.append({'role': 'assistant', 'content': '[interrupted]',
+                    'interrupted': True, 'content_placeholder': True})
+    restored = SessionInputController(SessionLog(tmp_path, 'retry')).log
+    if answered:
+        assert not restored.get_metadata()['pending_context']
+    else:
+        restored.resume_pending_context()
+        assert [m['content'] for m in restored.get_visible_messages()] == ['request']
+
+
 def test_context_snapshot_and_paused_request_survive_restore(tmp_path):
     from ms_agent.session.context_status import context_snapshot
     log = SessionLog(tmp_path, 'paused')

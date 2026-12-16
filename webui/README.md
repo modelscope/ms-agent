@@ -76,7 +76,7 @@ printed in the terminal. Press **Ctrl-C** to stop the service.
 
 1. Open **Settings → Models** and configure a provider:
    - **Built-in provider:** select ModelScope, OpenAI, or another listed provider, then click **Edit** to save your API key. The endpoint is already configured. ModelScope keys are available on the [access token page](https://modelscope.cn/my/myaccesstoken).
-   - **Custom provider:** click **Add provider**, enter a **Provider ID**, **Base URL**, and **API Key**, choose the **Protocol**, then save. Use the API root supplied by your service as the Base URL. The **Display Name** is optional.
+   - **Custom provider:** click **Add provider**, enter a unique **Provider name**, **Base URL**, and any required **API Key**, choose the **Protocol**, then save. Use the API root supplied by your service as the Base URL. The optional **Display name** can be changed later.
 2. Click **Add model** under that provider and enter a supported model ID, such as `Qwen/Qwen3.8-Flash-Next` for ModelScope. Saving a key does not add or select a model.
 3. Return to chat, use the default project or create one, and select the model below the message box. Keep permissions set to **Always ask** and send a short request such as “Describe in two sentences how you can help me.”
 
@@ -185,27 +185,28 @@ native upload formats are not supported by this interface.
 
 ### Context usage and compression
 
-The circle to the left of the attachment button shows estimated usage for the
-last assembled request. Click it to view system prompt, tool definition and
-message usage, or choose **Compress context**. Output reservation is shown
-separately. Changing the model or configuration clears the old estimate until
-the next request.
+The ring uses the input and output counts from the current model’s latest complete response. Cache and reasoning tokens are counted once. After a model switch, settings change or compression, the percentage stays blank until a new request reports usage. The ring leaves missing measurements blank. When available, the ring shows an estimated breakdown by system instructions, tools, custom instructions, skills and conversation.
 
 The context limit in model settings can reduce a known model's window or provide
 a limit for an unknown model. Clear it to restore defaults. Automatic compression
 normally starts near 85% of the effective window, or earlier when input limits
 and output reservation require it.
 
+**Compress context** becomes available when the session is idle and usage
+reaches 20% of the window, or earlier if the input limit or enabled automatic
+threshold is lower. At least 128 tokens of eligible earlier history and space
+for the summary are required. Hover over a disabled button to see why.
 Manual and automatic compression use the same SDK operation as `/compact`.
 WebUI does not yet route slash commands. Compression runs without adding a user
 message, continues if you leave the page, and can be cancelled with Stop. On
-completion, the history shows the trigger and estimated token counts before and
-after compression. Original messages remain in the session log.
+completion, the history shows what triggered compression. Original messages remain in the session log.
 
 If summarization fails, the previous context is retained. When that context is
 too large to send, **Retry compression and continue** resumes the saved request
-without adding a duplicate message. If the latest input alone is too large,
-shorten it or choose a larger model/window.
+without adding a duplicate message. Increase the window, reduce the output
+reserve or disable unused tools first. Sending a new instruction replaces the
+pending one. If the latest input alone is too large, shorten it or choose a
+model with a larger window.
 
 ### Memory and usage records
 

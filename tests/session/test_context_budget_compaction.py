@@ -112,6 +112,26 @@ def test_pruning_invalidates_old_usage_and_preserves_originals(tmp_path):
     assert len(restored.session_log.get_compaction_events()) == 1
 
 
+def test_manual_compaction_threshold_and_protected_history():
+    from ms_agent.session.context_status import context_snapshot, manual_compaction_policy
+    rows = [{'role': 'user', 'content': 'old ' * 200},
+            {'role': 'assistant', 'content': 'done'},
+            {'role': 'user', 'content': 'latest'}]
+    snapshot = context_snapshot(rows, budget(context=4001))
+    assert manual_compaction_policy(rows, snapshot) == (801, 'below_threshold')
+    snapshot['input_tokens'] = 801
+    assert manual_compaction_policy(rows, snapshot) == (801, None)
+    snapshot['compression_threshold'] = 600
+    assert manual_compaction_policy(rows, snapshot) == (600, None)
+    snapshot['auto_compaction'] = False
+    assert manual_compaction_policy(rows, snapshot) == (801, None)
+    rows[0]['context_summary'] = True
+    assert manual_compaction_policy(rows, snapshot) == (801, 'no_history')
+    snapshot['input_limit'] = 500
+    snapshot['buckets']['tools'] = 450
+    assert manual_compaction_policy(rows, snapshot) == (500, 'protected')
+
+
 def test_tool_schemas_trigger_compaction_before_hard_input_limit(tmp_path):
     log = SessionLog(tmp_path)
     log.append_messages([
@@ -203,6 +223,21 @@ def test_summary_failure_and_oversized_latest_retain_log(tmp_path):
     llm.generate.assert_not_called()
 
 
+def test_manual_compaction_keeps_tool_exchange_before_failure_seal(tmp_path):
+    log = SessionLog(tmp_path)
+    log.append_messages([{'role': 'user', 'content': 'old ' * 900},
+                         {'role': 'user', 'content': 'run'},
+                         *tool_round('protected evidence'),
+                         {'role': 'assistant', 'content': '[interrupted]',
+                          'content_placeholder': True, 'errored': True}])
+    ContextAssembler(log, [SummaryCompactor(summary_llm())],
+                     dict(budget(), force_compaction=True)).assemble()
+    rows = log.get_visible_messages()
+    assert rows[0]['context_summary']
+    assert rows[-3]['tool_calls'][0]['id'] == rows[-2]['tool_call_id']
+    assert rows[-2]['content'] == 'protected evidence'
+
+
 def test_disabled_compaction_still_checks_hard_budget(tmp_path):
     log = SessionLog(tmp_path)
     log.append({'role': 'user', 'content': 'X' * 20000})
@@ -274,6 +309,7 @@ def test_rejected_summary_keeps_usage_evidence(tmp_path):
 
 def test_hook_attachments_roundtrip_and_hard_error_not_retried():
     from ms_agent.hooks.context import HookAttachment, condense_hook_attachments_for_llm
+    from ms_agent.session.context_status import context_snapshot
     from ms_agent.utils.llm_utils import is_retryable_error
 
     message = Message('user', 'hi', hook_attachments=[HookAttachment(
@@ -282,8 +318,47 @@ def test_hook_attachments_roundtrip_and_hard_error_not_retried():
     row = LLMAgent._msg_to_dict(message)
     import json
     restored = _dicts_to_messages(json.loads(json.dumps([row])))
-    assert 'critical context' in condense_hook_attachments_for_llm(restored)[-1].content
+    expanded = condense_hook_attachments_for_llm(restored)
+    assert 'critical context' in expanded[-1].content
+    expected = _estimate_total_tokens(expanded)
+    assert context_snapshot([row], budget())['input_tokens'] == expected
+    assert _estimate_total_tokens([message]) == expected
+    assert message.hook_attachments
     assert not is_retryable_error(ContextBudgetExceeded('too large'))
+
+
+def test_usage_parts_match_the_receipt_and_only_split_known_sections():
+    from ms_agent.session.context_status import context_snapshot
+    prompt = 'base\n\ncustom instructions\n\nactive skills'
+    # The adapter trims the trailing newline of the injected skill catalog.
+    sections = (prompt + '\n', {
+        'instructions': 'custom instructions',
+        'skills': 'active skills\n',
+    })
+    reply = Message('assistant', 'reply', **response_usage({'prompt_tokens': 451, 'completion_tokens': 13}))
+    messages = [Message('system', prompt), Message('user', 'hello'), reply]
+
+    def parts():
+        return context_snapshot(messages, budget(), tools=[{'name': 'example'}],
+                                system_sections=sections)['estimated_breakdown']
+
+    result = parts()
+    assert set(result) == {'system', 'tools', 'instructions', 'skills', 'messages'}
+    assert sum(result.values()) == 464 and result['messages'] >= 13
+    reply.content *= 100  # Output is already counted in the provider receipt.
+    assert parts() == result
+    messages[0].content = 'different system prompt'
+    assert set(parts()) == {'system', 'tools', 'messages'}
+    reply.usage_records *= 2
+    assert parts() is None
+
+
+def test_context_meter_drops_stale_tool_cost_when_tools_disabled():
+    from ms_agent.session.context_status import context_snapshot
+    messages = [Message('system', 'instructions'), Message('user', '你好')]
+    snapshot = context_snapshot(messages, dict(budget(), tool_tokens=1200), tools=[])
+    assert snapshot['input_tokens'] == _estimate_total_tokens(messages)
+    assert snapshot['buckets']['tools'] == 0
 
 
 @pytest.mark.asyncio

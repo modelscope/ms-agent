@@ -40,7 +40,7 @@ import { ModelSelector } from './ModelSelector'
 import { McpSelector } from './McpSelector'
 import { SkillSelector } from './SkillSelector'
 import './Composer.css'
-import { ContextMeter, type ContextActivity } from './ContextMeter'
+import { ContextMeter, contextActionError, type ContextActivity } from './ContextMeter'
 import CaretDownIcon from '~/assets/icons/chevron-down.svg?react'
 import AddIcon from '~/assets/icons/add.svg?react'
 import FolderIcon from '~/assets/icons/folder.svg?react'
@@ -181,6 +181,7 @@ export function Composer({
   onInputPromoted,
   turnId = null
 }: ComposerProps) {
+  const { t } = useT()
   const [contextBusy, setContextBusy] = useState(false)
   const [contextStopping, setContextStopping] = useState(false)
   const loading = chatLoading || contextBusy || contextStopping
@@ -189,11 +190,14 @@ export function Composer({
     setContextStopping(true)
     try {
       await api.interruptChat(sessionId)
-    } catch (error) { onError(error) } finally { setContextStopping(false) }
+    } catch (error) {
+      onError(contextActionError(error, t))
+    } finally {
+      setContextStopping(false)
+    }
   }
   const onCancel = contextBusy || contextStopping ? stopContext : cancelChat
   const autoSize = autoSizeProp ?? { minRows: 1, maxRows: 6 }
-  const { t } = useT()
   const { message } = App.useApp()
   const navigate = useNavigate()
   const revalidator = useRevalidator()

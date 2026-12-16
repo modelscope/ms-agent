@@ -8,8 +8,48 @@ from app.backends.errors import Conflict
 from app.backends.ms_agent import context
 
 
+def test_context_uses_final_reported_request_until_settings_change(tmp_path, monkeypatch):
+    from app.backends.ms_agent import models, session_models
+    from app.schemas.model import ContextBudget
+    from ms_agent.llm.cost import response_usage
+    from ms_agent.session.context_status import context_snapshot
+    from ms_agent.session.session_log import SessionLog
+
+    session = NS(id='sid', session_key='log')
+    log = SessionLog(tmp_path / session.id, session.session_key)
+
+    def record(tokens):
+        return response_usage({'prompt_tokens': tokens, 'completion_tokens': 10})['usage_records'][0]
+
+    log.append_messages([{'role': 'user', 'content': 'old ' * 1000},
+                         {'role': 'assistant', 'content': 'done'},
+                         {'role': 'user', 'content': 'latest'},
+                         {'role': 'assistant', 'content': 'ok',
+                          'usage_records': [record(3000), record(500)]}])
+    rows = log.get_visible_messages()
+    previous = context_snapshot(rows, {'context_limit': 4000, 'tool_tokens': 50},
+                                signature='original', tail_seq=rows[-1]['seq'])
+    log.set_metadata_field('context_snapshot', previous)
+    manager = NS(sessions_dir=tmp_path, get_session_log=lambda _: log)
+    monkeypatch.setattr(context, 'find_session', lambda _: (None, session, manager))
+    monkeypatch.setattr(context, '_settings_fingerprint', lambda *_: 'original')
+    monkeypatch.setattr(session_models, 'prepare', lambda *_: (None, NS(key=('test', 'test'))))
+    budget = ContextBudget(context_limit=4000, output_reserve=500, input_limit=3500,
+                           compression_threshold=3400)
+    monkeypatch.setattr(models, 'generation_defaults', lambda *_: NS(catalog=None, context_budget=budget))
+    status = context.status(session.id)
+    assert status['snapshot']['reported_usage'] == {'input': 500, 'output': 10}
+    assert status['compact_reason'] == 'below_threshold'
+    monkeypatch.setattr(context, '_settings_fingerprint', lambda *_: 'changed')
+    status = context.status(session.id)
+    assert status['snapshot'] is None and not status['can_compact']
+    assert log.get_metadata()['context_snapshot'] == previous
+
+
 @pytest.mark.asyncio
 async def test_manual_compaction_ownership_cancel_and_completion(monkeypatch):
+    monkeypatch.setattr(context, '_check_input_owner', lambda _: None)
+    monkeypatch.setattr(context, 'status', lambda _: {'can_compact': True})
     ready = asyncio.Event()
     ready.set()
     entered = asyncio.Event()
@@ -51,7 +91,9 @@ async def test_manual_compaction_ownership_cancel_and_completion(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_manual_compaction_failure_preserves_specific_reason(monkeypatch):
+async def test_manual_compaction_failure_omits_provider_body(monkeypatch):
+    monkeypatch.setattr(context, '_check_input_owner', lambda _: None)
+    monkeypatch.setattr(context, 'status', lambda _: {'can_compact': True})
     ready = asyncio.Event()
     ready.set()
     driver = asyncio.create_task(asyncio.Event().wait())
@@ -67,8 +109,7 @@ async def test_manual_compaction_failure_preserves_specific_reason(monkeypatch):
         await context.start('sid')
         await rt.context_task
         assert rt.context_state == {'status': 'failed', 'trigger': 'manual',
-                                    'error_type': 'RuntimeError',
-                                    'error': 'Fixture compaction provider unavailable'}
+                                    'error_type': 'RuntimeError'}
         assert rt.needs_rebuild and not rt.turn_lock.locked()
     finally:
         driver.cancel()
