@@ -55,6 +55,12 @@ def ready(base, timeout=120):
 
 def create(base):
     """Create only a uniquely named test project; never change existing data."""
+    # Both settings loaders need the API. Exercise them once the backend is up.
+    for path in ('/settings/mcp-skills', '/settings/mcp-skills?tab=skills'):
+        with request(base, path) as response:
+            assert response.status == 200 and response.geturl() == base + path, path
+            assert b'msa-theme-' in response.read(), f'No SSR theme on {path}'
+
     name = 'webui-smoke-' + uuid.uuid4().hex[:10]
     project = api(base, '/api/projects', {
         'name': name,
