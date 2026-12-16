@@ -6,9 +6,8 @@ import { api, ApiError } from '~/lib/api'
 import { type Dict, useT } from '~/lib/i18n'
 import type { ContextStatus } from '~/lib/types'
 
-export type ContextActivity = 'running' | 'stopping' | 'resuming' | null
+export type ContextActivity = { id?: string; status: 'running' | 'stopping' } | null
 
-// Conflicts include a stale meter and a paused request already resumed elsewhere.
 export function contextActionError(error: unknown, t: Dict): Error {
   if (error instanceof ApiError) {
     if (error.status === 0) return new Error(t.errors.network)
@@ -41,13 +40,12 @@ function DisabledHint({ reason, children }: { reason?: string; children: ReactEl
 }
 
 /** Only a completed protocol response supplies the total. */
-export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onStop, onComplete, onActivityChange, onError }: {
+export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onComplete, onActivityChange, onError }: {
   sessionId: string
   loading: boolean
   stopping: boolean
   selectionKey: string
   onBusy: (value: boolean) => void
-  onStop: () => Promise<void>
   onComplete?: () => void
   onActivityChange?: (activity: ContextActivity) => void
   onError: (error: unknown) => void
@@ -73,16 +71,17 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     if (generation !== epoch.current || sequence !== request.current) return
     // Compaction's intermediate requests are not the finished conversation window.
     setState(current => next.busy && current?.snapshot ? { ...next, snapshot: current.snapshot } : next)
-    const busy = !!next.busy
+    // The conversation stream owns automatic attempts, including Stop. A
+    // poll can lag the stream by two seconds or catch a routine budget check.
+    const busy = !!next.busy && next.operation?.trigger !== 'auto'
     onBusy(busy)
     if (observedBusy.current && !busy) {
       const operation = next.operation
-      if (operation && operation.status !== 'running') {
-        const status = operation.status
-        const memoryFailed = status === 'completed' && operation.memory_status === 'failed'
-        const content = memoryFailed ? labels.memoryFailed : operation.trigger === 'retry' && status === 'not_needed' ? labels.resumed : labels.status[status]
-        const type = memoryFailed || status === 'blocked' || status === 'interrupted' ? 'warning' : status === 'failed' ? 'error' : status === 'completed' ? 'success' : 'info'
-        void message[type](content)
+      // Durable outcomes appear in the timeline. Only transient results need a toast.
+      if (operation && operation.trigger !== 'auto' && operation.status !== 'running') {
+        const { id, status } = operation
+        if (status === 'not_needed' || status === 'interrupted') void message.info(labels.status[status])
+        else if (!id) void message.warning(labels.status[status])
       }
       complete.current?.()
     }
@@ -105,8 +104,12 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     previousStopping.current = stopping
   }, [stopping, refresh])
   const busy = sending || stopping || !!state?.busy
-  const activity: ContextActivity = stopping ? 'stopping' : busy ? state?.resuming ? 'resuming' : 'running' : null
-  useEffect(() => { onActivityChange?.(activity) }, [activity, onActivityChange])
+  const manual = state?.busy && state.operation?.trigger === 'manual' ? state.operation : null
+  const activeId = manual?.id
+  const activity = stopping ? 'stopping' : sending || manual ? 'running' : null
+  useEffect(() => {
+    onActivityChange?.(activity ? { id: activeId, status: activity } : null)
+  }, [activity, activeId, onActivityChange])
   useEffect(() => {
     if (!open && !busy && !loading) return
     const timer = window.setInterval(() => { void refresh().catch(() => {}) }, 2000)
@@ -118,12 +121,11 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   const used = usage ? usage.input + usage.output : null
   const percent = used != null && snapshot?.context_limit ? Math.floor(used * 1000 / snapshot.context_limit) / 10 : null
   const fill = Math.min(100, percent ?? 0)
-  const compact = async (retry = false) => {
+  const compact = async () => {
     setSending(true)
     onBusy(true)
     try {
-      if (retry) await api.retryContext(sessionId, { silent: true })
-      else await api.compactContext(sessionId, { silent: true })
+      await api.compactContext(sessionId, { silent: true })
       observedBusy.current = true
       await refresh(true)
     } catch (error) {
@@ -135,11 +137,9 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     }
   }
   const reason = state?.compact_reason
-  const paused = state?.pending?.status === 'paused'
-  const disabledReason = loading ? labels.disabled.busy
+  const disabledReason = busy ? (stopping ? labels.stopping : labels.running)
+    : loading ? labels.disabled.busy
     : !state?.can_compact ? labels.disabled[reason ?? 'unavailable'] : undefined
-  const retryReason = loading ? labels.disabled.busy
-    : reason === 'protected' ? labels.disabled.protected : undefined
   const parts = categories.flatMap(([key, color]) => {
     const count = snapshot?.estimated_breakdown?.[key]
     return count && count > 0 ? [{ key, count, color }] : []
@@ -166,7 +166,7 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
               <span key={key} className={color} style={{ width: `${count / snapshot.context_limit * 100}%` }} />
             )) : <span className="bg-msa-icon-neutral" style={{ width: `${fill}%` }} />}
           </div>
-          {showParts && <Tooltip title={labels.estimated} mouseEnterDelay={0.5}>
+          {showParts && (
             <dl aria-label={labels.estimated} className="m-0 grid grid-cols-[1fr_auto] gap-x-3 gap-y-1.5 py-1 text-xs text-msa-text-2">
               {parts.map(({ key, color, count }) => (
                 <div key={key} className="contents">
@@ -174,28 +174,17 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
                     <span className={`size-2 rounded-full ${color}`} />
                     {labels.parts[key]}
                   </dt>
-                  <dd className="m-0 text-right tabular-nums">{tokens.format(count)}</dd>
+                  <dd className="m-0 text-right tabular-nums">~{tokens.format(count)}</dd>
                 </div>
               ))}
             </dl>
-          </Tooltip>}
-        </> : <p className="m-0 text-xs text-msa-text-2">{paused ? labels.paused : labels.unavailable}</p>}
-        {!stopping && busy && <div role="status" className="flex min-h-6 items-center justify-center rounded-md bg-msa-fill-2 px-2 text-xs leading-5 text-msa-text-3">
-          {state?.resuming ? labels.resuming : labels.running}
-        </div>}
-        {!busy && paused && <DisabledHint reason={retryReason}>
-          <MsaButton block variant="outlined"
-            className="h-auto! min-h-6! rounded-md! bg-msa-fill-4 px-2! py-0.5! text-xs! leading-4! whitespace-normal! hover:bg-msa-fill-3 disabled:hover:bg-msa-fill-4"
-            disabled={!!retryReason} onClick={() => { void compact(true) }}>{labels.retry}</MsaButton>
-        </DisabledHint>}
-        {busy ? <MsaButton block variant="primary"
-          className="h-7! rounded-lg! px-3! text-xs!"
-          disabled={stopping} onClick={() => { void onStop() }}>{stopping ? labels.stopping : labels.stop}</MsaButton>
-          : <DisabledHint reason={disabledReason}>
-            <MsaButton block variant="primary"
-              className="h-7! rounded-lg! px-3! text-xs!"
-              disabled={!!disabledReason} onClick={() => { void compact() }}>{labels.compact}</MsaButton>
-          </DisabledHint>}
+          )}
+        </> : <p className="m-0 text-xs text-msa-text-2">{labels.unavailable}</p>}
+        <DisabledHint reason={disabledReason}>
+          <MsaButton block variant="primary"
+            className="h-7! rounded-lg! px-3! text-xs!"
+            disabled={!!disabledReason} onClick={() => { void compact() }}>{labels.compact}</MsaButton>
+        </DisabledHint>
       </div>}>
       <Tooltip title={labels.title} open={!open && tooltipOpen}
         onOpenChange={(value) => setTooltipOpen(value && !open)}>

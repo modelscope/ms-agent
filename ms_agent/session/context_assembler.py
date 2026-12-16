@@ -46,6 +46,10 @@ class ContextBudgetExceeded(ValueError):
     # Reuse the SDK's existing permanent-request-error retry policy.
     status_code = 400
 
+    def __init__(self, message: str, *, reason: str = 'window_exceeded'):
+        super().__init__(message)
+        self.reason = reason
+
 
 def check_context_budget(messages, config, tools=None):
     import json
@@ -62,9 +66,12 @@ def check_context_budget(messages, config, tools=None):
         system = sum(
             _estimate_message_tokens(m) for m in messages
             if m.get('role') == 'system')
+        reason = 'window_exceeded'
         if limit <= 0:
             advice = 'Reduce the output reservation or increase the context limit.'
         elif system + fixed >= limit:
+            if system + tool_tokens >= limit:
+                reason = 'fixed_context'
             advice = (
                 'System instructions, tools and runtime context alone '
                 f'need about {system + fixed} tokens. Disable unused tools, '
@@ -78,7 +85,8 @@ def check_context_budget(messages, config, tools=None):
             f'(context={config.get("context_limit")}, '
             f'output reserve={config.get("output_reserve")}). '
             f'{advice} '
-            'Original session records were retained.')
+            'Original session records were retained.',
+            reason=reason)
 
 
 # ------------------------------------------------------------------

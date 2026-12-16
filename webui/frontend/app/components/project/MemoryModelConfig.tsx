@@ -1,3 +1,4 @@
+import { CheckOutlined } from '@ant-design/icons'
 import { AutoComplete, Button, InputNumber, Radio, Select } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '~/lib/api'
@@ -342,20 +343,29 @@ export function MemoryModelConfig({ value, onChange, errors, disabled = false }:
         </div>
       </div>
 
-      <div className="space-y-1 text-xs text-msa-text-3">
-        <Button size="small" disabled={disabled} loading={checking} onClick={verify}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs">
+        <Button size="small" className="shrink-0" disabled={disabled} loading={checking} onClick={verify}>
           {t.personalization.memoryVerify}
         </Button>
-        {check?.verified && <div role="status">{t.personalization.memoryVerified}</div>}
-        {check?.errors.map((error) => {
-          const needsKey = (error.code === 'embed_unavailable' && missingEmbedKey) ||
-            (error.code === 'llm_unavailable' && missingLlmKey)
-          return <div key={error.code} role="alert" className="text-msa-text-danger">
-            {needsKey ? t.personalization.memoryCredentialsMissing
-              : memoryErrorMessage(error, t.personalization)}
+        {check?.verified && (
+          <div role="status" className="flex items-center gap-1 text-msa-green-8 dark:text-msa-green-3">
+            <CheckOutlined aria-hidden="true" className="shrink-0" />
+            {t.personalization.memoryVerified}
           </div>
-        })}
-        {checkFailed && <div role="alert">{t.personalization.memoryCheckFailed}</div>}
+        )}
+        {(checkFailed || !!check?.errors.length) && (
+          <div role="alert" className="min-w-0 grow basis-40 space-y-1 text-msa-text-danger">
+            {checkFailed && t.personalization.memoryCheckFailed}
+            {check?.errors.map((error) => {
+              const needsKey = (error.code === 'embed_unavailable' && missingEmbedKey) ||
+                (error.code === 'llm_unavailable' && missingLlmKey)
+              return <div key={error.code}>
+                {needsKey ? t.personalization.memoryCredentialsMissing
+                  : memoryErrorMessage(error, t.personalization)}
+              </div>
+            })}
+          </div>
+        )}
       </div>
       {/* Recall count — how many recalled memories are injected per turn. */}
       <div className="flex items-center gap-3">

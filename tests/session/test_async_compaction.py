@@ -19,7 +19,7 @@ from ms_agent.session.input_controller import SessionInputController
 from ms_agent.session.session_log import SessionLog
 from ms_agent.session.strategies.summary_compactor import SummaryCompactor
 from ms_agent.session.strategies.tool_pruner import ToolOutputPruner
-from ms_agent.ui.events import ContextCompacted, ErrorRaised
+from ms_agent.ui.events import ContextCompacted, ContextCompactionStatus, ErrorRaised
 
 
 CONFIG = {
@@ -36,6 +36,12 @@ def run_async(test):
     def run(*args, **kwargs):
         return asyncio.run(test(*args, **kwargs))
     return run
+
+
+def progress(agent):
+    events = [c.args[0] for c in agent._event_sink.emit.call_args_list]
+    assert all(isinstance(event, ContextCompactionStatus) for event in events)
+    return [event.status for event in events]
 
 
 def history(log):
@@ -155,6 +161,21 @@ async def stop(task):
 
 
 @run_async
+async def test_large_protected_tool_round_below_hard_limit_needs_no_progress(tmp_path):
+    log = SessionLog(tmp_path)
+    log.append_messages([
+        {'role': 'user', 'content': 'read the file'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [
+            {'id': 'r', 'tool_name': 'read', 'arguments': '{}'}]},
+        {'role': 'tool', 'tool_call_id': 'r', 'content': 'data' * 3500},
+    ])
+    agent = make_agent(log, [ToolOutputPruner(), SummaryCompactor(Mock())])
+    result = await agent.compact_context()
+    assert result['status'] == 'not_needed'
+    assert progress(agent) == []
+
+
+@run_async
 async def test_slow_summary_allows_heartbeat_and_second_request(tmp_path):
     log = SessionLog(tmp_path, 'slow')
     history(log)
@@ -221,7 +242,7 @@ async def test_cancel_drains_late_summary_without_commit_or_next_step(tmp_path, 
         assert not strategy._usage_records
         memory.flush.assert_not_awaited()
         agent.step_started.assert_not_called()
-        agent._event_sink.emit.assert_not_called()
+        assert progress(agent) == ['running', 'cancelled']
         # Reuse the SAME strategy/provider and log; no late usage is charged.
         llm.fail_late = False
         await asyncio.wait_for(run_agent(agent), 2)
@@ -354,7 +375,7 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
             assert not strategy._usage_records
             memory.flush.assert_not_awaited()
             agent.step_started.assert_not_called()
-            agent._event_sink.emit.assert_not_called()
+            assert progress(agent) == ['running', 'cancelled']
             assert getattr(engine, '_request_cancel', None) is None
             assert await asyncio.wait_for(
                 io.run_in_llm_executor(lambda: 'worker released'), .5) == 'worker released'

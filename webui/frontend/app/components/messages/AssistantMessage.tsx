@@ -7,7 +7,7 @@ import { ToolBatch } from './ToolBatch'
 import { ToolComposing } from './ToolComposing'
 import { StepCard } from './StepCard'
 import { TurnProcess } from './TurnProcess'
-import { splitTurn } from './turnSplit'
+import { isCompaction, splitTurn, type TurnSplit } from './turnSplit'
 import { ArtifactFiles } from './ArtifactFiles'
 import { ErrorCard } from './ErrorCard'
 import { TurnPlan } from './TurnPlan'
@@ -99,6 +99,9 @@ function groupKey(g: RenderGroup, gi: number): string {
   }
   if (g.kind === 'composing') return `composing-${gi}`
   const p = g.part
+  if (p.kind === 'step' && p.step.kind === 'context_compaction') {
+    return `compression-${p.step.meta.operation_id ?? gi}`
+  }
   if (p.kind === 'thought') return `thought-${p.startedAt ?? gi}`
   return `${p.kind}-${gi}`
 }
@@ -117,23 +120,22 @@ function groupKey(g: RenderGroup, gi: number): string {
  */
 export function AssistantMessage({
   message,
+  turn,
   streaming,
   sessionId,
   onOpenStep,
   onOpenFile
 }: {
   message: AgentMessage
+  turn?: TurnSplit
   streaming: boolean
   /** Backend session id — the plan chip fetches the session plan with it. */
   sessionId?: string | null
   onOpenStep?: OnOpenStep
   onOpenFile?: OnOpenFile
 }) {
-  const parts = message.parts?.filter(
-    (part) => part.kind !== 'notice' || part.code !== 'mcp_unavailable'
-  )
-
-  if (!parts || parts.length === 0) {
+  const { interrupted, loopDone, processParts, summary } = turn ?? splitTurn(message.parts ?? [], streaming)
+  if (!processParts.length && !summary) {
     return (
       <div className="space-y-3">
         {streaming && (
@@ -153,7 +155,6 @@ export function AssistantMessage({
     )
   }
 
-  const { interrupted, loopDone, processParts, summary, trailingNotices } = splitTurn(parts, streaming)
   const live = streaming && !interrupted
 
   const renderParts = (source: AgentPart[], frozen: boolean) =>
@@ -248,7 +249,7 @@ export function AssistantMessage({
   // the session's current plan — an old turn's plan must not reflect a later
   // turn's edits. Undefined for a render-only turn (no snapshot); TurnPlan then
   // falls back to GET /plan.
-  const turnPlanTasks = [...parts]
+  const turnPlanTasks = [...processParts]
     .reverse()
     .find((p): p is Extract<AgentPart, { kind: 'tasks' }> => p.kind === 'tasks')
     ?.tasks
@@ -259,8 +260,13 @@ export function AssistantMessage({
   const noticeParts = processParts.filter(
     (p): p is Extract<AgentPart, { kind: 'notice' }> => p.kind === 'notice'
   )
+  // A blocked attempt also emits an SDK error. Keep just the actionable reason.
+  const compressionParts = processParts.filter(isCompaction)
+  const blocked = compressionParts.some(p => p.step.meta.status === 'blocked')
+  const showCompression = live && (blocked || compressionParts.some(p => p.step.meta.status === 'running'))
   const errorParts = processParts.filter(
-    (p): p is Extract<AgentPart, { kind: 'error' }> => p.kind === 'error'
+    (p): p is Extract<AgentPart, { kind: 'error' }> =>
+      p.kind === 'error' && !(blocked && p.text.startsWith('ContextBudgetExceeded:'))
   )
   const foldableParts = processParts.filter((p) => p.kind !== 'error' && p.kind !== 'notice')
 
@@ -269,9 +275,10 @@ export function AssistantMessage({
       {/* Header shows while the turn RUNS (even before its first block) or once
           it has folded content — never for a bare finished reply. */}
       {(foldableParts.length > 0 ||
-        (streaming && message.turnStartedAt != null)) && (
+        (streaming && !showCompression && message.turnStartedAt != null)) && (
         <TurnProcess
           done={loopDone}
+          hideHeader={showCompression}
           live={live}
           interrupted={interrupted}
           startedAt={message.turnStartedAt}
@@ -287,10 +294,9 @@ export function AssistantMessage({
       ))}
       {/* Alert cards sit outside the fold, before the summary. */}
       {errorParts.map((p, i) => (
-        <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} answered={!!summary} />
+        <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} />
       ))}
       {summary && <Markdown content={summary.text} streaming={false} workspace onOpenFile={onOpenFile} />}
-      {renderParts(trailingNotices, true)}
       {/* The turn's deliverables (files written/edited this loop) close the
           message, after the summary. */}
       {loopDone && deliverables.length > 0 && (

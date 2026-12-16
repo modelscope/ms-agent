@@ -2,19 +2,44 @@ import type { AgentPart } from '~/lib/agentProvider'
 
 export type TextPart = Extract<AgentPart, { kind: 'text' }>
 
+type StepPart = Extract<AgentPart, { kind: 'step' }>
+
 export interface TurnSplit {
-  /** The turn was stopped by the user (its parts carry the interrupt marker). */
+  /** The user stopped the turn or compression prevented it from finishing. */
   interrupted: boolean
   /** The tool-call loop closed (SDK `loop_end`) → the turn has a final summary
    * and its process history folds into a collapsible card. An interrupted turn
    * never reaches this state: its partial work stays flat and visible. */
   loopDone: boolean
-  /** Everything produced BEFORE the summary (thoughts, texts, tool rounds). */
+  /** Ordered work for this turn, including its automatic compactions. */
   processParts: AgentPart[]
   /** The turn's final answer: its trailing text block, once the loop is done. */
   summary: TextPart | null
-  /** Upkeep notices after the final answer must not hide it inside the fold. */
-  trailingNotices: AgentPart[]
+  /** Separate actions after the reply, including legacy post-answer notices. */
+  trailingNotices: StepPart[]
+}
+
+export function isCompaction(part: AgentPart): part is StepPart {
+  return part.kind === 'step' && part.step.kind === 'context_compaction'
+}
+
+export function isAutoCompactionStop(part: AgentPart): boolean {
+  return isCompaction(part) && part.step.meta.trigger === 'auto' && part.step.meta.status === 'cancelled'
+}
+
+// A failed automatic attempt is terminal only if the agent did not continue.
+// Manual actions may share its history row and never alter the turn's outcome.
+export function isTurnInterrupted(parts: AgentPart[]): boolean {
+  if (parts.some(p => p.kind === 'interrupted')) return true
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i]
+    if (part.kind === 'error' || part.kind === 'notice') continue
+    if (!isCompaction(part)) return false
+    const { trigger, status } = part.step.meta
+    if (trigger === 'manual') continue
+    return status === 'blocked' || status === 'failed' || status === 'cancelled'
+  }
+  return false
 }
 
 /**
@@ -22,29 +47,34 @@ export interface TurnSplit {
  *
  * The summary is the turn's TRAILING text block — the reply the tool-call loop
  * ended on (`loop_end` fires right after it). It is only split out once the
- * loop is done: while the turn streams, and forever for an interrupted turn,
- * every block stays "process" so nothing is hidden behind a header for work
- * that never concluded.
+ * loop is done. During streaming or after interruption, partial work stays
+ * visible and there is no final answer to copy.
  */
-export function splitTurn(parts: AgentPart[], streaming: boolean): TurnSplit {
-  const interrupted = parts.some((p) => p.kind === 'interrupted')
-  const loopDone = !streaming && !interrupted
+export function splitTurn(source: AgentPart[], streaming: boolean): TurnSplit {
+  const parts = source.filter(p => p.kind !== 'notice' || p.code !== 'mcp_unavailable')
+  if (streaming) {
+    const interrupted = parts.some(p => p.kind === 'interrupted')
+    return { interrupted, loopDone: false, processParts: parts, summary: null, trailingNotices: [] }
+  }
+
+  const interrupted = isTurnInterrupted(parts)
   let summaryIdx = parts.length - 1
-  // A compaction recorded between turns can follow an already-finished answer.
-  // It is not model output and must not push that answer into the process fold.
-  while (summaryIdx >= 0) {
-    const part = parts[summaryIdx]
-    if (part.kind !== 'step' || part.step.kind !== 'context_compaction') break
-    summaryIdx--
-  }
+  while (summaryIdx >= 0 && isCompaction(parts[summaryIdx])) summaryIdx--
   const last = parts[summaryIdx]
-  const hasSummary =
-    loopDone && last != null && last.kind === 'text' && !!last.text
-  return {
-    interrupted,
-    loopDone,
-    processParts: hasSummary ? parts.slice(0, summaryIdx) : parts,
-    summary: hasSummary ? (last as TextPart) : null,
-    trailingNotices: hasSummary ? parts.slice(summaryIdx + 1) : []
+  const summary = !interrupted && last?.kind === 'text' && last.text ? last : null
+  const processParts: AgentPart[] = []
+  const trailingNotices: StepPart[] = []
+  for (const [index, part] of parts.entries()) {
+    if (summary && index === summaryIdx) continue
+    if (isCompaction(part)) {
+      const { trigger } = part.step.meta
+      // Older logs omit the trigger. Keep their post-answer notices visible.
+      if (trigger === 'manual' || (!trigger && summary && index > summaryIdx)) {
+        trailingNotices.push(part)
+        continue
+      }
+    }
+    processParts.push(part)
   }
+  return { interrupted, loopDone: !interrupted, processParts, summary, trailingNotices }
 }

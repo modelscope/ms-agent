@@ -50,6 +50,13 @@ def compression_threshold(config):
     return min(config.get('input_limit', context), threshold)
 
 
+def begin_compaction(config):
+    """Emit progress only when a strategy has work to do."""
+    on_start = config.get('_on_compaction_start')
+    if on_start:
+        on_start()
+
+
 def protected_indices(messages):
     """Protect instructions/media/latest user and the last atomic tool exchange."""
     protected = {
@@ -126,6 +133,7 @@ class ToolOutputPruner:
         if pruned_count == 0:
             return visible, None
 
+        begin_compaction(config)
         invalidate_usage(visible)
         tokens_after = _estimate_total_tokens(visible, fixed)
         logger.info(f'[tool_pruner] Pruned {pruned_count} tool outputs '

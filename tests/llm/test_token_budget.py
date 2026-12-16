@@ -45,6 +45,13 @@ def test_usage_anchor_covers_prefix_but_not_new_images():
     assert token_budget.estimate_total_tokens(rows) == 102 + token_budget.estimate_message_tokens(rows[-1])
 
 
+def test_dense_tool_rows_can_cross_budget_after_reported_usage():
+    rows = [{'role': 'assistant', 'prompt_tokens': 6000, 'completion_tokens': 50},
+            {'role': 'tool', 'content': '001 | North | rainfall 02 mm | clear\\n' * 525}]
+    # Counting four characters per token would fit under this input limit.
+    assert token_budget.estimate_total_tokens(rows) > 11_200
+
+
 def test_changed_prefix_cannot_hide_behind_old_usage():
     rows = [{'role': 'system', 'content': 'new instructions' * 2000},
             {'role': 'assistant', 'content': 'ok', 'prompt_tokens': 100}]

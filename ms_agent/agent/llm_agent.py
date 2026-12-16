@@ -2316,6 +2316,17 @@ class LLMAgent(Agent):
                 config[key] = value
         return config
 
+    def _emit_compaction_status(self, operation):
+        from ms_agent.ui.events import ContextCompactionStatus
+        if self._event_sink is not None:
+            self._event_sink.emit(
+                ContextCompactionStatus(
+                    operation_id=operation['id'],
+                    trigger=operation['trigger'],
+                    status=operation['status'],
+                    reason=operation.get('reason', ''),
+                    started_at_ms=operation.get('started_at_ms', 0)))
+
     async def compact_context(self,
                               *,
                               force=False,
@@ -2359,10 +2370,25 @@ class LLMAgent(Agent):
             'trigger': trigger,
             'status': 'running'
         }
-        # Automatic no-ops should not create an event on every model round.
+
+        def announce():
+            # Multiple strategies may run during one operation.
+            if 'started_at_ms' in operation or operation['status'] != 'running':
+                return
+            operation['started_at_ms'] = int(time.time() * 1000)
+            self._emit_compaction_status(operation)
+
         try:
             if force:
                 self.session_log.record_context_operation(operation)
+            elif self._event_sink is not None and assembler.strategies:
+                # Strategies run in a worker. Emit on the owning event loop.
+                loop = asyncio.get_running_loop()
+
+                def on_start():
+                    loop.call_soon_threadsafe(announce)
+
+                config['_on_compaction_start'] = on_start
             self.context_operation = operation
             from ms_agent.llm.cost import usage_scope
             with usage_scope(self.session_log.record_usage, self.config,
@@ -2395,8 +2421,20 @@ class LLMAgent(Agent):
         except asyncio.CancelledError:
             operation['status'] = 'cancelled'
             raise
-        except ContextBudgetExceeded:
+        except ContextBudgetExceeded as error:
+            # A protected tool exchange or fixed instructions can exceed the
+            # hard limit before any summary request can be made.
+            if not force and assembler.strategies:
+                announce()
             operation['status'] = 'blocked'
+            reason = error.reason
+            if not assembler.strategies:
+                reason = 'disabled'
+            elif reason == 'window_exceeded' and any(
+                    getattr(s, 'last_result', '') == 'failed'
+                    for s in assembler.strategies):
+                reason = 'summary_overflow'
+            operation['reason'] = reason
             if trigger in ('auto', 'retry'):
                 self.session_log.pause_context(operation['id'])
             raise
@@ -2404,10 +2442,16 @@ class LLMAgent(Agent):
             operation['status'] = 'failed'
             raise
         finally:
+            config.pop('_on_compaction_start', None)
             assembler.strategies = original_strategies
             if force or trigger != 'auto' or operation[
                     'status'] != 'not_needed':
                 self.session_log.record_context_operation(operation)
+            terminal = operation['status']
+            if not force and terminal != 'completed' and (
+                    'started_at_ms' in operation
+                    or terminal in ('blocked', 'failed')):
+                self._emit_compaction_status(operation)
 
     async def _step_with_usage(self, messages):
         from ms_agent.llm.cost import usage_scope
@@ -3914,10 +3958,12 @@ class LLMAgent(Agent):
                     self.context_operation = {
                         'id': identity,
                         'trigger': 'auto',
-                        'status': 'blocked'
+                        'status': 'blocked',
+                        'reason': e.reason
                     }
                     self.session_log.record_context_operation(
                         self.context_operation)
+                    self._emit_compaction_status(self.context_operation)
             # Seal the round FIRST. A raised turn leaves the log tail on a
             # `user`/`tool` row, and run_loop's resume guard only skips the
             # model call when the tail is `assistant` — so the next request

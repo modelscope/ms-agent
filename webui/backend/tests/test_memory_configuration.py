@@ -23,12 +23,13 @@ def configured(monkeypatch):
 
 
 def test_env_credentials_reach_both_memory_clients(configured):
+    configured["providers"]["gateway"]["base_url"] += "/chat/completions"
     llm = C._mem0_llm(configured)
     embed = C._resolve_embedder(configured, {
         "embed_provider_id": "gateway", "embed_model": "embed"})
     assert llm["config"]["api_key"] == embed["api_key"] == "env-only-secret"
     assert llm["config"]["model"] == "chat"
-    assert llm["config"]["openai_base_url"] == embed["base_url"]
+    assert llm["config"]["openai_base_url"] == embed["base_url"] == "https://example.test/v1"
     assert "api_key" not in configured["providers"]["gateway"]
 
 
@@ -85,7 +86,9 @@ def test_embedding_model_rejected_for_extraction(configured, monkeypatch):
     (400, {"error": {"message": "Invalid request: secret"}}, "embed_bad_request"),
     (401, {}, "embed_auth_failed"),
     (403, {}, "embed_access_denied"),
+    (404, {"error": {"message": "Not found the model or Permission denied"}}, "embed_model_not_found"),
     (404, {}, "embed_endpoint"),
+    (200, {"base_resp": {"status_code": 2013, "status_msg": "expr_path=texts"}}, "embed_protocol"),
     (429, {}, "embed_rate_limit"),
     (200, {"data": [], "detail": "secret"}, "embed_probe_failed"),
 ])

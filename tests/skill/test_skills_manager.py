@@ -69,6 +69,21 @@ class TestSkillsConfigManager:
         global_data = mgr.load_global()
         assert global_data == {}
 
+    def test_skill_reads_respect_project_layout(self, mgr, tmp_path):
+        from ms_agent.skill.management.usage import SkillUseLease, skill_scope_read
+
+        project = tmp_path / 'project'
+        legacy = project / '.ms-agent'
+        with skill_scope_read(mgr, str(project)):
+            assert not legacy.exists()
+        with SkillUseLease(manager=mgr, project_path=str(project)) as lease:
+            assert project / '.ms_agent/skills' in lease.trees
+            assert not legacy.exists()
+
+        (legacy / 'skills').mkdir(parents=True)
+        with SkillUseLease(manager=mgr, project_path=str(project)) as lease:
+            assert legacy / 'skills' in lease.trees
+
     def test_project_scope_requires_path(self, mgr):
         with pytest.raises(ValueError, match='project_path'):
             mgr.set_skill_enabled('x', False, scope='project')

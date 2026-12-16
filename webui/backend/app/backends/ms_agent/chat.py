@@ -455,13 +455,21 @@ def _inline_auth_meta(meta: dict, tool: str, args: dict) -> dict:
 
 
 def _context_compaction_meta(payload: dict) -> dict | None:
-    """Display-only completion, shared by live events and SessionLog replay.
+    """Display-only progress and outcomes for live events and SessionLog replay.
 
     Logs use tokens_before/tokens_after; UI events use before_tokens/after_tokens.
     Older successful records have no status, and older UI events default both
     counts to zero. Never turn a retained/failed attempt into a success notice
     or present those default counts as measured usage.
     """
+    if payload.get("type") == "context_compaction_status" or payload.get("_type") == "context_operation":
+        status = payload.get("status")
+        if status not in ("running", "not_needed", "blocked", "failed", "cancelled"):
+            return None
+        return {"kind": "context_compaction", "status": status,
+                "operation_id": payload.get("operation_id") or payload.get("id"),
+                "started_at_ms": payload.get("started_at_ms", 0),
+                "trigger": payload.get("trigger", "auto"), "reason": payload.get("reason", "")}
     if payload.get("status") not in (None, "", "completed", "success"):
         return None
     if payload.get("error") or payload.get("is_error") or payload.get("success") is False:
@@ -664,7 +672,7 @@ class _TurnMapper:
             return self._question_step(payload)
         if t == "question_resolved":
             return self._question_resolved_step(payload)
-        if t == "context_compacted":
+        if t in ("context_compacted", "context_compaction_status"):
             # Informational only: no tool group, thought seal or turn boundary.
             meta = _context_compaction_meta(payload)
             return [ChatChunk(type="step", meta=meta)] if meta is not None else []

@@ -198,15 +198,14 @@ threshold is lower. At least 128 tokens of eligible earlier history and space
 for the summary are required. Hover over a disabled button to see why.
 Manual and automatic compression use the same SDK operation as `/compact`.
 WebUI does not yet route slash commands. Compression runs without adding a user
-message, continues if you leave the page, and can be cancelled with Stop. On
-completion, the history shows what triggered compression. Original messages remain in the session log.
+message. It continues if you leave the page. Use Stop in the composer to cancel.
+Manual and automatic compression show progress and keep the result in the
+conversation after a refresh. Hover over, focus or tap a failed result to see why. Original messages remain in the session log.
 
-If summarization fails, the previous context is retained. When that context is
-too large to send, **Retry compression and continue** resumes the saved request
-without adding a duplicate message. Increase the window, reduce the output
-reserve or disable unused tools first. Sending a new instruction replaces the
-pending one. If the latest input alone is too large, shorten it or choose a
-model with a larger window.
+If summarization fails, the previous context is retained. System instructions,
+tool definitions and the latest request are protected. If they cannot fit,
+increase the window, disable unused tools or shorten the message, then send it
+again. Changing settings or choosing **Compress context** never resends it.
 
 ### Memory and usage records
 

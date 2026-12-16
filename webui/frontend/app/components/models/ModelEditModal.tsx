@@ -306,7 +306,12 @@ export function ModelEditModal({
       width={480}
       styles={{ body: { maxHeight: '70vh', overflowY: 'auto' } }}
     >
-      <Form form={form} layout="vertical" disabled={submitting}>
+      <Form
+        form={form}
+        layout="vertical"
+        classNames={{ help: 'pt-1! pb-3! text-xs! leading-normal!' }}
+        disabled={submitting}
+      >
         <Form.Item
           label={t.settings.provider}
           name="provider_id"

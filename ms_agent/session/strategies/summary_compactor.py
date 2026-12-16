@@ -13,8 +13,9 @@ from ms_agent.llm import token_budget
 from ms_agent.utils.logger import get_logger
 # Both strategies MUST use the same estimator and trigger boundary.
 from .tool_pruner import (_estimate_message_tokens, _estimate_tokens,
-                          _estimate_total_tokens, compression_threshold,
-                          invalidate_usage, protected_indices)
+                          _estimate_total_tokens, begin_compaction,
+                          compression_threshold, invalidate_usage,
+                          protected_indices)
 
 logger = get_logger()
 
@@ -91,8 +92,8 @@ class SummaryCompactor:
         tool_tokens = config.get('tool_tokens', 0) + config.get(
             'injected_tokens', 0)
         tokens_before = _estimate_total_tokens(visible, tool_tokens)
-        if not config.get('force_compaction'
-                          ) and tokens_before < compression_threshold(config):
+        if (not config.get('force_compaction')
+                and tokens_before < compression_threshold(config)):
             return visible, None
 
         protected = protected_indices(visible)
@@ -132,6 +133,7 @@ class SummaryCompactor:
         if summary_config['summary_target_tokens'] <= 0:
             self.last_result = 'blocked' if tokens_before > hard_limit else 'not_needed'
             return visible, None
+        begin_compaction(config)
         self._last_summary_attempt = key
         self.last_result = 'failed'
         summary = self._generate_summary(old, summary_config)

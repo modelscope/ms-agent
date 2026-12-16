@@ -1,4 +1,5 @@
 import { ExclamationCircleFilled } from '@ant-design/icons'
+import { CompactionStatus } from './CompactionStatus'
 import { type Dict, useT } from '~/lib/i18n'
 
 // Match only the SDK's sanitized provider errors, including replayed turns.
@@ -28,21 +29,16 @@ function errorDetail(text: string, t: Dict): string {
  */
 export function ErrorCard({
   text,
-  answered = false,
   recoverable = false
 }: {
   text: string
-  answered?: boolean
   /** Whether the error re-entered the model context (the turn continued). */
   recoverable?: boolean
 }) {
   const { t } = useT()
   if (!text) return null
-  // The SDK persists the exception name on both live and replayed errors.
-  const overflow = text.startsWith('ContextBudgetExceeded:')
-  // A successful retry appends the answer to this same turn. Keep the
-  // failure in the log without asking the user to retry it a second time.
-  if (overflow && answered) return null
+  // Older logs can contain the SDK exception without an operation.
+  if (text.startsWith('ContextBudgetExceeded:')) return <CompactionStatus meta={{ status: 'blocked' }} />
   return (
     <div
       role="alert"
@@ -53,10 +49,10 @@ export function ErrorCard({
         <ExclamationCircleFilled className="mt-px shrink-0 text-sm text-msa-text-danger" />
         <div className="min-w-0 flex-1">
           <div className="text-sm font-medium text-msa-text-danger">
-            {overflow ? t.context.exceeded : recoverable ? t.chat.errorRecoverable : t.chat.errorTitle}
+            {recoverable ? t.chat.errorRecoverable : t.chat.errorTitle}
           </div>
           <div className="mt-1 break-words whitespace-pre-wrap text-xs leading-relaxed text-msa-text-2">
-            {overflow ? t.context.adjust : errorDetail(text, t)}
+            {errorDetail(text, t)}
           </div>
         </div>
       </div>

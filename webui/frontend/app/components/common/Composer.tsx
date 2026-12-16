@@ -1541,7 +1541,7 @@ export function Composer({
                       <div ref={toolbarActionsRef} className="flex shrink-0 items-center gap-2">
                         {sessionId && <>
                           <ContextMeter key={sessionId} sessionId={sessionId} loading={chatLoading}
-                            stopping={contextStopping} onStop={stopContext}
+                            stopping={contextStopping}
                             selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
                             onBusy={setContextBusy} onComplete={onContextComplete}
                             onActivityChange={onContextActivityChange} onError={onError} />

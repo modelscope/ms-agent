@@ -15,5 +15,6 @@ def catalog_status() -> dict:
 @router.post('/update')
 async def update_catalog() -> dict:
     from ms_agent.llm.catalog_update import status, update
-    result = await update(force=True)
+    # Allow slow downloads on explicit refresh without delaying startup.
+    result = await update(force=True, timeout=30)
     return dict(status(), result=result['result'])

@@ -354,6 +354,7 @@ async def test_agent_exposes_compaction_activity_until_terminal_status(tmp_path,
         elif outcome == 'cancelled':
             raise asyncio.CancelledError()
         elif outcome == 'blocked':
+            assembler.strategies.append(NS(last_result='failed'))
             raise ContextBudgetExceeded('too large')
         return []
 
@@ -366,6 +367,8 @@ async def test_agent_exposes_compaction_activity_until_terminal_status(tmp_path,
     else:
         assert (await agent.compact_context())['status'] == outcome
     assert agent.context_operation['status'] == outcome
+    if outcome == 'blocked':
+        assert agent.context_operation['reason'] == 'summary_overflow'
     if outcome == 'not_needed':
         assert not log.get_context_operations()
 

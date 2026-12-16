@@ -384,6 +384,11 @@ def list_messages(sid: str) -> list[SessionMessage]:
         log = sm.get_session_log(session)
         rows = log.get_all_messages()
         for record in log.records():
+            # Successful operations already have a compaction_event. Never
+            # replay a transient running state or a no-op as a completed job.
+            if (record.get('_type') == 'context_operation'
+                    and record.get('status') in ('blocked', 'failed', 'cancelled')):
+                extra.append(record)
             if record.get('_type') != 'input_event':
                 continue
             item = record.get('input') or {}
@@ -757,7 +762,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
             # Compacted-view re-appends duplicate earlier rows for the LLM
             # window only; replaying them would double the timeline.
             continue
-        if row.get("_type") == "compaction_event":
+        if row.get("_type") in ("compaction_event", "context_operation"):
             meta = _context_compaction_meta(row)
             if meta is not None:
                 # Keep the marker at its seq within the CURRENT turn. Flushing
@@ -787,6 +792,12 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                 turn_plan_file = pf
             continue
         if row.get("_type") == "error":
+            # A blocked operation already describes this turn failure, including
+            # in exports. Keep the raw exception in the original SDK log.
+            if (str(row.get("message") or "").startswith("ContextBudgetExceeded:")
+                    and any(p.step and p.step.kind == "context_compaction"
+                            and p.step.meta.get("status") == "blocked" for p in parts)):
+                continue
             # Accumulate into the CURRENT turn instead of flushing it early.
             # Flushing here emitted the error as its own message and closed the
             # turn before the `loop_end` marker (which lands at a later seq) had

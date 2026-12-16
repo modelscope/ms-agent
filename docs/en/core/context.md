@@ -37,6 +37,8 @@ compaction:
 
 Summarization is the default strategy. Tool-output pruning is opt-in because it can remove unique evidence. Automatic compaction normally starts at 85% of the effective window; input limits and output reservation can trigger it earlier. `compaction.enabled: false` disables automatic maintenance, not recording, hard-budget checks, or explicit manual compaction.
 
+The SDK checks the budget before each model request, including after a tool returns. For tables, it accounts for short fields and numbers in the new result. The same turn may trigger compaction more than once. The latest tool call and its results stay together. If there is no eligible history or summarization fails, the turn continues with the original context when it still fits. Otherwise the turn stops before the next model request.
+
 ## Input and output budgets
 
 The effective window takes the smallest valid cap from model metadata, `llm.context_limit`, and legacy `compaction.context_limit` / `session_log.context_limit`. When none is known, it falls back to 128000. A manual cap can tighten a known window, not enlarge what the service supports.
@@ -90,6 +92,6 @@ With [memory](memory.md) enabled, long-term facts are extracted before committin
 
 ## Failure and continuation
 
-A failed summary preserves the original context. A strategy instance suppresses automatic retries of the same failure until the input or budget changes. You can retry explicitly. If context still exceeds the hard input budget, the SDK saves the pending request. The WebUI's **Retry compression and continue** and SDK `ResumeContext` resume it without appending another user message. WebUI can offer an interrupted retry again if no new content appeared. It avoids replaying old work after a new reply, tool execution record or user instruction. If the latest input itself is too large, shorten it or choose a model with a larger window.
+A failed summary preserves the original context. A strategy instance suppresses automatic retries of the same failure until the input or budget changes. You can retry explicitly. WebUI keeps compression results in the conversation. If the request exceeds the input limit, increase the window, disable unused tools or shorten the message, then send it again. Neither changing settings nor compressing context resends a message. SDK clients can still explicitly resume a pending request with `ResumeContext`.
 
 Next: [Sessions](sessions.md), [Prompt assembly](prompts.md), [Storage](../development/storage.md). Implementation: `session/context_assembler.py`, `session/strategies/`, `llm/token_budget.py`, `LLMAgent._build_compaction_strategies()`.

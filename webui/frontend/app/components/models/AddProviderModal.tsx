@@ -150,23 +150,24 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
       destroyOnHidden
       width={520}
     >
-      <Form form={form} layout="vertical">
-        {!isBuiltin && (
-          <Form.Item
-            label={t.modelsAdmin.providerName}
-            name="id"
-            rules={[
-              { required: true, message: t.modelsAdmin.providerRequired },
-              {
-                pattern: /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
-                message: t.modelsAdmin.providerIdChars
-              },
-              { max: 64, message: t.modelsAdmin.providerIdTooLong }
-            ]}
-          >
-            <Input placeholder="openai-compat" disabled={isEdit} />
-          </Form.Item>
-        )}
+      <Form
+        form={form}
+        layout="vertical"
+        classNames={{ help: 'pt-1! pb-3! text-xs! leading-normal!' }}
+      >
+        <Form.Item
+          label={t.modelsAdmin.providerName}
+          name="id"
+          validateFirst
+          rules={[
+            { required: true, message: t.modelsAdmin.providerRequired },
+            { pattern: /^[A-Za-z0-9_-]+$/, message: t.modelsAdmin.providerIdChars },
+            { pattern: /^[A-Za-z0-9]/, message: t.modelsAdmin.providerIdStart },
+            { max: 64, message: t.modelsAdmin.providerIdTooLong }
+          ]}
+        >
+          <Input placeholder="openai-compat" disabled={isEdit} />
+        </Form.Item>
         <Form.Item
           label={t.modelsAdmin.displayName}
           name="name"
@@ -236,14 +237,8 @@ export function AddProviderModal({ open, provider, onClose, onSaved }: Props) {
                  disappears once staged, since there is nothing left to clear. */
               hasKey ? (
                 <KeyResetButton
-                  confirmTitle={t.modelsAdmin.apiKeyResetConfirm.replace(
-                    '{name}',
-                    provider!.name
-                  )}
-                  confirmDesc={t.modelsAdmin.apiKeyResetConfirmDesc}
-                  okText={t.modelsAdmin.apiKeyReset}
                   tooltip={t.modelsAdmin.apiKeyResetTip}
-                  onConfirm={resetKey}
+                  onClick={resetKey}
                 />
               ) : null
             }

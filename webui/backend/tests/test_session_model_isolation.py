@@ -170,6 +170,11 @@ async def test_context_overflow_then_larger_window_resumes_same_input(context_se
     assert not resumed['pending']
     assert resumed['snapshot']['reported_usage'] == {'input': 500, 'output': 10}
     assert resumed['compact_reason'] == 'below_threshold'
+    # A later reply must not erase the original failed attempt on refresh.
+    parts = [p for m in sessions.list_messages(sid) for p in (m.parts or [])]
+    assert not any(p.kind == 'error' for p in parts)
+    steps = [p.step.meta for p in parts if p.kind == 'step' and p.step.kind == 'context_compaction']
+    assert [(s['status'], s['reason']) for s in steps] == [('blocked', 'fixed_context')]
 
 
 async def test_manual_compaction_before_subscription_persists_once(state, context_session, monkeypatch):

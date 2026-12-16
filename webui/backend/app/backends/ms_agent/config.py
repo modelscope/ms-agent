@@ -212,8 +212,9 @@ def _resolve_embedder(settings: dict, mem_cfg: dict) -> dict:
     pid = explicit_pid or (settings.get("llm") or {}).get("provider") or ""
     entry = providers.get(pid) or {}
     model = mem_cfg.get("embed_model") or _KNOWN_EMBED_MODELS.get(pid)
-    from ms_agent.llm.credentials import CredentialResolver
+    from ms_agent.llm.credentials import CredentialResolver, normalize_openai_base_url
     api_key, base_url = CredentialResolver.resolve_fields(pid, entry)
+    base_url = normalize_openai_base_url(base_url)
     if api_key and base_url and model:
         return {
             "mode": "provider",
@@ -330,7 +331,8 @@ def _embedding_error(exc: Exception) -> MemoryConfigError:
         return MemoryConfigError("embed_invalid_model",
             "This embedding endpoint does not accept the model ID. Check the ID or choose a different provider.")
     if (code in {"modelnotfound", "modelnotexist", "invalidparameter.modelnotfound"}
-            or any(token in detail for token in ("model not found", "model does not exist", "模型不存在"))):
+            or any(token in detail for token in (
+                "model not found", "model does not exist", "not found the model", "模型不存在"))):
         return MemoryConfigError("embed_model_not_found",
             "Model not found on this endpoint. Check the model ID and account access.")
     if (code in {"unsupportedmodel", "modelnotsupported", "unsupportedtask", "unsupportedmodeltype"}
@@ -376,22 +378,36 @@ def _probe_embed_dimension(desc: dict) -> tuple[int, bool]:
                                           app_settings.ms_agent_embed_model_source)
         return int(TextEmbedding(model_name=desc["model"]).embedding_size), False
 
+    import math
     from openai import OpenAI
+
+    def probe(client, **options) -> int:
+        # Match mem0's OpenAIEmbedding.embed, including the single-item list.
+        response = client.embeddings.create(
+            model=desc["model"], input=["dimension probe"], encoding_format="float", **options)
+        if not response.data:
+            # MiniMax's native API returns HTTP 200 and requires "texts".
+            error = getattr(response, "base_resp", None)
+            if (isinstance(error, dict) and error.get("status_code") == 2013
+                    and "expr_path=texts" in str(error.get("status_msg"))):
+                raise MemoryConfigError("embed_protocol",
+                    "This endpoint does not accept OpenAI-compatible embedding requests. Try another endpoint.")
+            raise ValueError("Missing embedding data")
+        vector = response.data[0].embedding
+        if not isinstance(vector, list) or not vector or not all(math.isfinite(x) for x in vector):
+            raise ValueError("Invalid embedding")
+        return len(vector)
 
     try:
         with OpenAI(api_key=desc["api_key"], base_url=desc["base_url"],
                     timeout=15, max_retries=0) as client:
-            native = len(client.embeddings.create(
-                model=desc["model"], input="dimension probe").data[0].embedding)
-            if not native:
-                raise ValueError("Empty embedding")
+            native = probe(client)
             try:
-                echoed = len(client.embeddings.create(
-                    model=desc["model"], input="dimension probe",
-                    dimensions=native).data[0].embedding)
-                return native, echoed == native
+                return native, probe(client, dimensions=native) == native
             except Exception:
                 return native, False
+    except MemoryConfigError:
+        raise
     except Exception as exc:
         raise _embedding_error(exc) from exc
 
@@ -476,7 +492,7 @@ def _mem0_llm(settings: dict, mem_cfg: dict | None = None) -> dict:
         raise MemoryConfigError("llm_unavailable", "No model is configured for memory fact extraction.")
     pid = llm.get("provider") or ""
     entry = (settings.get("providers") or {}).get(pid) or {}
-    from ms_agent.llm.credentials import CredentialResolver
+    from ms_agent.llm.credentials import CredentialResolver, normalize_openai_base_url
     from ms_agent.llm.spec import TRANSPORT_OPENAI_COMPAT
     fields = {**entry, **{k: v for k, v in llm.items() if v is not None}}
     api_key, base_url = CredentialResolver.resolve_fields(pid, fields)
@@ -488,6 +504,7 @@ def _mem0_llm(settings: dict, mem_cfg: dict | None = None) -> dict:
         "openai" if CredentialResolver.provider_spec(pid).transport == TRANSPORT_OPENAI_COMPAT
         else "anthropic")
     if protocol == "openai":
+        base_url = normalize_openai_base_url(base_url)
         if base_url:
             return {
                 "provider": "openai",

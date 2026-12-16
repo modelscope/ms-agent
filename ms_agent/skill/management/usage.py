@@ -167,14 +167,21 @@ def _register_record(directory, tree, state, readers, *, alias_directory=None):
 
 
 def scope_skill_trees(manager, paths, project_path=None):
-    """Include both possible managed layouts before the first installation."""
+    """Protect the first install without creating the legacy project layout."""
+    from ms_agent.project.paths import (INTERNAL_DIR_NAME,
+                                        LEGACY_INTERNAL_DIR_NAME)
+
     global_tree = manager.global_skills_tree().resolve()
     if project_path is None:
         defaults = {global_tree}
     else:
         root = Path(project_path).expanduser().resolve()
-        defaults = {root / internal / 'skills'
-                    for internal in ('.ms_agent', '.ms-agent')}
+        defaults = {root / INTERNAL_DIR_NAME / 'skills'}
+        # Locking creates the parent. Only gate legacy projects that exist,
+        # even while their skills tree is temporarily renamed during an update.
+        legacy = root / LEGACY_INTERNAL_DIR_NAME
+        if legacy.is_dir():
+            defaults.add(legacy / 'skills')
     return defaults | managed_skill_trees(paths, global_dir=global_tree.parent)
 
 

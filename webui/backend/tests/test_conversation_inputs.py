@@ -1005,6 +1005,8 @@ async def test_stop_manual_compaction_releases_owner_after_cleanup(
         await context.start('session')
         assert await module.interrupt('session')
         assert not rt.turn_lock.locked()
+        operations = isolated_conversation.controller.log.get_context_operations()
+        assert [(op['trigger'], op['status']) for op in operations] == [('manual', 'cancelled')] * 2
     finally:
         release.set()
         tasks = [driver, rt.context_task]

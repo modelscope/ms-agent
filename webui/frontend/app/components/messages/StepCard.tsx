@@ -3,6 +3,7 @@ import { FileTypeIcon } from '~/components/common/FileCard'
 import { useT } from '~/lib/i18n'
 import { useFileExists } from '~/lib/workspaceFiles'
 import { InlineCode, stepTitleLine } from './InlineCode'
+import { CompactionStatus } from './CompactionStatus'
 import { CollapsibleRows } from './CollapsibleRows'
 import { faviconOf, parseWebSearchResults } from './searchResults'
 import { deniedNote } from './authOutcome'
@@ -181,15 +182,8 @@ export function StepCard({
   }
 
   switch (step.kind) {
-    case 'context_compaction': {
-      return (
-        <div className="text-xs leading-5 text-msa-text-3">
-          {t.chat.contextCompacted}
-          {meta.trigger === 'manual' || meta.trigger === 'slash' ? ` · ${t.context.manual}` : meta.trigger === 'auto' ? ` · ${t.context.automatic}` : ''}
-          {meta.memory_status === 'failed' && <div>{t.context.memoryFailed}</div>}
-        </div>
-      )
-    }
+    case 'context_compaction':
+      return <CompactionStatus meta={meta} />
     case 'terminal':
       return (
         <TerminalStepCard step={step} onOpenStep={onOpenStep} isLast={isLast} />

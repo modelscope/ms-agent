@@ -3,20 +3,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from app.backends.errors import Conflict, NotFound
 from app.backends.ms_agent.common import find_session
 from app.backends.ms_agent.runtime import registry, _settings_fingerprint
 
+if TYPE_CHECKING:
+    from ms_agent.session.session_log import SessionLog
+
 logger = logging.getLogger(__name__)
 
 
-def _check_input_owner(session_id: str) -> None:
+def _check_input_owner(session_id: str) -> SessionLog:
     # A direct POST may arrive before the first event subscription. Create
     # the controller before the runtime so both use one journal writer.
     from app.backends.ms_agent.conversations import get
-    if get(session_id).controller.active_turn:
+    controller = get(session_id).controller
+    if controller.active_turn:
         raise Conflict('Wait for the current task to finish before changing its context.')
+    return controller.log
 
 
 def is_busy(session_id: str) -> bool:
@@ -103,7 +110,7 @@ async def start(session_id: str) -> dict:
     if not state['can_compact']:
         raise Conflict('Context cannot be compacted yet. Check the context meter for details.')
     rt = await registry.get(project, session)
-    _check_input_owner(session_id)
+    log = _check_input_owner(session_id)
     if rt.turn_lock.locked():
         raise Conflict('A conversation or compaction is already running.')
     await rt.turn_lock.acquire()
@@ -112,11 +119,21 @@ async def start(session_id: str) -> dict:
     rt.context_task = asyncio.create_task(_run(rt))
 
     def finish(task):
-        # Cancellation before the first step never enters _run's finally.
-        if task.cancelled() and rt.context_state['status'] == 'running':
-            rt.context_state = {'status': 'cancelled', 'trigger': 'manual'}
-        rt.needs_rebuild = True
-        rt.turn_lock.release()
+        # Cancellation before the first step never enters _run. Readiness
+        # and tool discovery can also fail before the SDK owns the journal.
+        try:
+            if task.cancelled() and rt.context_state['status'] == 'running':
+                rt.context_state = {'status': 'cancelled', 'trigger': 'manual'}
+            status = rt.context_state['status']
+            if rt.agent.context_operation is None and status in ('cancelled', 'failed', 'blocked'):
+                operation = {'id': uuid4().hex, 'trigger': 'manual', 'status': status}
+                log.record_context_operation(operation)
+                rt.context_state.update(operation)
+        except OSError:
+            logger.warning('Could not record manual compaction result')
+        finally:
+            rt.needs_rebuild = True
+            rt.turn_lock.release()
 
     rt.context_task.add_done_callback(finish)
     return {'status': 'running'}
@@ -133,6 +150,9 @@ async def _run(rt) -> None:
             raise RuntimeError('Agent did not become ready for context compaction')
         result = await rt.agent.compact_context(force=True, trigger='manual')
         messages = result.pop('messages', None)
+        if result['status'] == 'unavailable':
+            rt.context_state = {'status': 'failed', 'trigger': 'manual'}
+            return
         rt.context_state = result
         if messages is not None:
             messages = await rt.agent.condense_memory(messages)
@@ -151,6 +171,10 @@ async def _run(rt) -> None:
             logger.warning('Could not refresh the context after compaction: %s',
                            type(error).__name__)
     finally:
+        # Preserve the recorded id and reason even when compact_context raised.
+        operation = getattr(rt.agent, 'context_operation', None)
+        if operation and operation['status'] == rt.context_state['status']:
+            rt.context_state = operation
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)
 
