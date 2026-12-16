@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
@@ -384,11 +384,14 @@ def list_messages(sid: str) -> list[SessionMessage]:
         log = sm.get_session_log(session)
         rows = log.get_all_messages()
         for record in log.records():
-            # Successful operations already have a compaction_event. Never
-            # replay a transient running state or a no-op as a completed job.
-            if (record.get('_type') == 'context_operation'
-                    and record.get('status') in ('blocked', 'failed', 'cancelled')):
-                extra.append(record)
+            if record.get('_type') == 'context_operation':
+                # Manual boundaries time a committed step. No-ops stay hidden.
+                status = record.get('status')
+                if status in ('blocked', 'failed', 'cancelled') or (
+                    record.get('trigger') == 'manual' and status in ('running', 'completed')
+                ):
+                    extra.append(record)
+                continue
             if record.get('_type') != 'input_event':
                 continue
             item = record.get('input') or {}
@@ -757,11 +760,32 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
             parts.append(SessionPart(kind="text", text=text))
 
     compaction_parts: dict[str, SessionPart] = {}
+    manual_starts: dict[str, str] = {}
     for row in rows:
         if row.get("_source") == "compaction":
             # Compacted-view re-appends duplicate earlier rows for the LLM
             # window only; replaying them would double the timeline.
             continue
+        if row.get("_type") == "context_operation" and row.get("trigger") == "manual":
+            # One operation can commit several strategies. Time the whole
+            # attempt independently of the preceding conversation's loop_end.
+            operation_id = row.get("id")
+            if row.get("status") == "running":
+                if operation_id and row.get("timestamp"):
+                    manual_starts[operation_id] = row["timestamp"]
+                continue
+            started = manual_starts.pop(operation_id, None)
+            if row.get("status") == "completed":
+                part = compaction_parts.get(operation_id)
+                if not (part and part.step and started):
+                    continue
+                try:
+                    elapsed = datetime.fromisoformat(row.get("timestamp")) - datetime.fromisoformat(started)
+                except (TypeError, ValueError):
+                    continue
+                if elapsed > timedelta(0):
+                    part.step.meta["duration_ms"] = elapsed // timedelta(milliseconds=1)
+                continue
         if row.get("_type") in ("compaction_event", "context_operation"):
             meta = _context_compaction_meta(row)
             if meta is not None:

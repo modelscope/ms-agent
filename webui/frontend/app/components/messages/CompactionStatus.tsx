@@ -121,5 +121,6 @@ export function ManualCompaction({ meta }: { meta: Record<string, unknown> }) {
   if (meta.trigger !== 'manual' || !completed || meta.memory_status === 'failed') {
     return result
   }
-  return <TurnProcess done live={false}>{result}</TurnProcess>
+  const durationMs = typeof meta.duration_ms === 'number' ? meta.duration_ms : undefined
+  return <TurnProcess done live={false} durationMs={durationMs}>{result}</TurnProcess>
 }
