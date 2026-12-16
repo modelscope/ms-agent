@@ -30,8 +30,8 @@ import re
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from ms_agent.prompting.builtin import (HOME_FILE_TEMPLATES, TEMPLATE_VERSION)
 from ms_agent.project.paths import global_home, local_internal_dir
+from ms_agent.prompting.builtin import HOME_FILE_TEMPLATES, TEMPLATE_VERSION
 from ms_agent.utils.atomic_file import atomic_write_text
 from ms_agent.utils.file_lock import locked
 from ms_agent.utils.json_store import read_json
@@ -146,7 +146,8 @@ def _save_sidecar(home: Path, name: str, data: dict) -> None:
         atomic_write_text(
             _sidecar_path(home, name), json.dumps(data, indent=1))
     except OSError as e:  # sidecar failures must never break the agent
-        logger.warning(f'[workspace_files] cannot write sidecar for {name}: {e}')
+        logger.warning(
+            f'[workspace_files] cannot write sidecar for {name}: {e}')
 
 
 # ── ensure / rebuild (route B) ───────────────────────────────────────────────
@@ -163,11 +164,12 @@ def _ensure_one(home: Path, name: str, template: str) -> None:
         except OSError as e:
             logger.warning(f'[workspace_files] cannot materialize {name}: {e}')
             return
-        _save_sidecar(home, name, {
-            'template_version': TEMPLATE_VERSION,
-            'sha256': _sha256(template),
-            'pristine': True,
-        })
+        _save_sidecar(
+            home, name, {
+                'template_version': TEMPLATE_VERSION,
+                'sha256': _sha256(template),
+                'pristine': True,
+            })
         logger.info(f'[workspace_files] materialized default {name} in {home}')
         return
     # Existing file: silent upgrade only when pristine (hash matches what we
@@ -181,11 +183,12 @@ def _ensure_one(home: Path, name: str, template: str) -> None:
         except OSError as e:
             logger.warning(f'[workspace_files] cannot upgrade {name}: {e}')
             return
-        _save_sidecar(home, name, {
-            'template_version': TEMPLATE_VERSION,
-            'sha256': _sha256(template),
-            'pristine': True,
-        })
+        _save_sidecar(
+            home, name, {
+                'template_version': TEMPLATE_VERSION,
+                'sha256': _sha256(template),
+                'pristine': True,
+            })
         logger.info(f'[workspace_files] upgraded pristine {name} to '
                     f'template v{TEMPLATE_VERSION}')
 
@@ -243,12 +246,13 @@ def _rebuild_legacy_profile(home: Path) -> None:
         # pipeline treats plain text as free region, injection is unaffected.
         logger.warning(f'[workspace_files] profile rebuild skipped: {e}')
         return
-    _save_sidecar(home, 'PROFILE.md', {
-        'template_version': TEMPLATE_VERSION,
-        'sha256': _sha256(rebuilt),
-        'pristine': False,
-        'rebuilt_from': src.name,
-    })
+    _save_sidecar(
+        home, 'PROFILE.md', {
+            'template_version': TEMPLATE_VERSION,
+            'sha256': _sha256(rebuilt),
+            'pristine': False,
+            'rebuilt_from': src.name,
+        })
     logger.info(f'[workspace_files] rebuilt legacy {src.name} -> PROFILE.md '
                 f'(backup: PROFILE.md.bak)')
 
@@ -296,8 +300,8 @@ def _line_comment_flags(lines):
             before = line.split('<!--', 1)[0]
             flags.append(not before.strip())
         else:
-            flags.append(not stripped_spans.strip() and bool(
-                _HTML_COMMENT_RE.search(line)))
+            flags.append(not stripped_spans.strip()
+                         and bool(_HTML_COMMENT_RE.search(line)))
     return flags
 
 
@@ -418,7 +422,6 @@ def write_home_file(name: str, text: str) -> None:
 #: AGENTS.md has no managed block; the same splitter degrades to (R0, '', R2).
 split_regions = split_profile_regions
 
-
 # ── UI write API (TUI slash commands / WebUI settings pages) ─────────────────
 #
 # Global instructions: edit only the user region under the seeded AGENTS.md
@@ -440,7 +443,8 @@ def write_global_instruction(content: str) -> None:
     _migrate_legacy_global_instruction()
     text = read_home_file(_AGENTS)
     body = content.strip()
-    write_home_file(_AGENTS, set_free_region(text, body + '\n' if body else ''))
+    write_home_file(_AGENTS, set_free_region(text,
+                                             body + '\n' if body else ''))
 
 
 def project_instruction_path(work_dir: str) -> Path:
@@ -464,8 +468,8 @@ def write_project_instruction(work_dir: str, content: str) -> None:
     """Write the private slot only; never touch ``<work>/AGENTS.md``."""
     _migrate_legacy_project_instruction(work_dir)
     body = content.strip()
-    atomic_write_text(project_instruction_path(work_dir),
-                      body + '\n' if body else '')
+    atomic_write_text(
+        project_instruction_path(work_dir), body + '\n' if body else '')
     # Always drop the leftover JSON field so an empty private file cannot be
     # re-filled from a stale project.instruction on the next read.
     _clear_project_instruction_field(work_dir)
