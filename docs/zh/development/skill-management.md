@@ -44,6 +44,10 @@ ModelScope 保存精确 `registry_id`，区分原生 `owner/name` 与镜像 `@ow
 
 文件位于 `<MS_AGENT_HOME>/skills` 或项目 `.ms_agent/skills`；同级 `skill-installs.json` 保存来源，`skill-state/` 保存备份与恢复日志。来源快照、计划和回执位于全局 `skill-state/`；原有 `skills.json` 语义不变。
 
+WebUI 启动后仅监听托管目录，按 Skill 合并写入。任务占用目录期间延后记录，队列结束后处理待记录的变化。其他宿主可调用 `checkpoint(scope, names)` 记录本地编辑，通过 `installations(scope, include_local=True)` 查询本地与远端记录。默认只返回已关联来源的记录。
+
+`skill-installs.json` 的 `local` 存放未关联来源的记录。`snapshot` 指向稳定副本，`backup` 指向可恢复一次的旧版。两者随记录一起发布，成功后清理失效文件。远端内容摘要独立保存，用于判断本地修改。
+
 ## 输入、凭据与资源边界
 
 拒绝带凭据或查询参数的来源 URL，以及越界路径、链接、设备文件和重复归档项。`MODELSCOPE_API_KEY` 仅发送给受信任的 ModelScope API，不转发到下载重定向目标，也不写入记录或错误。安装不执行脚本，也不进行安全扫描。旧参数 `acknowledge_risk` 仍接受但不生效，历史计划可保留 `safety` 字段。运行时扫描仍由原有 Skill 安全配置控制。

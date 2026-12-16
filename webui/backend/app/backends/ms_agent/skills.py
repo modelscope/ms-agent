@@ -412,6 +412,18 @@ def _copy_skill_tree(source: Path, destination: Path) -> None:
             shutil.copy2(src, target_dir / name)
 
 
+def _record_import(scope, paths):
+    """Capture the real pre-import files while a failed write can still roll back."""
+    from app.backends.ms_agent.skill_management import sdk_scope, service
+
+    sdk = sdk_scope(scope)
+    root = service().tree(sdk)
+    changes = {dest.name: previous for dest, previous in paths
+               if dest.parent.resolve() == root}
+    if changes:
+        service().record_local(sdk, changes)
+
+
 def _copy_skills_to_live_tree(
     scope: str,
     entries: list[tuple[str, Path]],
@@ -521,6 +533,10 @@ def _copy_skills_to_live_tree(
                     record["backup"].rename(destination)
                     record["had_old"] = False
                 raise
+        _record_import(scope, [
+            (r["destination"], r["backup"] if r["had_old"] else None)
+            for r in records
+        ])
     except Exception:
         for record in reversed(records):
             destination = record["destination"]
@@ -807,7 +823,14 @@ def _materialize_bundle(body: SkillCreate) -> Skill:
                 raise BadRequest("A file in this skill has invalid content.")
             target = write_dir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            if entry.get("encoding") == "base64":
+                try:
+                    payload = base64.b64decode(content, validate=True)
+                except ValueError as exc:
+                    raise BadRequest("A file in this skill has invalid content.") from exc
+            else:
+                payload = content.encode("utf-8")
+            target.write_bytes(payload)
 
         # Validate the incoming tree BEFORE it takes the real name, so a bundle
         # that doesn't load can't replace a working skill.
@@ -832,6 +855,7 @@ def _materialize_bundle(body: SkillCreate) -> Skill:
         for loaded_key, skill in (SkillLoader().load_skills(str(skill_dir)) or {}).items():
             runtime_id = getattr(skill, "skill_id", None) or str(loaded_key).split("@", 1)[0]
             result = _discovered_to_schema(body.scope, runtime_id, skill, True)
+            _record_import(body.scope, [(skill_dir, backup_dir)])
             if backup_dir is not None:
                 shutil.rmtree(backup_dir, ignore_errors=True)
             return result

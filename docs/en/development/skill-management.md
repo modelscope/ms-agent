@@ -44,6 +44,10 @@ Update fingerprints cover relative paths, bytes, and executable bits, including 
 
 Files live in `<MS_AGENT_HOME>/skills` or project `.ms_agent/skills`. Sibling `skill-installs.json` stores provenance; `skill-state/` holds backups and journals. Source snapshots, plans, and receipts live in global `skill-state/`. Existing `skills.json` semantics remain intact.
 
+WebUI watches managed directories and groups writes by skill. It defers checkpoints while a task holds the directory and processes pending changes when the queue finishes. Other hosts can call `checkpoint(scope, names)` for settled edits and `installations(scope, include_local=True)` to include local skills. By default only linked installations are listed.
+
+The `local` section of `skill-installs.json` tracks unlinked skills. The `snapshot` reference points to the stable copy and `backup` to the single restore target. Both are published together before obsolete files are removed. The independent upstream digest determines whether local files have changed.
+
 ## Inputs, credentials, and resource limits
 
 Reject source URLs with credentials or query parameters, escaping archive paths, links, device files, and duplicate entries. Send `MODELSCOPE_API_KEY` only to trusted ModelScope APIs, never to redirected download hosts or into records/errors. Installation executes no scripts and does not run safety scans. The legacy `acknowledge_risk` argument is accepted but ignored; saved plans may retain a `safety` field. Runtime scanning remains controlled by the existing Skill safety configuration.

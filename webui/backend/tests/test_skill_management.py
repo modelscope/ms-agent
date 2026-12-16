@@ -439,6 +439,16 @@ def test_bundle_requires_overwrite_for_actual_directory_collision(
         assert skills._dec_src(response.json()['data']['id']) == ('global', directory)
         assert not (target / 'support.txt').exists()
         assert (target / 'new.txt').read_text() == 'New support'
+        sid = response.json()['data']['id']
+        plan = operation(client, client.post(
+            f'/api/skills/{sid}/restore-plans'))['result']
+        assert plan['items'][0]['source'] is None
+        restored = operation(client, client.post(
+            f"/api/skills/plans/{plan['id']}/apply", json={'request_id': 'undo'}))
+        assert restored['status'] == 'succeeded'
+        assert _bundle_tree_bytes(tree) == before
+        caps = client.get('/api/skills/' + sid).json()['data']['capabilities']
+        assert caps['can_link'] and not caps.get('can_restore')
     assert set(tree.iterdir()) == {target}
 
 

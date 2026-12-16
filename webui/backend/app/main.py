@@ -33,6 +33,7 @@ from app.core.settings import settings
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
+        from app.backends.ms_agent import skill_management
         from app.backends.ms_agent.bootstrap import bootstrap
         from app.backends.ms_agent.common import apply_home_env
         from ms_agent.llm.catalog_update import prepare_startup
@@ -42,12 +43,12 @@ def create_app() -> FastAPI:
         await prepare_startup()
         try:
             bootstrap()
-            from app.backends.ms_agent import skill_management
             await asyncio.to_thread(skill_management.recover)
         except DefaultProjectMissingError:
             app.state.recovery = recovery.RecoveryStatus(required=True)
         await _log_effective_home()
         try:
+            skill_management.start_monitor()
             yield
         finally:
             await _shutdown()

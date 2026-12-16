@@ -517,7 +517,7 @@ def test_link_requires_matching_skill_names(setup, local_name, remote_name,
 
 
 @pytest.mark.parametrize('same', [True, False])
-def test_link_legacy_skill_requires_explicit_replace_and_restores_unknown_baseline(
+def test_link_requires_confirmation_and_retains_source_after_restore(
         setup, same):
 
     async def run():
@@ -550,9 +550,10 @@ def test_link_legacy_skill_requires_explicit_replace_and_restores_unknown_baseli
             assert (await service.apply_plan(
                 restore.id, request_id='restore'))[0].status == 'succeeded'
             assert manifest(tree / 'sample')[0] == original
-            assert service._local_state(
-                scope, service.installation(
-                    scope, result[0].installation_id))[0] == 'unknown'
+            row = service.installation(scope, result[0].installation_id)
+            assert row['update']['local_status'] == 'modified'
+            assert row['source']['revision'] == provider.revision
+            assert not row.get('backup')
 
     asyncio.run(run())
 
@@ -826,6 +827,35 @@ def test_noop_update_preserves_previous_version_backup(setup):
         assert after['generation'] == before['generation']
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_local_edits_share_one_consumable_backup_with_updates(setup):
+    service, provider, scope = setup
+    identity = (await install(service, scope))[0].installation_id
+    target = service.tree(scope) / 'sample' / 'SKILL.md'
+    initial = target.read_text()
+    target.write_text(initial + 'A')
+    assert service.checkpoint(scope, ['sample'])
+    target.write_text(initial + 'AB')
+    # Preview settles pending edits even before the watcher fires.
+    restore = await service.prepare_restore(scope, identity)
+    assert not service.checkpoint(scope, ['sample'])
+    result = await service.apply_plan(
+        restore.id, request_id='undo-edit', local_changes_policy='replace')
+    assert result[0].status == 'succeeded'
+    assert target.read_text() == initial + 'A'
+    with pytest.raises(SkillManagementError) as error:
+        await service.prepare_restore(scope, identity)
+    assert error.value.code == 'BACKUP_MISSING'
+    update = await service.prepare_update(scope, identity)
+    await service.apply_plan(
+        update.id, request_id='overwrite', local_changes_policy='replace')
+    assert target.read_text() == initial
+    restore = await service.prepare_restore(scope, identity)
+    await service.apply_plan(restore.id, request_id='undo-update')
+    assert target.read_text() == initial + 'A'
+    assert not service.installation(scope, identity).get('backup')
 
 
 def test_two_previews_cannot_overwrite_each_other(setup):

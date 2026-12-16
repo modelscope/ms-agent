@@ -44,13 +44,23 @@ function relativePath(file: File): string {
   return rel || file.name
 }
 
+// Keep text bundles compatible and preserve binary assets byte for byte.
+async function bundleFile({ file, path }: DroppedFile) {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    return { path, content: decoder.decode(bytes) }
+  } catch {
+    const chunks: string[] = []
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)))
+    }
+    return { path, encoding: 'base64', content: btoa(chunks.join('')) }
+  }
+}
+
 async function bundleContent(files: DroppedFile[]): Promise<string> {
-  const payloadFiles = await Promise.all(
-    files.map(async ({ file, path }) => ({
-      path,
-      content: await file.text()
-    }))
-  )
+  const payloadFiles = await Promise.all(files.map(bundleFile))
   return JSON.stringify({ format: BUNDLE_FORMAT, files: payloadFiles })
 }
 

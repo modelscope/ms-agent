@@ -186,6 +186,7 @@ export interface Skill {
   created_at: string
   origin: 'managed' | 'legacy-path' | 'standard' | 'external' | 'content'
   removable: boolean
+  backup_at?: string | null
   installation?: {
     id: string
     source: SkillSource
@@ -260,7 +261,7 @@ export interface SkillPlanItem {
   id: string
   name: string
   runtime_skill_id: string
-  source: SkillSource
+  source: SkillSource | null
   local_status: 'clean' | 'modified' | 'unknown' | 'missing'
   version_label?: string | null
   previous_version?: string | null
