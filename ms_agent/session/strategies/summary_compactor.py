@@ -13,10 +13,14 @@ from ms_agent.llm import token_budget
 from ms_agent.utils.logger import get_logger
 # Both strategies MUST use the same estimator and trigger boundary.
 from .tool_pruner import (_estimate_message_tokens, _estimate_tokens,
-                          _estimate_total_tokens, compression_threshold,
-                          invalidate_usage, protected_indices)
+                          _estimate_total_tokens, begin_compaction,
+                          compression_threshold, invalidate_usage,
+                          protected_indices)
 
 logger = get_logger()
+
+# Leave room for the synthetic user message and its continuation instructions.
+SUMMARY_OVERHEAD = 64
 
 SUMMARY_PROMPT = """Summarize this conversation to help continue the work.
 
@@ -63,7 +67,7 @@ class SummaryCompactor:
 
     Configuration keys (in ``config`` dict):
     - ``context_limit``:  max context tokens (default 128000)
-    - ``reserved_buffer``: buffer before triggering (default 20000)
+    - ``reserved_buffer``: legacy override for the ratio-based threshold
     - ``summary_prompt``: custom summarization prompt
 
     The compactor needs an LLM instance to generate summaries.  Pass it via
@@ -85,40 +89,52 @@ class SummaryCompactor:
         from copy import deepcopy
 
         self.last_result = 'not_needed'
-        tool_tokens = config.get('tool_tokens', 0)
+        tool_tokens = config.get('tool_tokens', 0) + config.get(
+            'injected_tokens', 0)
         tokens_before = _estimate_total_tokens(visible, tool_tokens)
-        if not config.get('force_compaction'
-                          ) and tokens_before < compression_threshold(config):
+        if (not config.get('force_compaction')
+                and tokens_before < compression_threshold(config)):
             return visible, None
 
         protected = protected_indices(visible)
         old = [m for i, m in enumerate(visible) if i not in protected]
         kept = [deepcopy(m) for i, m in enumerate(visible) if i in protected]
-        if not old or not self.llm:
+        if not self.llm or not any(not m.get('context_summary')
+                                   and not m.get('content_placeholder')
+                                   for m in old):
             return visible, None
         # Never pay for an impossible compaction of an oversized latest turn.
         hard_limit = config.get('input_limit',
                                 config.get('context_limit', 128000))
-        if tool_tokens + sum(_estimate_message_tokens(m)
-                             for m in kept) >= hard_limit:
+        fixed = tool_tokens + sum(map(_estimate_message_tokens, kept))
+        if fixed + SUMMARY_OVERHEAD >= hard_limit:
             self.last_result = 'blocked'
             return visible, None
 
-        attempt_config = {k: config.get(k) for k in (
-            'context_limit', 'input_limit', 'reserved_buffer', 'compression_threshold',
-            'tool_tokens', 'output_reserve', 'summary_prompt', 'summary_max_tokens',
-            'summary_input_tokens', 'summary_input_char_limit', 'summary_max_calls',
-            'summary_reasoning_effort', 'model')}
+        attempt_config = {
+            k: config.get(k)
+            for k in ('context_limit', 'input_limit', 'reserved_buffer',
+                      'compression_threshold', 'tool_tokens',
+                      'injected_tokens', 'output_reserve', 'summary_prompt',
+                      'summary_max_tokens', 'summary_input_tokens',
+                      'summary_input_char_limit', 'summary_max_calls',
+                      'summary_reasoning_effort', 'model')
+        }
         key = token_budget.summary_attempt_key(visible, attempt_config)
-        if key == self._last_summary_attempt and not config.get('force_compaction'):
+        if (key == self._last_summary_attempt
+                and not config.get('force_compaction')
+                and config.get('trigger') != 'retry'):
             self.last_result = 'failed'
             return visible, None
-        self._last_summary_attempt = key
-
         summary_config = dict(config)
         summary_config['summary_target_tokens'] = min(
-            compression_threshold(config) // 2, hard_limit - tool_tokens
-            - sum(_estimate_message_tokens(m) for m in kept) - 64)
+            compression_threshold(config) // 2,
+            min(hard_limit, tokens_before - 1) - fixed - SUMMARY_OVERHEAD)
+        if summary_config['summary_target_tokens'] <= 0:
+            self.last_result = 'blocked' if tokens_before > hard_limit else 'not_needed'
+            return visible, None
+        begin_compaction(config)
+        self._last_summary_attempt = key
         self.last_result = 'failed'
         summary = self._generate_summary(old, summary_config)
         if not summary:
@@ -174,13 +190,19 @@ class SummaryCompactor:
             1,
             min(
                 config.get('summary_max_tokens', 2048),
+                config.get('summary_target_tokens', 2048),
                 config.get('output_reserve', 2048),
                 max(1,
                     compression_threshold(config) // 4)))
         hard_input = config.get('input_limit', compression_threshold(config))
         input_budget = min(
             config.get('summary_input_tokens', hard_input), hard_input)
-        overhead = _estimate_tokens(prompt) + 48
+        retry_prompt = prompt + (
+            '\nSummarize the available evidence even if this fragment is incomplete. '
+            'Do not continue it or return an error response.')
+        # Include the larger retry instruction, JSON envelope and message
+        # framing when splitting. Both attempts must fit the same input cap.
+        overhead = _estimate_tokens(retry_prompt) + 32
         chunk_budget = input_budget - overhead
         if chunk_budget <= output:
             logger.warning(
@@ -273,9 +295,7 @@ class SummaryCompactor:
                             raise ValueError(
                                 'summary call budget exhausted; history retained'
                             )
-                        instruction = prompt if not attempt else prompt + (
-                            '\nSummarize the available evidence even if this fragment is incomplete. '
-                            'Do not continue it or return an error response.')
+                        instruction = prompt if not attempt else retry_prompt
                         response = collect_response(
                             self.llm.generate([
                                 Message(role='system', content=instruction),
@@ -314,7 +334,9 @@ class SummaryCompactor:
                         if 'summary_max_tokens' not in config:
                             params[key] = min(
                                 output * 2, config.get('output_reserve',
-                                                       output))
+                                                       output),
+                                config.get('summary_target_tokens',
+                                           output * 2))
                     summaries.append(response.content)
                 combined = '\n\n'.join(summaries)
                 target = config.get('summary_target_tokens', output)
@@ -328,5 +350,7 @@ class SummaryCompactor:
                                            for i, text in enumerate(summaries))
                 merging = True
         except Exception as e:
-            logger.error(f'[summary_compactor] Summary generation failed: {e}')
+            logger.error(
+                f'[summary_compactor] Summary generation failed: {type(e).__name__}'
+            )
             return None

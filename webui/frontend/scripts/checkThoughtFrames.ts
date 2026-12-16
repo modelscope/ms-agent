@@ -270,6 +270,13 @@ describe('thought frame sequences', () => {
 // Compaction is not a tool result or a turn boundary. Exercise the same reducer
 // used for live SSE and attach, plus persisted-history conversion, without a DOM.
 describe('context compaction and turn boundaries', () => {
+  it('settles a live compression in place and removes no-ops', () => {
+    const frame = (status: string) => step('context_compaction', { operation_id: 'op', status })
+    const running = reduce([frame('running')])
+    expect(applyChunk(running, frame('blocked')).parts).toEqual(reduce([frame('blocked')]).parts)
+    expect(applyChunk(running, frame('not_needed')).parts).toEqual([])
+  })
+
   it('preserves narration and an open turn when a compaction notice arrives', () => {
     const beforeNotice = reduce([text('narration'), composing()])
     const withNotice = applyChunk(beforeNotice, compaction())
@@ -310,6 +317,35 @@ describe('context compaction and turn boundaries', () => {
       expect(historyNotice.step.meta).toStrictEqual({ before_tokens: 12000, after_tokens: 4000 })
     }
     expect(splitTurn(history.parts ?? [], false).summary?.text).toBe('answer')
+  })
+
+  it('folds automatic work even at the end and keeps manual actions separate', () => {
+    const auto = step('context_compaction', { trigger: 'auto' })
+    const manual = step('context_compaction', { trigger: 'manual', status: 'cancelled' })
+    const { parts = [] } = reduce([auto, text('answer'), auto, manual])
+    const turn = splitTurn(parts, false)
+    expect(turn.summary?.text).toBe('answer')
+    expect(turn.processParts).toEqual([parts[0], parts[2]])
+    expect(turn.trailingNotices).toEqual([parts[3]])
+  })
+
+  it('allows a failed automatic attempt to continue and fold with the answer', () => {
+    const attempt = reduce([step('context_compaction', { trigger: 'auto', status: 'failed' })])
+    expect(splitTurn(attempt.parts!, true).interrupted).toBe(false)
+    const done = applyChunk(attempt, text('answer'))
+    expect(splitTurn(done.parts!, false)).toMatchObject({ processParts: attempt.parts, summary: { text: 'answer' } })
+  })
+
+  it('keeps the entire interrupted process open, separate from later manual compression', () => {
+    const { parts = [] } = reduce([
+      step('file_read'), text('Checking…'),
+      step('context_compaction', { trigger: 'auto', status: 'blocked' }),
+      step('context_compaction', { trigger: 'manual' })
+    ])
+    expect(splitTurn(parts, false)).toMatchObject({
+      interrupted: true, loopDone: false, summary: null,
+      processParts: parts.slice(0, 3), trailingNotices: [parts[3]]
+    })
   })
 
   it('keeps trailing compaction notices outside the completed answer summary', () => {

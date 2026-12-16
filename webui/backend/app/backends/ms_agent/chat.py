@@ -455,13 +455,21 @@ def _inline_auth_meta(meta: dict, tool: str, args: dict) -> dict:
 
 
 def _context_compaction_meta(payload: dict) -> dict | None:
-    """Display-only completion, shared by live events and SessionLog replay.
+    """Display-only progress and outcomes for live events and SessionLog replay.
 
     Logs use tokens_before/tokens_after; UI events use before_tokens/after_tokens.
     Older successful records have no status, and older UI events default both
     counts to zero. Never turn a retained/failed attempt into a success notice
     or present those default counts as measured usage.
     """
+    if payload.get("type") == "context_compaction_status" or payload.get("_type") == "context_operation":
+        status = payload.get("status")
+        if status not in ("running", "not_needed", "blocked", "failed", "cancelled"):
+            return None
+        return {"kind": "context_compaction", "status": status,
+                "operation_id": payload.get("operation_id") or payload.get("id"),
+                "started_at_ms": payload.get("started_at_ms", 0),
+                "trigger": payload.get("trigger", "auto"), "reason": payload.get("reason", "")}
     if payload.get("status") not in (None, "", "completed", "success"):
         return None
     if payload.get("error") or payload.get("is_error") or payload.get("success") is False:
@@ -664,7 +672,7 @@ class _TurnMapper:
             return self._question_step(payload)
         if t == "question_resolved":
             return self._question_resolved_step(payload)
-        if t == "context_compacted":
+        if t in ("context_compacted", "context_compaction_status"):
             # Informational only: no tool group, thought seal or turn boundary.
             meta = _context_compaction_meta(payload)
             return [ChatChunk(type="step", meta=meta)] if meta is not None else []
@@ -1564,7 +1572,7 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # model reads it and acts); a display-only marker keeps the user's
         # ORIGINAL text for history replay. The "message" branch below stays
         # as a fallback for other CommandResult kinds.
-        skill_ids = _content_parts(user_msg)[1]
+        typed_text, skill_ids = _content_parts(user_msg)
         if skill_ids or "/" in prompt:
             expanded = _expand_skill_request(rt, prompt, skill_ids)
             if expanded is not None:
@@ -1590,14 +1598,11 @@ async def _start_turn(project, session, user_msg, prompt: str,
         rt.sink.new_turn()  # this turn owns the event buffer from here
         await rt.enqueue(prompt, marker=marker if prepared is None else None,
                          attachments=attachments)
-        # The turn's user message, for viewers that join before the SDK appends
-        # it to the session log (see SessionRuntime.turn_user). The pre-expansion
-        # text, and the composer's segments when there were any — i.e. exactly
-        # what history will show once the row lands, so a viewer that renders
-        # this one and then re-reads history sees no change.
+        # The persisted marker includes paths for history reconstruction.
+        # Live viewers need the same clean text as the reconstructed bubble.
         rt.turn_user = {
-            "content": (marker or {}).get("original_text") or user_typed,
-            "segments": (marker or {}).get("segments") or None,
+            "content": typed_text if user_msg.files else marker["original_text"],
+            "segments": marker.get("segments"),
         }
         # Turn wall-clock origin on the runtime, so whoever observes the turn's
         # end (the live stream OR the background drain) records the same
@@ -1739,8 +1744,7 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
     # cheap title / titler don't fall back to the expanded wrapper text.
     first_text = (
         typed_text
-        or prompt
-        or (f"/{picked_skill_ids[0]}" if picked_skill_ids else "")
+        or (f"/{picked_skill_ids[0]}" if picked_skill_ids else user_msg.files[0].name)
     )
     # "Needs a real title" covers both the SDK default name AND a cheap
     # first-message slice (the project-page path pre-seeds title=text[:60] at

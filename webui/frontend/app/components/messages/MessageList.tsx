@@ -15,7 +15,8 @@ import {
 import { useT } from '~/lib/i18n'
 import type { AgentMessage } from '~/lib/agentProvider'
 import { AssistantMessage } from './AssistantMessage'
-import { splitTurn } from './turnSplit'
+import { ManualCompaction } from './CompactionStatus'
+import { isAutoCompactionStop, splitTurn, type TurnSplit } from './turnSplit'
 import { UserBubble } from './UserBubble'
 import { MessageErrorContext, type OnOpenStep, type OnOpenFile } from './types'
 import { IconButton } from '../common/IconButton'
@@ -84,6 +85,7 @@ export interface MessageListHandle {
 }
 
 interface BubbleContent {
+  turn?: TurnSplit
   message: AgentMessage
   streaming: boolean
   /** Item key, echoed into the bubble's DOM so the message navigator can find
@@ -184,11 +186,16 @@ export const MessageList = forwardRef<
     .reverse()
     .find(({ message }) => message.role === 'assistant')?.id
 
-  const bubbleItems = items.map(({ id, message, status }) => {
+  const bubbleItems = items.flatMap(({ id, message, status }) => {
     const inFlight = status === 'loading' || status === 'updating'
-    const interrupted =
-      message.role === 'assistant' &&
-      message.parts?.some((p) => p.kind === 'interrupted')
+    const turn = message.role === 'assistant' && message.parts?.length
+      ? splitTurn(message.parts, inFlight)
+      : undefined
+    const interrupted = turn?.interrupted
+    // An automatic compression interrupted by Stop already marks the exact
+    // stop point. Keep the usual footer for unrelated interruptions.
+    const showInterrupted = interrupted && message.parts?.some(p => p.kind === 'interrupted')
+      && !message.parts.some(isAutoCompactionStop)
     // Copy target: the reply's FINAL summary only (the text after the
     // "processed" fold) — mid-turn narration folded into the accordion is
     // process detail, not the answer. Parts-less messages (error/fallback)
@@ -196,22 +203,23 @@ export const MessageList = forwardRef<
     const copyText =
       message.role === 'assistant' && !inFlight
         ? message.parts?.length
-          ? (splitTurn(message.parts, false).summary?.text ?? '').trim()
+          ? (turn?.summary?.text ?? '').trim()
           : (message.content || '').trim()
         : ''
     // Only the LATEST reply keeps its copy button always visible; history
     // replies reveal it on bubble hover (CSS: .msgl-copy-hover).
     const isLatestReply = id === latestAssistantId
-    return {
+    const reply = {
       key: id,
       role: message.role,
       content: {
         message,
+        turn,
         streaming: inFlight,
         id
       } satisfies BubbleContent,
       footer:
-        copyText || interrupted || message.forkOrigin || message.forkAfterSeq != null ? (
+        copyText || showInterrupted || message.forkOrigin || (message.forkAfterSeq != null && !interrupted) ? (
           <div className="w-full">
             <div className="flex w-full items-center justify-between">
               <span className={`inline-flex items-center gap-1 ${isLatestReply ? '' : 'msgl-copy-hover'}`}>
@@ -220,7 +228,7 @@ export const MessageList = forwardRef<
                   <ForkReplyButton sessionId={sessionId} afterSeq={message.forkAfterSeq} />
                 )}
               </span>
-              {interrupted && (
+              {showInterrupted && (
                 <span className="inline-flex items-center gap-1.5 text-xs text-msa-text-3">
                   {t.chat.interrupted}
                 </span>
@@ -230,6 +238,15 @@ export const MessageList = forwardRef<
           </div>
         ) : undefined
     }
+    // These are display-only events. Copy and fork stay with the reply, and
+    // no synthetic chat messages enter the session or the model context.
+    if (!turn?.trailingNotices.length) return [reply]
+    const actions = turn.trailingNotices.map(({ step }, index) => ({
+      key: `compression-${step.meta.operation_id ?? `${id}-${index}`}`,
+      role: 'compression',
+      content: step.meta
+    }))
+    return turn.summary || turn.processParts.length ? [reply, ...actions] : actions
   })
 
   return (
@@ -255,6 +272,12 @@ export const MessageList = forwardRef<
                 content: 'min-h-[38px] py-2'
               }
             },
+            compression: {
+              placement: 'start',
+              variant: 'borderless',
+              classNames: { body: 'w-full', root: 'px-0' },
+              contentRender: (meta: Record<string, unknown>) => <ManualCompaction meta={meta} />
+            },
             assistant: {
               placement: 'start',
               variant: 'borderless',
@@ -265,6 +288,7 @@ export const MessageList = forwardRef<
               contentRender: (content: BubbleContent) => (
                 <AssistantMessage
                   message={content.message}
+                  turn={content.turn}
                   streaming={content.streaming}
                   sessionId={sessionId}
                   onOpenStep={onOpenStep}

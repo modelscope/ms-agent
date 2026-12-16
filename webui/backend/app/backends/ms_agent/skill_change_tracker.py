@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -124,6 +125,8 @@ class SkillChangeTracker:
             changes_iter = self._watch_fn(
                 *state.roots,
                 watch_filter=self._visible_filter(state.roots),
+                # FSEvents may never deliver notifications for isolated Mac roots.
+                force_polling=True if sys.platform == "darwin" else None,
                 debounce=80,
                 step=20,
                 stop_event=state.stop_event,

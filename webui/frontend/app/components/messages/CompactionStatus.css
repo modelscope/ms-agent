@@ -1,0 +1,21 @@
+.msa-compact-dock {
+  max-height: 3rem;
+}
+
+.msa-compact-dock:empty {
+  max-height: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .msa-compact-dock {
+    transition: max-height 150ms ease-out;
+  }
+
+  .msa-compact-result {
+    animation: msa-compact-in 150ms ease-out;
+  }
+}
+
+@keyframes msa-compact-in {
+  from { opacity: 0; }
+}

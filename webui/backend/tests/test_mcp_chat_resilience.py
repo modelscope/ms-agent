@@ -77,7 +77,8 @@ async def test_first_token_notice_replay_and_same_session_reconnect(tmp_path, mo
         assert secret not in json.dumps(first)
         assert secret not in str(history)
         assert secret not in str(observed)
-        assert not any('403' in (c or '') for c in observed[0][0])
+        # A workspace path or generated project ID can contain the digits 403.
+        assert not any('HTTP 403' in (c or '') for c in observed[0][0])
         ready.touch()
         reply = await mcps.reconnect(row.id)
         assert reply.scheduled == 1

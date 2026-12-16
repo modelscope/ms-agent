@@ -7,7 +7,11 @@ Manage skills from Settings or a project's Skills panel. Installation downloads 
 1. Choose **Add skill → Install from link** and enter a GitHub repository/subdirectory or ModelScope Skill/collection URL.
 2. Choose global or project storage and select skills. Choose one candidate per conflicting name; installed skills cannot be overwritten here.
 3. Click **Check for updates**, open an item in **Updates**, and review its file changes before confirming.
-4. To revert, select **Restore previous version** in the details menu. Only the latest pre-replacement files are retained, including local edits.
+4. Choose **Restore previous version** in the details menu to undo the most recent change. Restoring consumes the backup. After V1 → V2 → V3, you can restore V2 once. To get V3 again, update from the source.
+
+The same rule applies to managed global and project skills, including local imports. Updates, overwrite imports and replacements when linking a source preserve the actual files before replacement. Identical content keeps the existing backup. Restoring local files keeps the source linked.
+
+When you edit the managed copy, saved files are available immediately. WebUI groups saves to the same skill until 15 seconds pass without another write. Editing the original import directory has no effect. The first observed copy is the starting point. Only the final state of changes made while WebUI was offline can be recorded.
 
 **Local changes** require explicit replacement confirmation. Previously imported managed skills support **Link source** when their names match: identical content only adds provenance; different content still allows **Replace and link**, which backs up the original files. Names come from `SKILL.md`'s `name`, falling back to the directory name; comparison trims surrounding whitespace and is case-sensitive. External directories are not upgraded in place.
 

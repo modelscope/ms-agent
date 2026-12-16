@@ -215,7 +215,13 @@ export function createInputSubmitter({ getState, isAlive, onSending, onReceipt }
   onReceipt: (receipt: InputReceipt) => void
 }) {
   let tail: Promise<unknown> = Promise.resolve()
-  let binding: { projectId: AgentInput['project_id']; sessionId: AgentInput['session_id']; createdSession: string | null; createdProject: string | null; firstInputId: string | null } | null = null
+  let binding: {
+    projectId: AgentInput['project_id']
+    sessionId: AgentInput['session_id']
+    createdSession: string | null
+    createdProject: string | null
+    firstInput?: { id: string; cursor: string }
+  } | null = null
   let waiting: { request: AgentInput }[] = []
   const publish = () => { if (isAlive()) onSending(waiting.map(item => item.request)) }
   const submit = (request: AgentInput): Promise<InputReceipt> => {
@@ -225,10 +231,20 @@ export function createInputSubmitter({ getState, isAlive, onSending, onReceipt }
         && request.session_id === binding.createdSession))
       || ((binding.sessionId ?? null) !== (request.session_id ?? null)
         && !(binding.createdSession && request.session_id === binding.createdSession))) {
-      binding = { projectId: request.project_id, sessionId: request.session_id, createdSession: null, createdProject: null, firstInputId: null }
+      binding = { projectId: request.project_id, sessionId: request.session_id, createdSession: null, createdProject: null }
     }
     const target = binding
-    const item = { request: { ...request, input_id: crypto.randomUUID(), expected_turn_id: getState().turn_id } }
+    const state = getState()
+    // Only a synchronized idle view ends the burst. An old snapshot or the
+    // creation receipt alone cannot tell us the task has finished.
+    if (target.firstInput && state.cursor && !waiting.length && !state.pending.length
+      && !state.running && !state.stopping && !state.turn_id) {
+      const [epoch, sequence] = state.cursor.split(':')
+      const [initialEpoch, initialSequence] = target.firstInput.cursor.split(':')
+      if (epoch !== initialEpoch || Number(sequence) >= Number(initialSequence))
+        target.firstInput = undefined
+    }
+    const item = { request: { ...request, input_id: crypto.randomUUID(), expected_turn_id: state.turn_id } }
     waiting.push(item)
     publish()
     // Submitted inputs outlive the view. Only UI callbacks stop on unmount;
@@ -237,7 +253,7 @@ export function createInputSubmitter({ getState, isAlive, onSending, onReceipt }
       if (target.createdSession && (!item.request.session_id || item.request.session_id === target.createdSession)) {
         const { model_id, reasoning_effort, ...followup } = item.request
         item.request = { ...followup, session_id: target.createdSession,
-          ...(followup.expected_turn_id == null ? { expected_input_id: target.firstInputId } : {}) }
+          ...(followup.expected_turn_id == null && target.firstInput ? { expected_input_id: target.firstInput.id } : {}) }
         publish()
       }
       try {
@@ -247,8 +263,9 @@ export function createInputSubmitter({ getState, isAlive, onSending, onReceipt }
             if (!target.sessionId && !target.createdSession) {
               target.createdSession = receipt.session_id
               target.createdProject = receipt.project_id
-              target.firstInputId = receipt.input.input_id
             }
+            if (target.createdSession && !target.firstInput && item.request.expected_turn_id == null)
+              target.firstInput = { id: receipt.input.input_id, cursor: receipt.cursor }
             if (isAlive()) onReceipt(receipt)
             return receipt
           } catch (error) {

@@ -18,6 +18,7 @@ from ms_agent.skill.loader import SkillLoader
 from ms_agent.utils.atomic_file import atomic_write_json
 from ms_agent.utils.file_lock import file_lock
 
+from . import history
 from .content import (changes, copy_content, file_diff, manifest,
                       relative_path, skill_directory_name)
 from .models import (FileChange, ItemResult, ManagedSource, PlanItem,
@@ -194,23 +195,90 @@ class SkillManagementService:
             raise SkillManagementError(
                 'STATE_INVALID', 'Unsupported installation record format.')
         try:
+            local = data.pop('local', {})
+            if not isinstance(
+                    local,
+                    dict) or local.keys() & data['installations'].keys():
+                raise ValueError('Invalid local history')
+            data['installations'].update(local)
             for identity, row in data['installations'].items():
                 self._directory('validation', identity)
                 name = row['runtime_skill_id']
                 if not name or name == '.' or relative_path(
                         name).as_posix() != name or '/' in name:
                     raise ValueError('Invalid Skill directory')
-                ManagedSource(**row['source'])
+                if identity not in local:
+                    ManagedSource(**row['source'])
+                elif row['source'] is not None:
+                    raise ValueError('Unexpected local source')
+                if row.get('snapshot'):
+                    history.location(path.parent, row['snapshot'])
+                    if not row['snapshot'].get('digest'):
+                        raise ValueError('Invalid snapshot')
                 if not isinstance(
                         row['generation'],
                         int) or not row['installed']['content_digest']:
                     raise ValueError('Invalid installation')
                 if row.get('backup'):
-                    self._directory('validation', row['backup']['id'])
+                    history.location(path.parent, row['backup'])
         except (KeyError, TypeError, ValueError, SkillManagementError) as exc:
             raise SkillManagementError('STATE_INVALID',
                                        'Invalid installation record.') from exc
         return data
+
+    @staticmethod
+    def _save_records(path, data):
+        # Keep unlinked histories out of the remote installation list, including
+        # for older SDKs sharing this workspace.
+        remote, local = {}, {}
+        for identity, row in data['installations'].items():
+            (remote if row.get('source') else local)[identity] = row
+        result = {**data, 'installations': remote}
+        if local:
+            result['local'] = local
+        atomic_write_json(path, result)
+
+    def checkpoint(self, scope, names):
+        """Record settled local edits, never a running task's intermediate files."""
+        tree = self.tree(scope)
+        with self._project_lifecycle(scope), skill_mutation(tree):
+            return self.record_local(scope, {name: None for name in names})
+
+    def record_local(self, scope, previous):
+        """Publish a batch under the caller's mutation gate, before import cleanup."""
+        tree = self.tree(scope)
+        state = tree.parent / 'skill-state'
+        path = self._records_path(scope)
+        with file_lock(path):
+            data = self._read_records(scope)
+            rows = data['installations']
+            ids = {r['runtime_skill_id']: i for i, r in rows.items()}
+            staged = []
+            try:
+                for name, before in previous.items():
+                    if not name or name.startswith(
+                            '.') or '/' in name or relative_path(
+                                name).as_posix() != name:
+                        raise SkillManagementError('INVALID_PACKAGE',
+                                                   'Invalid Skill ID.')
+                    target = tree / name
+                    if not (target / 'SKILL.md').is_file():
+                        continue
+                    identity = ids.get(name) or _id()
+                    old = rows.get(identity)
+                    row = history.edited(state, target, old, before)
+                    if row:
+                        staged.append((old, row))
+                        rows[identity] = row
+                if staged:
+                    self._save_records(path, data)
+            except BaseException:
+                for old, row in staged:
+                    history.discard(state, row, old)
+                raise
+            for old, row in staged:
+                history.discard(state, old, row)
+            return bool(staged)
 
     def settings(self):
         path = self.root / 'settings.json'
@@ -226,12 +294,17 @@ class SkillManagementService:
             atomic_write_json(path, {'auto_check': bool(auto_check)})
         return {'auto_check': bool(auto_check)}
 
-    def installations(self, scope: SkillScope) -> dict:
+    def installations(self, scope: SkillScope, *, include_local=False) -> dict:
         with file_lock(self._records_path(scope)):
-            return self._read_records(scope)['installations']
+            rows = self._read_records(scope)['installations']
+            return {
+                i: r
+                for i, r in rows.items() if include_local or r['source']
+            }
 
     def installation(self, scope, installation_id):
-        row = self.installations(scope).get(installation_id)
+        row = self.installations(
+            scope, include_local=True).get(installation_id)
         if row is None:
             raise SkillManagementError('INSTALLATION_NOT_FOUND',
                                        'The installation no longer exists.')
@@ -676,7 +749,7 @@ class SkillManagementService:
                 live = data['installations'].get(identity)
                 if live and live['generation'] == row['generation']:
                     live['update'] = result
-                    atomic_write_json(self._records_path(scope), data)
+                    self._save_records(self._records_path(scope), data)
 
     async def _check_updates(self, scope, installation_ids, force):
         # Lifecycle and file locks are thread-owned and never span remote IO.
@@ -822,6 +895,9 @@ class SkillManagementService:
                 return self.installation(scope, installation_id)
 
         row = await complete_io(read)
+        if not row['source']:
+            raise SkillManagementError('UNSUPPORTED_SOURCE',
+                                       'No update source.')
         source = ManagedSource(**row['source'])
         if source.selector_kind != 'branch':
             raise SkillManagementError('PINNED_VERSION',
@@ -848,15 +924,19 @@ class SkillManagementService:
 
     def _prepare_restore(self, scope, installation_id):
         row = self.installation(scope, installation_id)
+        if row.get('snapshot'):
+            self.checkpoint(scope, [row['runtime_skill_id']])
+            row = self.installation(scope, installation_id)
         backup = row.get('backup')
         if not backup:
             raise SkillManagementError('BACKUP_MISSING',
                                        'No previous version is available.')
-        root = self.tree(
-            scope).parent / 'skill-state' / 'backups' / backup['id']
+        root = history.location(
+            self.tree(scope).parent / 'skill-state', backup)
+        source = backup['record'].get('source') or row['source']
         return self._prepare_replace(
             'restore', scope, installation_id, row,
-            ManagedSource(**backup['record']['source']), root / 'content')
+            ManagedSource(**source) if source else None, root / 'content')
 
     def _prepare_replace(self, kind, scope, identity, row, source, content):
         plan, folder = self._new_plan(kind, scope)
@@ -864,6 +944,10 @@ class SkillManagementService:
         item_folder = folder / item_id
         try:
             digest = copy_content(content, item_folder / 'candidate')
+            if kind == 'restore' and row['backup'].get('digest',
+                                                       digest) != digest:
+                raise SkillManagementError('STATE_INVALID',
+                                           'Backup content changed.')
             with skill_read([self.tree(scope)]):
                 local, local_digest = self._local_state(scope, row)
                 if local_digest is None:
@@ -914,7 +998,8 @@ class SkillManagementService:
             data['id'], data['kind'], SkillScope(**data['scope']), [
                 PlanItem(
                     **{
-                        **x, 'source': ManagedSource(**x['source']),
+                        **x, 'source':
+                        ManagedSource(**x['source']) if x['source'] else None,
                         'changes': [FileChange(**f) for f in x['changes']]
                     }) for x in data['items']
             ], data['expires_at'])
@@ -1068,7 +1153,14 @@ class SkillManagementService:
                 if saved.get('last_plan_item') == item['id']:
                     return ItemResult(item['id'], 'succeeded', saved_id,
                                       item['runtime_skill_id'])
-            identity = item['installation_id'] or _id()
+            identity = item['installation_id']
+            if plan['kind'] in ('install', 'link'):
+                identity = next(
+                    (i for i, r in data['installations'].items()
+                     if not r['source']
+                     and r['runtime_skill_id'] == item['runtime_skill_id']),
+                    None)
+            identity = identity or _id()
             old = data['installations'].get(identity)
             prior_record = old
             if plan['kind'] != 'install':
@@ -1081,7 +1173,8 @@ class SkillManagementService:
                     raise SkillManagementError(
                         conflict, 'A Skill already uses this name.')
             elif plan['kind'] == 'link':
-                if any(r['runtime_skill_id'] == item['runtime_skill_id']
+                if any(r['source']
+                       and r['runtime_skill_id'] == item['runtime_skill_id']
                        for r in data['installations'].values()):
                     raise SkillManagementError(
                         'PLAN_STALE',
@@ -1138,7 +1231,7 @@ class SkillManagementService:
                             'content_digest': digest
                         }
                     }
-                    atomic_write_json(records_path, data)
+                    self._save_records(records_path, data)
                     return ItemResult(item['id'], 'succeeded', identity,
                                       item['runtime_skill_id'])
             transaction = _id()
@@ -1157,11 +1250,11 @@ class SkillManagementService:
             new_record = {
                 'runtime_skill_id': item['runtime_skill_id'],
                 'name': item['name'],
-                'generation': (old or {}).get('generation', 0) + 1,
+                'generation': (prior_record or {}).get('generation', 0) + 1,
                 'source': item['source'],
                 'installed': {
                     'revision':
-                    item['source']['revision'],
+                    item['source']['revision'] if item['source'] else None,
                     'version_label':
                     item.get('version_label'),
                     'content_digest':
@@ -1184,37 +1277,53 @@ class SkillManagementService:
                 'last_request_id': request_id,
                 'last_plan_item': item['id'],
             }
+            try:
+                new_record['snapshot'] = history.snapshot(state, incoming)
+            except BaseException:
+                shutil.rmtree(work, ignore_errors=True)
+                shutil.rmtree(backup, ignore_errors=True)
+                raise
             if plan['kind'] == 'restore':
                 restored = plan['restore_record']
+                # A pre-link local copy retains its new update source.
+                if not restored.get('source') or not restored.get(
+                        'baseline_known', True):
+                    restored = old
                 new_record['source'] = restored['source']
-                new_record['installed'] = {
-                    **restored['installed'], 'updated_at': _now()
-                }
-                new_record['baseline_known'] = restored.get(
-                    'baseline_known', True)
-                new_record['update']['local_status'] = (
-                    'unknown' if not new_record['baseline_known'] else
-                    'clean' if item['candidate_digest']
-                    == restored['installed']['content_digest'] else 'modified')
-            if plan['kind'] == 'link' and not item['changes']:
+                if restored['source']:
+                    new_record['installed'] = {
+                        **restored['installed'], 'updated_at': _now()
+                    }
+                    new_record['update']['local_status'] = (
+                        'clean' if item['candidate_digest']
+                        == restored['installed']['content_digest'] else
+                        'modified')
+            elif old and not item['changes'] and plan['kind'] in ('link',
+                                                                  'update'):
+                # Matching files can still include a pending external edit.
+                stable = (prior_record or {}).get('snapshot')
+                if stable and stable['digest'] != item['local_digest']:
+                    new_record['backup'] = history.backup(stable, prior_record)
+                elif prior_record and prior_record.get('backup'):
+                    new_record['backup'] = prior_record['backup']
                 data['installations'][identity] = new_record
                 try:
-                    atomic_write_json(records_path, data)
+                    self._save_records(records_path, data)
+                except BaseException:
+                    history.discard(state, new_record, prior_record)
+                    raise
                 finally:
                     shutil.rmtree(work, ignore_errors=True)
                     shutil.rmtree(backup, ignore_errors=True)
+                history.discard(state, prior_record, new_record)
                 return ItemResult(item['id'], 'succeeded', identity,
                                   item['runtime_skill_id'])
-            if old:
-                old_without_backup = {
-                    k: v
-                    for k, v in old.items() if k != 'backup'
-                }
-                new_record['backup'] = {
-                    'id': backup_id,
-                    'created_at': _now(),
-                    'record': old_without_backup
-                }
+            elif old and plan['kind'] != 'install':
+                new_record['backup'] = history.backup(
+                    {
+                        'id': backup_id,
+                        'digest': item['local_digest']
+                    }, old)
             journal = {
                 'installation_id': identity,
                 'runtime_skill_id': item['runtime_skill_id'],
@@ -1228,6 +1337,7 @@ class SkillManagementService:
             try:
                 atomic_write_json(work / 'journal.json', journal)
             except BaseException:
+                history.discard(state, new_record, prior_record)
                 shutil.rmtree(work, ignore_errors=True)
                 shutil.rmtree(backup, ignore_errors=True)
                 raise
@@ -1239,7 +1349,7 @@ class SkillManagementService:
                 journal['phase'] = 'replaced'
                 atomic_write_json(work / 'journal.json', journal)
                 data['installations'][identity] = new_record
-                atomic_write_json(records_path, data)
+                self._save_records(records_path, data)
                 journal['phase'] = 'committed'
                 atomic_write_json(work / 'journal.json', journal)
             except BaseException:
@@ -1248,11 +1358,8 @@ class SkillManagementService:
                         identity) != new_record:
                     raise
             shutil.rmtree(work, ignore_errors=True)
-            if old and old.get('backup'):
-                shutil.rmtree(
-                    state / 'backups' / old['backup']['id'],
-                    ignore_errors=True)
-            if not old:
+            history.discard(state, prior_record, new_record)
+            if not new_record.get('backup'):
                 shutil.rmtree(backup, ignore_errors=True)
             return ItemResult(item['id'], 'succeeded', identity,
                               item['runtime_skill_id'])
@@ -1296,14 +1403,13 @@ class SkillManagementService:
                     data['installations'].pop(identity, None)
                 else:
                     data['installations'][identity] = journal['old']
-                atomic_write_json(self._records_path(scope), data)
+                self._save_records(self._records_path(scope), data)
                 shutil.rmtree(backup.parent, ignore_errors=True)
-            elif journal['old'] and journal['old'].get('backup'):
-                shutil.rmtree(
-                    state / 'backups' / journal['old']['backup']['id'],
-                    ignore_errors=True)
-            elif not journal.get('had_target', journal['old'] is not None):
-                shutil.rmtree(backup.parent, ignore_errors=True)
+                history.discard(state, journal['new'], journal['old'])
+            else:
+                history.discard(state, journal['old'], journal['new'])
+                if not journal['new'].get('backup'):
+                    shutil.rmtree(backup.parent, ignore_errors=True)
             shutil.rmtree(work)
 
     def forget(self, scope, runtime_skill_id):
@@ -1319,12 +1425,9 @@ class SkillManagementService:
                 state = self.tree(scope).parent / 'skill-state'
                 shutil.rmtree(
                     state / 'baselines' / identity, ignore_errors=True)
-                if row.get('backup'):
-                    shutil.rmtree(
-                        state / 'backups' / row['backup']['id'],
-                        ignore_errors=True)
+                history.discard(state, row, None)
             if ids:
-                atomic_write_json(self._records_path(scope), data)
+                self._save_records(self._records_path(scope), data)
 
     def invalidate_local(self, scope):
         with file_lock(self._records_path(scope)):
@@ -1332,4 +1435,4 @@ class SkillManagementService:
             for row in data['installations'].values():
                 row.setdefault('update', {})['local_status'] = 'unknown'
             if data['installations']:
-                atomic_write_json(self._records_path(scope), data)
+                self._save_records(self._records_path(scope), data)

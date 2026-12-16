@@ -280,19 +280,14 @@ export default function PersonalizationSettings() {
           {t.personalization.memorySectionDesc}
         </div>
         <div className="space-y-5">
-          <div>
-            <div className="flex items-center gap-3">
-              <span className="text-sm text-msa-text-2">
-                {t.personalization.memoryDefaultLabel}
-              </span>
-              <MsaSwitch
-                checked={settings?.default_memory_enabled}
-                onChange={(v) => updateSettings({ default_memory_enabled: v })}
-              />
-            </div>
-            <div className="mt-1.5 text-xs text-msa-text-3">
-              {t.personalization.memoryDefaultDesc}
-            </div>
+          <div className="flex items-center gap-3">
+            <span className="text-sm text-msa-text-2">
+              {t.personalization.memoryDefaultLabel}
+            </span>
+            <MsaSwitch
+              checked={settings?.default_memory_enabled}
+              onChange={(v) => updateSettings({ default_memory_enabled: v })}
+            />
           </div>
           <div>
             <div className="flex items-center gap-3">

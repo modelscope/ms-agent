@@ -15,10 +15,11 @@ from ms_agent.agent.llm_agent import LLMAgent
 from ms_agent.llm import io
 from ms_agent.llm.utils import Message
 from ms_agent.session.context_assembler import ContextAssembler
+from ms_agent.session.input_controller import SessionInputController
 from ms_agent.session.session_log import SessionLog
 from ms_agent.session.strategies.summary_compactor import SummaryCompactor
 from ms_agent.session.strategies.tool_pruner import ToolOutputPruner
-from ms_agent.ui.events import ContextCompacted, ErrorRaised
+from ms_agent.ui.events import ContextCompacted, ContextCompactionStatus, ErrorRaised
 
 
 CONFIG = {
@@ -35,6 +36,12 @@ def run_async(test):
     def run(*args, **kwargs):
         return asyncio.run(test(*args, **kwargs))
     return run
+
+
+def progress(agent):
+    events = [c.args[0] for c in agent._event_sink.emit.call_args_list]
+    assert all(isinstance(event, ContextCompactionStatus) for event in events)
+    return [event.status for event in events]
 
 
 def history(log):
@@ -154,6 +161,21 @@ async def stop(task):
 
 
 @run_async
+async def test_large_protected_tool_round_below_hard_limit_needs_no_progress(tmp_path):
+    log = SessionLog(tmp_path)
+    log.append_messages([
+        {'role': 'user', 'content': 'read the file'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [
+            {'id': 'r', 'tool_name': 'read', 'arguments': '{}'}]},
+        {'role': 'tool', 'tool_call_id': 'r', 'content': 'data' * 3500},
+    ])
+    agent = make_agent(log, [ToolOutputPruner(), SummaryCompactor(Mock())])
+    result = await agent.compact_context()
+    assert result['status'] == 'not_needed'
+    assert progress(agent) == []
+
+
+@run_async
 async def test_slow_summary_allows_heartbeat_and_second_request(tmp_path):
     log = SessionLog(tmp_path, 'slow')
     history(log)
@@ -220,7 +242,7 @@ async def test_cancel_drains_late_summary_without_commit_or_next_step(tmp_path, 
         assert not strategy._usage_records
         memory.flush.assert_not_awaited()
         agent.step_started.assert_not_called()
-        agent._event_sink.emit.assert_not_called()
+        assert progress(agent) == ['running', 'cancelled']
         # Reuse the SAME strategy/provider and log; no late usage is charged.
         llm.fail_late = False
         await asyncio.wait_for(run_agent(agent), 2)
@@ -353,7 +375,7 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
             assert not strategy._usage_records
             memory.flush.assert_not_awaited()
             agent.step_started.assert_not_called()
-            agent._event_sink.emit.assert_not_called()
+            assert progress(agent) == ['running', 'cancelled']
             assert getattr(engine, '_request_cancel', None) is None
             assert await asyncio.wait_for(
                 io.run_in_llm_executor(lambda: 'worker released'), .5) == 'worker released'
@@ -644,17 +666,91 @@ async def test_cancel_as_strategy_returns_never_flushes_or_commits(tmp_path):
     flush.assert_not_awaited()
 
 
+def test_corrupt_sidecar_and_missing_final_status_keep_committed_window(tmp_path):
+    log = SessionLog(tmp_path, 'recover')
+    log.append({'role': 'user', 'content': 'old'})
+    log.record_context_operation({'id': 'op', 'status': 'running', 'trigger': 'manual'})
+    log.commit_compaction([{'role': 'user', 'content': 'latest'}],
+                          {'operation_id': 'op', 'trigger': 'manual'})
+    (tmp_path / 'recover.meta.json').write_bytes(b'{"pending_context":')
+    restored = SessionLog(tmp_path, 'recover')
+    assert [m['content'] for m in restored.get_visible_messages()] == ['latest']
+    assert restored.get_context_operations()[-1]['status'] == 'completed'
+    assert next(tmp_path.glob('recover.meta.corrupt-*')).read_bytes() == b'{"pending_context":'
+
+
+@pytest.mark.parametrize('source', ['memory', 'steering'])
+@run_async
+async def test_late_input_crossing_limit_compacts_before_model_step(tmp_path, source):
+    log = SessionLog(tmp_path)
+    log.append_messages([{'role': 'system', 'content': 'instructions'},
+                         {'role': 'user', 'content': 'old ' * 3000},
+                         {'role': 'assistant', 'content': 'done'}])
+    llm = NS(generate=Mock(return_value=Message('assistant', 'Summary.')))
+    agent = make_agent(log, [SummaryCompactor(llm)])
+    controller = agent._input_controller = SessionInputController(log)
+
+    async def prepare(request):
+        return {'prompt': request['message']['content']}
+
+    async def inject(messages):
+        messages[0].content += 'memory ' * 600
+        return messages
+
+    latest = {'role': 'user', 'content': 'latest'}
+    await controller.accept('first', {'message': latest}, prepare)
+    controller.start_next()
+    controller.append_message(latest)
+    if source == 'memory':
+        agent.condense_memory = inject
+    else:
+        correction = {'role': 'user', 'content': 'correction ' * 400}
+        await controller.accept('second', {'message': correction}, prepare, 'steer', controller.active_turn)
+    await run_agent(agent)
+    sent = agent.step_started.call_args.args[0]
+    if source == 'memory':
+        assert sent[0].content.count('memory') == 600
+        assert sent[-1].content == 'latest'
+    else:
+        assert sent[-1].content == correction['content']
+        assert sum(m.get('input_id') == 'second' for m in log.get_visible_messages()) == 1
+    assert log.get_visible_messages()[0]['content'] == 'instructions'
+    assert log.get_metadata()['context_snapshot']['input_tokens'] < CONFIG['input_limit']
+    assert len(log.get_compaction_events()) == 1
+
+
+@pytest.mark.parametrize('answered', [False, True])
+def test_restarted_retry_never_replays_new_output(tmp_path, answered):
+    log = SessionLog(tmp_path, 'retry')
+    tail = log.append({'role': 'user', 'content': 'request'})
+    log.pause_context('original')
+    log.commit_compaction([{'role': 'user', 'content': 'summary', 'context_summary': True},
+                           {'role': 'user', 'content': 'request', '_origin_seq': tail},
+                           {'role': 'assistant', 'content': '', 'errored': True}], {})
+    log.resume_pending_context()
+    log.append({'role': 'assistant', 'content': 'answered'} if answered else
+               {'role': 'assistant', 'content': '[interrupted]', 'interrupted': True, 'content_placeholder': True})
+    restored = SessionInputController(SessionLog(tmp_path, 'retry')).log
+    if answered:
+        assert not restored.get_metadata()['pending_context']
+    else:
+        restored.resume_pending_context()
+        assert [m['content'] for m in restored.get_visible_messages()] == ['summary', 'request']
+
+
 def test_context_snapshot_and_paused_request_survive_restore(tmp_path):
     from ms_agent.session.context_status import context_snapshot
     log = SessionLog(tmp_path, 'paused')
     log.append_messages([{'role': 'system', 'content': 'instructions'},
                          {'role': 'user', 'content': 'original request'}])
-    tail = log.get_all_messages()[-1]['seq']
-    log.set_metadata_field('pending_context', {'id': 'request', 'status': 'paused', 'tail_seq': tail})
+    title_writer = SessionLog(tmp_path, 'paused')
+    log.pause_context('request')
+    title_writer.set_metadata_field('title', 'new title')
     log.append({'role': 'assistant', 'content': '', 'errored': True})
     snap = context_snapshot(log.get_visible_messages(), CONFIG, tools=[{'name': 'read'}])
     log.set_metadata_field('context_snapshot', snap)
     restored = SessionLog(tmp_path, 'paused')
+    assert restored.get_metadata()['title'] == 'new title'
     assert restored.get_metadata()['context_snapshot']['buckets'] == snap['buckets']
     assert sum(snap['buckets'].values()) == snap['input_tokens']
     assert snap['output_reserve'] == 256

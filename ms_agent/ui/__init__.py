@@ -10,11 +10,11 @@ prompt_toolkit / omegaconf.
 """
 from ms_agent.ui.events import (
     AgentEvent, AgentEventSink, ContentDelta, ContentEnd, ContextCompacted,
-    ContextUpdated, ErrorRaised, JsonlEventSink, Notice, PermissionRequested,
-    PermissionResolved, PlanEntry, PlanUpdated, QuestionRequested,
-    QuestionResolved, ReasoningDelta, ReasoningEnded, ReasoningStarted,
-    RecordingSink, TeeEventSink, ToolCallCompleted, ToolCallStarted,
-    TurnCompleted, TurnStarted, UsageInfo, UserMessage)
+    ContextCompactionStatus, ContextUpdated, ErrorRaised, JsonlEventSink,
+    Notice, PermissionRequested, PermissionResolved, PlanEntry, PlanUpdated,
+    QuestionRequested, QuestionResolved, ReasoningDelta, ReasoningEnded,
+    ReasoningStarted, RecordingSink, TeeEventSink, ToolCallCompleted,
+    ToolCallStarted, TurnCompleted, TurnStarted, UsageInfo, UserMessage)
 from ms_agent.ui.input import InputSource, StdinInputSource
 from ms_agent.ui.interaction import (CUSTOM_OPTION_ID, MAX_HEADER_CHARS,
                                      MAX_OPTIONS, MAX_QUESTIONS, MIN_OPTIONS,
@@ -43,6 +43,7 @@ __all__ = [
     'QuestionRequested',
     'QuestionResolved',
     'ContextCompacted',
+    'ContextCompactionStatus',
     'ContextUpdated',
     'Notice',
     'ErrorRaised',

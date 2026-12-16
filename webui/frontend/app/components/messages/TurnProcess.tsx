@@ -29,15 +29,18 @@ export function TurnProcess({
   done,
   live,
   interrupted = false,
+  hideHeader = false,
   startedAt,
   durationMs,
   children
 }: {
-  /** Loop finished → collapsible "processed" header + bordered content. */
+  /** Finished turn or standalone action with a collapsible process log. */
   done: boolean
   /** Turn still streaming → tick the counter. */
   live: boolean
   interrupted?: boolean
+  /** Live compression shows progress above the composer instead. */
+  hideHeader?: boolean
   /** Epoch ms of the turn's first frame (live counter base). */
   startedAt?: number
   /** Server-reported loop duration; preferred once done. */
@@ -47,6 +50,7 @@ export function TurnProcess({
   const { t } = useT()
   const [expanded, setExpanded] = useState(false)
   const open = !done || expanded
+  const Header = done ? 'button' : 'div'
   const { animating, onTransitionEnd } = useCollapseTransition(open)
   // Auto-collapse must not first enlarge the body with card padding.
   const showCard = done && expanded
@@ -74,15 +78,17 @@ export function TurnProcess({
 
   return (
     <div>
-      <div
+      <Header
+        type={done ? 'button' : undefined}
+        aria-expanded={done ? expanded : undefined}
         onClick={done ? () => setExpanded((v) => !v) : undefined}
-        className={`flex items-center gap-1.5 text-msa-text-3 ${
-          done ? 'w-fit cursor-pointer text-md' : 'text-sm font-medium'
+        className={`flex ${hideHeader ? 'invisible' : ''} items-center gap-1.5 text-msa-text-3 ${
+          done ? 'm-0 w-fit cursor-pointer border-0 bg-transparent p-0 text-md [font:inherit]' : 'text-sm font-medium'
         }`}
       >
         {!done && (
           <span
-            className={`flex h-5 w-5 shrink-0 items-center justify-center ${live && !interrupted ? 'msa-agent-working' : ''}`}
+            className={`flex h-5 w-5 shrink-0 items-center justify-center ${live && !interrupted && !hideHeader ? 'msa-agent-working' : ''}`}
           >
             {interrupted ? <TaskPausedIcon className="h-5 w-5" /> : <TaskIcon className="h-5 w-5" />}
           </span>
@@ -99,12 +105,13 @@ export function TurnProcess({
             }`}
           />
         )}
-      </div>
+      </Header>
       {/* Opacity lets an empty body still settle the transition state. */}
       <div
         className={`grid duration-200 ease-out motion-reduce:duration-[1ms] ${
           animating ? 'transition-[grid-template-rows,opacity]' : ''
         } ${open ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'}`}
+        inert={!open}
         onTransitionEnd={onTransitionEnd}
       >
         <div className="min-h-0 overflow-hidden">

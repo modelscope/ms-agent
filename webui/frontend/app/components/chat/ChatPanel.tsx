@@ -3,7 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRevalidator } from 'react-router'
 import { Composer } from '~/components/common/Composer'
 import type { ContextActivity } from '~/components/common/ContextMeter'
-import TaskIcon from '~/assets/icons/task.svg?react'
+import { isTurnInterrupted } from '~/components/messages/turnSplit'
+import { CompactionDock } from '~/components/messages/CompactionStatus'
 import { ApiError, api, describeFailure } from '~/lib/api'
 import { dispatchUrlChange, dispatchSessionDone, dispatchSessionStarted, dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
@@ -164,6 +165,11 @@ export function ChatPanel({
   }, [state.history.length, state.active.length, state.pending.length])
   const [stopping, setStopping] = useState(false)
   const [contextActivity, setContextActivity] = useState<ContextActivity>(null)
+  // Stop can publish the terminal transcript before the meter poll returns.
+  const recorded = contextActivity?.id && state.history.at(-1)?.message.parts?.some(
+    part => part.kind === 'step' && part.step.kind === 'context_compaction'
+      && part.step.meta.operation_id === contextActivity.id
+  )
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
@@ -193,7 +199,7 @@ export function ChatPanel({
     ? {
         tasks: tasks?.kind === 'tasks' ? tasks.tasks : toThinkingTasks(plan?.tasks ?? []),
         planActive: !!(state.running && (tasks || plan?.active)),
-        planInterrupted: !!(!state.running && tasks && planTurn?.parts?.some(part => part.kind === 'interrupted')),
+        planInterrupted: !!(!state.running && tasks && isTurnInterrupted(planTurn?.parts ?? [])),
         files: toThinkingFiles(artifacts)
       } : null
   const artifactDeleted = useMemo(() => new Map(artifacts.map(item => [item.path, !!item.deleted])), [artifacts])
@@ -322,16 +328,15 @@ export function ChatPanel({
       <div className={`relative min-h-0 flex-1 flex-col px-4 sm:px-9 ${isEmpty ? 'hidden' : 'flex'}`}>
         {hydrated && !isEmpty && <MessageNavRail items={items} listRef={listRef} />}
         <div className={`${columnCls} min-h-0 flex-1`}>
-          {hydrated ? <ArtifactDeletedProvider value={artifactDeleted}>
-            <MessageList ref={listRef} items={items} sessionId={sid}
-              onOpenStep={onOpenStep} onOpenFile={onOpenFile} onError={onError} />
-          </ArtifactDeletedProvider> : <MessageListSkeleton items={items} />}
-          {contextActivity && <div role="status" className="flex shrink-0 items-center gap-1.5 py-3 text-sm font-medium text-msa-text-3">
-            <span aria-hidden="true" className={`flex h-5 w-5 shrink-0 items-center justify-center ${contextActivity === 'stopping' ? '' : 'msa-agent-working'}`}>
-              <TaskIcon className="h-5 w-5" />
-            </span>
-            <span>{t.context[contextActivity]}</span>
-          </div>}
+          <CompactionDock
+            activity={recorded || state.running ? null : contextActivity}
+            stopping={stopping || state.stopping}
+          >
+            {hydrated ? <ArtifactDeletedProvider value={artifactDeleted}>
+              <MessageList ref={listRef} items={items} sessionId={sid}
+                onOpenStep={onOpenStep} onOpenFile={onOpenFile} onError={onError} />
+            </ArtifactDeletedProvider> : <MessageListSkeleton items={items} />}
+          </CompactionDock>
         </div>
       </div>
       <div className={`px-4 ${isEmpty ? 'flex min-h-0 flex-1 flex-col justify-center sm:px-[24px]' : 'shrink-0 sm:px-9'}`}>

@@ -259,6 +259,11 @@ def test_list_messages_replays_compaction_from_original_session_log(tmp_path, mo
     log.append({"role": "user", "content": "third question"})
     log.append({"role": "assistant", "content": "third answer"})
     log.record_loop_end({"duration_ms": 2000})
+    log.record_context_operation({"id": "noop", "trigger": "manual", "status": "not_needed"})
+    manual = {"_type": "context_operation", "id": "manual-1", "trigger": "manual"}
+    log.append({**manual, "status": "running", "timestamp": "2026-01-01T00:00:00Z"})
+    log.record_compaction({"operation_id": "manual-1", "trigger": "manual", "status": "completed"})
+    log.append({**manual, "status": "completed", "timestamp": "2026-01-01T00:00:06.688Z"})
 
     path = tmp_path / "compaction-history.jsonl"
     original = path.read_bytes()
@@ -281,7 +286,9 @@ def test_list_messages_replays_compaction_from_original_session_log(tmp_path, mo
     ]
     assert [step.meta["group"] for step in _steps(messages, "file_read")] == [1, 1]
     assert [step.meta["result"] for step in _steps(messages, "file_read")] == ["original result"] * 2
-    for step, before, after in zip(_steps(messages, "context_compaction"), (12000, 8000), (8000, 3000)):
+    first, second, manual_step = _steps(messages, "context_compaction")
+    assert manual_step.meta["duration_ms"] == 6688
+    for step, before, after in zip((first, second), (12000, 8000), (8000, 3000)):
         live = chat._TurnMapper().map({"type": "context_compacted", "before_tokens": before,
                                       "after_tokens": after})[0]
         assert {"kind": step.kind, **step.meta} == live.meta

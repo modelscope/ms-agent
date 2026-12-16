@@ -125,7 +125,7 @@ class PlanItem:
     id: str
     runtime_skill_id: str
     name: str
-    source: ManagedSource
+    source: Optional[ManagedSource]
     candidate_digest: str
     local_digest: Optional[str]
     installation_id: Optional[str] = None

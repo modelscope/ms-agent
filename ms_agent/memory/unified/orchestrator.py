@@ -193,7 +193,7 @@ class MemoryOrchestrator(Memory):
             if self._closed:
                 return messages
             backend = await self._ensure_started()
-            msg_dicts = _messages_to_dicts(messages)
+            msg_dicts = _messages_to_dicts(messages, for_injection=True)
             injected = await backend.inject(msg_dicts)
         return _dicts_to_messages(injected)
 
@@ -627,7 +627,9 @@ class MemoryOrchestrator(Memory):
 # ===================================================================
 
 
-def _messages_to_dicts(messages: List[Message]) -> List[Dict[str, Any]]:
+def _messages_to_dicts(messages: List[Message],
+                       *,
+                       for_injection=False) -> List[Dict[str, Any]]:
     """Serialize for ``backend.inject()`` — must be lossless.
 
     This round-trip (``run()``: messages -> dicts -> inject -> messages) runs on
@@ -642,6 +644,19 @@ def _messages_to_dicts(messages: List[Message]) -> List[Dict[str, Any]]:
         if isinstance(m, dict):
             result.append(m)
         elif isinstance(m, Message):
+            if for_injection:
+                # Preserve usage anchors, hook attachments, Responses items
+                # and input identity only in the live round trip. Extraction
+                # and indexing still receive the minimal evidence below.
+                row = m.to_dict()
+                for key in ('input_id', 'turn_id', 'message_id', 'segment_id',
+                            'execution_status', 'skip_reason',
+                            '_input_prepared', '_usage_invalidated',
+                            'context_summary'):
+                    if hasattr(m, key):
+                        row[key] = getattr(m, key)
+                result.append(row)
+                continue
             d: Dict[str, Any] = {'role': m.role, 'content': m.content or ''}
             if m.tool_calls:
                 d['tool_calls'] = m.tool_calls

@@ -12,6 +12,7 @@ import UploadIcon from '~/assets/icons/upload.svg?react'
 import {
   MEMORY_MODEL_DEFAULTS,
   MemoryModelConfig,
+  memoryErrorMessage,
   memoryModelErrors,
   type MemoryModelErrors,
   type MemoryModelValue
@@ -231,7 +232,7 @@ export function NewProjectModal({
         })
         if (!checked || revision !== formRevision.current) return
         if (!checked.valid) {
-          message.error(checked.errors.map((e) => e.message).join('\n'))
+          message.error(checked.errors.map((e) => memoryErrorMessage(e, t.personalization)).join('\n'))
           return
         }
       }

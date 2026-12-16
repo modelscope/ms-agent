@@ -418,7 +418,6 @@ export const api = {
   listSessions: (projectId?: string) =>
     json<Session[]>(`/api/sessions${q({ project_id: projectId })}`),
   getContext: (id: string, opts: ApiCallOpts = { silent: true }) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, opts),
-  retryContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/context/retry`, { method: 'POST' }, opts),
   compactContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }, opts),
   getSession: (id: string, opts?: ApiCallOpts & { signal?: AbortSignal }) =>
     json<Session>(`/api/sessions/${pid(id)}`, { signal: opts?.signal }, opts),
@@ -838,11 +837,11 @@ export const api = {
     base_url?: string
     protocol?: 'openai' | 'anthropic'
     default_generation_params?: Record<string, unknown>
-  }) =>
+  }, opts?: ApiCallOpts) =>
     json<Provider>('/api/providers', {
       method: 'POST',
       body: JSON.stringify(body)
-    }),
+    }, opts),
   updateProvider: (
     id: string,
     body: Partial<{

@@ -17,6 +17,7 @@ class Skill(BaseModel):
     # old sidecar-only row.  The UI uses this to describe deletion accurately.
     origin: str = "content"
     removable: bool = True
+    backup_at: str | None = None
     installation: dict | None = None
     update: dict | None = None
     capabilities: dict[str, bool] = Field(default_factory=dict)

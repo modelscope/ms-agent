@@ -355,8 +355,7 @@ class TestOpenAICompatHelpers(unittest.TestCase):
 
     @unittest.skipUnless(test_level() >= 0, 'skip test in current test level')
     def test_normalize_base_url_strips_endpoint(self):
-        from ms_agent.llm.transport.openai_compat import OpenAICompatTransport
-        n = OpenAICompatTransport._normalize_base_url
+        from ms_agent.llm.credentials import normalize_openai_base_url as n
         self.assertEqual('https://openrouter.ai/api/v1',
                          n('https://openrouter.ai/api/v1/chat/completions'))
         self.assertEqual('https://openrouter.ai/api/v1',

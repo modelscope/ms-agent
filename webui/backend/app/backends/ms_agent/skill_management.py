@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 _services = {}
 _operations = {}
+_monitor = None
 
 
 def sdk_scope(scope):
@@ -67,7 +68,14 @@ def _all_notification_scopes():
     return ['global', *[f'project:{p.id}' for p in pm().list()]]
 
 
+def task_finished(trees):
+    if _monitor is not None:
+        _monitor.finished.put(set(trees))
+
+
 def _changed(scope):
+    if _monitor is not None:
+        _monitor.refresh.set()
     from app.backends.ms_agent.skill_change_tracker import skill_change_tracker
     from app.backends.ms_agent.skill_index import skill_index
     scopes = _notification_scopes(scope)
@@ -116,6 +124,10 @@ def _completed(scope, kind):
 async def shutdown():
 
     async def close():
+        global _monitor
+        if _monitor is not None:
+            await asyncio.to_thread(_monitor.stop)
+            _monitor = None
         try:
             results = await asyncio.gather(*(
                 manager.aclose() for manager in list(_operations.values())),
@@ -135,6 +147,15 @@ async def shutdown():
             _services.clear()
 
     await _finish_cleanup(close())
+
+
+def start_monitor():
+    from app.backends.ms_agent.skill_history import SkillHistoryMonitor
+    from app.backends.ms_agent.skills import _scopes_to_scan
+    global _monitor
+    if _monitor is None:
+        _monitor = SkillHistoryMonitor(service(), lambda: _scopes_to_scan(None), _changed)
+        _monitor.start()
 
 
 def recover():
@@ -173,7 +194,7 @@ def identify(skill_id):
     if effective.resolve() != expected:
         raise HTTPException(409,
                             'Another source currently supplies this Skill.')
-    for identity, row in service().installations(sdk).items():
+    for identity, row in service().installations(sdk, include_local=True).items():
         if row['runtime_skill_id'] == runtime_id:
             return scope, sdk, identity
     raise HTTPException(422, 'This Skill is not linked to an update source.')
@@ -183,7 +204,7 @@ def enrich(rows, scope):
     """No network or content hashing during normal list requests."""
     from app.backends.ms_agent.skills import _dec_src
     try:
-        records = service().installations(sdk_scope(scope))
+        records = service().installations(sdk_scope(scope), include_local=True)
     except SkillManagementError:
         return rows
     by_runtime = {
@@ -199,6 +220,10 @@ def enrich(rows, scope):
             skill.capabilities = {'can_link': True}
             continue
         identity, row = found
+        if not row['source']:
+            skill.capabilities = {'can_link': True, 'can_restore': bool(row.get('backup'))}
+            skill.backup_at = (row.get('backup') or {}).get('created_at')
+            continue
         skill.installation = {
             'id': identity,
             'source': row['source'],
@@ -328,11 +353,6 @@ def coordinated_mutation(scope_for, *, input_paths_for=None):
                                             input_paths=input_paths):
                     with skill_mutation(service().tree(sdk)):
                         result = function(*args, **kwargs)
-                    try:
-                        service().invalidate_local(sdk)
-                    except Exception:
-                        logger.warning("Failed to invalidate committed Skill metadata for %s",
-                                       scope, exc_info=True)
             except SkillManagementError as exc:
                 raise HTTPException(409, str(exc)) from exc
             else:

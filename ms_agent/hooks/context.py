@@ -73,16 +73,15 @@ def apply_hook_result_to_messages(
     return True
 
 
-def _attachment_to_meta_message(att: HookAttachment) -> Message:
+def hook_attachment_text(att: HookAttachment | dict) -> str:
+    """Render the same text for session estimates and the model request."""
+    if isinstance(att, dict):
+        att = HookAttachment(**att)
     content = att.content if isinstance(att.content, str) else '\n'.join(
         att.content)
     if att.type == 'hook_blocking_feedback':
-        return Message(role='user', content=f'Stop hook feedback:\n{content}')
-    if att.type == 'hook_stopped_continuation':
-        return Message(
-            role='user', content=f'[hook:{att.hook_event}]\n{content}')
-    prefix = f'[hook:{att.hook_event}]'
-    return Message(role='user', content=f'{prefix}\n{content}')
+        return f'Stop hook feedback:\n{content}'
+    return f'[hook:{att.hook_event}]\n{content}'
 
 
 def condense_hook_attachments_for_llm(
@@ -93,7 +92,7 @@ def condense_hook_attachments_for_llm(
         out.append(msg)
         attachments = getattr(msg, 'hook_attachments', None) or []
         for att in attachments:
-            out.append(_attachment_to_meta_message(att))
+            out.append(Message(role='user', content=hook_attachment_text(att)))
         if attachments:
             msg.hook_attachments = []
     return out

@@ -10,6 +10,9 @@ from app.backends.ms_agent import context
 
 @pytest.mark.asyncio
 async def test_manual_compaction_ownership_cancel_and_completion(monkeypatch):
+    log = Mock()
+    monkeypatch.setattr(context, '_check_input_owner', lambda _: log)
+    monkeypatch.setattr(context, 'status', lambda _: {'can_compact': True})
     ready = asyncio.Event()
     ready.set()
     entered = asyncio.Event()
@@ -34,9 +37,11 @@ async def test_manual_compaction_ownership_cancel_and_completion(monkeypatch):
         await asyncio.wait_for(entered.wait(), 1)
         with pytest.raises(Conflict):
             await context.start('sid')
+        rt.agent.context_operation = {'id': 'sdk', 'status': 'cancelled', 'trigger': 'manual'}
         rt.context_task.cancel()
         await asyncio.gather(rt.context_task, return_exceptions=True)
-        assert rt.context_state['status'] == 'cancelled'
+        assert rt.context_state == rt.agent.context_operation
+        log.record_context_operation.assert_not_called()
         assert rt.needs_rebuild and not rt.turn_lock.locked()
         rt.agent.update_context_snapshot.assert_not_called()
         release.set()
@@ -51,7 +56,10 @@ async def test_manual_compaction_ownership_cancel_and_completion(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_manual_compaction_failure_preserves_specific_reason(monkeypatch):
+async def test_manual_compaction_failure_omits_provider_body(monkeypatch):
+    log = Mock()
+    monkeypatch.setattr(context, '_check_input_owner', lambda _: log)
+    monkeypatch.setattr(context, 'status', lambda _: {'can_compact': True})
     ready = asyncio.Event()
     ready.set()
     driver = asyncio.create_task(asyncio.Event().wait())
@@ -66,9 +74,9 @@ async def test_manual_compaction_failure_preserves_specific_reason(monkeypatch):
     try:
         await context.start('sid')
         await rt.context_task
-        assert rt.context_state == {'status': 'failed', 'trigger': 'manual',
-                                    'error_type': 'RuntimeError',
-                                    'error': 'Fixture compaction provider unavailable'}
+        operation = {'id': rt.context_state['id'], 'trigger': 'manual', 'status': 'failed'}
+        log.record_context_operation.assert_called_once_with(operation)
+        assert rt.context_state == dict(operation, error_type='RuntimeError')
         assert rt.needs_rebuild and not rt.turn_lock.locked()
     finally:
         driver.cancel()

@@ -253,8 +253,10 @@ class OpenAI(LLM):
             tools = None
         return tools
 
-    @retry(max_attempts=LLM.retry_count, delay=3.0,
-           cancellation_owner=lambda self: self)
+    @retry(
+        max_attempts=LLM.retry_count,
+        delay=3.0,
+        cancellation_owner=lambda self: self)
     def generate(self,
                  messages: List[Message],
                  tools: Optional[List[Tool]] = None,
@@ -300,18 +302,21 @@ class OpenAI(LLM):
             for key, value in args.items()
             if key in parameters or key in THINKING_PARAM_KEYS
         }
-        completion = self._call_llm(messages, self.format_tools(tools), **args)
+        formatted_tools = self.format_tools(tools)
+        completion = self._call_llm(messages, formatted_tools, **args)
 
         # None inherits the configured total-call limit. Both 0 and 1
         # permit only the initial request; internal counters must not be negative.
         limit = self.max_continue_runs if max_continue_runs is None else max_continue_runs
         max_continue_runs = max(1, int(limit))
         if stream:
-            return self._stream_continue_generate(messages, completion, tools,
+            return self._stream_continue_generate(messages, completion,
+                                                  formatted_tools,
                                                   max_continue_runs - 1,
                                                   **args)
         else:
-            return self._continue_generate(messages, completion, tools,
+            return self._continue_generate(messages, completion,
+                                           formatted_tools,
                                            max_continue_runs - 1, **args)
 
     def _images_allowed(self) -> bool:
@@ -390,11 +395,19 @@ class OpenAI(LLM):
         def create(messages, **params):
             resource = self.client.chat.completions
             if is_streaming:
-                return self._track_stream(resource.create(
-                    model=self.model, messages=messages, tools=tools, **params))
+                return self._track_stream(
+                    resource.create(
+                        model=self.model,
+                        messages=messages,
+                        tools=tools,
+                        **params))
             return create_owned_response(
-                resource, self, model=self.model, messages=messages,
-                tools=tools, **params)
+                resource,
+                self,
+                model=self.model,
+                messages=messages,
+                tools=tools,
+                **params)
 
         return create_with_vision_fallback(
             lambda messages, **kw: create_with_thinking_fallback(
@@ -1004,8 +1017,11 @@ class OpenAI(LLM):
         # the refusal reached the caller raw.
         response = create_with_thinking_fallback(
             lambda **kw: create_owned_response(
-                self._responses_client.responses, self,
-                model=self.model, input=input_items, **kw),
+                self._responses_client.responses,
+                self,
+                model=self.model,
+                input=input_items,
+                **kw),
             self._responses_client,
             self.model,
             logger,
@@ -1061,8 +1077,11 @@ class OpenAI(LLM):
 
         stream = create_with_thinking_fallback(
             lambda **kw: create_owned_stream(
-                self._responses_client.responses, self,
-                model=self.model, input=input_items, **kw),
+                self._responses_client.responses,
+                self,
+                model=self.model,
+                input=input_items,
+                **kw),
             self._responses_client,
             self.model,
             logger,
@@ -1077,7 +1096,7 @@ class OpenAI(LLM):
         )
         streamed_text = ''
         final_response = None
-        response_error_msg = ''
+        response_failed = False
         reasoning_parts: List[str] = []
 
         for event in stream:
@@ -1111,10 +1130,7 @@ class OpenAI(LLM):
                 final_response = getattr(event, 'response', None)
 
             elif event_type == 'response.failed':
-                failed_response = getattr(event, 'response', None)
-                failed_error = getattr(failed_response, 'error', None)
-                response_error_msg = getattr(failed_error, 'message',
-                                             '') or str(failed_error)
+                response_failed = True
 
         if final_response:
             if not reasoning_parts:
@@ -1137,10 +1153,9 @@ class OpenAI(LLM):
                 getattr(final_response, 'usage', None),
                 model=getattr(self, 'model', ''))
             yield current_message
-        elif response_error_msg:
-            logger.error(f'Responses API failed: {response_error_msg}')
-            raise RuntimeError(
-                f'Responses API call failed: {response_error_msg}')
+        elif response_failed:
+            # Provider error bodies may echo credentials or request data.
+            raise RuntimeError('Responses API call failed')
 
     def _format_input_message(self,
                               messages: List[Message]) -> List[Dict[str, Any]]:

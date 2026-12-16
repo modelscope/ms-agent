@@ -686,6 +686,19 @@ describe('serial input admission', () => {
     })
   })
 
+  it('starts a new steering burst after the created session returns to idle', async () => {
+    await withInputSubmitter(initialChatState(), async control => {
+      vi.mocked(api.submitInput).mockImplementation(async req => receiptFor(req, control.state))
+      const request: AgentInput = { delivery: 'steer', message: { role: 'user', content: 'first' } }
+      const { session_id, project_id, cursor } = await control.submit(request)
+      control.state = { ...initialChatState(), cursor }
+      const next = { ...request, session_id, project_id }
+      const [fresh, correction] = await Promise.all([control.submit(next), control.submit(next)])
+      expect(fresh.input.request.expected_input_id).toBeUndefined()
+      expect(correction.input.request.expected_input_id).toBe(fresh.input.input_id)
+    })
+  })
+
   it('creates a new session once for a queued burst without recapturing the turn', async () => {
     await withInputSubmitter(initialChatState(), async control => {
       const request: AgentInput = { project_id: 'test-new-session-burst', delivery: 'queue', message: { role: 'user', content: 'same new message' } }

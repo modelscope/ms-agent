@@ -108,21 +108,22 @@ export function SkillUpdatePanel({
   }
 
   const item = plan?.items[0]
+  const backupAt = skill.installation?.backup_at ?? skill.backup_at
   const modified = item && item.local_status !== 'clean'
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-auto px-5 py-5 sm:px-7">
-        {item && (
+        {item?.source && (
           <p className="mb-4 break-all text-xs text-msa-text-3">
             {item.source.provider === 'github' ? 'GitHub' : 'ModelScope'} ·{' '}
             {item.source.repository}
           </p>
         )}
-        {kind === 'restore' && skill.installation?.backup_at && (
+        {kind === 'restore' && backupAt && (
           <p className="mb-4 text-xs text-msa-text-3">
             {s.restoreTarget.replace(
               '{date}',
-              new Date(skill.installation.backup_at).toLocaleString()
+              new Date(backupAt).toLocaleString()
             )}
           </p>
         )}
@@ -201,14 +202,16 @@ export function SkillUpdatePanel({
                     <Spin size="small" />
                   </div>
                 ))}
-              {modified && (
+              {kind === 'restore' ? (
+                <p className="mb-4 text-sm text-msa-text-2">{s.restoreNotice}</p>
+              ) : modified && (
                 <p className="mt-5 border-l-2 border-msa-line-2 pl-3 text-sm text-msa-text-2">
                   {item.local_status === 'unknown'
                     ? s.unknownBaseline
                     : s.overwriteNotice}
                 </p>
               )}
-              <SkillSourceDetails source={item.source} />
+              {item.source && <SkillSourceDetails source={item.source} />}
             </>
           )
         )}

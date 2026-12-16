@@ -688,7 +688,17 @@ function appendStepPart(parts: AgentPart[], meta: Record<string, unknown>): void
   }
   if (meta.kind === CONTEXT_COMPACTION) {
     // No tool merge, placeholder sweep or workspace notification for upkeep.
-    parts.push({ kind: "step", step: { kind: CONTEXT_COMPACTION, meta } });
+    const index = meta.operation_id ? parts.findIndex(
+      p => p.kind === "step" && p.step.kind === CONTEXT_COMPACTION &&
+        p.step.meta.operation_id === meta.operation_id
+    ) : -1;
+    if (meta.status === "not_needed") {
+      if (index >= 0) parts.splice(index, 1);
+      return;
+    }
+    const part: AgentPart = { kind: "step", step: { kind: CONTEXT_COMPACTION, meta } };
+    if (index >= 0) parts[index] = part;
+    else parts.push(part);
     return;
   }
   // "Still writing this call" placeholders: one per tool-call index, updated in

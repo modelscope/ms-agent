@@ -8,6 +8,7 @@ import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { MemoryItem, MemoryStatus, Project } from '~/lib/types'
 import { WidgetCard } from './WidgetCard'
+import { memoryErrorMessage } from '~/components/project/MemoryModelConfig'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import MemoryIcon from '~/assets/icons/memory.svg?react'
 import DeleteIcon from '~/assets/icons/delete.svg?react'
@@ -232,11 +233,8 @@ function MemoryCardContent({ project }: Props) {
           <p className="m-0 text-xs font-medium text-msa-text-danger">
             {t.widgets.memoryLoadFailed}
           </p>
-          {/* The backend's own reason, verbatim — it names the actual cause
-              (identity mismatch, missing local model, …), the only thing that
-              tells the user what to go fix. */}
           <p className="m-0 mt-1 text-xs leading-relaxed break-words text-msa-text-3">
-            {status?.error?.message || error}
+            {status?.error ? memoryErrorMessage(status.error, t.personalization) : error}
           </p>
           {mismatch && (
             /* The mismatch's remedy: start over with the current embedder.
