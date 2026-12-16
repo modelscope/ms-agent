@@ -858,18 +858,16 @@ async def test_timing_runtime(timed_conversation, managed, boundary):
 
 @pytest.mark.asyncio
 async def test_turn_frame_displays_only_typed_text_with_attachments(timed_conversation):
+    from contextlib import aclosing
     from app.backends.ms_agent import chat
-    from app.schemas.chat import ChatMessage
+    from app.schemas.chat import ChatRequest
 
-    c = timed_conversation.conversation
-    msg = ChatMessage(role='user', content='Read this', files=[{'name': 'a.csv', 'path': 'user_files/a.csv'}])
-    prompt, attachments = chat._compose_turn(msg)
-    rt, _, _, sent = await chat._start_turn(c.project, c.session, msg, prompt, attachments)
-    try:
-        assert 'user_files/a.csv' in sent
-        assert json.loads(chat._turn_frame(rt)['data'])['meta']['user']['content'] == msg.content
-    finally:
-        rt.turn_lock.release()
+    req = ChatRequest(session_id=timed_conversation.conversation.session.id, message={
+        'role': 'user', 'content': 'Read this', 'files': [{'name': 'a.csv', 'path': 'user_files/a.csv'}]})
+    async with asyncio.timeout(2), aclosing(chat.run_turn(req)) as stream:
+        events = (json.loads(frame['data']) async for frame in stream)
+        turn = await anext(event async for event in events if event['type'] == 'turn')
+        assert turn['meta']['user']['content'] == 'Read this'
 
 
 @pytest.mark.asyncio

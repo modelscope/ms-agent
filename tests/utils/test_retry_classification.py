@@ -40,11 +40,8 @@ def test_http_status_extraction(exc, expected):
 
 
 def test_wrapped_provider_error_omits_response_body():
-    try:
-        raise _ApiError('private response', 401)
-    except _ApiError as cause:
-        error = RuntimeError(f'Upstream failed: {cause}')
-        error.__cause__ = cause
+    error = RuntimeError('Upstream failed: private response')
+    error.__cause__ = _ApiError('private response', 401)
     assert exception_summary(error) == '_ApiError: HTTP 401'
 
 

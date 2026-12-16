@@ -688,27 +688,14 @@ describe('serial input admission', () => {
 
   it('starts a new steering burst after the created session returns to idle', async () => {
     await withInputSubmitter(initialChatState(), async control => {
+      vi.mocked(api.submitInput).mockImplementation(async req => receiptFor(req, control.state))
       const request: AgentInput = { delivery: 'steer', message: { role: 'user', content: 'first' } }
-      const first = control.submit(request)
-      const initial = await control.call(0)
-      initial.response.resolve(receiptFor(initial.request, control.state))
-      await first
-      control.state = reduceConversation(control.state, {
-        type: 'snapshot', cursor: 'receipt:10', running: false, turn_id: null, pending: [],
-        history: [{ role: 'user', content: 'first', message_id: initial.request.input_id },
-          { role: 'assistant', content: 'done' }]
-      })
-      const next = { ...request, session_id: 'created-session', project_id: 'test-project' }
-      const second = control.submit(next)
-      const third = control.submit(next)
-      const fresh = await control.call(1)
-      expect(fresh.request.expected_input_id).toBeUndefined()
-      fresh.response.resolve(receiptFor(fresh.request, control.state))
-      await second
-      const correction = await control.call(2)
-      expect(correction.request.expected_input_id).toBe(fresh.request.input_id)
-      correction.response.resolve(receiptFor(correction.request, control.state))
-      await third
+      const { session_id, project_id, cursor } = await control.submit(request)
+      control.state = { ...initialChatState(), cursor }
+      const next = { ...request, session_id, project_id }
+      const [fresh, correction] = await Promise.all([control.submit(next), control.submit(next)])
+      expect(fresh.input.request.expected_input_id).toBeUndefined()
+      expect(correction.input.request.expected_input_id).toBe(fresh.input.input_id)
     })
   })
 

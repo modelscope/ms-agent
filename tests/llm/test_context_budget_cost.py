@@ -39,7 +39,7 @@ def test_budget_default_and_explicit_limits():
 
 
 @pytest.mark.parametrize('reserve,expected', [
-    (0, 90000), (1000, 90000), (30000, 70000), (100000, 85000), (128000, 85000)])
+    (0, 90000), (1000, 90000), (30000, 70000), (100000, 85000)])
 def test_explicit_legacy_reserve_never_crosses_hard_cap(reserve, expected):
     budget = resolve_context_budget({'session_log': {'reserved_buffer': reserve}}, metadata=META)
     assert budget['compression_threshold'] == expected

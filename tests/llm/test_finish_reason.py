@@ -178,8 +178,7 @@ def test_continuation_reports_last_call_not_previous_truncation(
                     messages[-1] = message
             result = snapshots[-1]
             assert all(m.finish_reason == '' for m in snapshots[:-1])
-    assert call.call_count == 3
-    assert all(c.args[1] == engine.format_tools(tools) for c in call.call_args_list)
+    assert [c.args[1] for c in call.call_args_list] == [engine.format_tools(tools)] * 3
     assert result.content == 'ABC'
     assert result.finish_reason == (last_reason or '')
     assert result.completion_tokens == 3 * 2048
