@@ -1,6 +1,7 @@
 """File-backed personalization: the inputs write real files + one-time
 migration of the legacy locations (settings field / sidecar / project field)."""
 import json
+import os
 
 import pytest
 
@@ -80,14 +81,19 @@ def test_instruction_conflict_preserves_latest_content(fresh_home, tmp_path, kin
     from app.backends.ms_agent.common import pm
 
     scope = "global"
+    path = fresh_home / "AGENTS.md"
     if kind == "project":
         folder = tmp_path / "instruction-project"
         folder.mkdir()
         project = pm().open_folder(str(folder))
         scope = f"project:{project.id}"
+        path = folder / ".ms_agent" / "AGENTS.md"
     instructions.upsert_instruction(scope, InstructionUpsert(content="original"))
     baseline = instructions.get_instruction(scope).content
-    instructions.upsert_instruction(scope, InstructionUpsert(content="external"))
+    # An external editor can change the content without changing size or mtime.
+    st = path.stat()
+    path.write_bytes(path.read_bytes().replace(b"original", b"external"))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
     with pytest.raises(Conflict):
         instructions.upsert_instruction(scope, InstructionUpsert(
             content="draft", expected_content=baseline))
