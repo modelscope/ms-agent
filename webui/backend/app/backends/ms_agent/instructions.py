@@ -63,7 +63,7 @@ def _parse_scope(scope: str) -> tuple[str, str | None]:
 @locked(lambda wf: Path(home()) / ".prompt-files")
 def _global_read(wf) -> tuple[str, str]:
     """(full text, user region) of the global AGENTS.md after migration."""
-    text = wf.read_home_file(_NAME)
+    text = wf.read_home_file(_NAME, fresh=True)
     user_region = wf.get_free_region(text)
     if not user_region.strip():
         # One-time migration: move the legacy settings field into the file.

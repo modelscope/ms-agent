@@ -95,7 +95,7 @@ def wrap_block(tag: str, source: str, body: str) -> str:
 # ── cached raw reads ─────────────────────────────────────────────────────────
 
 
-def _read_raw(path: Path) -> str:
+def _read_raw(path: Path, *, fresh: bool = False) -> str:
     """mtime-cached raw read; '' when missing/unreadable."""
     key = str(path)
     try:
@@ -103,7 +103,7 @@ def _read_raw(path: Path) -> str:
     except OSError:
         _read_cache.pop(key, None)
         return ''
-    cached = _read_cache.get(key)
+    cached = None if fresh else _read_cache.get(key)
     if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         return cached[2]
     try:
@@ -405,18 +405,20 @@ def set_free_region(text: str, new_free: str) -> str:
 # ── raw file access (shared by UI backends; same ensure/rebuild semantics) ──
 
 
-def read_home_file(name: str) -> str:
+def read_home_file(name: str, *, fresh: bool = False) -> str:
     """Raw text of a home workspace file (SOUL/AGENTS/PROFILE), after the
-    ensure/rebuild pass. '' when missing."""
+    ensure/rebuild pass. '' when missing. Use ``fresh`` to refresh the cache
+    from disk before comparing edits that may share a size and mtime."""
     ensure_home_files()
-    return _read_raw(global_home() / name)
+    return _read_raw(global_home() / name, fresh=fresh)
 
 
 @locked(lambda name, text: global_home() / '.prompt-files')
 def write_home_file(name: str, text: str) -> None:
-    """Atomic write of a home workspace file. The mtime bump makes the next
-    agent round pick the change up through the content compare."""
-    atomic_write_text(global_home() / name, text)
+    """Atomically replace a home file and invalidate its cached prompt text."""
+    path = global_home() / name
+    atomic_write_text(path, text)
+    _read_cache.pop(str(path), None)
 
 
 #: AGENTS.md has no managed block; the same splitter degrades to (R0, '', R2).
