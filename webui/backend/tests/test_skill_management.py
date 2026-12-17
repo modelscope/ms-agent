@@ -47,6 +47,8 @@ class Source:
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    monkeypatch.setattr('ms_agent.config.skills_manager.global_standard_skills_tree',
+                        lambda: tmp_path / 'standard')
     monkeypatch.setattr(settings, 'ms_agent_llm_model', '')
     root = tmp_path / 'upstream' / 'fixture'
     root.mkdir(parents=True)
@@ -140,6 +142,38 @@ def test_api_collection_preview_selection_and_individual_sources(api, monkeypatc
     skill = next(s for s in installed if s['name'] == 'fixture')
     assert skill['installation']['source']['registry_id'] == '@fixture/skills'
     assert 'kind' not in skill['installation']['source']
+
+
+@pytest.mark.parametrize('project_scope', [False, True])
+def test_api_local_edit_restore_consumes_recovery(api, project_scope):
+    client, source = api
+    scope = ('project:' + client.get('/api/projects').json()['data'][0]['id']
+             if project_scope else 'global')
+    skill = install(client, scope)
+    sid = skill['id']
+    path = management.service().tree(management.sdk_scope(scope)) / 'fixture/SKILL.md'
+    original = path.read_bytes()
+    path.write_bytes(original + b'\nLocal changes')
+    operation(client, client.post('/api/skills/update-checks', json={
+        'scope': scope, 'force': True
+    }))
+    modified = client.get('/api/skills/' + sid).json()['data']
+    assert modified['update']['local_status'] == 'modified'
+    assert modified['update']['remote_status'] == 'current'
+    assert modified['capabilities']['can_restore']
+    assert not modified['installation']['backup_at']
+    plan = operation(client, client.post(f'/api/skills/{sid}/restore-plans'))['result']
+    assert operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+        'request_id': 'local-restore', 'local_changes_policy': 'replace'
+    }))['status'] == 'succeeded'
+    assert path.read_bytes() == original
+    restored = client.get('/api/skills/' + sid).json()['data']
+    assert restored['update']['local_status'] == 'clean'
+    assert not restored['capabilities']['can_restore']
+    assert not restored['installation']['backup_at']
+    again = operation(client, client.post(f'/api/skills/{sid}/restore-plans'))
+    assert again['status'] == 'failed'
+    assert again['error']['code'] == 'BACKUP_MISSING'
 
 
 def test_api_install_update_local_replace_restore_and_delete(api, monkeypatch):
@@ -314,6 +348,298 @@ def test_project_scope_and_legacy_link_api(api, local_name, local_text):
     assert client.get(
         '/api/skills/'
         + legacy['id']).json()['data']['capabilities']['can_update']
+
+
+@pytest.mark.parametrize('project_scope', [False, True])
+def test_api_replaces_existing_skill_source(api, monkeypatch, project_scope):
+    client, provider = api
+    scope = ('project:' + client.get('/api/projects').json()['data'][0]['id']
+             if project_scope else 'global')
+    skill = install(client, scope)
+    assert skill['capabilities']['can_link']
+    assert skill['update']['remote_status'] == 'unchecked'
+    assert not skill['capabilities']['can_restore']
+    original_resolve = provider.resolve
+
+    async def resolve(value):
+        return replace(await original_resolve(value), repository='other/skills',
+                       url='https://github.com/other/skills')
+
+    monkeypatch.setattr(provider, 'resolve', resolve)
+    source_path = provider.root / 'fixture/SKILL.md'
+    source_path.write_text(source_path.read_text().replace('Original', 'Replacement'))
+    preview = operation(client, client.post('/api/skills/sources/inspect', json={
+        'scope': scope, 'source': 'https://github.com/other/skills'
+    }))['result']
+    plan = operation(client, client.post(f"/api/skills/{skill['id']}/link-plans", json={
+        'source_snapshot_id': preview['id'], 'candidate_id': preview['candidates'][0]['id']
+    }))['result']
+    assert plan['items'][0]['installation_id'] == skill['installation']['id']
+    diff = client.get(f"/api/skills/plans/{plan['id']}/diff", params={
+        'item_id': plan['items'][0]['id'], 'path': 'SKILL.md'
+    }).json()['data']['diff']
+    assert '+Replacement' in diff and '-Original' in diff
+    assert operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+        'request_id': 'relink'
+    }))['status'] == 'succeeded'
+    linked = client.get('/api/skills/' + skill['id']).json()['data']
+    assert linked['installation']['id'] == skill['installation']['id']
+    assert linked['installation']['source']['repository'] == 'other/skills'
+    assert linked['capabilities']['can_link'] and linked['capabilities']['can_restore']
+    restore = operation(client, client.post(f"/api/skills/{skill['id']}/restore-plans"))['result']
+    assert operation(client, client.post(f"/api/skills/plans/{restore['id']}/apply", json={
+        'request_id': 'restore'
+    }))['status'] == 'succeeded'
+    restored = client.get('/api/skills/' + skill['id']).json()['data']
+    assert restored['installation']['source']['repository'] == 'fixture/skills'
+    assert not restored['capabilities']['can_restore']
+    assert not restored['installation']['backup_at']
+    again = operation(client, client.post(f"/api/skills/{skill['id']}/restore-plans"))
+    assert again['error']['code'] == 'BACKUP_MISSING'
+
+
+def _link_plan(client, skill):
+    preview = operation(client, client.post('/api/skills/sources/inspect', json={
+        'scope': skill['scope'], 'source': 'https://github.com/fixture/skills'
+    }))
+    assert preview['status'] == 'succeeded', preview
+    snapshot = preview['result']
+    prepared = operation(client, client.post(f"/api/skills/{skill['id']}/link-plans", json={
+        'source_snapshot_id': snapshot['id'], 'candidate_id': snapshot['candidates'][0]['id']
+    }))
+    assert prepared['status'] == 'succeeded', prepared
+    return prepared['result']
+
+
+def _local_link_skill(api, tmp_path, origin, local_text='Local edits', enabled=True):
+    from ms_agent.config.skills_manager import SkillsConfigManager
+
+    client, provider = api
+    root = tmp_path / ('standard' if origin == 'standard' else 'legacy')
+    shutil.copytree(provider.root / 'fixture', root / 'fixture')
+    path = root / 'fixture/SKILL.md'
+    path.write_text(path.read_text().replace('Original', local_text))
+    sibling = root / 'sibling'
+    sibling.mkdir()
+    (sibling / 'SKILL.md').write_text('---\nname: sibling\ndescription: Kept\n---\nSibling')
+    config = SkillsConfigManager(management.home())
+    if origin != 'standard':
+        config.add_source(str(root))
+    config.set_skill_enabled('fixture', enabled)
+    management._changed('global')
+    skill = next(s for s in client.get('/api/skills', params={'scope': 'global'}).json()['data']
+                 if s['name'] == 'fixture')
+    assert skill['origin'] == origin
+    return skill, root, config
+
+
+def _content_link_skill(client, enabled):
+    from app.schemas.skill import SkillCreate
+
+    # The sidecar name, not frontmatter embedded in its body, is the identity.
+    content = '---\nname: not-fixture\ndescription: Local\n---\nContent instructions'
+    response = client.post('/api/skills', json={
+        'name': 'fixture', 'kind': SkillCreate.model_fields['kind'].default,
+        'content': content, 'scope': 'global', 'enabled': enabled,
+    })
+    assert response.status_code == 201, response.text
+    return response.json()['data'], content
+
+
+@pytest.mark.parametrize('origin', ['standard', 'legacy-path'])
+@pytest.mark.parametrize('local_text,enabled', [('Original', False), ('Local edits', True)])
+def test_api_links_unmanaged_directory_without_mutating_original(
+        api, tmp_path, origin, local_text, enabled):
+    client, provider = api
+    skill, root, config = _local_link_skill(api, tmp_path, origin, local_text, enabled)
+    detail = client.get('/api/skills/' + skill['id']).json()['data']
+    for row in (skill, detail):
+        assert row['capabilities']['can_link']
+        assert not row['capabilities'].get('can_check', False)
+        assert not row['capabilities'].get('can_update', False)
+    tree = management.service().tree(management.sdk_scope('global'))
+    target = tree / 'fixture'
+    config_path = Path(management.home()) / 'skills.json'
+    original, managed = _bundle_tree_bytes(root), _bundle_tree_bytes(tree)
+    config_before = config_path.read_bytes()
+    sources = config.list_explicit_sources()
+    plan = _link_plan(client, detail)
+    assert _bundle_tree_bytes(root) == original
+    assert _bundle_tree_bytes(tree) == managed and not target.exists()
+    assert config_path.read_bytes() == config_before
+    assert not management.service().installations(management.sdk_scope('global'))
+    assert bool(plan['items'][0]['changes']) == (local_text != 'Original')
+    if local_text != 'Original':
+        diff = client.get(f"/api/skills/plans/{plan['id']}/diff", params={
+            'item_id': plan['items'][0]['id'], 'path': 'SKILL.md'
+        }).json()['data']['diff']
+        assert '-Local edits' in diff and '+Original' in diff
+    applied = operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+        'request_id': 'link-directory', 'local_changes_policy': 'replace'
+    }))
+    assert applied['status'] == 'succeeded', applied
+    # Even a zero-diff link must install a real managed copy, not only metadata.
+    assert _bundle_tree_bytes(target) == _bundle_tree_bytes(provider.root / 'fixture')
+    assert _bundle_tree_bytes(root) == original
+    linked = client.get('/api/skills/' + skill['id']).json()['data']
+    assert linked['origin'] == 'managed' and linked['installation']
+    assert linked['enabled'] is enabled
+    assert linked['capabilities']['can_check'] and linked['capabilities']['can_update']
+    current_sources = config.list_explicit_sources()
+    assert all(source in current_sources for source in sources)
+    if origin == 'legacy-path':
+        assert current_sources == [*sources, str(target)]
+    rows = client.get('/api/skills', params={'scope': 'global'}).json()['data']
+    assert len([s for s in rows if s['name'] == 'fixture']) == 1
+    assert next(s for s in rows if s['name'] == 'sibling')['origin'] == origin
+    assert not (tree / 'sibling').exists()
+
+
+@pytest.mark.parametrize('enabled,failure', [(True, 'abort'), (False, 'cancel')])
+def test_api_links_content_only_after_confirmation(api, enabled, failure):
+    from app.backends.ms_agent import sidecar
+
+    client, provider = api
+    skill, content = _content_link_skill(client, enabled)
+    listed = next(s for s in client.get('/api/skills', params={'scope': 'global'}).json()['data']
+                  if s['id'] == skill['id'])
+    detail = client.get('/api/skills/' + skill['id']).json()['data']
+    for row in (listed, detail):
+        assert row['origin'] == 'content' and row['capabilities']['can_link']
+        assert not row['capabilities'].get('can_check', False)
+        assert not row['capabilities'].get('can_update', False)
+    tree = management.service().tree(management.sdk_scope('global'))
+    config_path = Path(management.home()) / 'skills.json'
+    managed, config_before = _bundle_tree_bytes(tree), config_path.read_bytes()
+    records = sidecar.section('skills')
+    plan = _link_plan(client, detail)
+    assert sidecar.section('skills') == records
+    assert _bundle_tree_bytes(tree) == managed and not (tree / 'fixture').exists()
+    assert config_path.read_bytes() == config_before
+    diff = client.get(f"/api/skills/plans/{plan['id']}/diff", params={
+        'item_id': plan['items'][0]['id'], 'path': 'SKILL.md'
+    }).json()['data']['diff']
+    assert '-Content instructions' in diff and '-name: not-fixture' in diff and '+Original' in diff
+    if failure == 'abort':
+        failed = operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+            'request_id': 'unconfirmed-content'
+        }))
+        assert failed['status'] == 'failed', failed
+        assert failed['result'][0]['error']['code'] == 'BASELINE_UNKNOWN'
+    else:
+        manager = management.operations()
+
+        async def occupy():
+            for _ in range(4):
+                await manager.semaphore.acquire()
+
+        client.portal.call(occupy)
+        try:
+            queued = client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+                'request_id': 'cancel-content', 'local_changes_policy': 'replace'
+            }).json()['data']
+            assert queued['status'] == 'queued'
+            cancelled = client.delete('/api/skills/operations/' + queued['id']).json()['data']
+            assert cancelled['status'] == 'cancelled'
+        finally:
+            for _ in range(4):
+                client.portal.call(manager.semaphore.release)
+    assert sidecar.section('skills') == records
+    assert client.get('/api/skills/' + skill['id']).json()['data']['content'] == content
+    assert _bundle_tree_bytes(tree) == managed
+    assert config_path.read_bytes() == config_before
+    assert not management.service().installations(management.sdk_scope('global'))
+    applied = operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+        'request_id': 'confirm-content', 'local_changes_policy': 'replace'
+    }))
+    assert applied['status'] == 'succeeded', applied
+    assert skill['id'] not in sidecar.section('skills')
+    rows = [s for s in client.get('/api/skills', params={'scope': 'global'}).json()['data']
+            if s['name'] == 'fixture']
+    assert len(rows) == 1
+    linked = client.get('/api/skills/' + rows[0]['id']).json()['data']
+    assert linked['origin'] == 'managed' and linked['installation']
+    assert linked['enabled'] is enabled
+    assert linked['capabilities']['can_check'] and linked['capabilities']['can_update']
+    assert _bundle_tree_bytes(tree / 'fixture') == _bundle_tree_bytes(provider.root / 'fixture')
+
+
+def test_content_link_recovers_interrupted_metadata_cleanup(api, monkeypatch):
+    from app.backends.ms_agent import sidecar
+
+    client, _ = api
+    skill, _ = _content_link_skill(client, False)
+    plan = _link_plan(client, skill)
+    drop = sidecar.drop
+
+    def interrupted(*args):
+        monkeypatch.setattr(sidecar, 'drop', drop)
+        raise OSError('Interrupted metadata cleanup')
+
+    monkeypatch.setattr(sidecar, 'drop', interrupted)
+    applied = operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+        'request_id': 'interrupted-link', 'local_changes_policy': 'replace'
+    }))
+    assert applied['status'] == 'failed'
+    assert sidecar.get('skills', skill['id']) is not None
+    management.service().recover(management.sdk_scope('global'))
+    assert sidecar.get('skills', skill['id']) is None
+    result = operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+        'request_id': 'retry-link', 'local_changes_policy': 'replace'
+    }))
+    assert result['status'] == 'succeeded'
+    rows = [s for s in client.get('/api/skills', params={'scope': 'global'}).json()['data']
+            if s['name'] == 'fixture']
+    assert len(rows) == 1 and rows[0]['installation'] and not rows[0]['enabled']
+
+
+@pytest.mark.parametrize('origin,mutation', [
+    ('standard', 'file'), ('legacy-path', 'file'), ('legacy-path', 'source'),
+    ('content', 'edit'), ('content', 'delete'),
+])
+def test_api_rejects_stale_unmanaged_link_without_losing_user_data(api, tmp_path, origin, mutation):
+    from app.backends.ms_agent import sidecar
+
+    client, _ = api
+    if origin == 'content':
+        skill, _ = _content_link_skill(client, False)
+    else:
+        skill, root, config = _local_link_skill(api, tmp_path, origin)
+    plan = _link_plan(client, skill)
+    if mutation == 'file':
+        path = root / 'fixture/SKILL.md'
+        path.write_text(path.read_text() + '\nUser edit after preview')
+    elif mutation == 'source':
+        switched = tmp_path / 'switched'
+        shutil.copytree(root / 'fixture', switched / 'fixture')
+        config.add_source(str(switched))
+        management._changed('global')
+    elif mutation == 'edit':
+        assert client.patch('/api/skills/' + skill['id'], json={
+            'content': 'Changed after preview'
+        }).status_code == 200
+    else:
+        assert client.delete('/api/skills/' + skill['id']).status_code == 200
+    config_path = Path(management.home()) / 'skills.json'
+    config_before, records = config_path.read_bytes(), sidecar.section('skills')
+    originals = _bundle_tree_bytes(root) if origin != 'content' else None
+    tree = management.service().tree(management.sdk_scope('global'))
+    managed = _bundle_tree_bytes(tree)
+    failed = operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
+        'request_id': 'stale-link', 'local_changes_policy': 'replace'
+    }))
+    assert failed['status'] == 'failed', failed
+    assert failed['result'][0]['error']['code'] == 'PLAN_STALE', failed
+    assert _bundle_tree_bytes(tree) == managed and not (tree / 'fixture').exists()
+    assert not management.service().installations(management.sdk_scope('global'))
+    assert config_path.read_bytes() == config_before
+    assert sidecar.section('skills') == records
+    if origin != 'content':
+        assert _bundle_tree_bytes(root) == originals
+    if mutation == 'source':
+        assert _bundle_tree_bytes(switched) == {
+            'fixture/' + path: data for path, data in _bundle_tree_bytes(root / 'fixture').items()
+        }
 
 
 def test_download_does_not_block_lists_and_can_be_cancelled(api, monkeypatch):

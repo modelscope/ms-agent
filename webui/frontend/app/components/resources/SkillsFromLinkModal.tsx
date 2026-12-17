@@ -25,6 +25,7 @@ export function SkillsFromLinkModal({
   onClose,
   onImported,
   linkSkill,
+  initialSource,
   onPrepared
 }: {
   open: boolean
@@ -32,17 +33,17 @@ export function SkillsFromLinkModal({
   onClose: () => void
   onImported: () => void
   linkSkill?: Skill
+  initialSource?: string
   onPrepared?: (plan: SkillPlan) => void
 }) {
   const { t } = useT()
   const s = t.skillManagement
   const { message } = App.useApp()
   const operation = useSkillOperation()
-  const [source, setSource] = useState('')
+  const storedSource = linkSkill?.installation?.source
+  const sourceUrl = initialSource ?? storedSource?.url ?? ''
+  const [source, setSource] = useState(sourceUrl)
   const [target, setTarget] = useState<Scope>(scope)
-  const [locations, setLocations] = useState<{ value: Scope; label: string }[]>(
-    []
-  )
   const [preview, setPreview] = useState<SkillSourcePreview | null>(null)
   const [selected, setSelected] = useState<string[]>([])
   const [plan, setPlan] = useState<SkillPlan | null>(null)
@@ -54,13 +55,15 @@ export function SkillsFromLinkModal({
     SkillOperation['status'] | null
   >(null)
   const [error, setError] = useState('')
+  const [editingSource, setEditingSource] = useState(initialSource !== undefined)
   const attempt = useRef(0)
   const busy = phase !== null
+  const linkedSource = !editingSource && linkSkill && storedSource
 
   useEffect(() => {
     attempt.current++
     if (!open) return
-    setSource('')
+    setSource(sourceUrl)
     setTarget(scope)
     setPreview(null)
     setPlan(null)
@@ -69,34 +72,24 @@ export function SkillsFromLinkModal({
     setPhase(null)
     setApplyStatus(null)
     setError('')
-    let disposed = false
-    api
-      .listProjects()
-      .then((projects) => {
-        if (!disposed)
-          setLocations([
-            { value: 'global', label: t.resources.globalSkills },
-            ...projects.map((p) => ({
-              value: `project:${p.id}` as Scope,
-              label: p.name
-            }))
-          ])
-      })
-      .catch(() => {})
+    setEditingSource(initialSource !== undefined)
     return () => {
-      disposed = true
       attempt.current++
     }
-  }, [open, scope, linkSkill?.id])
+  }, [open, scope, linkSkill?.id, sourceUrl, initialSource])
 
   async function inspect() {
     if (!source.trim() || busy) return
+    await resolveSource(source, target)
+  }
+
+  async function resolveSource(value: string, targetScope: Scope) {
     const current = ++attempt.current
     setPhase('resolving')
     setError('')
     try {
       const next = await operation.run(() =>
-        api.inspectSkillSource(target, source.trim())
+        api.inspectSkillSource(targetScope, value.trim())
       )
       if (current !== attempt.current) return
       setPreview(next)
@@ -185,6 +178,7 @@ export function SkillsFromLinkModal({
   const selectable =
     preview?.candidates.filter((c) => !c.conflict && !c.error) ?? []
   const collection = preview && 'kind' in preview.source ? preview.source : null
+  const displayedSource = preview?.source ?? linkedSource
   const selectedNames = new Set(
     preview?.candidates
       .filter((c) => selected.includes(c.id))
@@ -222,7 +216,7 @@ export function SkillsFromLinkModal({
   return (
     <Modal
       open={open}
-      title={linkSkill ? s.linkSource : s.fromLink}
+      title={linkedSource ? s.sourceDetails : initialSource !== undefined ? s.editSource : linkSkill ? s.linkSource : s.fromLink}
       onCancel={close}
       destroyOnHidden
       width={560}
@@ -236,44 +230,46 @@ export function SkillsFromLinkModal({
       }}
       footer={
         <div className="flex flex-wrap justify-end gap-2">
-          <Button onClick={close}>{s.cancel}</Button>
-          <MsaButton
-            variant="primary"
-            loading={busy}
-            disabled={preview ? !remaining : !source.trim()}
-            onClick={preview ? install : inspect}
-          >
-            {phase === 'applying'
-              ? s.installing
-              : preview && !linkSkill
-                ? results.some((r) => r.status === 'failed')
-                  ? s.retryFailed
-                  : selected.length > 1
-                    ? s.installCount.replace('{count}', String(remaining))
-                    : s.install
-                : s.continue}
-          </MsaButton>
+          <Button onClick={close}>{linkedSource ? s.close : s.cancel}</Button>
+          {!linkedSource && (
+            <MsaButton
+              variant="primary"
+              loading={busy}
+              disabled={preview ? !remaining : !source.trim()}
+              onClick={preview ? install : inspect}
+            >
+              {phase === 'applying'
+                ? s.installing
+                : preview && !linkSkill
+                  ? results.some((r) => r.status === 'failed')
+                    ? s.retryFailed
+                    : selected.length > 1
+                      ? s.installCount.replace('{count}', String(remaining))
+                      : s.install
+                  : s.continue}
+            </MsaButton>
+          )}
         </div>
       }
     >
-      <div className="flex min-h-0 flex-col py-3">
-        {preview ? (
+      <div className={`flex min-h-0 flex-col py-3 ${linkedSource ? 'overflow-auto' : ''}`}>
+        {displayedSource ? (
           <div className="mb-4 flex shrink-0 items-start justify-between gap-3">
             <div className="min-w-0">
               <a
-                className="break-all text-sm text-msa-text-1"
-                href={preview.source.url}
+                className="break-all text-sm font-medium text-msa-text-1 hover:underline"
+                href={displayedSource.url}
                 target="_blank"
                 rel="noreferrer"
               >
-                {collection?.title ?? preview.source.repository}
+                {collection?.title ?? displayedSource.repository}
               </a>
-              <p className="mt-1 text-xs text-msa-text-3">
-                {preview.source.provider === 'github' ? 'GitHub' : 'ModelScope'}
+              <p className="mb-0 mt-1 text-xs text-msa-text-3">
+                {displayedSource.provider === 'github' ? 'GitHub' : 'ModelScope'}
                 {collection
                   ? ` · ${s.collection}`
-                  : 'selector_kind' in preview.source &&
-                      preview.source.selector_kind !== 'branch'
+                  : 'selector_kind' in displayedSource &&
+                      displayedSource.selector_kind !== 'branch'
                     ? ` · ${s.fixedVersion}`
                     : ''}
               </p>
@@ -282,8 +278,10 @@ export function SkillsFromLinkModal({
               type="text"
               disabled={busy}
               onClick={() => {
+                setEditingSource(true)
                 setPreview(null)
                 setPlan(null)
+                setSelected([])
                 setError('')
                 setResults([])
               }}
@@ -310,39 +308,44 @@ export function SkillsFromLinkModal({
             </span>
           </label>
         )}
-        <div className="mb-4 flex shrink-0 items-center gap-3">
-          <label
-            htmlFor="skill-install-scope"
-            className="shrink-0 text-sm text-msa-text-2"
-          >
-            {s.installTo}
-          </label>
-          <Select
-            id="skill-install-scope"
-            value={target}
-            disabled={!!linkSkill || busy || results.length > 0}
-            className="min-w-0 flex-1"
-            options={
-              locations.length
-                ? locations
-                : [
-                    {
-                      value: scope,
-                      label:
-                        scope === 'global'
-                          ? t.resources.globalSkills
-                          : t.resources.projectSkills
-                    }
-                  ]
-            }
-            onChange={(value) => {
-              setTarget(value)
-              setPreview(null)
-              setPlan(null)
-              setError('')
-            }}
-          />
-        </div>
+        {!linkedSource && (
+          <div className="mb-4 flex shrink-0 items-center gap-3">
+            <span className="shrink-0 text-sm text-msa-text-2">
+              {s.installTo}
+            </span>
+            <Select<Scope>
+              value={target}
+              aria-label={s.installTo}
+              disabled={scope === 'global' || !!linkSkill || busy || !!preview || results.length > 0}
+              options={[
+                { value: 'global', label: t.resources.globalSkills },
+                ...(scope !== 'global'
+                  ? [{ value: scope, label: t.resources.projectSkills }]
+                  : [])
+              ]}
+              onChange={(value) => {
+                attempt.current++
+                setTarget(value)
+                setPreview(null)
+                setPlan(null)
+                setSelected([])
+                setResults([])
+                setApplyStatus(null)
+                setError('')
+              }}
+              className="min-w-0 flex-1"
+            />
+          </div>
+        )}
+        {linkedSource && (
+          <SkillSourceDetails key="linked" source={linkedSource} variant="inline">
+            <dt>{s.linkedTo}</dt>
+            <dd className="m-0 min-w-0 break-all text-msa-text-2">
+              {scope === 'global' ? t.resources.globalSkills : t.resources.projectSkills}
+              {' / '}{linkSkill.name}
+            </dd>
+          </SkillSourceDetails>
+        )}
         {preview && (
           <>
             {!linkSkill && (
@@ -376,7 +379,7 @@ export function SkillsFromLinkModal({
                   status = skillErrorText(
                     new SkillOperationError(candidate.error), s
                   )
-                else if (candidate.conflict)
+                else if (candidate.conflict && !linkSkill)
                   status = skillErrorText(
                     new SkillOperationError({ code: candidate.conflict, message: '' }),
                     s

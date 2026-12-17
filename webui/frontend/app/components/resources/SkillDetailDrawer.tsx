@@ -1,4 +1,4 @@
-import { Drawer, Segmented, Select, Tooltip } from 'antd'
+import { Button, Drawer, Segmented, Select, Tooltip } from 'antd'
 import type { TreeDataNode } from 'antd'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
@@ -14,9 +14,10 @@ import TerminalIcon from '~/assets/icons/terminal.svg?react'
 import { docKindFor, languageFor } from '~/lib/editorLanguage'
 import { makeRefResolver } from '~/lib/previewRefs'
 import { SkillUpdatePanel } from './SkillUpdatePanel'
-import { SkillSourceDetails } from './SkillSourceDetails'
-import { Button, Dropdown } from 'antd'
+import { SkillStatusTags } from './SkillCard'
 import { SkillsFromLinkModal } from './SkillsFromLinkModal'
+
+export type SkillManagementView = 'files' | 'update' | 'restore' | 'link'
 
 interface Props {
   open: boolean
@@ -27,6 +28,8 @@ interface Props {
   afterOpenChange?: (open: boolean) => void
   onSkillChange: (skill: Skill) => void
   onUpdated?: () => void
+  initialView?: SkillManagementView
+  initialPlan?: SkillPlan
 }
 
 type ViewMode = 'preview' | 'code'
@@ -86,7 +89,9 @@ export function SkillDetailDrawer({
   onClose,
   afterOpenChange,
   onSkillChange,
-  onUpdated
+  onUpdated,
+  initialView = 'files',
+  initialPlan
 }: Props) {
   const { t } = useT()
   const [retained, setRetained] = useState({ skill: currentSkill, open })
@@ -99,19 +104,17 @@ export function SkillDetailDrawer({
     setRetained({ skill: currentSkill ?? (open ? null : retained.skill), open })
   }
   const skill = currentSkill ?? (!open ? retained.skill : null)
-  const [managementView, setManagementView] = useState<
-    'files' | 'update' | 'restore' | 'link'
-  >('files')
+  const [managementView, setManagementView] = useState<SkillManagementView>(
+    initialView
+  )
   const [linkOpen, setLinkOpen] = useState(false)
-  const [linkPlan, setLinkPlan] = useState<SkillPlan | null>(null)
+  const [linkPlan, setLinkPlan] = useState<SkillPlan | null>(initialPlan ?? null)
   useEffect(() => {
     setLinkOpen(false)
     if (!open || !currentSkill) return
-    setLinkPlan(null)
-    setManagementView(
-      skill?.update?.remote_status === 'available' ? 'update' : 'files'
-    )
-  }, [open, skill?.id])
+    setLinkPlan(initialPlan ?? null)
+    setManagementView(initialView)
+  }, [open, skill?.id, initialView, initialPlan])
   const [selected, setSelected] = useState<string>('SKILL.md')
   const [viewMode, setViewMode] = useState<ViewMode>('preview')
   // Real relative paths of the skill's directory (from the backend).
@@ -188,6 +191,9 @@ export function SkillDetailDrawer({
   // file. Only the first deserves a loading state — without this the pane
   // rendered an empty document while the request was in flight.
   const isLoading = skill != null && !(selected in bodies)
+  const canUpdate = !!skill?.capabilities?.can_update &&
+    skill.update?.remote_status === 'available'
+  const view = managementView === 'update' && !canUpdate ? 'files' : managementView
 
   return (
     <Drawer
@@ -209,91 +215,92 @@ export function SkillDetailDrawer({
           {panel}
         </div>
       )}
-      size={
-        managementView === 'files' ? 'min(1100px, 100vw)' : 'min(760px, 100vw)'
-      }
-      title={skill?.name ?? t.skillDetail.title}
-      extra={
-        skill && (
-          <div className="flex flex-wrap gap-2">
-            {managementView !== 'files' && (
-              <Button type="text" onClick={() => setManagementView('files')}>
-                {t.skillManagement.files}
-              </Button>
-            )}
-            {managementView === 'files' && skill.capabilities?.can_update && (
-              <Button onClick={() => setManagementView('update')}>
-                {t.skillManagement.update}
-              </Button>
-            )}
-            {managementView === 'files' && skill.capabilities?.can_link && (
-              <Button onClick={() => setLinkOpen(true)}>
-                {t.skillManagement.linkSource}
-              </Button>
-            )}
-            {skill.capabilities?.can_restore && (
-              <Dropdown
-                disabled={!open}
-                trigger={['click']}
-                menu={{
-                  items: [
-                    {
-                      key: 'restore',
-                      label: t.skillManagement.restore,
-                      onClick: () => {
-                        if (open && currentSkill) setManagementView('restore')
-                      }
-                    }
-                  ]
-                }}
-              >
-                <Button type="text">{t.resources.more}</Button>
-              </Dropdown>
-            )}
-          </div>
-        )
-      }
-      styles={{ body: { padding: 0 } }}
-    >
-      {!skill ? null : managementView !== 'files' ? (
-        <SkillUpdatePanel
-          key={`${skill.id}:${managementView}`}
-          skill={skill}
-          kind={managementView}
-          initialPlan={linkPlan}
-          onRelink={() => {
-            setLinkPlan(null)
-            setManagementView('files')
-            setLinkOpen(true)
-          }}
-          onCancel={() => setManagementView('files')}
-          onApplied={() => {
-            setBodies({})
-            setManagementView('files')
-            onUpdated?.()
-          }}
-        />
-      ) : (
-        <div className="flex h-full">
-          <aside className="hidden w-60 shrink-0 flex-col border-r border-msa-line-1 lg:flex">
-            <div className="p-2">
+      size="min(1100px, 100vw)"
+      title={skill ? (
+        <div className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 sm:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]">
+          <div className="col-start-1 row-start-1 flex min-w-0 flex-wrap items-center gap-2">
+            {allSkills.length > 1 && view !== 'link' ? (
               <Select
                 value={skill.id}
+                aria-label={t.skillDetail.title}
                 onChange={(id) => {
                   if (!open || !currentSkill) return
                   const next = allSkills.find((s) => s.id === id)
                   if (next) onSkillChange(next)
                 }}
-                options={allSkills.map((s) => ({
-                  value: s.id,
-                  label: s.name
-                }))}
-                className="w-full"
-                showSearch={{
-                  optionFilterProp: 'label'
-                }}
+                options={allSkills.map((s) => ({ value: s.id, label: s.name }))}
+                className="w-48 max-w-full"
+                showSearch={{ optionFilterProp: 'label' }}
               />
-            </div>
+            ) : (
+              <span className="block truncate">{skill.name}</span>
+            )}
+            {skill.installation && view !== 'link' && (
+              <span className="shrink-0 rounded-md bg-msa-fill-2 px-2 py-1 text-xs font-normal text-msa-text-3">
+                {t.skillManagement.linkedSource}
+              </span>
+            )}
+            {view !== 'link' && <SkillStatusTags skill={skill} />}
+          </div>
+          {canUpdate && view !== 'link' && (
+            <Segmented<'files' | 'update'>
+              className="col-span-2 row-start-2 justify-self-center sm:col-span-1 sm:col-start-2 sm:row-start-1"
+              value={view === 'update' ? 'update' : 'files'}
+              options={[
+                { value: 'files', label: t.skillManagement.detailsTab },
+                { value: 'update', label: t.skillManagement.updateContent }
+              ]}
+              onChange={(view) => {
+                setLinkPlan(null)
+                setManagementView(view)
+              }}
+            />
+          )}
+          <div className="col-start-2 row-start-1 flex flex-wrap justify-end gap-2 sm:col-start-3">
+            {view === 'link' ? (
+              <Button type="text" onClick={() => setLinkOpen(true)}>
+                {t.skillManagement.editSource}
+              </Button>
+            ) : (
+              <>
+                {skill.capabilities?.can_link && (
+                  <Button onClick={() => setLinkOpen(true)}>
+                    {skill.installation ? t.skillManagement.sourceDetails : t.skillManagement.linkSource}
+                  </Button>
+                )}
+                {skill.capabilities?.can_restore && (
+                  <Button
+                    disabled={!open || view === 'restore'}
+                    onClick={() => setManagementView('restore')}
+                  >
+                    {t.skillManagement.restore}
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      ) : t.skillDetail.title}
+      styles={{ body: { padding: 0 } }}
+    >
+      {!skill ? null : view !== 'files' ? (
+        <SkillUpdatePanel
+          key={`${skill.id}:${view}`}
+          skill={skill}
+          kind={view}
+          initialPlan={linkPlan}
+          onRelink={() => setLinkOpen(true)}
+          onCancel={view === 'link' ? onClose : () => setManagementView('files')}
+          onApplied={() => {
+            setBodies({})
+            setManagementView('files')
+            onUpdated?.()
+            if (view === 'link') onClose()
+          }}
+        />
+      ) : (
+        <div className="flex h-full">
+          <aside className="hidden w-60 shrink-0 flex-col border-r border-msa-line-1 lg:flex">
             <div className="min-h-0 flex-1 overflow-auto p-2">
               <FolderTree
                 treeData={treeData}
@@ -308,11 +315,6 @@ export function SkillDetailDrawer({
           </aside>
 
           <section className="flex min-w-0 flex-1 flex-col">
-            {skill.installation && (
-              <div className="shrink-0 border-b border-msa-line-1 px-4 pb-3">
-                <SkillSourceDetails source={skill.installation.source} />
-              </div>
-            )}
             <header className="flex shrink-0 items-center gap-1 border-b border-msa-line-1 px-3 py-2">
               <span className="truncate text-sm font-medium text-msa-text-1">
                 {selected}
@@ -384,6 +386,7 @@ export function SkillDetailDrawer({
           open={open && !!currentSkill && linkOpen}
           scope={skill.scope}
           linkSkill={skill}
+          initialSource={view === 'link' ? linkPlan?.items[0]?.source?.url ?? '' : undefined}
           onClose={() => setLinkOpen(false)}
           onImported={() => {}}
           onPrepared={(plan) => {

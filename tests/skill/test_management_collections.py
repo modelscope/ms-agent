@@ -39,8 +39,12 @@ def archive(name, revision, plain=False):
     return stream.getvalue()
 
 
+@pytest.mark.parametrize('host', [
+    'modelscope.cn', 'www.modelscope.cn', 'modelscope.ai', 'www.modelscope.ai'
+])
 def test_collection_pages_filters_deduplicates_and_preserves_registry_identity(
-):
+        host):
+    url = URL.replace('modelscope.cn', host)
     seen = []
 
     def respond(request):
@@ -54,8 +58,9 @@ def test_collection_pages_filters_deduplicates_and_preserves_registry_identity(
     async def run():
         async with httpx.AsyncClient(
                 transport=httpx.MockTransport(respond)) as client:
-            source = await SkillSourceProvider(client).resolve(URL)
+            source = await SkillSourceProvider(client).resolve(url)
             assert isinstance(source, SourceCollection)
+            assert source.url == url
             assert source.members == ['team/one', '@team/one']
             assert len(seen) == 2
             assert all(r.url.params['ElementType'] == 'skill' for r in seen)
