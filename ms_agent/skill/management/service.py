@@ -17,16 +17,15 @@ from ms_agent.config.skills_manager import SkillsConfigManager
 from ms_agent.skill.loader import SkillLoader
 from ms_agent.utils.atomic_file import atomic_write_json
 from ms_agent.utils.file_lock import file_lock
-
 from . import history
 from .content import (changes, copy_content, file_diff, manifest,
                       relative_path, skill_directory_name)
+from .io import complete_io
 from .models import (FileChange, ItemResult, ManagedSource, PlanItem,
                      SkillManagementError, SkillPlan, SkillScope,
                      SourceCandidate, SourceCollection, SourcePreview,
                      management_error)
 from .providers import SkillSourceProvider
-from .io import complete_io
 from .usage import skill_mutation, skill_read, skill_scope_read
 
 logger = logging.getLogger(__name__)
@@ -246,13 +245,13 @@ class SkillManagementService:
         atomic_write_json(path, result)
 
     def checkpoint(self, scope, names):
-        """Record settled local edits, never a running task's intermediate files."""
+        """Copy settled files without replacing anything a running task reads."""
         tree = self.tree(scope)
-        with self._project_lifecycle(scope), skill_mutation(tree):
+        with self._project_lifecycle(scope), skill_read([tree]):
             return self.record_local(scope, {name: None for name in names})
 
     def record_local(self, scope, previous):
-        """Publish a batch under the caller's mutation gate, before import cleanup."""
+        """Publish a batch while the caller holds the tree gate."""
         tree = self.tree(scope)
         state = tree.parent / 'skill-state'
         path = self._records_path(scope)
@@ -959,7 +958,8 @@ class SkillManagementService:
                 self.checkpoint(scope, [row['runtime_skill_id']])
                 row = self.installation(scope, installation_id)
             if not row.get('backup') and (
-                    row.get('snapshot') or not row.get('source')
+                (row.get('snapshot') and not row.get('legacy_restore'))
+                    or not row.get('source')
                     or not row.get('baseline_known', True)
                     or not row['installed'].get('revision')
                     or self._local_state(scope, row)[0] != 'modified'):
@@ -1069,6 +1069,8 @@ class SkillManagementService:
                     copy_content(path, item_folder / 'before')
                     if kind == 'link':
                         link = {'path': str(path)}
+                        if row.get('content_name'):
+                            link['name'] = row['content_name']
             if manifest(item_folder / 'before')[0] != local_digest:
                 raise SkillManagementError('PLAN_STALE',
                                            'Content changed. Review again.')
@@ -1080,6 +1082,8 @@ class SkillManagementService:
             metadata = loader.parser.parse_yaml_frontmatter(
                 skill.content) or {}
             name = str(metadata.get('name') or row['runtime_skill_id'])
+            if kind == 'restore' and restore_record.get('content_name'):
+                name = restore_record['content_name']
             if kind == 'link':
                 name = self._validate_link_name(item_folder / 'before',
                                                 item_folder / 'candidate',
@@ -1280,7 +1284,7 @@ class SkillManagementService:
             if link.get('content_id') else nullcontext())
         with self._commit_gate(scope, tree, input_paths=[local_path]) as settings, \
                 metadata as current_content, file_lock(records_path):
-            self._recover_locked(scope)
+            self._recover_locked(scope, item['runtime_skill_id'])
             data = self._read_records(scope)
             for saved_id, saved in data['installations'].items():
                 if saved.get('last_plan_item') == item['id']:
@@ -1328,10 +1332,11 @@ class SkillManagementService:
                         raise SkillManagementError(
                             'PLAN_STALE',
                             'The effective Skill source changed.')
+                    preview = before / 'SKILL.md'
                     if (current_content is None
                             or current_content['name'] != link['name']
-                            or current_content['content'] != (
-                                before / 'SKILL.md').read_text('utf-8')):
+                            or current_content['content'] !=
+                            preview.read_text('utf-8')):
                         raise SkillManagementError('PLAN_STALE',
                                                    'The local Skill changed.')
                 elif manifest(local_path)[0] != item['local_digest']:
@@ -1447,6 +1452,9 @@ class SkillManagementService:
                 raise
             if plan['kind'] == 'restore':
                 restored = plan['restore_record']
+                # Plain-text Skills have a name independent of frontmatter.
+                if restored.get('content_name'):
+                    new_record['content_name'] = restored['content_name']
                 # A pre-link local copy retains its new update source.
                 if not restored.get('source') or not restored.get(
                         'baseline_known', True):
@@ -1484,6 +1492,8 @@ class SkillManagementService:
                 return ItemResult(item['id'], 'succeeded', identity,
                                   item['runtime_skill_id'])
             if old and plan['kind'] not in ('install', 'restore'):
+                if link.get('content_id'):
+                    old['content_name'] = link['name']
                 new_record['backup'] = history.backup(
                     {
                         'id': backup_id,
@@ -1539,7 +1549,7 @@ class SkillManagementService:
                 journal['phase'] = 'committed'
                 atomic_write_json(work / 'journal.json', journal)
             except BaseException:
-                self._recover_locked(scope)
+                self._recover_locked(scope, item['runtime_skill_id'])
                 if self._read_records(scope)['installations'].get(
                         identity) != new_record:
                     raise
@@ -1572,53 +1582,90 @@ class SkillManagementService:
                 self._records_path(scope)):
             self._recover_locked(scope)
 
-    def _recover_locked(self, scope):
+    def _recover_locked(self, scope, runtime_id=None):
         tree = self.tree(scope)
         state = tree.parent / 'skill-state'
         for work in (state / 'transactions').glob('*'):
             journal_path = work / 'journal.json'
             if not journal_path.exists():
                 continue
-            journal = self._read_json(journal_path)
-            data = self._read_records(scope)
-            identity = journal['installation_id']
-            target = tree / journal['runtime_skill_id']
-            backup = state / 'backups' / journal['backup_id'] / 'content'
-            current = data['installations'].get(identity)
-            complete = current == journal['new'] and target.exists() and (
-                manifest(target)[0] == journal['candidate_digest'])
-            if complete:
-                if journal.get('register_source'):
+            try:
+                journal = self._read_json(journal_path)
+                if runtime_id and journal['runtime_skill_id'] != runtime_id:
+                    continue
+                self._recover_transaction(scope, work, journal)
+                shutil.rmtree(work)
+            except Exception:
+                # Keep the journal for retry. A failed startup recovery must
+                # not block other Skills, but a writer must not overtake it.
+                if runtime_id:
+                    raise
+                logger.warning(
+                    'Skill recovery deferred for %s', work.name, exc_info=True)
+
+    def _recover_transaction(self, scope, work, journal):
+        tree = self.tree(scope)
+        state = tree.parent / 'skill-state'
+        identity = journal['installation_id']
+        name = journal['runtime_skill_id']
+        if name.startswith('.') or relative_path(name).name != name:
+            raise SkillManagementError('STATE_INVALID', 'Invalid Skill ID.')
+        target = tree / name
+        backup = history.location(state, {'id': journal['backup_id']})
+        current = self._read_records(scope)['installations'].get(identity)
+        old, new = journal['old'], journal['new']
+        # Publishing the record commits the file swap. Checks and local edits
+        # can change both metadata and live files before journal cleanup.
+        published = current == new or (current and new.get('last_plan_item')
+                                       and current.get('last_plan_item')
+                                       == new['last_plan_item'])
+        if published or journal['phase'] == 'committed':
+            if not published:
+                # Superseded or deleted. Never replay its registration.
+                return
+            if target.is_dir() and not target.is_symlink():
+                if (journal.get('register_source')
+                        and journal['phase'] != 'committed'):
                     self.config.add_source(
                         str(target),
                         scope='project' if scope.project_path else 'global',
                         project_path=scope.project_path)
-                self._finish_link_content(scope, journal)
-            if not complete:
-                if backup.exists() and journal.get('had_target', journal['old']
-                                                   is not None):
-                    if target.exists():
-                        shutil.rmtree(target)
-                    backup.rename(target)
-                elif not journal.get('had_target', journal['old']
-                                     is not None) and target.exists():
-                    shutil.rmtree(target)
-                elif journal['old'] is not None and not target.exists():
-                    raise SkillManagementError(
-                        'RESTORE_FAILED',
-                        'Could not restore the previous Skill files.')
-                if journal['old'] is None:
-                    data['installations'].pop(identity, None)
-                else:
-                    data['installations'][identity] = journal['old']
-                self._save_records(self._records_path(scope), data)
-                shutil.rmtree(backup.parent, ignore_errors=True)
-                history.discard(state, journal['new'], journal['old'])
-            else:
-                history.discard(state, journal['old'], journal['new'])
-                if not journal['new'].get('backup'):
-                    shutil.rmtree(backup.parent, ignore_errors=True)
-            shutil.rmtree(work)
+                try:
+                    self._finish_link_content(scope, journal)
+                except SkillManagementError as exc:
+                    if exc.code != 'PLAN_STALE':
+                        raise
+                    logger.warning(
+                        'Keeping independently edited Skill after link')
+            history.discard(state, old, current)
+            if not new.get('backup'):
+                shutil.rmtree(backup, ignore_errors=True)
+            return
+
+        # The previous record is still authoritative. Roll back only files
+        # placed by this transaction, never an unrelated or edited directory.
+        if current != old:
+            raise SkillManagementError('PLAN_STALE',
+                                       'The installation changed.')
+        had_target = journal.get('had_target', old is not None)
+        previous = backup / 'content'
+        if target.exists() and not (work / 'incoming').exists() and (
+                not had_target or previous.exists()):
+            if manifest(target)[0] != journal['candidate_digest']:
+                raise SkillManagementError('PLAN_STALE',
+                                           'The local Skill changed.')
+            target.rename(work / 'incoming')
+        if had_target and previous.exists():
+            if target.exists():
+                raise SkillManagementError('PLAN_STALE',
+                                           'The local Skill changed.')
+            previous.rename(target)
+        if had_target and not target.exists():
+            raise SkillManagementError(
+                'RESTORE_FAILED',
+                'Could not restore the previous Skill files.')
+        shutil.rmtree(backup, ignore_errors=True)
+        history.discard(state, new, old)
 
     def forget(self, scope, runtime_skill_id):
         """Called by a coordinated delete; never touches unrelated installs."""

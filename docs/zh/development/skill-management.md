@@ -44,7 +44,7 @@ ModelScope 保存精确 `registry_id`，区分原生 `owner/name` 与镜像 `@ow
 
 文件位于 `<MS_AGENT_HOME>/skills` 或项目 `.ms_agent/skills`；同级 `skill-installs.json` 保存来源，`skill-state/` 保存备份与恢复日志。来源快照、计划和回执位于全局 `skill-state/`；原有 `skills.json` 语义不变。
 
-WebUI 启动后仅监听托管目录，按 Skill 合并写入。任务占用目录期间延后记录，队列结束后处理待记录的变化。其他宿主可调用 `checkpoint(scope, names)` 记录本地编辑，通过 `installations(scope, include_local=True)` 查询本地与远端记录。默认只返回已关联来源的记录。
+WebUI 启动后仅监听托管目录，按 Skill 合并写入。每个 Skill 最后一次写入后静置 15 秒即可记录，任务运行和队列结束均不影响计时。记录快照时只读取托管文件，替换、恢复和删除仍需等待相关任务释放租约。其他宿主可调用 `checkpoint(scope, names)` 记录本地编辑，通过 `installations(scope, include_local=True)` 查询本地与远端记录。默认只返回已关联来源的记录。
 
 `skill-installs.json` 的 `local` 存放未关联来源的记录。`snapshot` 指向稳定副本，`backup` 指向可恢复一次的旧版。两者随记录一起发布，成功后清理失效文件。远端内容摘要独立保存，用于判断本地修改。
 

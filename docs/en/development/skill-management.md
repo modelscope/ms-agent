@@ -44,7 +44,7 @@ Update fingerprints cover relative paths, bytes, and executable bits, including 
 
 Files live in `<MS_AGENT_HOME>/skills` or project `.ms_agent/skills`. Sibling `skill-installs.json` stores provenance; `skill-state/` holds backups and journals. Source snapshots, plans, and receipts live in global `skill-state/`. Existing `skills.json` semantics remain intact.
 
-WebUI watches managed directories and groups writes by skill. It defers checkpoints while a task holds the directory and processes pending changes when the queue finishes. Other hosts can call `checkpoint(scope, names)` for settled edits and `installations(scope, include_local=True)` to include local skills. By default only linked installations are listed.
+WebUI watches managed directories and groups writes by skill. Each skill is checkpointed after 15 seconds without writes. Active tasks and queue completion do not affect the timer. Checkpoints only read the live files. Replacing, restoring or deleting files still requires the relevant tasks to release their leases. Other hosts can call `checkpoint(scope, names)` for settled edits and `installations(scope, include_local=True)` to include local skills. By default only linked installations are listed.
 
 The `local` section of `skill-installs.json` tracks unlinked skills. The `snapshot` reference points to the stable copy and `backup` to the single restore target. Both are published together before obsolete files are removed. The independent upstream digest determines whether local files have changed.
 

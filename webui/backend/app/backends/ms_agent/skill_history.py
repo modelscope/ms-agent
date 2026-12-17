@@ -6,7 +6,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from queue import Empty, SimpleQueue
 
 from watchfiles import watch
 
@@ -26,7 +25,6 @@ class SkillHistoryMonitor:
         self.changed = changed
         self.stop_event = threading.Event()
         self.refresh = threading.Event()
-        self.finished = SimpleQueue()
         self.pending = {}
         self.thread = threading.Thread(target=self._run, name="skill-history", daemon=True)
 
@@ -48,15 +46,6 @@ class SkillHistoryMonitor:
         self.thread.join()
 
     def _flush(self, now):
-        while True:
-            try:
-                trees = self.finished.get_nowait()
-            except Empty:
-                break
-            for key in self.pending:
-                if self.service.tree(key[0]) in trees:
-                    self.pending[key] = now
-
         changed = set()
         for key, due in list(self.pending.items()):
             if due > now:
@@ -68,7 +57,7 @@ class SkillHistoryMonitor:
                     changed.add(scope)
             except SkillManagementError as exc:
                 if exc.code in ("SKILL_BUSY", "PLAN_STALE"):
-                    self.pending[key] = now + 1
+                    self.pending[key] = now + QUIET_SECONDS
                 else:
                     logger.warning("Skill checkpoint skipped (%s)", exc.code)
             except Exception:
@@ -87,7 +76,7 @@ class SkillHistoryMonitor:
                     for path in tree.iterdir():
                         if (not path.name.startswith(".") and not path.is_symlink()
                                 and (path / "SKILL.md").is_file()):
-                            self.pending[roots[tree], path.name] = 0
+                            self.pending.setdefault((roots[tree], path.name), 0)
                 previous = set(roots)
                 self._flush(time.monotonic())
                 if not roots:

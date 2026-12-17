@@ -493,6 +493,10 @@ def test_api_links_unmanaged_directory_without_mutating_original(
     assert len([s for s in rows if s['name'] == 'fixture']) == 1
     assert next(s for s in rows if s['name'] == 'sibling')['origin'] == origin
     assert not (tree / 'sibling').exists()
+    assert client.delete('/api/skills/' + skill['id']).is_success
+    fallback = client.get('/api/skills/' + skill['id']).json()['data']
+    assert fallback['origin'] == origin and fallback['enabled'] is enabled
+    assert _bundle_tree_bytes(root) == original
 
 
 @pytest.mark.parametrize('enabled,failure', [(True, 'abort'), (False, 'cancel')])
@@ -562,9 +566,18 @@ def test_api_links_content_only_after_confirmation(api, enabled, failure):
     assert linked['enabled'] is enabled
     assert linked['capabilities']['can_check'] and linked['capabilities']['can_update']
     assert _bundle_tree_bytes(tree / 'fixture') == _bundle_tree_bytes(provider.root / 'fixture')
+    restore = operation(client, client.post(f"/api/skills/{linked['id']}/restore-plans"))['result']
+    assert operation(client, client.post(f"/api/skills/plans/{restore['id']}/apply", json={
+        'request_id': 'restore-content'
+    }))['status'] == 'succeeded'
+    restored = client.get('/api/skills/' + linked['id']).json()['data']
+    assert restored['name'] == 'fixture'
+    assert (tree / 'fixture/SKILL.md').read_text() == content
+    _link_plan(client, restored)
 
 
-def test_content_link_recovers_interrupted_metadata_cleanup(api, monkeypatch):
+@pytest.mark.parametrize('edit_original', [False, True])
+def test_content_link_recovers_interrupted_metadata_cleanup(api, monkeypatch, edit_original):
     from app.backends.ms_agent import sidecar
 
     client, _ = api
@@ -582,7 +595,18 @@ def test_content_link_recovers_interrupted_metadata_cleanup(api, monkeypatch):
     }))
     assert applied['status'] == 'failed'
     assert sidecar.get('skills', skill['id']) is not None
-    management.service().recover(management.sdk_scope('global'))
+    scope = management.sdk_scope('global')
+    target = management.service().tree(scope) / 'fixture/SKILL.md'
+    if edit_original:
+        sidecar.merge('skills', skill['id'], {'content': 'Edited original'})
+    else:
+        target.write_text('Edited after commit')
+    management.service().recover(scope)
+    assert target.is_file() and management.service().installations(scope)
+    if edit_original:
+        assert sidecar.get('skills', skill['id'])['content'] == 'Edited original'
+        return
+    assert target.read_text() == 'Edited after commit'
     assert sidecar.get('skills', skill['id']) is None
     result = operation(client, client.post(f"/api/skills/plans/{plan['id']}/apply", json={
         'request_id': 'retry-link', 'local_changes_policy': 'replace'

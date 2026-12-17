@@ -28,8 +28,8 @@ def snapshot(state, directory):
 
 def location(state, ref):
     identity = ref['id']
-    if not isinstance(identity, str) or uuid.UUID(
-            hex=identity).hex != identity:
+    if not isinstance(identity,
+                      str) or uuid.UUID(hex=identity).hex != identity:
         raise SkillManagementError('STATE_INVALID', 'Invalid snapshot ID.')
     return state / ('snapshots'
                     if ref.get('snapshot') else 'backups') / identity
@@ -54,7 +54,8 @@ def backup(ref, row):
         'created_at': datetime.now(timezone.utc).isoformat(),
         'record': {
             k: row[k]
-            for k in ('source', 'installed', 'baseline_known') if k in row
+            for k in ('source', 'installed', 'baseline_known', 'content_name')
+            if k in row
         },
     }
 
@@ -85,6 +86,12 @@ def edited(state, target, old, previous=None):
             baseline = row['installed']['content_digest']
             status = ('unknown' if not row.get('baseline_known', True) else
                       'clean' if current == baseline else 'modified')
+            # A first scan of an edited pre-snapshot install must keep the
+            # verified, pinned revision available until a real backup exists.
+            if not stable and not row.get('backup') and status == 'modified':
+                row['legacy_restore'] = True
+            else:
+                row.pop('legacy_restore', None)
             row['update'] = {**row.get('update', {}), 'local_status': status}
         else:
             row.update(source=None, installed={'content_digest': current})

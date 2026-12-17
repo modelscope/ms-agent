@@ -78,11 +78,9 @@ if not BUILTIN_SKILLS_DIR.exists():
     if _candidate.exists():
         BUILTIN_SKILLS_DIR = _candidate
 
-from ms_agent.project.paths import global_home as _global_home  # noqa: E402
 from ms_agent.config.skills_manager import (  # noqa: E402
-    global_standard_skills_tree,
-    project_standard_skills_tree,
-)
+    global_standard_skills_tree, project_standard_skills_tree)
+from ms_agent.project.paths import global_home as _global_home  # noqa: E402
 
 USER_SKILLS_DIR = _global_home() / 'skills'
 
@@ -239,15 +237,28 @@ class SkillCatalog:
 
     def _load_from_modelscope(self,
                               source: SkillSource) -> Dict[str, SkillSchema]:
+        # Recent Hub SDKs extract directly into local_dir. Sharing it can
+        # return another Skill's SKILL.md or overwrite its support files.
+        parts = (source.repo_id or '').split('/')
+        if len(parts) > 2 or any(
+                not part or part in ('.', '..') or '\\' in part or ':' in part
+                for part in parts):
+            raise ValueError('Invalid ModelScope Skill ID.')
+        root = USER_SKILLS_DIR / 'installed'
+        if (root / 'SKILL.md').is_file():
+            # Do not add files to a legacy Skill occupying the cache root.
+            root = USER_SKILLS_DIR / '.modelscope'
+        target = root.joinpath(*parts)
+        if not target.resolve().is_relative_to(USER_SKILLS_DIR.resolve()):
+            raise ValueError('Invalid ModelScope Skill directory.')
         try:
             from modelscope.hub.api import HubApi
             api = HubApi()
-            local_dir = str(USER_SKILLS_DIR / 'installed')
             local_path = api.download_skill(
-                skill_id=source.repo_id, local_dir=local_dir)
+                skill_id=source.repo_id, local_dir=str(target))
         except (ImportError, AttributeError):
-            local_path = _download_skill_zip(
-                source.repo_id, str(USER_SKILLS_DIR / 'installed'))
+            local_path = _download_skill_zip(source.repo_id,
+                                             str(target.parent))
         if source.subdir:
             local_path = str(Path(local_path) / source.subdir)
         return self._loader.load_skills(local_path)

@@ -69,11 +69,6 @@ def _all_notification_scopes():
     return ['global', *[f'project:{p.id}' for p in pm().list()]]
 
 
-def task_finished(trees):
-    if _monitor is not None:
-        _monitor.finished.put(set(trees))
-
-
 def _changed(scope):
     if _monitor is not None:
         _monitor.refresh.set()
@@ -189,7 +184,11 @@ def start_monitor():
 def recover():
     from app.backends.ms_agent.skills import _scopes_to_scan
     for scope, path in _scopes_to_scan(None):
-        service().recover(SkillScope(path))
+        try:
+            service().recover(SkillScope(path))
+        except (SkillManagementError, OSError):
+            # The scope gate itself may be held by a different host.
+            logger.warning("Skill recovery deferred for %s", scope, exc_info=True)
 
 
 def guarded_call(function, *args, **kwargs):
@@ -248,6 +247,8 @@ def enrich(rows, scope):
             skill.capabilities = {'can_link': True}
             continue
         identity, row = found
+        if row.get('content_name'):
+            skill.name = row['content_name']
         if not row['source']:
             skill.capabilities = {'can_link': True, 'can_restore': bool(row.get('backup'))}
             skill.backup_at = (row.get('backup') or {}).get('created_at')
@@ -272,7 +273,8 @@ def enrich(rows, scope):
                 row.get('baseline_known', True)
                 and row['installed'].get('revision')
                 and skill.update['local_status'] == 'modified'
-                and (not row.get('snapshot') or row['snapshot']['digest']
+                and (not row.get('snapshot') or row.get('legacy_restore')
+                     or row['snapshot']['digest']
                      == row['installed']['content_digest'])))
         }
     return rows

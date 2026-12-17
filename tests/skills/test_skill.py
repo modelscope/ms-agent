@@ -160,6 +160,10 @@ class TestCatalogDownloadModelScopeSDK(unittest.TestCase):
         orig = cat_mod.USER_SKILLS_DIR
         cat_mod.USER_SKILLS_DIR = self.tmp
         try:
+            # A previous SDK may have extracted a Skill at the cache root.
+            existing = self.tmp / 'installed' / 'SKILL.md'
+            existing.parent.mkdir()
+            existing.write_text('---\nname: existing\ndescription: Local\n---\nKeep')
             cat = SkillCatalog()
             cat.load_from_sources([
                 SkillSource(type=SkillSourceType.MODELSCOPE,
@@ -170,17 +174,10 @@ class TestCatalogDownloadModelScopeSDK(unittest.TestCase):
             skill = list(skills.values())[0]
             self.assertEqual(skill.name, "baidu-drive")
             self.assertTrue(len(skill.scripts) > 0)
+            self.assertTrue(existing.read_text().endswith('Keep'))
+            self.assertEqual(list(existing.parent.iterdir()), [existing])
         finally:
             cat_mod.USER_SKILLS_DIR = orig
-
-    def test_sdk_download_skill_dir_name(self):
-        """SDK names the directory by element_name only (no owner prefix)."""
-        from modelscope.hub.api import HubApi
-        api = HubApi()
-        path = api.download_skill("BaiduDrive/baidu-drive",
-                                  local_dir=str(self.tmp))
-        self.assertEqual(os.path.basename(path), "baidu-drive")
-        self.assertTrue(os.path.exists(os.path.join(path, "SKILL.md")))
 
 
 class TestCatalogDownloadHTTPFallback(unittest.TestCase):

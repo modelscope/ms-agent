@@ -11,7 +11,7 @@ Manage skills from Settings or a project's Skills panel. Installation downloads 
 
 The same rule applies to managed global and project skills, including local imports. Updates, overwrite imports and replacements when linking a source preserve the actual files before replacement. Identical content keeps the existing backup. Restoring local files keeps the source linked.
 
-When you edit the managed copy, saved files are available immediately. WebUI groups saves to the same skill until 15 seconds pass without another write. Editing the original import directory has no effect. The first observed copy is the starting point. Only the final state of changes made while WebUI was offline can be recorded.
+Saved files in the managed copy are available immediately. WebUI groups writes from editors, agents and shell commands until the skill has been unchanged for 15 seconds. Snapshots can be recorded during a conversation. Ending a turn does not trigger an early snapshot. Editing the original import directory has no effect. The first observed copy is the starting point. Only the final state of changes made while WebUI was offline can be recorded.
 
 **Local changes** require explicit replacement confirmation. Previously imported managed skills support **Link source** when their names match: identical content only adds provenance; different content still allows **Replace and link**, which backs up the original files. Names come from `SKILL.md`'s `name`, falling back to the directory name; comparison trims surrounding whitespace and is case-sensitive. External directories are not upgraded in place.
 
