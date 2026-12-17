@@ -468,10 +468,19 @@ def test_unchanged_revision_avoids_archive_download(setup):
 
     async def run():
         service, provider, scope = setup
-        await install(service, scope)
+        identity = (await install(service, scope))[0].installation_id
         count = provider.downloads
-        assert (await service.check_updates(
-            scope, force=True))[0]['remote_status'] == 'current'
+        result = (await service.check_updates(scope, force=True))[0]
+        assert (result['remote_status'], result['local_status']) == ('current', 'clean')
+        target = service.tree(scope) / 'sample' / 'SKILL.md'
+        original = target.read_text()
+        target.write_text(original + '\nLocal change')
+        result = (await service.check_updates(scope, force=True))[0]
+        assert (result['remote_status'], result['local_status']) == ('current', 'modified')
+        assert service.installation(scope, identity)['update']['local_status'] == 'modified'
+        target.write_text(original)
+        result = (await service.check_updates(scope))[0]
+        assert (result['remote_status'], result['local_status']) == ('current', 'clean')
         assert provider.downloads == count
 
     asyncio.run(run())
@@ -558,6 +567,110 @@ def test_link_requires_confirmation_and_retains_source_after_restore(
     asyncio.run(run())
 
 
+def test_project_link_copies_explicit_source_and_restores_local_content(setup,
+                                                                      tmp_path):
+
+    async def run():
+        service, _, _ = setup
+        scope = SkillScope(str(tmp_path / 'project'))
+        original = write_skill(tmp_path / 'external', text='Local instructions')
+        original_digest = manifest(original)[0]
+        service.config.add_source(str(original.parent), scope='project',
+                                  project_path=scope.project_path)
+        preview = await service.inspect_source(scope, 'source')
+        plan = await service.prepare_link(scope, 'sample', preview.id,
+                                          preview.candidates[0].id)
+        target = service.tree(scope) / 'sample'
+        assert not target.exists()
+        result = await service.apply_plan(plan.id, request_id='link',
+                                          local_changes_policy='replace')
+        assert result[0].status == 'succeeded'
+        assert service.config.list_explicit_sources(
+            'project', scope.project_path) == [str(original.parent), str(target)]
+        assert not service.installations(SkillScope())
+        restore = await service.prepare_restore(scope, result[0].installation_id)
+        assert (await service.apply_plan(restore.id, request_id='restore'))[0].status == 'succeeded'
+        assert manifest(target)[0] == manifest(original)[0] == original_digest
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('same', [True, False])
+def test_relink_preserves_identity_and_previous_version(setup, monkeypatch, same):
+
+    async def run():
+        service, provider, scope = setup
+        identity = (await install(service, scope))[0].installation_id
+        write_skill(provider.root, text='Second version')
+        provider.revision = 'b' * 40
+        update = await service.prepare_update(scope, identity)
+        assert (await service.apply_plan(update.id, request_id='update'))[0].status == 'succeeded'
+        before = service.installation(scope, identity)
+        target = service.tree(scope) / 'sample'
+        inode = target.stat().st_ino
+        if not same:
+            write_skill(provider.root, text='Replacement version')
+        original_resolve = provider.resolve
+
+        async def resolve(value):
+            return replace(await original_resolve(value), repository='other/skills',
+                           url='https://github.com/other/skills')
+
+        monkeypatch.setattr(provider, 'resolve', resolve)
+        preview = await service.inspect_source(scope, 'replacement')
+        plan = await service.prepare_link(scope, 'sample', preview.id,
+                                          preview.candidates[0].id)
+        assert plan.items[0].installation_id == identity
+        assert bool(plan.items[0].changes) == (not same)
+        result = await service.apply_plan(plan.id, request_id='relink')
+        assert result[0].status == 'succeeded'
+        assert set(service.installations(scope)) == {identity}
+        linked = service.installation(scope, identity)
+        assert linked['generation'] == before['generation'] + 1
+        assert linked['source']['repository'] == 'other/skills'
+        assert linked['source']['url'] == 'https://github.com/other/skills'
+        assert linked['update']['remote_status'] == 'unchecked'
+        next_update = await service.prepare_update(scope, identity)
+        assert next_update.items[0].source.repository == 'other/skills'
+        if same:
+            assert target.stat().st_ino == inode
+            assert linked['backup'] == before['backup']
+        else:
+            assert linked['backup']['record']['source'] == before['source']
+        restore = await service.prepare_restore(scope, identity)
+        assert (await service.apply_plan(restore.id, request_id='restore'))[0].status == 'succeeded'
+        restored = service.installation(scope, identity)
+        assert restored['source']['repository'] == 'example/skills'
+        assert service._local_state(scope, restored)[0] == 'clean'
+        assert ('First version' if same else 'Second version') in (target / 'SKILL.md').read_text()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('changed', ['content', 'association'])
+def test_relink_rejects_changes_after_preview(setup, changed):
+
+    async def run():
+        service, provider, scope = setup
+        identity = (await install(service, scope))[0].installation_id
+        preview = await service.inspect_source(scope, 'source')
+        plans = [await service.prepare_link(scope, 'sample', preview.id,
+                                           preview.candidates[0].id) for _ in range(2)]
+        if changed == 'content':
+            write_skill(service.tree(scope), text='Local edits')
+        else:
+            assert (await service.apply_plan(plans[0].id, request_id='first'))[0].status == 'succeeded'
+        before = service.installation(scope, identity)
+        digest = manifest(service.tree(scope) / 'sample')[0]
+        result = await service.apply_plan(plans[1].id, request_id='stale',
+                                          local_changes_policy='replace')
+        assert result[0].error['code'] == 'PLAN_STALE'
+        assert service.installation(scope, identity) == before
+        assert manifest(service.tree(scope) / 'sample')[0] == digest
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('declared_name', [True, False])
 def test_link_rejects_legacy_mismatched_plan_even_with_replace(
         setup, monkeypatch, declared_name):
@@ -587,8 +700,9 @@ def test_link_rejects_legacy_mismatched_plan_even_with_replace(
 
 
 @pytest.mark.parametrize('failure', ['rename', 'records'])
+@pytest.mark.parametrize('kind', ['update', 'restore'])
 def test_failed_commit_restores_files_and_records_then_can_retry(
-        setup, monkeypatch, failure):
+        setup, monkeypatch, failure, kind):
 
     async def run():
         service, provider, scope = setup
@@ -599,6 +713,12 @@ def test_failed_commit_restores_files_and_records_then_can_retry(
         service.on_change = notifications.append
         write_skill(provider.root, text='Second version')
         plan = await service.prepare_update(scope, identity)
+        if kind == 'restore':
+            await service.apply_plan(plan.id, request_id='initial-update')
+            original = service.installation(scope, identity)
+            original_hash = manifest(service.tree(scope) / 'sample')[0]
+            notifications.clear()
+            plan = await service.prepare_restore(scope, identity)
         from ms_agent.skill.management import service as module
         write = module.atomic_write_json
         rename = Path.rename
@@ -631,6 +751,8 @@ def test_failed_commit_restores_files_and_records_then_can_retry(
         assert (await service.apply_plan(
             plan.id, request_id='retry'))[0].status == 'succeeded'
         assert notifications == [scope]
+        if kind == 'restore':
+            assert not service.installation(scope, identity).get('backup')
 
     asyncio.run(run())
 
@@ -746,12 +868,19 @@ def test_operation_cancel_before_start_and_during_io_preserves_completed_commit(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('kind', ['check', 'restore'])
 def test_cancel_check_joins_owned_download_and_removes_staging(
-        setup, monkeypatch):
+        setup, monkeypatch, kind):
 
     async def run():
         service, provider, scope = setup
-        await install(service, scope)
+        identity = (await install(service, scope))[0].installation_id
+        if kind == 'restore':
+            path = service.tree(scope).parent / 'skill-installs.json'
+            records = json.loads(path.read_text())
+            records['installations'][identity].pop('snapshot')
+            path.write_text(json.dumps(records))
+            write_skill(service.tree(scope), text='Local changes')
         provider.revision = 'b' * 40
         started, cancelled = asyncio.Event(), asyncio.Event()
 
@@ -764,19 +893,25 @@ def test_cancel_check_joins_owned_download_and_removes_staging(
                 cancelled.set()
 
         monkeypatch.setattr(provider, 'materialize', download)
-        task = asyncio.create_task(service.check_updates(scope, force=True))
-        await started.wait()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        task = asyncio.create_task(
+            service.check_updates(scope, force=True) if kind == 'check'
+            else service.prepare_restore(scope, identity))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         assert cancelled.is_set()
         assert not list((service.root / 'checks').glob('*'))
+        assert not list((service.root / 'downloads').glob('*'))
         assert not service._checks
 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('kind', ['update', 'restore'])
 def test_crash_recovery_restores_previous_tree_before_next_writer(
-        setup, monkeypatch):
+        setup, monkeypatch, kind):
 
     async def run():
         service, provider, scope = setup
@@ -785,6 +920,11 @@ def test_crash_recovery_restores_previous_tree_before_next_writer(
         before = manifest(service.tree(scope) / 'sample')[0]
         write_skill(provider.root, text='Updated')
         plan = await service.prepare_update(scope, identity)
+        if kind == 'restore':
+            await service.apply_plan(plan.id, request_id='initial-update')
+            original = service.installation(scope, identity)
+            before = manifest(service.tree(scope) / 'sample')[0]
+            plan = await service.prepare_restore(scope, identity)
         rename = Path.rename
 
         def fail(path, target):
@@ -825,8 +965,120 @@ def test_noop_update_preserves_previous_version_backup(setup):
         after = service.installation(scope, identity)
         assert after['backup'] == before['backup']
         assert after['generation'] == before['generation']
+        restore = await service.prepare_restore(scope, identity)
+        assert (await service.apply_plan(
+            restore.id, request_id='restore'))[0].status == 'succeeded'
+        assert not service.installation(scope, identity).get('backup')
+        assert not list((service.tree(scope).parent / 'skill-state/backups').glob('*'))
+        with pytest.raises(SkillManagementError) as missing:
+            await service.prepare_restore(scope, identity)
+        assert missing.value.code == 'BACKUP_MISSING'
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('valid_snapshot', [True, False])
+def test_local_restore_uses_verified_installed_revision(
+        setup, monkeypatch, tmp_path, valid_snapshot):
+
+    async def run():
+        service, provider, scope = setup
+        identity = (await install(service, scope))[0].installation_id
+        original = service.installation(scope, identity)
+        path = service.tree(scope).parent / 'skill-installs.json'
+        records = json.loads(path.read_text())
+        records['installations'][identity].pop('snapshot')
+        path.write_text(json.dumps(records))
+        snapshot = tmp_path / 'installed-snapshot'
+        copy_content(provider.root, snapshot)
+        target = service.tree(scope) / 'sample'
+        write_skill(service.tree(scope), text='Local edits')
+        (target / 'asset.bin').write_bytes(b'local binary')
+        (target / 'custom.md').write_text('Local notes')
+        service.config.set_skill_enabled('sample', False)
+        write_skill(provider.root, text='New upstream')
+        provider.revision = 'b' * 40
+        if not valid_snapshot:
+            write_skill(snapshot, text='Wrong snapshot')
+
+        async def materialize(source, destination):
+            assert source.revision == original['installed']['revision']
+            shutil.copytree(snapshot, destination)
+            return destination
+
+        async def latest(source):
+            pytest.fail('Restore must not resolve the latest revision')
+
+        monkeypatch.setattr(provider, 'materialize', materialize)
+        monkeypatch.setattr(provider, 'latest', latest)
+        before = manifest(target)[0]
+        if not valid_snapshot:
+            with pytest.raises(SkillManagementError) as failure:
+                await service.prepare_restore(scope, identity)
+            assert failure.value.code == 'SOURCE_UNAVAILABLE'
+            assert manifest(target)[0] == before
+        else:
+            plan = await service.prepare_restore(scope, identity)
+            assert plan.items[0].local_status == 'modified'
+            assert any(change.path == 'custom.md' and change.kind == 'removed'
+                       for change in plan.items[0].changes)
+            assert (await service.apply_plan(
+                plan.id, request_id='blocked'))[0].error['code'] == 'LOCAL_MODIFIED'
+            assert manifest(target)[0] == before
+            result = await service.apply_plan(
+                plan.id, request_id='restore', local_changes_policy='replace')
+            assert result[0].status == 'succeeded'
+            restored = service.installation(scope, identity)
+            assert restored['source'] == original['source']
+            assert restored['installed']['revision'] == original['installed']['revision']
+            assert manifest(target)[0] == original['installed']['content_digest']
+            assert restored['update']['local_status'] == 'clean'
+            assert not restored.get('backup')
+            assert 'sample' in service.config.load_global()['disabled']
+            with pytest.raises(SkillManagementError) as missing:
+                await service.prepare_restore(scope, identity)
+            assert missing.value.code == 'BACKUP_MISSING'
+        assert not list((service.root / 'downloads').glob('*'))
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('same', [True, False])
+async def test_link_preserves_unlinked_history_and_unrelated_records(setup, same):
+    service, _, scope = setup
+    target = write_skill(service.tree(scope), text='Local original')
+    original = manifest(target)[0]
+    service.checkpoint(scope, ['sample'])
+    write_skill(service.tree(scope), text='First version' if same else 'Local edit')
+    write_skill(service.tree(scope), name='unrelated')
+    service.checkpoint(scope, ['sample', 'unrelated'])
+    rows = service.installations(scope, include_local=True)
+    identity = next(i for i, row in rows.items() if row['runtime_skill_id'] == 'sample')
+    previous = rows[identity]
+    preview = await service.inspect_source(scope, 'source')
+    plan = await service.prepare_link(scope, 'sample', preview.id, preview.candidates[0].id)
+    assert plan.items[0].installation_id == identity
+    result = await service.apply_plan(plan.id, request_id='link', local_changes_policy='replace')
+    assert result[0].status == 'succeeded'
+    linked = service.installation(scope, identity)
+    assert linked['generation'] == previous['generation'] + 1
+    assert set(service.installations(scope)) == {identity}
+    assert len(service.installations(scope, include_local=True)) == 2
+    if same:
+        assert linked['backup'] == previous['backup']
+    else:
+        assert linked['backup']['record']['source'] is None
+        original = previous['installed']['content_digest']
+    restore = await service.prepare_restore(scope, identity)
+    assert (await service.apply_plan(restore.id, request_id='restore'))[0].status == 'succeeded'
+    restored = service.installation(scope, identity)
+    assert restored['source'] == linked['source']
+    assert manifest(target)[0] == original
+    assert not restored.get('backup')
+    with pytest.raises(SkillManagementError) as missing:
+        await service.prepare_restore(scope, identity)
+    assert missing.value.code == 'BACKUP_MISSING'
 
 
 @pytest.mark.asyncio

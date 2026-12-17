@@ -134,7 +134,7 @@ export function FileMentionPicker({ children, senderRef, projectId, disabled, at
             aria-disabled={!projectId || (atLimit && option.file?.kind !== 'folder')}
             className={`flex w-full items-center rounded-lg text-sm ${active === position
               ? 'bg-msa-fill-4 text-msa-text-brand1' : 'text-msa-text-1 hover:bg-msa-fill-4'
-            } ${showExternal && position === 2 ? 'mt-2' : ''}`}
+            } ${showExternal && position === 2 ? 'relative mt-3 before:pointer-events-none before:absolute before:inset-x-2 before:-top-1.5 before:border-t before:border-msa-line-1' : ''}`}
             onMouseEnter={() => setIndex(position)}>
             <button type="button" tabIndex={-1} title={option.file?.path ?? option.name}
               className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 border-none bg-transparent px-3 py-2 text-left text-inherit"

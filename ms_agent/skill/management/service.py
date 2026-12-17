@@ -7,7 +7,7 @@ import logging
 import shutil
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -112,14 +112,19 @@ def _remove_check_folder(folder):
 
 class SkillManagementService:
 
-    def __init__(self, global_dir: str, provider=None, on_change=None,
-                 project_manager=None):
+    def __init__(self,
+                 global_dir: str,
+                 provider=None,
+                 on_change=None,
+                 project_manager=None,
+                 link_content=None):
         self.config = SkillsConfigManager(global_dir)
         self.root = self.config.global_skills_tree().resolve(
         ).parent / 'skill-state'
         self._provider = provider
         self.on_change = on_change
         self.project_manager = project_manager
+        self.link_content = link_content
         self._checks = {}
         self._check_waiters = {}
         self._retiring_checks = {}
@@ -152,8 +157,10 @@ class SkillManagementService:
     async def aclose(self):
 
         async def close():
-            pending = {*self._checks.values(), *self._closing_checks,
-                       *self._operations}
+            pending = {
+                *self._checks.values(), *self._closing_checks,
+                *self._operations
+            }
             try:
                 await _cancel_and_join(pending)
             finally:
@@ -257,8 +264,8 @@ class SkillManagementService:
             try:
                 for name, before in previous.items():
                     if not name or name.startswith(
-                            '.') or '/' in name or relative_path(
-                                name).as_posix() != name:
+                            '.'
+                    ) or '/' in name or relative_path(name).as_posix() != name:
                         raise SkillManagementError('INVALID_PACKAGE',
                                                    'Invalid Skill ID.')
                     target = tree / name
@@ -377,7 +384,8 @@ class SkillManagementService:
             return preview
         except BaseException:
             try:
-                await _finish_cleanup(complete_io(_remove_check_folder, folder))
+                await _finish_cleanup(
+                    complete_io(_remove_check_folder, folder))
             except asyncio.CancelledError:
                 # Removal has finished; preserve the original failure.
                 pass
@@ -413,12 +421,11 @@ class SkillManagementService:
                     return preview.candidates
                 except Exception as exc:
                     # Cancellation cleanup failures must not become ordinary member errors.
-                    if (_is_cancelling(asyncio.current_task())
-                            or getattr(exc, 'code', None)
-                            == 'PROJECT_NOT_FOUND'):
+                    if (_is_cancelling(asyncio.current_task()) or getattr(
+                            exc, 'code', None) == 'PROJECT_NOT_FOUND'):
                         raise
-                    await _finish_cleanup(complete_io(_remove_check_folder,
-                                                      member_folder))
+                    await _finish_cleanup(
+                        complete_io(_remove_check_folder, member_folder))
                     return [
                         SourceCandidate(
                             _id(),
@@ -431,8 +438,7 @@ class SkillManagementService:
                     ]
 
         tasks = [
-            _OwnedTask(inspect_member(member))
-            for member in collection.members
+            _OwnedTask(inspect_member(member)) for member in collection.members
         ]
         batch = asyncio.gather(*tasks)
 
@@ -573,9 +579,9 @@ class SkillManagementService:
         return await _finish_cleanup(complete_io(worker))
 
     async def prepare_install(self, scope, source_snapshot_id, candidate_ids):
-        return await self._run_owned(self._prepare_local, self._prepare_install,
-                                     scope, source_snapshot_id,
-                                     list(candidate_ids))
+        return await self._run_owned(self._prepare_local,
+                                     self._prepare_install, scope,
+                                     source_snapshot_id, list(candidate_ids))
 
     def _prepare_install(self, scope, source_snapshot_id, candidate_ids):
         if not candidate_ids or len(candidate_ids) > 100 or len(
@@ -643,20 +649,30 @@ class SkillManagementService:
         return ('unknown' if not baseline else
                 'clean' if baseline == digest else 'modified'), digest
 
-    async def prepare_link(self, scope, runtime_skill_id, source_snapshot_id,
-                           candidate_id):
-        """Explicitly associate one existing managed directory with an upstream."""
+    async def prepare_link(self,
+                           scope,
+                           runtime_skill_id,
+                           source_snapshot_id,
+                           candidate_id,
+                           *,
+                           content_id=None):
+        """Associate an existing Skill with an upstream after explicit review."""
         return await self._run_owned(self._prepare_local, self._prepare_link,
                                      scope, runtime_skill_id,
-                                     source_snapshot_id, candidate_id)
+                                     source_snapshot_id, candidate_id,
+                                     content_id)
 
     @staticmethod
-    def _validate_link_name(local: Path, candidate: Path, runtime_id: str,
-                            source: ManagedSource) -> str:
+    def _validate_link_name(local: Path,
+                            candidate: Path,
+                            runtime_id: str,
+                            source: ManagedSource,
+                            local_name=None) -> str:
         parser = SkillLoader().parser
         metadata = parser.parse_yaml_frontmatter(
             (local / 'SKILL.md').read_text('utf-8')) or {}
-        local_name = str(metadata.get('name') or runtime_id).strip()
+        local_name = str(local_name or metadata.get('name')
+                         or runtime_id).strip()
         metadata = parser.parse_yaml_frontmatter(
             (candidate / 'SKILL.md').read_text('utf-8')) or {}
         # Match discovery's fallback, not the temporary snapshot directory.
@@ -669,7 +685,12 @@ class SkillManagementService:
                 'Skill names do not match. Cannot link this source.')
         return source_name
 
-    def _prepare_link(self, scope, runtime_id, snapshot, candidate_id):
+    def _prepare_link(self,
+                      scope,
+                      runtime_id,
+                      snapshot,
+                      candidate_id,
+                      content_id=None):
         if runtime_id == '.' or '/' in runtime_id or relative_path(
                 runtime_id).as_posix() != runtime_id:
             raise SkillManagementError('INVALID_REQUEST',
@@ -685,21 +706,28 @@ class SkillManagementService:
             if selected is None:
                 raise SkillManagementError('INVALID_SELECTION',
                                            'Unknown Skill selection.')
-            if any(r['runtime_skill_id'] == runtime_id
-                   for r in self.installations(scope).values()):
-                raise SkillManagementError(
-                    'PLAN_STALE', 'This Skill already has an update source.')
+            identity, row = next(((identity, row)
+                                  for identity, row in self.installations(
+                                      scope, include_local=True).items()
+                                  if row['runtime_skill_id'] == runtime_id),
+                                 (None, {
+                                     'runtime_skill_id': runtime_id,
+                                     'generation': 0,
+                                     'baseline_known': False,
+                                     'installed': {
+                                         'content_digest': None,
+                                         'version_label': None
+                                     }
+                                 }))
             source, src = self._candidate_source(source_folder, data, selected)
-            row = {
-                'runtime_skill_id': runtime_id,
-                'generation': 0,
-                'baseline_known': False,
-                'installed': {
-                    'content_digest': None,
-                    'version_label': None
-                }
-            }
-            return self._prepare_replace('link', scope, None, row, source, src)
+            return self._prepare_replace(
+                'link',
+                scope,
+                identity,
+                row,
+                source,
+                src,
+                content_id=content_id)
 
     async def check_updates(self, scope, installation_ids=None, force=False):
         self._ensure_open()
@@ -799,8 +827,8 @@ class SkillManagementService:
                 ttl = max(60, (old.get('error') or {}).get('retry_after')
                           or 0) if old.get('error') else CHECK_TTL
                 if not force and checked and (
-                        datetime.fromisoformat(checked).timestamp() + ttl
-                        > time.time()):
+                        datetime.fromisoformat(checked).timestamp() + ttl >
+                        time.time()):
                     result = {**old, 'local_status': local_status}
                 else:
                     result = {
@@ -872,9 +900,10 @@ class SkillManagementService:
                         [*downloads.values(), *revisions.values()],
                         consumed_errors=consumed_errors)
                 finally:
-                    results = await asyncio.gather(*(
-                        complete_io(_remove_check_folder, folder)
-                        for folder in folders), return_exceptions=True)
+                    results = await asyncio.gather(
+                        *(complete_io(_remove_check_folder, folder)
+                          for folder in folders),
+                        return_exceptions=True)
                     for result in results:
                         if isinstance(result, BaseException):
                             raise result
@@ -909,9 +938,9 @@ class SkillManagementService:
 
             def prepare():
                 with self._project_lifecycle(scope):
-                    return self._prepare_replace(
-                        'update', scope, installation_id, row, latest,
-                        root / source.subdir)
+                    return self._prepare_replace('update', scope,
+                                                 installation_id, row, latest,
+                                                 root / source.subdir)
 
             # Preserve strict plan-cleanup failures even if cancelled during IO.
             return await _finish_cleanup(complete_io(prepare))
@@ -919,44 +948,127 @@ class SkillManagementService:
             await _finish_cleanup(complete_io(_remove_check_folder, staging))
 
     async def prepare_restore(self, scope, installation_id):
-        return await self._run_owned(self._prepare_local, self._prepare_restore,
-                                     scope, installation_id)
+        return await self._run_owned(self._prepare_restore, scope,
+                                     installation_id)
 
-    def _prepare_restore(self, scope, installation_id):
-        row = self.installation(scope, installation_id)
-        if row.get('snapshot'):
-            self.checkpoint(scope, [row['runtime_skill_id']])
+    async def _prepare_restore(self, scope, installation_id):
+
+        def read(scope):
             row = self.installation(scope, installation_id)
-        backup = row.get('backup')
-        if not backup:
-            raise SkillManagementError('BACKUP_MISSING',
-                                       'No previous version is available.')
-        root = history.location(
-            self.tree(scope).parent / 'skill-state', backup)
-        source = backup['record'].get('source') or row['source']
-        return self._prepare_replace(
-            'restore', scope, installation_id, row,
-            ManagedSource(**source) if source else None, root / 'content')
+            if row.get('snapshot'):
+                self.checkpoint(scope, [row['runtime_skill_id']])
+                row = self.installation(scope, installation_id)
+            if not row.get('backup') and (
+                    row.get('snapshot') or not row.get('source')
+                    or not row.get('baseline_known', True)
+                    or not row['installed'].get('revision')
+                    or self._local_state(scope, row)[0] != 'modified'):
+                raise SkillManagementError(
+                    'BACKUP_MISSING', 'No previous version is available.')
+            return row
 
-    def _prepare_replace(self, kind, scope, identity, row, source, content):
+        row = await self._prepare_local(read, scope)
+        backup = row.get('backup')
+        restored = backup['record'] if backup else row
+        source_data = restored.get('source') or row['source']
+        source = ManagedSource(**source_data) if source_data else None
+
+        def prepare(scope, content):
+            if not backup and manifest(
+                    content)[0] != row['installed']['content_digest']:
+                raise SkillManagementError(
+                    'SOURCE_UNAVAILABLE',
+                    'The source no longer matches the installed version.')
+            return self._prepare_replace(
+                'restore',
+                scope,
+                installation_id,
+                row,
+                source,
+                content,
+                restore_record=restored)
+
+        if backup:
+            content = history.location(
+                self.tree(scope).parent / 'skill-state', backup) / 'content'
+            return await self._prepare_local(prepare, scope, content)
+        source = replace(source, revision=row['installed']['revision'])
+        staging = self.root / 'downloads' / _id()
+        try:
+            root = await self.provider.materialize(source, staging)
+            return await self._prepare_local(prepare, scope,
+                                             root / source.subdir)
+        finally:
+            await _finish_cleanup(complete_io(_remove_check_folder, staging))
+
+    def _prepare_replace(self,
+                         kind,
+                         scope,
+                         identity,
+                         row,
+                         source,
+                         content,
+                         *,
+                         content_id=None,
+                         restore_record=None):
         plan, folder = self._new_plan(kind, scope)
         item_id = _id()
         item_folder = folder / item_id
         try:
             digest = copy_content(content, item_folder / 'candidate')
-            if kind == 'restore' and row['backup'].get('digest',
-                                                       digest) != digest:
+            if kind == 'restore' and (row.get('backup') or {}).get(
+                    'digest', digest) != digest:
                 raise SkillManagementError('STATE_INVALID',
                                            'Backup content changed.')
-            with skill_read([self.tree(scope)]):
-                local, local_digest = self._local_state(scope, row)
-                if local_digest is None:
-                    raise SkillManagementError(
-                        'BASELINE_UNKNOWN',
-                        'The local content cannot be verified.')
-                copy_content(
-                    self.tree(scope) / row['runtime_skill_id'],
-                    item_folder / 'before')
+            link = {}
+            target = self.tree(scope) / row['runtime_skill_id']
+            with skill_scope_read(self.config, scope.project_path) as settings:
+                if content_id:
+                    if self.link_content is None:
+                        raise SkillManagementError(
+                            'INVALID_REQUEST',
+                            'This host does not support content-backed Skills.'
+                        )
+                    with self.link_content(scope, content_id,
+                                           row['runtime_skill_id']) as current:
+                        if current is None or target.exists() or identity:
+                            raise SkillManagementError(
+                                'PLAN_STALE', 'The local Skill changed.')
+                        conflict = self._conflict_locked(
+                            scope, row['runtime_skill_id'], current['name'],
+                            settings)
+                        if conflict:
+                            raise SkillManagementError(
+                                conflict, 'Another Skill uses this identity.')
+                        before = item_folder / 'before'
+                        before.mkdir()
+                        (before / 'SKILL.md').write_text(
+                            current['content'], encoding='utf-8')
+                        local_digest = manifest(before)[0]
+                        local = 'unknown'
+                        link = {
+                            'content_id': content_id,
+                            'name': current['name']
+                        }
+                else:
+                    path = (
+                        self._effective_skill_path(settings,
+                                                   row['runtime_skill_id'])
+                        if kind == 'link' else target)
+                    if path != target and (target.exists() or identity):
+                        raise SkillManagementError(
+                            'SOURCE_CONFLICT',
+                            'Another managed Skill uses this identity.')
+                    local, local_digest = (
+                        self._local_state(scope, row) if path == target else
+                        ('unknown', manifest(path)[0]))
+                    if local_digest is None:
+                        raise SkillManagementError(
+                            'BASELINE_UNKNOWN',
+                            'The local content cannot be verified.')
+                    copy_content(path, item_folder / 'before')
+                    if kind == 'link':
+                        link = {'path': str(path)}
             if manifest(item_folder / 'before')[0] != local_digest:
                 raise SkillManagementError('PLAN_STALE',
                                            'Content changed. Review again.')
@@ -972,7 +1084,7 @@ class SkillManagementService:
                 name = self._validate_link_name(item_folder / 'before',
                                                 item_folder / 'candidate',
                                                 row['runtime_skill_id'],
-                                                source)
+                                                source, link.get('name'))
             item = PlanItem(
                 item_id, row['runtime_skill_id'], name, source, digest,
                 local_digest, identity, row['generation'], local,
@@ -984,8 +1096,10 @@ class SkillManagementService:
             self._validate_package(item_folder / 'candidate')
             plan.items.append(item)
             data = plan.to_dict()
+            if kind == 'link':
+                data['link'] = link
             if kind == 'restore':
-                data['restore_record'] = row['backup']['record']
+                data['restore_record'] = restore_record
             atomic_write_json(folder / 'record.json', data)
             return plan
         except BaseException:
@@ -1080,8 +1194,9 @@ class SkillManagementService:
     @contextmanager
     def _project_lifecycle(self, scope):
         if scope.project_path and self.project_manager is not None:
-            manager = (self.project_manager() if callable(self.project_manager)
-                       else self.project_manager)
+            manager = (
+                self.project_manager()
+                if callable(self.project_manager) else self.project_manager)
             with manager.skill_lifecycle(scope.project_path):
                 yield
         else:
@@ -1092,12 +1207,14 @@ class SkillManagementService:
             pass
 
     @contextmanager
-    def _commit_gate(self, scope, tree):
+    def _commit_gate(self, scope, tree, *, input_paths=()):
         # Keep deletion excluded until all content and recovery writes finish.
         # Crucially this precedes gates which create files under the workspace.
         with self._project_lifecycle(scope):
-            with skill_scope_read(self.config, scope.project_path,
-                                  input_paths=[tree]) as settings:
+            with skill_scope_read(
+                    self.config,
+                    scope.project_path,
+                    input_paths=[tree, *input_paths]) as settings:
                 if self.tree(scope) != tree:
                     raise SkillManagementError(
                         'PLAN_STALE', 'The installation location changed.')
@@ -1107,14 +1224,16 @@ class SkillManagementService:
                     yield settings
 
     @staticmethod
-    def _assert_managed_source(settings, runtime_id, target):
+    def _effective_skill_path(settings, runtime_id):
         from ms_agent.skill.sources import SkillSourceType, parse_skill_source
 
         loader = SkillLoader()
         # Use the existing anchored/implicit source list and discovery rules.
         # As in the catalog, repeated canonical sources are loaded only once.
-        sources = [parse_skill_source(str(raw))
-                   for raw in settings.get('sources', [])]
+        sources = [
+            parse_skill_source(str(raw))
+            for raw in settings.get('sources', [])
+        ]
         for index in range(len(sources) - 1, -1, -1):
             source = sources[index]
             if source in sources[:index]:
@@ -1124,15 +1243,22 @@ class SkillManagementService:
                 raise SkillManagementError(
                     'SOURCE_CONFLICT',
                     'The effective Skill source cannot be verified locally.')
-            matches = [skill for skill in
-                       loader.discover_skills(source.path).values()
-                       if skill.skill_id == runtime_id]
+            matches = [
+                skill
+                for skill in loader.discover_skills(source.path).values()
+                if skill.skill_id == runtime_id
+            ]
             if matches:
-                if matches[-1].skill_path.resolve() == target.resolve():
-                    return
-                break
+                return matches[-1].skill_path.resolve()
         raise SkillManagementError(
             'PLAN_STALE', 'The effective Skill source changed. Review again.')
+
+    @classmethod
+    def _assert_managed_source(cls, settings, runtime_id, target):
+        if cls._effective_skill_path(settings, runtime_id) != target.resolve():
+            raise SkillManagementError(
+                'PLAN_STALE',
+                'The effective Skill source changed. Review again.')
 
     def _commit(self, scope, plan, item, folder, policy, request_id):
         tree = self.tree(scope)
@@ -1145,8 +1271,15 @@ class SkillManagementService:
             raise SkillManagementError('PLAN_STALE',
                                        'The preview content changed.')
         target = tree / item['runtime_skill_id']
-        with self._commit_gate(scope, tree) as settings, file_lock(
-                records_path):
+        link = plan.get('link') or {}
+        local_path = Path(link.get('path') or target)
+        converting = bool(link.get('content_id')) or local_path != target
+        metadata = (
+            self.link_content(scope, link['content_id'],
+                              item['runtime_skill_id'])
+            if link.get('content_id') else nullcontext())
+        with self._commit_gate(scope, tree, input_paths=[local_path]) as settings, \
+                metadata as current_content, file_lock(records_path):
             self._recover_locked(scope)
             data = self._read_records(scope)
             for saved_id, saved in data['installations'].items():
@@ -1154,7 +1287,7 @@ class SkillManagementService:
                     return ItemResult(item['id'], 'succeeded', saved_id,
                                       item['runtime_skill_id'])
             identity = item['installation_id']
-            if plan['kind'] in ('install', 'link'):
+            if plan['kind'] == 'install':
                 identity = next(
                     (i for i, r in data['installations'].items()
                      if not r['source']
@@ -1163,47 +1296,74 @@ class SkillManagementService:
             identity = identity or _id()
             old = data['installations'].get(identity)
             prior_record = old
-            if plan['kind'] != 'install':
+            if plan['kind'] != 'install' and not link.get('content_id'):
                 self._assert_managed_source(settings, item['runtime_skill_id'],
-                                            target)
+                                            local_path)
             if plan['kind'] == 'install':
-                conflict = self._conflict_locked(
-                    scope, item['runtime_skill_id'], item['name'], settings)
+                conflict = self._conflict_locked(scope,
+                                                 item['runtime_skill_id'],
+                                                 item['name'], settings)
                 if conflict:
                     raise SkillManagementError(
                         conflict, 'A Skill already uses this name.')
             elif plan['kind'] == 'link':
-                if any(r['source']
-                       and r['runtime_skill_id'] == item['runtime_skill_id']
-                       for r in data['installations'].values()):
+                if item['installation_id']:
+                    if (not old or old['generation'] != item['generation']
+                            or old['runtime_skill_id'] !=
+                            item['runtime_skill_id']):
+                        raise SkillManagementError(
+                            'PLAN_STALE', 'The installation changed.')
+                elif any(r['runtime_skill_id'] == item['runtime_skill_id']
+                         for r in data['installations'].values()):
                     raise SkillManagementError(
                         'PLAN_STALE',
                         'This Skill already has an update source.')
-                if manifest(target)[0] != item['local_digest']:
+                before = folder / item['id'] / 'before'
+                if converting and target.exists():
+                    raise SkillManagementError('PLAN_STALE',
+                                               'The installation changed.')
+                if link.get('content_id'):
+                    if self._conflict_locked(scope, item['runtime_skill_id'],
+                                             item['name'], settings):
+                        raise SkillManagementError(
+                            'PLAN_STALE',
+                            'The effective Skill source changed.')
+                    if (current_content is None
+                            or current_content['name'] != link['name']
+                            or current_content['content'] != (
+                                before / 'SKILL.md').read_text('utf-8')):
+                        raise SkillManagementError('PLAN_STALE',
+                                                   'The local Skill changed.')
+                elif manifest(local_path)[0] != item['local_digest']:
                     raise SkillManagementError(
                         'PLAN_STALE', 'Content changed. Review again.')
-                # Also reject mismatched plans prepared before this validation
-                # was introduced; explicit replacement cannot bypass it.
-                self._validate_link_name(target, candidate,
+                if manifest(before)[0] != item['local_digest']:
+                    raise SkillManagementError('PLAN_STALE',
+                                               'The preview content changed.')
+                self._validate_link_name(before, candidate,
                                          item['runtime_skill_id'],
-                                         ManagedSource(**item['source']))
+                                         ManagedSource(**item['source']),
+                                         link.get('name'))
                 if item['local_status'] != 'clean' and policy != 'replace':
                     raise SkillManagementError(
+                        'LOCAL_MODIFIED'
+                        if old and old.get('baseline_known', True) else
                         'BASELINE_UNKNOWN',
-                        'Confirm replacement of the untracked files.')
-                old = {
-                    'runtime_skill_id': item['runtime_skill_id'],
-                    'name': item['name'],
-                    'source': item['source'],
-                    'generation': 0,
-                    'baseline_known': False,
-                    'installed': {
-                        'content_digest': item['local_digest'],
-                        'revision': None,
-                        'version_label': None,
-                        'installed_at': _now()
+                        'Confirm replacement of local changes.')
+                if old is None and (not converting or item['changes']):
+                    old = {
+                        'runtime_skill_id': item['runtime_skill_id'],
+                        'name': item['name'],
+                        'source': item['source'],
+                        'generation': 0,
+                        'baseline_known': False,
+                        'installed': {
+                            'content_digest': item['local_digest'],
+                            'revision': None,
+                            'version_label': None,
+                            'installed_at': _now()
+                        }
                     }
-                }
             else:
                 if not old or old['generation'] != item['generation']:
                     raise SkillManagementError('PLAN_STALE',
@@ -1243,6 +1403,8 @@ class SkillManagementService:
             try:
                 copy_content(candidate, incoming)
                 backup.mkdir(parents=True)
+                if converting and old:
+                    copy_content(before, backup / 'content')
             except BaseException:
                 shutil.rmtree(work, ignore_errors=True)
                 shutil.rmtree(backup, ignore_errors=True)
@@ -1294,12 +1456,15 @@ class SkillManagementService:
                     new_record['installed'] = {
                         **restored['installed'], 'updated_at': _now()
                     }
+                    new_record['baseline_known'] = restored.get(
+                        'baseline_known', True)
                     new_record['update']['local_status'] = (
+                        'unknown' if not new_record['baseline_known'] else
                         'clean' if item['candidate_digest']
                         == restored['installed']['content_digest'] else
                         'modified')
-            elif old and not item['changes'] and plan['kind'] in ('link',
-                                                                  'update'):
+            if (old and not item['changes'] and not converting
+                    and plan['kind'] in ('link', 'update')):
                 # Matching files can still include a pending external edit.
                 stable = (prior_record or {}).get('snapshot')
                 if stable and stable['digest'] != item['local_digest']:
@@ -1318,21 +1483,36 @@ class SkillManagementService:
                 history.discard(state, prior_record, new_record)
                 return ItemResult(item['id'], 'succeeded', identity,
                                   item['runtime_skill_id'])
-            elif old and plan['kind'] != 'install':
+            if old and plan['kind'] not in ('install', 'restore'):
                 new_record['backup'] = history.backup(
                     {
                         'id': backup_id,
                         'digest': item['local_digest']
                     }, old)
             journal = {
-                'installation_id': identity,
-                'runtime_skill_id': item['runtime_skill_id'],
-                'old': prior_record,
-                'new': new_record,
-                'backup_id': backup_id,
-                'had_target': target.exists(),
-                'candidate_digest': item['candidate_digest'],
-                'phase': 'prepared'
+                'installation_id':
+                identity,
+                'runtime_skill_id':
+                item['runtime_skill_id'],
+                'old':
+                prior_record,
+                'new':
+                new_record,
+                'backup_id':
+                backup_id,
+                'had_target':
+                target.exists(),
+                'candidate_digest':
+                item['candidate_digest'],
+                'register_source':
+                converting and not link.get('content_id'),
+                'link_content': ({
+                    'id': link['content_id'],
+                    'name': current_content['name'],
+                    'content': current_content['content']
+                } if link.get('content_id') else None),
+                'phase':
+                'prepared'
             }
             try:
                 atomic_write_json(work / 'journal.json', journal)
@@ -1350,6 +1530,12 @@ class SkillManagementService:
                 atomic_write_json(work / 'journal.json', journal)
                 data['installations'][identity] = new_record
                 self._save_records(records_path, data)
+                if journal['register_source']:
+                    # Explicit roots outrank implicit trees; pin only this Skill.
+                    self.config.add_source(
+                        str(target),
+                        scope='project' if scope.project_path else 'global',
+                        project_path=scope.project_path)
                 journal['phase'] = 'committed'
                 atomic_write_json(work / 'journal.json', journal)
             except BaseException:
@@ -1357,6 +1543,7 @@ class SkillManagementService:
                 if self._read_records(scope)['installations'].get(
                         identity) != new_record:
                     raise
+            self._finish_link_content(scope, journal)
             shutil.rmtree(work, ignore_errors=True)
             history.discard(state, prior_record, new_record)
             if not new_record.get('backup'):
@@ -1364,11 +1551,24 @@ class SkillManagementService:
             return ItemResult(item['id'], 'succeeded', identity,
                               item['runtime_skill_id'])
 
+    def _finish_link_content(self, scope, journal):
+        original = journal.get('link_content')
+        if original is None:
+            return
+        with self.link_content(scope, original['id'],
+                               journal['runtime_skill_id']) as current:
+            if current is not None:
+                if any(current[key] != original[key]
+                       for key in ('name', 'content')):
+                    raise SkillManagementError('PLAN_STALE',
+                                               'The local Skill changed.')
+                current['commit']()
+
     def recover(self, scope):
         if not any((self.tree(scope).parent / 'skill-state'
                     / 'transactions').glob('*/journal.json')):
             return
-        with skill_mutation(self.tree(scope)), file_lock(
+        with self._commit_gate(scope, self.tree(scope)), file_lock(
                 self._records_path(scope)):
             self._recover_locked(scope)
 
@@ -1387,8 +1587,16 @@ class SkillManagementService:
             current = data['installations'].get(identity)
             complete = current == journal['new'] and target.exists() and (
                 manifest(target)[0] == journal['candidate_digest'])
+            if complete:
+                if journal.get('register_source'):
+                    self.config.add_source(
+                        str(target),
+                        scope='project' if scope.project_path else 'global',
+                        project_path=scope.project_path)
+                self._finish_link_content(scope, journal)
             if not complete:
-                if backup.exists():
+                if backup.exists() and journal.get('had_target', journal['old']
+                                                   is not None):
                     if target.exists():
                         shutil.rmtree(target)
                     backup.rename(target)

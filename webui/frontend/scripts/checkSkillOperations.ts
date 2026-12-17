@@ -10,6 +10,14 @@ import { createServerChangeQueue } from '../app/lib/serverEvents'
 import { createElement, type ReactElement } from 'react'
 import { renderToString } from 'react-dom/server'
 import { createMemoryRouter, RouterProvider } from 'react-router'
+import { loader, clientLoader } from '../app/routes/settings/mcp-skills'
+
+vi.mock('../app/components/resources/McpsPanel', () => ({ McpsPanel: () => null }))
+vi.mock('../app/components/resources/SkillsPanel', () => ({ SkillsPanel: () => null }))
+vi.mock('../app/components/resources/SkillCollection', () => ({ SkillUpdateMenu: () => null }))
+vi.mock('../app/assets/icons/mcp.svg?react', () => ({ default: () => null }))
+vi.mock('../app/assets/icons/skill.svg?react', () => ({ default: () => null }))
+vi.mock('../app/assets/icons/add.svg?react', () => ({ default: () => null }))
 
 const success: SkillItemResult = { item_id: 'first', status: 'succeeded' }
 const failed: SkillItemResult = {
@@ -77,6 +85,31 @@ afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('settings resource scope', () => {
+  it.each([
+    ['skills', '', 'global'],
+    ['skills', 'project:fixture', 'global'],
+    ['mcps', 'project:fixture', 'project:fixture']
+  ])('loads %s with query scope %s into %s', async (kind, queryScope, scope) => {
+    const requests: string[] = []
+    globalThis.fetch = async (url) => {
+      requests.push(String(url))
+      return envelope([])
+    }
+    const request = new Request(`http://localhost/settings/mcp-skills?tab=${kind}&scope=${queryScope}`)
+    const result = await clientLoader({
+      request,
+      serverLoader: () => loader({ request } as Parameters<typeof loader>[0])
+    } as Parameters<typeof clientLoader>[0])
+    expect(result.scope).toBe(scope)
+    expect(result.resourceVersions).toEqual({ [`${kind}:${scope}`]: 0 })
+    expect(requests).toHaveLength(1)
+    const url = new URL(requests[0], request.url)
+    expect(url.pathname).toBe(`/api/${kind}`)
+    expect(url.searchParams.get('scope')).toBe(scope)
+  })
 })
 
 describe('skill operation polling', () => {

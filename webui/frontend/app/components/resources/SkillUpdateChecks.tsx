@@ -7,12 +7,7 @@ import type { Scope } from '~/lib/types'
 export function SkillUpdateChecks() {
   const location = useLocation()
   const project = location.pathname.match(/^\/projects\/([^/]+)/)?.[1]
-  const selectedScope = new URLSearchParams(location.search).get('scope')
-  const scope: Scope = project
-    ? `project:${decodeURIComponent(project)}`
-    : selectedScope?.startsWith('project:')
-      ? (selectedScope as Scope)
-      : 'global'
+  const scope: Scope = project ? `project:${decodeURIComponent(project)}` : 'global'
 
   useEffect(() => {
     let disposed = false
@@ -25,9 +20,7 @@ export function SkillUpdateChecks() {
           await api.checkSkillUpdates(target, false)
           if (disposed) return
         }
-      } catch {
-        /* Background failures stay on the affected Skill cards. */
-      }
+      } catch {}
     }
     const timer = setTimeout(check, 1500)
     document.addEventListener('visibilitychange', check)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 
@@ -94,11 +95,38 @@ def _changed(scope):
         event_bus.publish(event)
 
 
+@contextmanager
+def _link_content(scope, content_id, runtime_id):
+    from app.backends.ms_agent import sidecar
+    from ms_agent.config.skills_manager import SkillsConfigManager
+
+    source_scope, skill_id = content_id.split('\x1f', 1)
+    with sidecar.transaction_lock():
+        row = sidecar.get('skills', skill_id)
+        if row and (row['scope'] != source_scope or
+                    (scope.project_path is None) != (source_scope == 'global')):
+            raise SkillManagementError('PLAN_STALE', 'The Skill scope changed.')
+
+        def commit():
+            config = SkillsConfigManager(home())
+            target_scope = 'project' if scope.project_path else 'global'
+            config.set_skill_enabled(runtime_id, row['enabled'],
+                                     scope=target_scope,
+                                     project_path=scope.project_path)
+            if row['name'] != runtime_id:
+                config.set_skill_enabled(row['name'], True, scope=target_scope,
+                                         project_path=scope.project_path)
+            sidecar.drop('skills', skill_id)
+
+        yield None if row is None else {**row, 'commit': commit}
+
+
 def service():
     key = home()
     if key not in _services:
         _services[key] = SkillManagementService(
-            key, on_change=_changed, project_manager=lambda: pm())
+            key, on_change=_changed, project_manager=lambda: pm(),
+            link_content=_link_content)
     return _services[key]
 
 
@@ -237,9 +265,15 @@ def enrich(rows, scope):
             'local_status': 'unknown'
         }
         skill.capabilities = {
+            'can_link': True,
             'can_check': True,
             'can_update': row['source']['selector_kind'] == 'branch',
-            'can_restore': bool(row.get('backup'))
+            'can_restore': bool(row.get('backup') or (
+                row.get('baseline_known', True)
+                and row['installed'].get('revision')
+                and skill.update['local_status'] == 'modified'
+                and (not row.get('snapshot') or row['snapshot']['digest']
+                     == row['installed']['content_digest'])))
         }
     return rows
 
@@ -288,19 +322,19 @@ def submit_replace(skill_id, kind):
 
 
 def submit_link(skill_id, snapshot, candidate):
-    from app.backends.ms_agent.skills import get_skill, _dec_src, _skill_dir_for
+    from app.backends.ms_agent.skills import get_skill, _SRC, _dec_src
+    from ms_agent.skill.management.content import skill_directory_name
+
     skill = get_skill(skill_id)
-    if skill.origin != 'managed' or skill.installation:
-        raise HTTPException(409,
-                            'Only untracked managed Skills can be linked.')
-    scope, runtime_id = _dec_src(skill_id)
+    scope = skill.scope
+    runtime_id = (_dec_src(skill_id)[1] if skill_id.startswith(_SRC)
+                  else skill_directory_name(skill.name))
+    content_id = None if skill_id.startswith(_SRC) else f'{scope}\x1f{skill_id}'
     sdk = sdk_scope(scope)
-    if _skill_dir_for(skill_id).resolve() != service().tree(sdk) / runtime_id:
-        raise HTTPException(409,
-                            'Another source currently supplies this Skill.')
     return operations().submit(
         'preparing', scope,
-        lambda: service().prepare_link(sdk, runtime_id, snapshot, candidate))
+        lambda: service().prepare_link(sdk, runtime_id, snapshot, candidate,
+                                       content_id=content_id))
 
 
 def submit_apply(plan_id, policy, request_id):

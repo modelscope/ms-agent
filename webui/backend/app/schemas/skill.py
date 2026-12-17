@@ -20,7 +20,7 @@ class Skill(BaseModel):
     backup_at: str | None = None
     installation: dict | None = None
     update: dict | None = None
-    capabilities: dict[str, bool] = Field(default_factory=dict)
+    capabilities: dict[str, bool] = Field(default_factory=lambda: {'can_link': True})
 
 
 class SkillCreate(BaseModel):
