@@ -272,8 +272,14 @@ it.each([undefined, 'github', 'modelscope'] as const)('keeps cards uniform witho
         const statusTags = elements(rows[0]).find(node => node.type === SkillStatusTags)!
         const tags = elements(SkillStatusTags(statusTags.props)).filter(node => node.type === 'span' && Array.isArray(node.props.children))
         expect(tags.map(node => node.props.children[1])).toEqual(statuses)
-        tags.forEach(tag => expect(tag.props.className).toContain(tag.props.children[1] === en.skillManagement.modified
-          ? 'bg-msa-fill-warning' : tag.props.children[1] === en.skillManagement.checkFailed ? 'bg-msa-fill-error' : 'bg-msa-fill-green'))
+        tags.forEach(tag => {
+          expect(tag.props.className).toContain(tag.props.children[1] === en.skillManagement.modified
+            ? 'bg-msa-fill-warning/60' : 'bg-msa-fill-2')
+          expect(tag.props.className).toContain('font-normal text-msa-text-3/90')
+          expect(tag.props.children[0].props.className).toContain('opacity-70')
+          expect(tag.props.children[0].props.className).toContain(tag.props.children[1] === en.skillManagement.modified
+            ? 'bg-msa-deco-yellow' : tag.props.children[1] === en.skillManagement.checkFailed ? 'bg-msa-deco-red' : 'bg-msa-deco-green2')
+        })
         expect(elements(rows[1]).some(node => node.type === SkillStatusTags)).toBe(false)
         expect(elements(rows[0]).filter(node => node.type === 'button' && node.props.children === en.skillManagement.update))
           .toHaveLength(remote_status === 'available' && onUpdate ? 1 : 0)

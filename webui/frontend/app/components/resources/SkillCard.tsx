@@ -139,23 +139,23 @@ export function SkillStatusTags({ skill, showAvailable = true }: { skill: Skill;
   const statuses = [
     skill.update?.remote_status === 'available' && showAvailable && {
       label: t.skillManagement.available,
-      background: 'bg-msa-fill-green',
+      background: 'bg-msa-fill-2',
       dot: 'bg-msa-deco-green2'
     },
     skill.update?.remote_status === 'failed' && {
       label: t.skillManagement.checkFailed,
-      background: 'bg-msa-fill-error',
+      background: 'bg-msa-fill-2',
       dot: 'bg-msa-deco-red'
     },
     skill.update?.local_status === 'modified' && {
       label: t.skillManagement.modified,
-      background: 'bg-msa-fill-warning',
+      background: 'bg-msa-fill-warning/60',
       dot: 'bg-msa-deco-yellow'
     }
   ]
   return <>{statuses.map(status => status && (
-    <span key={status.label} className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-medium text-msa-text-2 ${status.background}`}>
-      <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${status.dot}`} />
+    <span key={status.label} className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-normal text-msa-text-3/90 ${status.background}`}>
+      <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full opacity-70 ${status.dot}`} />
       {status.label}
     </span>
   ))}</>
