@@ -1161,6 +1161,9 @@ def _forget_skill_state(scope: str, project_path: str | None, skill_id: str, *,
     sk = SkillsConfigManager(global_dir=home())
     kwargs = {} if sc == "global" else {"project_path": project_path}
 
+    if skill_path is not None:
+        _remove_managed_source(sk, sc, kwargs, skill_path)
+
     # Read before writing: set_skill_enabled would otherwise CREATE skills.json
     # just to store an empty `disabled` list for a skill that was never off.
     data = (sk.load_global() if sc == "global"
@@ -1168,11 +1171,18 @@ def _forget_skill_state(scope: str, project_path: str | None, skill_id: str, *,
     disabled = set(data.get("disabled") or [])
     # Both spellings the enabled check accepts: bare id and `id@version`.
     keys = {skill_id} | ({f"{skill_id}@{version}"} if version else set())
+    if skill_path is not None and keys & disabled:
+        # Removing a managed override can expose the original local Skill.
+        # Its disabled state belongs to the same runtime identity.
+        from app.backends.ms_agent.skill_index import skill_index
+        skill_index.invalidate(scope)
+        if skill_index.snapshot(scope, project_path).find(skill_id) is not None:
+            return
     for key in keys & disabled:
         sk.set_skill_enabled(key, True, scope=sc, **kwargs)
 
-    if skill_path is None:
-        return
+
+def _remove_managed_source(sk, sc, kwargs, skill_path):
     from ms_agent.skill.sources import SkillSourceType, parse_skill_source
 
     target = skill_path.resolve()
@@ -1189,7 +1199,7 @@ def _forget_skill_state(scope: str, project_path: str | None, skill_id: str, *,
         except Exception:
             continue
         sk.remove_source(str(src_str), scope=sc, **kwargs)
-        return
+        break
 
 
 def _remove_source_of(scope: str, project_path: str | None,

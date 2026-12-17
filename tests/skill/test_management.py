@@ -934,7 +934,7 @@ def test_crash_recovery_restores_previous_tree_before_next_writer(
 
         with monkeypatch.context() as patch:
             patch.setattr(Path, 'rename', fail)
-            patch.setattr(service, '_recover_locked', lambda scope: None)
+            patch.setattr(service, '_recover_locked', lambda *args: None)
             assert (await service.apply_plan(
                 plan.id, request_id='crash'))[0].status == 'failed'
         assert not (service.tree(scope) / 'sample').exists()
@@ -995,6 +995,9 @@ def test_local_restore_uses_verified_installed_revision(
         write_skill(service.tree(scope), text='Local edits')
         (target / 'asset.bin').write_bytes(b'local binary')
         (target / 'custom.md').write_text('Local notes')
+        if valid_snapshot:
+            # The startup scan must not consume a legacy install's recovery.
+            assert service.checkpoint(scope, ['sample'])
         service.config.set_skill_enabled('sample', False)
         write_skill(provider.root, text='New upstream')
         provider.revision = 'b' * 40
@@ -1088,7 +1091,8 @@ async def test_local_edits_share_one_consumable_backup_with_updates(setup):
     target = service.tree(scope) / 'sample' / 'SKILL.md'
     initial = target.read_text()
     target.write_text(initial + 'A')
-    assert service.checkpoint(scope, ['sample'])
+    with SkillUseLease([service.tree(scope)]):
+        assert service.checkpoint(scope, ['sample'])
     target.write_text(initial + 'AB')
     # Preview settles pending edits even before the watcher fires.
     restore = await service.prepare_restore(scope, identity)

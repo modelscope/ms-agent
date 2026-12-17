@@ -320,9 +320,7 @@ class Conversation:
                 self.publish({'type': 'failure', 'message': message})
         finally:
             if lease is not None:
-                from app.backends.ms_agent.skill_management import task_finished
                 close_skill_lease(lease)
-                task_finished(getattr(lease, "trees", ()))
             self.last_active = time.monotonic()
 
     def _append_frame(self, chunk):
