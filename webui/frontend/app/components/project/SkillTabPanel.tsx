@@ -41,7 +41,7 @@ export function SkillTabPanel({ project }: { project: Project }) {
         <div className="flex items-center gap-2">
           <SkillUpdateMenu key={scope} scope={scope} />
           <Dropdown
-            trigger={['click']}
+            trigger={['hover', 'click']}
             menu={{
               items: [
                 {

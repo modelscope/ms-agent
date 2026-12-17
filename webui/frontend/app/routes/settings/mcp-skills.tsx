@@ -98,7 +98,7 @@ export default function SettingsMcpSkills() {
       <>
         <SkillUpdateMenu scope="global" />
         <Dropdown
-          trigger={['click']}
+          trigger={['hover', 'click']}
           menu={{
             items: [
               {

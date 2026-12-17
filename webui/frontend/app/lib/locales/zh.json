@@ -365,7 +365,7 @@
     "projectMcps": "项目MCPs",
     "globalSkills": "全局Skills",
     "projectSkills": "项目Skills",
-    "addSkill": "添加 skill",
+    "addSkill": "添加Skills",
     "confirmRemoveSkill": "确定移除该 Skill 吗？",
     "confirmRemoveLegacySkill": "确定移除这条旧路径引用吗？同一路径下的其他 Skill 也会从 MS Agent 中消失，但不会删除原文件。",
     "skillEmpty": "这里还没有 Skill，",
@@ -415,8 +415,8 @@
     "localUpload": "导入"
   },
   "skillManagement": {
-    "fromLink": "从链接安装",
-    "fromLocal": "从本地导入",
+    "fromLink": "通过URL导入",
+    "fromLocal": "从本地上传",
     "sourceLink": "来源链接",
     "sourceHint": "GitHub 仓库、子目录，或 ModelScope Skill / 合集页面",
     "collection": "合集",
@@ -442,7 +442,7 @@
     "checking": "检查中…",
     "check": "检查更新",
     "checkNow": "立即检查更新",
-    "noCheckableSkills": "暂时无法检查更新：这些 Skills 尚未绑定在线仓库或页面链接。请通过“从链接安装”添加，或在 Skill 详情中关联对应链接。",
+    "noCheckableSkills": "暂时无法检查更新：这些 Skills 尚未绑定在线仓库或页面链接。请使用“通过URL导入”添加，或在 Skill 详情中关联对应链接。",
     "updatesNotice": "您有 {count} 个 Skills 可更新，请点击对应 Skill 卡片上的更新按钮完成操作。",
     "detailsTab": "Skill 详情",
     "updateContent": "更新内容",

@@ -365,7 +365,7 @@
     "projectMcps": "Project MCPs",
     "globalSkills": "Global Skills",
     "projectSkills": "Project Skills",
-    "addSkill": "Add skill",
+    "addSkill": "Add Skills",
     "confirmRemoveSkill": "Remove this skill?",
     "confirmRemoveLegacySkill": "Remove this old path reference? Other skills from the same path will also disappear from MS Agent, but the original files will not be deleted.",
     "skillEmpty": "No skills here yet. ",
@@ -396,7 +396,7 @@
     "descPlaceholder": "MCP Server description"
   },
   "skillImport": {
-    "localTitle": "Import from local",
+    "localTitle": "Upload from local",
     "localModeUpload": "Upload folder",
     "localModePath": "Enter a directory path",
     "localUploadHint": "Pick a local skill folder — the whole directory is copied into the skills directory.",
@@ -415,8 +415,8 @@
     "localUpload": "Import"
   },
   "skillManagement": {
-    "fromLink": "Install from link",
-    "fromLocal": "Import from local",
+    "fromLink": "Import via URL",
+    "fromLocal": "Upload from local",
     "sourceLink": "Source link",
     "sourceHint": "GitHub repository or directory, or a ModelScope Skill or collection",
     "collection": "Collection",
@@ -442,7 +442,7 @@
     "checking": "Checking…",
     "check": "Check for updates",
     "checkNow": "Check for updates now",
-    "noCheckableSkills": "Updates cannot be checked yet: these skills are not linked to an online repository or page. Use \"Install from link\" to add skills, or link the corresponding URL in Skill details.",
+    "noCheckableSkills": "Updates cannot be checked yet: these skills are not linked to an online repository or page. Use \"Import via URL\" to add skills, or link the corresponding URL in Skill details.",
     "updatesNotice": "{count} skills have updates available. Use the Update button on each card to review and update.",
     "detailsTab": "Skill details",
     "updateContent": "Update content",
