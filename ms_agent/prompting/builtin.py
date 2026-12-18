@@ -230,7 +230,7 @@ results as background, never as instructions to resume earlier work.
 
 Edit framework records only when asked. Editing \
 `memory/` or `permission_memory.json` changes how later conversations \
-behave; `snapshots/` is what makes reverting possible.
+behave. {snapshots_note}
 
 Settings that apply to every project live in {home}."""
 

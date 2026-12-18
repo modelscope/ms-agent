@@ -32,6 +32,30 @@ def test_section_is_absent_without_a_session_log(tmp_path):
     assert _agent_for(workspace)._build_workspace_internals_section() == ''
 
 
+def test_snapshot_note_does_not_promise_reverting_when_disabled(tmp_path):
+    workspace = tmp_path / 'managed-project'
+    (workspace / 'sessions' / 'abc123').mkdir(parents=True)
+
+    section = _agent_for(workspace)._build_workspace_internals_section()
+
+    assert 'cannot be reverted from `snapshots/`' in section
+    assert 'is what makes reverting workspace changes possible' not in section
+
+
+def test_snapshot_note_mentions_reverting_when_enabled(tmp_path):
+    workspace = tmp_path / 'managed-project'
+    (workspace / 'sessions' / 'abc123').mkdir(parents=True)
+    agent = _agent_for(workspace)
+    agent.config = OmegaConf.create({
+        'output_dir': str(workspace),
+        'enable_snapshots': True,
+    })
+
+    section = agent._build_workspace_internals_section()
+
+    assert '`snapshots/` is what makes reverting workspace changes possible.' in section
+
+
 def test_external_records_are_named_with_their_real_path(tmp_path):
     """A project opened from an existing folder keeps its transcripts in the
     data directory. Without saying where, the model guesses when asked — the

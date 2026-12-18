@@ -610,8 +610,19 @@ class LLMAgent(Agent):
             transcripts_where = TRANSCRIPTS_OUTSIDE.format(
                 session_dir=str(Path(directory)))
 
+        if self.resolve_enable_snapshots(self.config):
+            snapshots_note = (
+                '`snapshots/` is what makes reverting workspace changes possible.'
+            )
+        else:
+            snapshots_note = (
+                'Snapshots are disabled in this session, so workspace changes '
+                'cannot be reverted from `snapshots/`.'
+            )
         section = WORKSPACE_RECORDS_HINT.format(
-            transcripts_where=transcripts_where, home=home)
+            transcripts_where=transcripts_where,
+            home=home,
+            snapshots_note=snapshots_note)
         todo = getattr(getattr(self.config, 'tools', None), 'todo_list', None)
         if todo is not None and not getattr(todo, 'mcp', False):
             plan_json = getattr(todo, 'plan_filename', None)
