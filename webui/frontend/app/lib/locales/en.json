@@ -524,7 +524,7 @@
     "protocol": "Protocol",
     "builtinBadge": "Built-in",
     "modelName": "Model ID",
-    "modelNameHint": "Provider-specific model id (e.g. deepseek-ai/DeepSeek-R1-052B).",
+    "modelNameHint": "Provider-specific model id (e.g. deepseek-ai/DeepSeek-V4.1-Flash-1214).",
     "modelNamePlaceholder": "Search or enter a model id",
     "modelsLoading": "Loading models…",
     "confirmDelete": "Delete?",

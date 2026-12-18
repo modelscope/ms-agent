@@ -524,7 +524,7 @@
     "protocol": "协议",
     "builtinBadge": "内置",
     "modelName": "模型 id",
-    "modelNameHint": "提供方给出的模型 id（例如 deepseek-ai/DeepSeek-R1-052B）。",
+    "modelNameHint": "提供方给出的模型 id（例如 deepseek-ai/DeepSeek-V4.1-Flash-1214）。",
     "modelNamePlaceholder": "搜索或输入模型 id",
     "modelsLoading": "模型加载中…",
     "confirmDelete": "确认删除？",
