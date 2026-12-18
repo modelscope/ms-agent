@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import asyncio
+import threading
 import time
 from collections import deque
 from typing import Callable
@@ -47,6 +48,10 @@ class RateLimiter:
         # Concurrency control
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._lock = asyncio.Lock()
+        # Guards the shared counters and request history. Sync accessors
+        # (get_stats, reset, record_success, record_error) cannot take an
+        # asyncio lock, and callers may invoke them from any thread.
+        self._state_lock = threading.Lock()
 
         logger.info(
             f'RateLimiter initialized: {max_requests_per_second} req/s, '
@@ -66,45 +71,41 @@ class RateLimiter:
 
     async def _wait_if_needed(self):
         """Check and wait to satisfy rate limits"""
-        now = time.time()
-
-        # 1. Check minimum request interval
-        if self._last_request_time > 0:
-            elapsed = now - self._last_request_time
-            if elapsed < self.min_request_interval:
-                wait_time = self.min_request_interval - elapsed
-                logger.debug(
-                    f'Enforcing min interval: waiting {wait_time:.3f}s')
-                await asyncio.sleep(wait_time)
-                now = time.time()
-
-        # 2. Check requests per second limit
         async with self._lock:
-            # Clean up expired request records (older than 1 second)
-            cutoff_time = now - 1.0
-            while self._request_times and self._request_times[0] < cutoff_time:
-                self._request_times.popleft()
-
-            # If rate limit reached, wait until oldest request expires
-            if len(self._request_times) >= self.max_requests_per_second:
-                oldest_request = self._request_times[0]
-                wait_time = 1.0 - (now
-                                   - oldest_request) + 0.01  # Add 10ms margin
-                if wait_time > 0:
-                    logger.debug(
-                        f'Rate limit reached ({self.max_requests_per_second} req/s): '
-                        f'waiting {wait_time:.3f}s')
-                    await asyncio.sleep(wait_time)
+            while True:
+                with self._state_lock:
                     now = time.time()
-                    # Clean up expired records
+                    # Clean up expired request records (older than 1 second)
                     cutoff_time = now - 1.0
-                    while self._request_times and self._request_times[
-                            0] < cutoff_time:
+                    while (self._request_times
+                           and self._request_times[0] < cutoff_time):
                         self._request_times.popleft()
 
-            # Record this request time
-            self._request_times.append(now)
-            self._last_request_time = now
+                    wait_time = 0.0
+                    # 1. Check minimum request interval
+                    if self._last_request_time > 0:
+                        elapsed = now - self._last_request_time
+                        if elapsed < self.min_request_interval:
+                            wait_time = self.min_request_interval - elapsed
+                            logger.debug(
+                                f'Enforcing min interval: waiting {wait_time:.3f}s')
+
+                    # 2. Check requests per second limit
+                    if (wait_time <= 0
+                            and len(self._request_times)
+                            >= self.max_requests_per_second):
+                        oldest_request = self._request_times[0]
+                        wait_time = 1.0 - (now - oldest_request) + 0.01
+                        logger.debug(
+                            f'Rate limit reached ({self.max_requests_per_second} req/s): '
+                            f'waiting {wait_time:.3f}s')
+
+                    if wait_time <= 0:
+                        # Record this request time
+                        self._request_times.append(now)
+                        self._last_request_time = now
+                        return
+                await asyncio.sleep(wait_time)
 
     async def execute(self, func: Callable, *args, **kwargs):
         """
@@ -137,7 +138,7 @@ class RateLimiter:
         Returns:
             Dictionary containing current state
         """
-        with self._lock:
+        with self._state_lock:
             now = time.time()
             cutoff_time = now - 1.0
             recent_requests = sum(1 for t in self._request_times
@@ -161,7 +162,7 @@ class RateLimiter:
 
     def reset(self):
         """Reset rate limiter state"""
-        with self._lock:
+        with self._state_lock:
             self._request_times.clear()
             self._last_request_time = 0.0
             logger.info('RateLimiter reset')
@@ -219,7 +220,7 @@ class AdaptiveRateLimiter(RateLimiter):
 
     def record_success(self):
         """Record successful request"""
-        with self._lock:
+        with self._state_lock:
             self._total_requests += 1
             self._consecutive_successes += 1
             self._consecutive_errors = 0
@@ -243,7 +244,7 @@ class AdaptiveRateLimiter(RateLimiter):
         Args:
             is_rate_limit_error: Whether this is a rate limit error
         """
-        with self._lock:
+        with self._state_lock:
             self._total_requests += 1
             self._total_errors += 1
             self._consecutive_errors += 1
@@ -279,7 +280,7 @@ class AdaptiveRateLimiter(RateLimiter):
     def get_stats(self) -> dict:
         """Get extended statistics"""
         stats = super().get_stats()
-        with self._lock:
+        with self._state_lock:
             stats.update({
                 'total_requests':
                 self._total_requests,
