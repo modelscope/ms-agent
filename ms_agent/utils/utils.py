@@ -374,7 +374,7 @@ def remove_resource_info(text):
     pattern = r'<resource_info>.*?</resource_info>'
 
     # 使用 re.sub() 替换匹配到的模式为空字符串
-    cleaned_text = re.sub(pattern, '', text)
+    cleaned_text = re.sub(pattern, '', text, flags=re.DOTALL)
     return cleaned_text
 
 
