@@ -35,6 +35,20 @@ Mark built-ins with `mcp: false`. `include` and `exclude` are mutually exclusive
 
 Availability depends on dependencies, configuration, and dynamic assembly. These are not all enabled by default. LSP directory checks currently index files, not a replacement for type checks/tests. Large output may be shortened or spilled to disk; follow returned paths rather than repeatedly calling the tool.
 
+## Search with WebRouter
+
+On Python 3.11 or later, install the optional engine with `pip install 'ms-agent[webrouter]'`. Then select it in your agent configuration.
+
+```yaml
+tools:
+  web_search:
+    mcp: false
+    engine: webrouter
+    fetch_content: false
+```
+
+WebRouter can try another search provider in the same call when a provider is unavailable or returns no results. It searches keylessly by default and may send the query to multiple providers. To use a Tavily credential for this engine, set `tools.web_search.webrouter_tavily_api_key` in the agent configuration. WebRouter ignores ambient provider credentials. Set `fetch_content: true` to use MS-Agent's configured page fetcher.
+
 ## Custom tool
 
 Save as `tools/custom_tool.py` beside your configuration:

@@ -56,6 +56,18 @@ def test_provider_list_marks_keyless_support():
     assert by_id["arxiv"].supports_keyless is True
 
 
+@pytest.mark.parametrize("installed", [False, True])
+def test_webrouter_is_listed_only_when_installed(monkeypatch, installed):
+    monkeypatch.setattr(
+        search_mod, "find_spec", lambda name: object() if installed else None)
+    by_id = {provider.id: provider for provider in search_mod.list_providers()}
+    assert search_mod._default_provider() == "tavily"
+    assert ("webrouter" in by_id) is installed
+    if installed:
+        assert by_id["webrouter"].supports_keyless
+        assert not by_id["webrouter"].requires_key
+
+
 def test_settings_report_keyless_for_unkeyed_tavily(home):
     _write_block(home, {"engine": "tavily", "enabled": True})
     s = search_mod.get_settings()

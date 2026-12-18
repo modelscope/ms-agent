@@ -17,6 +17,7 @@ class SearchEngineType(enum.Enum):
     SERPAPI = 'serpapi'
     ARXIV = 'arxiv'
     TAVILY = 'tavily'
+    WEBROUTER = 'webrouter'
 
 
 # Mapping from engine type to tool name
@@ -25,6 +26,7 @@ ENGINE_TOOL_NAMES: Dict[str, str] = {
     'serpapi': 'serpapi_search',
     'arxiv': 'arxiv_search',
     'tavily': 'tavily_search',
+    'webrouter': 'webrouter_search',
 }
 
 

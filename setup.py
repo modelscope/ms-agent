@@ -25,13 +25,16 @@ _catalog_spec.loader.exec_module(model_catalog)
 
 def runtime_artifacts(directory, names):
     """Exclude local execution state when copying bundled examples/skills."""
-    excluded = {'.git', '.venv', 'venv', '__pycache__', 'node_modules',
-                '.memory', '.ms_agent', '.ms-agent', 'output', 'outputs'}
-    return [name for name in names
-            if name in excluded or name.endswith(('.secrets', '.pyc', '.pyo'))
-            or (name.startswith('.env') and name != '.env.example')
-            or name == '.DS_Store'
-            or Path(directory, name).is_symlink()]
+    excluded = {
+        '.git', '.venv', 'venv', '__pycache__', 'node_modules', '.memory',
+        '.ms_agent', '.ms-agent', 'output', 'outputs'
+    }
+    return [
+        name for name in names
+        if name in excluded or name.endswith(('.secrets', '.pyc', '.pyo')) or (
+            name.startswith('.env') and name != '.env.example')
+        or name == '.DS_Store' or Path(directory, name).is_symlink()
+    ]
 
 
 def readme():
@@ -247,13 +250,15 @@ if __name__ == '__main__':
     extra_requires['cinema'], _ = parse_requirements('requirements/cinema.txt')
     extra_requires['docs'], _ = parse_requirements('requirements/docs.txt')
     extra_requires['webui'], _ = parse_requirements('requirements/webui.txt')
+    extra_requires['webrouter'], _ = parse_requirements(
+        'requirements/webrouter.txt')
 
     # ``all`` aggregates every *runtime* extra so that `pip install ms-agent[all]`
     # yields a fully-featured install. ``docs`` is build-only and intentionally
     # excluded. De-duplicated for a clean, deterministic dependency set.
     all_requires = list(install_requires)
     for _group in ('research', 'code', 'acp', 'a2a', 'retrieval', 'cinema',
-                   'webui'):
+                   'webui', 'webrouter'):
         all_requires.extend(extra_requires[_group])
     extra_requires['all'] = sorted(set(all_requires))
 
