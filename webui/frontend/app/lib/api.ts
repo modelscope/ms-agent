@@ -192,6 +192,33 @@ export function registerRequestCookieReader(reader: () => string): void {
   readRequestCookie = reader
 }
 
+export interface ApiChange {
+  path: string
+  scopes?: Scope[]
+}
+
+const changeListeners = new Set<(change: ApiChange) => void>()
+
+export function subscribeApiChanges(listener: (change: ApiChange) => void) {
+  changeListeners.add(listener)
+  return () => { changeListeners.delete(listener) }
+}
+
+export function notifyApiChange(change: ApiChange) {
+  if (typeof window !== 'undefined') changeListeners.forEach((listener) => listener(change))
+}
+
+function notifyMutation(input: RequestInfo, init: RequestInit | undefined, status: number) {
+  if (typeof window === 'undefined' || typeof input !== 'string'
+    || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(init?.method?.toUpperCase() ?? 'GET')) return
+  const [path] = input.split('?')
+  if (!/^\/api\/(mcps|skills|models|providers|agent-settings|instructions|profile|search-settings)(\/|$)/.test(path)
+    && !/^\/api\/projects(\/|$)/.test(path)
+    && !/^\/api\/sessions\/[^/]+\/(model|thinking)$/.test(path)) return
+  if (path.startsWith('/api/skills/') && (status === 202 || path.startsWith('/api/skills/operations/'))) return
+  notifyApiChange({ path })
+}
+
 async function json<T>(
   input: RequestInfo,
   init?: RequestInit,
@@ -257,9 +284,9 @@ async function json<T>(
       throw err
     }
 
-    if (isEnvelope(body)) return body.data as T
-    // Fallback: bodiless success or a non-enveloped payload.
-    return (body as T) ?? (undefined as T)
+    const data = isEnvelope(body) ? body.data : body ?? undefined
+    notifyMutation(input, init, res.status)
+    return data as T
   })()
   if (key) {
     inflightGets.set(key, run)
@@ -296,6 +323,48 @@ const fp = (path: string) =>
  * Stateless REST helpers. The chat stream is owned by AgentChatProvider +
  * useXChat (see app/lib/agentProvider.ts), not this module.
  */
+const mutationWrites = new Map<string, Promise<unknown>>()
+
+/** Snapshot prior accepted mutations without adding a read to their FIFO. */
+export function waitForApiWrites(key: string): Promise<void> {
+  if (typeof window === 'undefined') return Promise.resolve()
+  return (mutationWrites.get(key) ?? Promise.resolve()).then(() => {}, () => {})
+}
+
+export function enqueueApiWrite<T>(key: string, run: () => Promise<T>): Promise<T> {
+  if (typeof window === 'undefined') return run()
+  const request = (mutationWrites.get(key) ?? Promise.resolve()).catch(() => {}).then(run)
+  mutationWrites.set(key, request)
+  const clear = () => { if (mutationWrites.get(key) === request) mutationWrites.delete(key) }
+  request.then(clear, clear)
+  return request
+}
+const pendingSkillChecks = new Map<string, Promise<SkillOperation>>()
+const recentSkillChecks = new Map<Scope, { at: number; request: Promise<SkillOperation> }>()
+let skillSettings: Promise<{ auto_check: boolean }> | null = null
+
+export function invalidateSkillSettings() { skillSettings = null }
+
+function checkSkillUpdates(scope: Scope, force = false, skill_ids?: string[]) {
+  const key = JSON.stringify([scope, force, skill_ids ? [...skill_ids].sort() : null])
+  const pending = pendingSkillChecks.get(key)
+  if (pending) return pending
+  const recent = recentSkillChecks.get(scope)
+  if (!force && !skill_ids && recent && Date.now() - recent.at < 60_000)
+    return recent.request
+  const request = json<SkillOperation>('/api/skills/update-checks', {
+    method: 'POST', body: JSON.stringify({ scope, force, skill_ids })
+  }, { silent: true })
+  pendingSkillChecks.set(key, request)
+  if (!skill_ids) recentSkillChecks.set(scope, { at: Date.now(), request })
+  const clear = () => { if (pendingSkillChecks.get(key) === request) pendingSkillChecks.delete(key) }
+  request.then(clear, () => {
+    clear()
+    if (recentSkillChecks.get(scope)?.request === request) recentSkillChecks.delete(scope)
+  })
+  return request
+}
+
 export const api = {
   getAuthStatus: (opts?: JsonOpts) => json<AuthStatus>('/api/auth/status', undefined, opts),
   login: (username: string, password: string) => json<null>('/api/auth/login', {
@@ -335,32 +404,32 @@ export const api = {
       mcp_auto_attach: boolean
       skill_auto_attach: boolean
       permission_mode: 'ask' | 'auto' | 'full-access'
-    }>
+    }>,
+    opts?: ApiCallOpts
   ) =>
     json<Project>(`/api/projects/${pid(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body)
-    }),
+    }, opts),
   deleteProject: (id: string) =>
     json<void>(`/api/projects/${pid(id)}`, { method: 'DELETE' }),
 
   // Sessions
   listSessions: (projectId?: string) =>
     json<Session[]>(`/api/sessions${q({ project_id: projectId })}`),
-  getContext: (id: string) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, { silent: true }),
-  retryContext: (id: string) => json<{ status: string }>(`/api/sessions/${id}/context/retry`, { method: 'POST' }),
-  compactContext: (id: string) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }),
-  getSession: (id: string, opts?: ApiCallOpts) =>
-    json<Session>(`/api/sessions/${pid(id)}`, {}, opts),
+  getContext: (id: string, opts: ApiCallOpts = { silent: true }) => json<ContextStatus>(`/api/sessions/${id}/context`, undefined, opts),
+  compactContext: (id: string, opts?: ApiCallOpts) => json<{ status: string }>(`/api/sessions/${id}/compact`, { method: 'POST' }, opts),
+  getSession: (id: string, opts?: ApiCallOpts & { signal?: AbortSignal }) =>
+    json<Session>(`/api/sessions/${pid(id)}`, { signal: opts?.signal }, opts),
   listSessionMessages: (id: string, opts?: ApiCallOpts) =>
     json<SessionMessage[]>(`/api/sessions/${pid(id)}/messages`, {}, opts),
   getSessionPlan: (id: string, opts?: ApiCallOpts) =>
     json<SessionPlan>(`/api/sessions/${pid(id)}/plan`, {}, opts),
-  forkSession: (id: string, afterSeq: number, requestId: string) =>
+  forkSession: (id: string, afterSeq: number, requestId: string, opts?: ApiCallOpts) =>
     json<Session>(`/api/sessions/${pid(id)}/fork`, {
       method: 'POST',
       body: JSON.stringify({ after_seq: afterSeq, request_id: requestId })
-    }),
+    }, opts),
   createSession: (body: {
     title: string
     project_id?: string
@@ -372,15 +441,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body)
     }),
-  updateSessionThinking: (id: string, modelId: string, effort: ReasoningEffort) =>
+  updateSessionThinking: (id: string, modelId: string, effort: ReasoningEffort, opts?: ApiCallOpts) =>
     json<Session>(`/api/sessions/${pid(id)}/thinking`, {
       method: 'PATCH', body: JSON.stringify({ model_id: modelId, reasoning_effort: effort })
-    }),
-  updateSessionModel: (id: string, modelId: string) =>
+    }, opts),
+  updateSessionModel: (id: string, modelId: string, opts?: ApiCallOpts) =>
     json<{ session: Session; settings: AgentSettings }>(`/api/sessions/${pid(id)}/model`, {
       method: 'PATCH',
       body: JSON.stringify({ model_id: modelId })
-    }),
+    }, opts),
   deleteSession: (id: string) =>
     json<void>(`/api/sessions/${pid(id)}`, { method: 'DELETE' }),
   updateSession: (id: string, body: { title?: string }) =>
@@ -408,18 +477,24 @@ export const api = {
     `/api/sessions/${pid(sessionId)}/export${q({ format, detail })}`,
 
   // MCPs
-  listMcps: (scope?: Scope) => json<Mcp[]>(`/api/mcps${q({ scope })}`),
+  listMcps: (scope?: Scope, opts?: ApiCallOpts) =>
+    json<Mcp[]>(`/api/mcps${q({ scope })}`, undefined, opts),
   createMcp: (body: Omit<Mcp, 'id' | 'created_at'>) =>
     json<Mcp>('/api/mcps', { method: 'POST', body: JSON.stringify(body) }),
   /** Replace a scope's servers with exactly `servers`, in this order — one
    * atomic call for the raw-JSON editor, whose document IS the whole scope.
    * Doing it client-side (delete every server, then re-create) lost everything
    * whenever a later create was rejected. */
-  replaceMcps: (scope: Scope, servers: Omit<Mcp, 'id' | 'created_at'>[]) =>
+  replaceMcps: (
+    scope: Scope,
+    servers: Omit<Mcp, 'id' | 'created_at'>[],
+    expected_servers?: Omit<Mcp, 'id' | 'created_at'>[],
+    opts?: ApiCallOpts
+  ) =>
     json<Mcp[]>('/api/mcps', {
       method: 'PUT',
-      body: JSON.stringify({ scope, servers })
-    }),
+      body: JSON.stringify({ scope, servers, expected_servers })
+    }, opts),
   updateMcp: (
     id: string,
     body: Partial<Omit<Mcp, 'id' | 'created_at' | 'scope'>>
@@ -439,22 +514,26 @@ export const api = {
    *  every surface, rather than calling this per mount. */
   reconnectMcp: (id: string) =>
     json<{ scheduled: number; status: 'scheduled' }>(`/api/mcps/${pid(id)}/reconnect`, { method: 'POST' }),
-  listMcpHealth: () => json<McpHealth[]>('/api/mcps/health'),
+  listMcpHealth: (opts?: ApiCallOpts) => json<McpHealth[]>('/api/mcps/health', undefined, opts),
 
   // Skills
   listSkills: (scope?: Scope, opts?: ApiCallOpts) =>
     json<Skill[]>(`/api/skills${q({ scope })}`, undefined, opts),
-  skillManagementSettings: () =>
-    json<{ auto_check: boolean }>(
-      '/api/skills/management-settings',
-      undefined,
-      { silent: true }
-    ),
-  setSkillManagementSettings: (auto_check: boolean) =>
-    json<{ auto_check: boolean }>('/api/skills/management-settings', {
-      method: 'PATCH',
-      body: JSON.stringify({ auto_check })
-    }),
+  skillManagementSettings: () => {
+    if (!skillSettings) {
+      const request = json<{ auto_check: boolean }>('/api/skills/management-settings', undefined, { silent: true, fresh: true })
+      skillSettings = request
+      request.catch(() => { if (skillSettings === request) skillSettings = null })
+    }
+    return skillSettings
+  },
+  setSkillManagementSettings: async (auto_check: boolean) => {
+    const settings = await json<{ auto_check: boolean }>('/api/skills/management-settings', {
+      method: 'PATCH', body: JSON.stringify({ auto_check })
+    })
+    skillSettings = Promise.resolve(settings)
+    return settings
+  },
   inspectSkillSource: (scope: Scope, source: string) =>
     json<SkillOperation<SkillSourcePreview>>(
       '/api/skills/sources/inspect',
@@ -474,12 +553,7 @@ export const api = {
       },
       { silent: true }
     ),
-  checkSkillUpdates: (scope: Scope, force = false, skill_ids?: string[]) =>
-    json<SkillOperation>(
-      '/api/skills/update-checks',
-      { method: 'POST', body: JSON.stringify({ scope, force, skill_ids }) },
-      { silent: true }
-    ),
+  checkSkillUpdates,
   prepareSkillUpdate: (id: string, kind: 'update' | 'restore') =>
     json<SkillOperation<SkillPlan>>(
       `/api/skills/${pid(id)}/${kind}-plans`,
@@ -502,8 +576,7 @@ export const api = {
   applySkillPlan: (
     id: string,
     request_id: string,
-    local_changes_policy: 'abort' | 'replace' = 'abort',
-    acknowledge_risk = false
+    local_changes_policy: 'abort' | 'replace' = 'abort'
   ) =>
     json<SkillOperation<SkillItemResult[]>>(
       `/api/skills/plans/${pid(id)}/apply`,
@@ -511,8 +584,7 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({
           request_id,
-          local_changes_policy,
-          acknowledge_risk
+          local_changes_policy
         })
       },
       { silent: true }
@@ -523,8 +595,8 @@ export const api = {
       undefined,
       { silent: true }
     ),
-  skillOperation: <T = unknown>(id: string) =>
-    json<SkillOperation<T>>(`/api/skills/operations/${pid(id)}`, undefined, {
+  skillOperation: <T = unknown>(id: string, signal?: AbortSignal) =>
+    json<SkillOperation<T>>(`/api/skills/operations/${pid(id)}`, { signal }, {
       silent: true,
       fresh: true
     }),
@@ -582,7 +654,7 @@ export const api = {
     json<void>(`/api/skills/${pid(id)}`, { method: 'DELETE' }),
 
   // Memory — project-scoped items. 400s when the project has memory off.
-  listMemoryProviders: () => json<MemoryProviderOption[]>('/api/memory/providers'),
+  listMemoryProviders: (opts?: ApiCallOpts) => json<MemoryProviderOption[]>('/api/memory/providers', undefined, opts),
   checkMemoryModels: (body: {
     memory_llm_provider_id: string | null
     memory_llm_model: string | null
@@ -627,11 +699,11 @@ export const api = {
   // 400). Same store as the item endpoints above, viewed wholesale.
   getMemoryDoc: (projectId: string, opts?: ApiCallOpts) =>
     json<MemoryDoc>(`/api/projects/${pid(projectId)}/memory/doc`, {}, opts),
-  putMemoryDoc: (projectId: string, content: string) =>
+  putMemoryDoc: (projectId: string, content: string, expectedContent: string, opts?: ApiCallOpts) =>
     json<MemoryDoc>(`/api/projects/${pid(projectId)}/memory/doc`, {
       method: 'PUT',
-      body: JSON.stringify({ content })
-    }),
+      body: JSON.stringify({ content, expected_content: expectedContent })
+    }, opts),
 
   // Workspace files
   listWorkspaceFiles: (projectId: string, opts?: ApiCallOpts) =>
@@ -642,7 +714,7 @@ export const api = {
     ),
   createWorkspaceFile: (
     projectId: string,
-    body: { path: string; content?: string; kind?: string; size?: number },
+    body: { path: string; content?: string; kind?: string; size?: number; dedup?: boolean },
     opts?: ApiCallOpts
   ) =>
     json<WorkspaceFile>(
@@ -702,12 +774,12 @@ export const api = {
       },
       opts
     ),
-  putWorkspaceFile: (projectId: string, path: string, content: string) =>
+  putWorkspaceFile: (projectId: string, path: string, content: string, expectedVersion: string) =>
     json<WorkspaceFile>(
       `/api/projects/${pid(projectId)}/workspace/files/${fp(path)}`,
       {
         method: 'PUT',
-        body: JSON.stringify({ content })
+        body: JSON.stringify({ content, expected_version: expectedVersion })
       }
     ),
   // Rename or move a file/folder within the workspace (both paths are
@@ -727,30 +799,37 @@ export const api = {
       opts
     ),
 
+  copyWorkspaceFile: (projectId: string, src: string, dst: string, opts?: ApiCallOpts) =>
+    json<WorkspaceFile>(
+      `/api/projects/${pid(projectId)}/workspace/files/copy`,
+      { method: 'POST', body: JSON.stringify({ src, dst }) },
+      opts
+    ),
+
   // Instructions (single blob per scope). Used by the personalization page +
   // the project rail's InstructionsCard.
-  getInstruction: (scope: Scope) =>
-    json<Instruction>(`/api/instructions${q({ scope })}`),
-  putInstruction: (scope: Scope, content: string) =>
-    json<Instruction>(`/api/instructions${q({ scope })}`, {
+  getInstruction: (scope: Scope, opts?: ApiCallOpts) =>
+    json<Instruction>(`/api/instructions${q({ scope })}`, undefined, opts),
+  putInstruction: (scope: Scope, content: string, expectedContent: string, opts?: ApiCallOpts) =>
+    enqueueApiWrite(`instructions:${scope}`, () => json<Instruction>(`/api/instructions${q({ scope })}`, {
       method: 'PUT',
-      body: JSON.stringify({ content })
-    }),
+      body: JSON.stringify({ content, expected_content: expectedContent })
+    }, opts)),
 
   // Profile (global singleton — user.md analogue)
-  getProfile: () => json<Profile>('/api/profile'),
+  getProfile: (opts?: ApiCallOpts) => json<Profile>('/api/profile', undefined, opts),
   putProfile: (
     body: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>
   ) =>
-    json<Profile>('/api/profile', {
+    enqueueApiWrite('profile', () => json<Profile>('/api/profile', {
       method: 'PUT',
       body: JSON.stringify(body)
-    }),
+    })),
 
   // Providers + Models
   getCatalogStatus: () => json<CatalogStatus>('/api/model-catalog'),
   updateCatalog: () => json<CatalogStatus>('/api/model-catalog/update', { method: 'POST' }),
-  listProviders: () => json<Provider[]>('/api/providers'),
+  listProviders: (opts?: ApiCallOpts) => json<Provider[]>('/api/providers', undefined, opts),
   createProvider: (body: {
     id: string
     /** Optional — the server falls back to the id. */
@@ -758,11 +837,11 @@ export const api = {
     base_url?: string
     protocol?: 'openai' | 'anthropic'
     default_generation_params?: Record<string, unknown>
-  }) =>
+  }, opts?: ApiCallOpts) =>
     json<Provider>('/api/providers', {
       method: 'POST',
       body: JSON.stringify(body)
-    }),
+    }, opts),
   updateProvider: (
     id: string,
     body: Partial<{
@@ -826,12 +905,13 @@ export const api = {
       reasoning_effort: ReasoningEffort
       supports_vision: boolean | null
       context_limit: number | null
-    }>
+    }>,
+    opts?: ApiCallOpts
   ) =>
     json<Model>(`/api/models/${pid(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(body)
-    }),
+    }, opts),
   deleteModel: (id: string) =>
     json<void>(`/api/models/${pid(id)}`, { method: 'DELETE' }),
   /** Forget that this model was seen refusing images, and try again.
@@ -843,16 +923,16 @@ export const api = {
   retryVision: (id: string) =>
     json<Model>(`/api/models/${pid(id)}/vision/retry`, { method: 'POST' }),
 
-  getAgentSettings: () => json<AgentSettings>('/api/agent-settings'),
-  putAgentSettings: (body: Partial<AgentSettings>) =>
-    json<AgentSettings>('/api/agent-settings', {
+  getAgentSettings: (opts?: ApiCallOpts) => json<AgentSettings>('/api/agent-settings', undefined, opts),
+  putAgentSettings: (body: Partial<AgentSettings>, opts?: ApiCallOpts) =>
+    enqueueApiWrite('agent-settings', () => json<AgentSettings>('/api/agent-settings', {
       method: 'PUT',
       body: JSON.stringify(body)
-    }),
+    }, opts)),
 
   listSearchProviders: () =>
     json<SearchProvider[]>('/api/search-settings/providers'),
-  getSearchSettings: () => json<SearchSettings>('/api/search-settings'),
+  getSearchSettings: (opts?: ApiCallOpts) => json<SearchSettings>('/api/search-settings', undefined, opts),
   putSearchSettings: (body: SearchSettingsUpdate) =>
     json<SearchSettings>('/api/search-settings', {
       method: 'PUT',
@@ -865,11 +945,11 @@ export const api = {
     session_id: string
     request_id: string
     action: 'allow_once' | 'allow_always' | 'deny'
-  }) =>
+  }, opts?: ApiCallOpts) =>
     json<{ resolved: boolean }>('/api/chat/permission', {
       method: 'POST',
       body: JSON.stringify(body)
-    }),
+    }, opts),
 
   // Answer (or skip) a question the model asked. `resolved: false` means the ask
   // is already closed — it expired, the turn was stopped, or another viewer
@@ -884,20 +964,20 @@ export const api = {
       option_ids: string[]
       custom_text: string
     }[]
-  }) =>
+  }, opts?: ApiCallOpts) =>
     json<{ resolved: boolean }>('/api/chat/question', {
       method: 'POST',
       body: JSON.stringify(body)
-    }),
+    }, opts),
 
   // Explicitly stop a session's in-flight turn (the composer Stop button).
   // Distinct from merely closing the SSE (navigating away), which keeps the turn
   // running in the background; only this cancels it and seals it as interrupted.
-  interruptChat: (sessionId: string, expectedTurnId?: string | null) =>
+  interruptChat: (sessionId: string, expectedTurnId?: string | null, opts: ApiCallOpts = { silent: true }) =>
     json<{ stopped: boolean }>('/api/chat/interrupt', {
       method: 'POST',
       body: JSON.stringify({ session_id: sessionId, expected_turn_id: expectedTurnId })
-    }, { silent: true }),
+    }, opts),
 
   submitInput: (body: AgentInput) => json<InputReceipt>('/api/chat/inputs', {
     method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(15000)
@@ -909,12 +989,20 @@ export const api = {
   withdrawInput: (sid: string, id: string, revision: number) =>
     json<ConversationState>(`/api/chat/sessions/${sid}/inputs/${id}?revision=${revision}`, { method: 'DELETE' }, { silent: true }),
   resumeInputs: (sid: string) => json<ConversationState>(`/api/chat/sessions/${sid}/inputs/resume`, { method: 'POST' }, { silent: true }),
+  reorderInputs: (sid: string, inputs: { input_id: string; revision: number }[]) =>
+    json<ConversationState>(`/api/chat/sessions/${sid}/inputs/reorder`, {
+      method: 'POST', body: JSON.stringify({ inputs })
+    }, { silent: true }),
+  promoteInput: (sid: string, id: string, revision: number, expectedTurnId: string | null) =>
+    json<ConversationState>(`/api/chat/sessions/${sid}/inputs/${id}/promote`, {
+      method: 'POST', body: JSON.stringify({ revision, expected_turn_id: expectedTurnId })
+    }, { silent: true }),
 
   // Browser presence heartbeat (~10s cadence, sent by the app shell). Keeps
   // background turns alive across refresh/navigation and returns the sessions
   // with a turn in flight (drives the sidebar running spinners).
   postPresence: () =>
-    json<{ running: string[] }>('/api/presence', { method: 'POST' })
+    json<{ running: string[]; pending: Record<string, Session['pending_status']> }>('/api/presence', { method: 'POST' })
 }
 
 /** Status a loader failure reaches the error page as.

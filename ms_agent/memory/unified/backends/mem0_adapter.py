@@ -19,12 +19,13 @@ Configuration::
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
 from functools import partial
 from typing import Any, Dict, List, Optional
+
+from ms_agent.skill.management.io import complete_io
 
 #: Injected framework blocks inside user/assistant text (durable recall,
 #: skill update notices) — stripped before fact extraction so memory never
@@ -42,8 +43,7 @@ logger = logging.getLogger(__name__)
 async def _offload(fn, *args, **kwargs):
     """Run a blocking mem0 call (LLM extraction / embedding / vector IO) in a
     worker thread so the agent event loop stays responsive."""
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, partial(fn, *args, **kwargs))
+    return await complete_io(partial(fn, *args, **kwargs))
 
 
 def _result_list(results: Any) -> List[Dict[str, Any]]:
@@ -223,10 +223,10 @@ class Mem0Backend(BaseMemoryBackend):
             convo.append({'role': m['role'], 'content': content})
         if not convo:
             return 0
-        result = await _offload(self._mem0.add, convo, user_id=self._user_id)
-        # A write changes what retrieval should see.
-        self._turn_cache_key = None
-        self._turn_cache_results = None
+        try:
+            result = await _offload(self._mem0.add, convo, user_id=self._user_id)
+        finally:
+            self.invalidate()
         if isinstance(result, dict):
             return len(result.get('results') or [])
         return len(result or [])

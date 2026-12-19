@@ -189,6 +189,7 @@ def generation_defaults(provider_id: str, model: str = "", *,
         limits = metadata.get("limit") or {}
         modalities = metadata.get("modalities") or {}
         catalog = CatalogMetadata(
+            source=metadata.get("catalog_source", "models.dev"),
             revision=metadata["catalog_revision"], provider_id=metadata["catalog_provider"],
             context_limit=limits.get("context"), input_limit=limits.get("input"),
             output_limit=limits.get("output"), input_modalities=modalities.get("input") or [],

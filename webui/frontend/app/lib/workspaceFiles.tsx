@@ -3,10 +3,12 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useState
 } from 'react'
-import { api } from '~/lib/api'
 import { useOnWorkspaceChanged } from '~/lib/events'
+import { useWorkspaceFiles } from '~/lib/resources'
+import type { WorkspaceFile } from '~/lib/types'
 
 /**
  * Live set of the project workspace's file paths, shared by the chat column.
@@ -15,9 +17,9 @@ import { useOnWorkspaceChanged } from '~/lib/events'
  * a disabled "deleted" state when their file no longer exists. History replay
  * bakes an `exists` flag in, but that snapshot goes stale the moment the user
  * renames/deletes the file in the workspace rail. This provider keeps a fresh
- * path set: it re-fetches on every `msa:workspace-changed` event (fired by the
- * rail/project-page file operations and by mid-turn file writes), so cards
- * flip state immediately after a webui file operation.
+ * path set from the shared project-scoped listing. Workspace change events
+ * invalidate that listing once for all consumers; known created paths are
+ * merged optimistically until the authoritative snapshot arrives.
  *
  * `null` = not loaded yet → consumers fall back to the server-baked flag.
  */
@@ -31,39 +33,51 @@ export function WorkspaceFilesProvider({
   projectId: string | null
   children: React.ReactNode
 }) {
-  const [fileSet, setFileSet] = useState<Set<string> | null>(null)
+  const { items } = useWorkspaceFiles(projectId)
+  const [optimistic, setOptimistic] = useState<{
+    projectId: string
+    snapshot: WorkspaceFile[] | null
+    paths: Set<string>
+  } | null>(null)
 
-  const reload = useCallback(() => {
-    if (!projectId) {
-      setFileSet(null)
-      return
-    }
-    api
-      .listWorkspaceFiles(projectId, { silent: true })
-      .then((rows) => setFileSet(new Set(rows.map((r) => r.path))))
-      .catch(() => {})
-  }, [projectId])
-
+  // Scope optimistic paths to both the project and the snapshot they augment.
+  // A new authoritative list supersedes them, including paths since deleted.
   useEffect(() => {
-    reload()
-  }, [reload])
-  // On a change event, optimistically merge any paths the dispatcher knows
-  // exist NOW (e.g. files a streaming turn just wrote) so dependent cards
-  // flip immediately, then refetch for the authoritative set.
+    setOptimistic((prev) =>
+      prev && (prev.projectId !== projectId || prev.snapshot !== items)
+        ? null
+        : prev
+    )
+  }, [projectId, items])
+
   const onChanged = useCallback(
     (created?: string[]) => {
-      if (created?.length) {
-        setFileSet((prev) => {
-          const next = new Set(prev ?? [])
-          for (const p of created) if (p) next.add(p)
-          return next
-        })
-      }
-      reload()
+      if (!projectId || !created?.length) return
+      setOptimistic((prev) => {
+        const paths = new Set(
+          prev?.projectId === projectId && prev.snapshot === items
+            ? prev.paths
+            : []
+        )
+        for (const path of created) if (path) paths.add(path)
+        return { projectId, snapshot: items, paths }
+      })
     },
-    [reload]
+    [projectId, items]
   )
-  useOnWorkspaceChanged(onChanged)
+  useOnWorkspaceChanged(onChanged, projectId ?? undefined)
+
+  const extra =
+    optimistic?.projectId === projectId && optimistic.snapshot === items
+      ? optimistic.paths
+      : null
+  const fileSet = useMemo(() => {
+    if (!projectId) return null
+    if (items === null && !extra?.size) return null
+    const paths = new Set(items?.map((file) => file.path) ?? [])
+    if (extra) for (const path of extra) paths.add(path)
+    return paths
+  }, [projectId, items, extra])
 
   return (
     <WorkspaceProjectContext.Provider value={projectId}>

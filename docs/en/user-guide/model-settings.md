@@ -12,15 +12,11 @@ Model setup has three steps: configure a provider connection, add a model, and s
 
 The display name is a UI label; the model ID goes to the service. Identically named models from different providers need not accept the same parameters.
 
-## Model purpose
-
-When adding or editing a model, set **Model purpose** to **Chat / fact extraction** or **Embedding**. **Unspecified** preserves compatibility with existing models; it is not capability detection. Embedding models are excluded from conversation selectors and cannot become the chat default. The memory configuration check rejects models marked as embedding for extraction and models marked as chat for embeddings.
-
-The label helps avoid choosing the wrong endpoint; it does not turn a chat model into an embedding model. Suggested IDs do not guarantee account or endpoint access. See [Memory management](memory.md) for vector-memory configuration checks.
+For vector memory, choose a fact extraction model and an embedding model in [Memory settings](memory.md). Check that your account can use the selected service.
 
 ## Custom endpoints
 
-**Add provider** requires a unique ID, Base URL, and protocol; the display name is optional. OpenAI-compatible endpoints generally use an API root such as `/v1`; Anthropic endpoints use their actual service root. Do not substitute a dashboard URL or an arbitrary full chat/completions path.
+**Add provider** requires a unique provider name, Base URL and protocol. The provider name is fixed after creation. You can change the optional display name at any time. OpenAI-compatible endpoints generally use an API root such as `/v1`; Anthropic endpoints use their actual service root. Do not substitute a dashboard URL or an arbitrary full chat/completions path.
 
 Add a model after saving the provider. Review advanced parameters for the chosen protocol. Built-in URLs may not be editable; use a custom provider for a different endpoint.
 
@@ -32,11 +28,11 @@ Configuration can refresh through change notifications across open pages. If a v
 
 ## Reasoning, images, and context
 
-For models with reasoning controls, choose a supported level in settings or beside the model name in chat. Sessions retain per-model selections. Explicit changes also update new-chat defaults; reopening history only reads saved session settings. Native reasoning parameters in advanced JSON override shortcuts, disabling the quick selector.
+Choose **Reasoning effort** in model settings or in the chat model picker. Available levels depend on the model. Sessions retain per-model selections. Explicit changes also update new-chat defaults; reopening history only reads saved session settings. Native reasoning parameters in advanced JSON override shortcuts, disabling the quick selector.
 
-Image understanding supports **Auto / On / Off** overrides. When disabled, attachments pass only paths, not proof that the main model received image pixels. Audio, video, and PDF capability labels do not imply native upload support for those formats.
+Set **Image understanding** to **Auto**, **On**, or **Off**. When it is off, the model receives only the attachment paths.
 
-Under **Context token limit**, the model editor shows the model maximum, current budget, and, when available, the automatic compaction threshold. A manual limit can tighten a known window or cap an unknown model. Clear it to restore defaults; the budget is recalculated after saving. See [WebUI workspace](webui.md) for the context ring, manual compaction, and capability-data updates, and [Context management](../core/context.md) for budgets.
+Use **Context window (tokens)** to reduce a known window or cap an unknown model. Leave it blank to use the default. After the next request reports usage, open the context ring to see total usage and any available breakdown estimates. See [WebUI workspace](webui.md) and [Context management](../core/context.md).
 
 ## Recover from errors
 

@@ -23,6 +23,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ms_agent.skill.management.io import complete_io
+
 from app.backends.errors import BadRequest, Conflict, NotFound
 from app.schemas.memory import (
     MemoryDoc,
@@ -319,6 +321,10 @@ async def list_items(pid: str) -> list[MemoryItem]:
             # loads the embedding model, which measured 2s for a NINE-entry
             # store — every other request on the server waited that out.
             return await asyncio.to_thread(_vector_items, proj, pid)
+    return await complete_io(_file_items, proj, pid)
+
+
+def _file_items(proj, pid: str) -> list[MemoryItem]:
     storage = _storage(proj)
     _migrate_sidecar(pid, proj, storage)
     at = _mtime(storage)
@@ -375,6 +381,10 @@ async def delete_item(pid: str, item_id: str) -> None:
             await asyncio.to_thread(_vector_delete, proj, item_id)
         _invalidate_live(proj)
         return
+    await complete_io(_delete_file_item, proj, item_id)
+
+
+def _delete_file_item(proj, item_id: str) -> None:
     storage = _storage(proj)
     old = next((l for l in _entries(storage) if _entry_id(l) == item_id), None)
     if old is None:
@@ -917,7 +927,13 @@ def put_doc(pid: str, body: MemoryDocUpdate) -> MemoryDoc:
         raise BadRequest(
             f"Memory is too long ({len(text)} of {storage.char_limit} "
             "characters allowed). Shorten it and save again.")
-    if not storage.full_replace(text):
+    from ms_agent.memory.unified.storage.file_storage import MemoryContentConflict
+
+    try:
+        accepted = storage.full_replace(text, expected_content=body.expected_content)
+    except MemoryContentConflict as exc:
+        raise Conflict(str(exc)) from exc
+    if not accepted:
         raise BadRequest("This update was rejected because it failed a safety check.")
     _invalidate_live(proj)
     return MemoryDoc(

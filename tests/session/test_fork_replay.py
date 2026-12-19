@@ -106,6 +106,35 @@ def test_fork_numbering_retry_and_source_deletion(sessions):
     assert context(sessions.get_session_log(next_child)) == ['question', 'answer']
 
 
+@pytest.mark.parametrize('name', ['时光照相馆的故事', 'Topic (2) revised'])
+def test_renamed_fork_starts_a_new_named_group(sessions, name):
+    source = sessions.create('Topic')
+    point = turn(sessions.get_session_log(source))
+    child = sessions.fork(source.id, after_seq=point)
+    sessions.update(child.id, name=name)
+    nested = sessions.fork(child.id, after_seq=point)
+    assert nested.name == f'{name} (2)'
+    assert nested.forked_from['title'] == name
+    assert nested.forked_from['base_name'] == name
+    assert nested.forked_from['group_id'] == child.id
+    assert sessions.fork(nested.id, after_seq=point).name == f'{name} (3)'
+    assert sessions.fork(source.id, after_seq=point).name == 'Topic (3)'
+
+
+def test_fork_uses_source_title_renamed_during_preparation(sessions, monkeypatch):
+    import importlib
+    module = importlib.import_module('ms_agent.project.fork')
+    source = sessions.create('Topic')
+    point = turn(sessions.get_session_log(source))
+    child = sessions.fork(source.id, after_seq=point)
+    monkeypatch.setattr(module, '_copy_plan',
+                        lambda records, directory: sessions.update(child.id, name='New topic'))
+    nested = sessions.fork(child.id, after_seq=point)
+    assert nested.name == 'New topic (2)'
+    assert nested.forked_from['title'] == 'New topic'
+    assert nested.forked_from['group_id'] == child.id
+
+
 @pytest.mark.parametrize('state', ['tool', 'interrupted', 'errored', 'error_marker'])
 def test_incomplete_or_failed_turn_has_no_fork_point(tmp_path, state):
     log = SessionLog(tmp_path, 'test')

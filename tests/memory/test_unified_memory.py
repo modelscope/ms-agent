@@ -751,13 +751,19 @@ class TestOrchestrator:
         orch = MemoryOrchestrator(self.config)
         msgs = [
             Message(role="system", content="You are helpful."),
+            Message(role="assistant", content="answer", prompt_tokens=900,
+                    _responses_output_items=[{"id": "reasoning-item"}]),
             Message(role="user", content="hello"),
         ]
+        msgs[-1].input_id = 'steered'
         loop = asyncio.new_event_loop()
         try:
             result = loop.run_until_complete(orch.run(msgs))
             assert len(result) >= 2
             assert result[0].role == "system"
+            assert result[1].prompt_tokens == 900
+            assert result[1]._responses_output_items == [{"id": "reasoning-item"}]
+            assert result[-1].input_id == 'steered'
         finally:
             loop.close()
 

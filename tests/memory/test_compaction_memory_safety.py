@@ -16,6 +16,7 @@ from ms_agent.memory.unified.extraction.llm_merge import LLMMergeExtractor
 from ms_agent.memory.unified.extraction.tool_based import ToolBasedExtractor
 from ms_agent.memory.unified.protocols import MemoryEntry
 from ms_agent.memory.unified.storage.facts_storage import FactsStorage
+from ms_agent.memory.unified.storage.file_storage import FileMemoryStorage, MemoryContentConflict
 from ms_agent.memory.unified.update_queue import MemoryUpdateQueue
 
 
@@ -246,11 +247,13 @@ def test_cancel_interrupts_stream_and_closes_in_worker(extractor_cls, monkeypatc
         asyncio.run(run())
 
 
-@pytest.mark.parametrize('method', ['on_pre_compress', 'consolidate'])
-@pytest.mark.parametrize('response', [
-    Message(role='assistant', content='I cannot comply with this request.'),
-    Message(role='assistant', tool_calls=[{'tool_name': 'other', 'arguments': '{}'}]),
-    Message(role='assistant', tool_calls=[{'tool_name': 'save_memory', 'arguments': 'Refused'}]),
+@pytest.mark.parametrize('method,response', [
+    ('on_pre_compress', Message(role='assistant', content='I cannot comply with this request.')),
+    ('consolidate', Message(role='assistant', content='I cannot comply with this request.')),
+    ('on_pre_compress', Message(role='assistant', tool_calls=[
+        {'tool_name': 'save_memory', 'arguments': 'Refused'}])),
+    ('consolidate', Message(role='assistant', tool_calls=[
+        {'tool_name': 'other', 'arguments': '{}'}])),
 ])
 def test_refusal_never_overwrites_memory(tmp_path, method, response):
     async def run():
@@ -676,6 +679,62 @@ def test_valid_consolidation_still_replaces_memory(tmp_path, tool_call):
         await backend.on_pre_compress(history())
         assert backend._file_storage.get_content() == '## Complete memory'
         await backend.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('method,initial,manual_save', [
+    ('_extract_and_apply', '', False),
+    ('on_pre_compress', '## Original\n- Preserve me\n', True),
+])
+def test_delayed_extraction_compares_frozen_baseline(
+        tmp_path, method, initial, manual_save):
+
+    async def run():
+        config = MemoryConfig(base_dir=str(tmp_path), max_consolidation_rounds=1,
+                              raw_archive_threshold=1)
+        backend = FileBasedBackend(config)
+        storage = backend._file_storage
+        if initial:
+            storage.full_replace(initial)
+        backend._get_or_build_snapshot()
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        model_text = '## Model B\n- Extracted from the original baseline'
+        human_text = '## Human A\n- Keep the manual save'
+
+        class DelayedLLM(FakeLLM):
+            def generate(self, messages, **kwargs):
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(2), 'manual save never released generation'
+                return super().generate(messages, **kwargs)
+
+        llm = DelayedLLM(saved_response(model_text))
+        backend.set_llm(llm)
+        task = asyncio.create_task(getattr(backend, method)(history()))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            assert not task.done()
+            if manual_save:
+                assert FileMemoryStorage(config).full_replace(
+                    human_text, expected_content=initial)
+            release.set()
+            if manual_save:
+                with pytest.raises(MemoryContentConflict, match='changed elsewhere'):
+                    await asyncio.wait_for(task, 2)
+            else:
+                assert await asyncio.wait_for(task, 2) is True
+            assert len(llm.calls) == 1
+            assert (initial or '(empty)') in llm.calls[0][0][0].content
+            expected = human_text if manual_save else model_text
+            assert storage.memory_path.read_text() == expected
+            assert storage.get_content() == expected
+            assert not (tmp_path / '.memory' / 'archive.md').exists()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await backend.close()
 
     asyncio.run(run())
 

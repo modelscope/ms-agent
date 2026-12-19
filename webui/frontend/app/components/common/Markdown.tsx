@@ -1,7 +1,7 @@
 import { CodeHighlighter, Mermaid } from '@ant-design/x'
 import { CheckOutlined } from '@ant-design/icons'
 import { ConfigProvider, Typography } from 'antd'
-import { createContext, useContext, useState } from 'react'
+import { createContext, useContext, useMemo, useState } from 'react'
 import { XMarkdown } from '@ant-design/x-markdown'
 import type { ComponentProps } from '@ant-design/x-markdown'
 import Latex from '@ant-design/x-markdown/plugins/Latex'
@@ -9,6 +9,10 @@ import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import { useTheme } from '~/lib/theme'
 import { useT } from '~/lib/i18n'
 import { mediaKindFor } from '~/lib/mediaKind'
+import { api } from '~/lib/api'
+import { isExternalRef, resolveFileRef } from '~/lib/previewRefs'
+import { useWorkspaceProjectId } from '~/lib/workspaceFiles'
+import { WorkspaceFilePreview } from './WorkspaceFilePreview'
 import CopyIcon from '~/assets/icons/copy.svg?react'
 import './Markdown.css'
 // Typography themes (x-markdown-light / x-markdown-dark) are @imported in
@@ -32,6 +36,8 @@ interface Props {
    * Return undefined to leave a reference as written.
    */
   resolveRef?: (ref: string) => string | undefined
+  workspace?: boolean
+  onOpenFile?: (path: string) => void
 }
 
 /** Set by the `resolveRef` prop. A context, not a prop, so the components map
@@ -40,11 +46,43 @@ const RefResolver = createContext<((ref: string) => string | undefined) | null>(
   null
 )
 
-function useResolved(ref: unknown): string | undefined {
+interface WorkspaceReferences {
+  projectId: string | null
+  onOpenFile?: (path: string) => void
+}
+
+const WorkspaceRefs = createContext<WorkspaceReferences | null>(null)
+const LinkedMedia = createContext(false)
+
+function useReference(ref: unknown): {
+  url?: string
+  path?: string
+  workspace?: WorkspaceReferences
+} {
   const resolve = useContext(RefResolver)
+  const workspace = useContext(WorkspaceRefs)
   const raw = typeof ref === 'string' ? ref : undefined
-  if (!resolve || raw == null) return raw
-  return resolve(raw) ?? raw
+  if (
+    !workspace ||
+    raw == null ||
+    isExternalRef(raw) ||
+    raw.startsWith('/api/')
+  ) {
+    return { url: raw == null ? undefined : (resolve?.(raw) ?? raw) }
+  }
+  const file = resolveFileRef('', raw)
+  return {
+    url:
+      file && workspace.projectId
+        ? api.workspaceFileRawUrl(workspace.projectId, file.path) + file.suffix
+        : undefined,
+    path: file?.path,
+    workspace
+  }
+}
+
+function useResolved(ref: unknown): string | undefined {
+  return useReference(ref).url
 }
 
 /** Strip the parser metadata x-markdown injects — it is not valid DOM. */
@@ -225,18 +263,36 @@ function MermaidTag(props: ComponentProps) {
   return <MermaidBlock code={textOf(props.children)} />
 }
 
-/** Links always open in a NEW tab. Markdown here is model output (citations,
- * search results, docs) — navigating the SPA away from a live conversation
- * would drop the user out of the chat (and can abort an in-flight turn), so
- * every link leaves the app in a separate tab instead of in place.
- * `rel="noopener noreferrer"` because the target is untrusted content. */
+// External navigation must not interrupt a live conversation.
 function Anchor(props: ComponentProps) {
   const rest = domProps(props) as { href?: string }
-  const href = useResolved(rest.href)
+  const ref = useReference(rest.href)
   return (
-    <a {...rest} href={href} target="_blank" rel="noopener noreferrer">
-      {props.children}
-    </a>
+    <LinkedMedia.Provider value>
+      <a
+        {...rest}
+        href={ref.url}
+        target="_blank"
+        rel="noopener noreferrer"
+        onClick={(event) => {
+          if (
+            !ref.url ||
+            !ref.path ||
+            !ref.workspace?.onOpenFile ||
+            event.button !== 0 ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.altKey ||
+            event.shiftKey
+          )
+            return
+          event.preventDefault()
+          ref.workspace.onOpenFile(ref.path)
+        }}
+      >
+        {props.children}
+      </a>
+    </LinkedMedia.Provider>
   )
 }
 
@@ -248,8 +304,21 @@ function Anchor(props: ComponentProps) {
  * element that can. */
 function Image(props: ComponentProps) {
   const rest = domProps(props) as { src?: string; alt?: string }
-  const src = useResolved(rest.src)
-  const kind = rest.src ? mediaKindFor(rest.src) : null
+  const ref = useReference(rest.src)
+  const linked = useContext(LinkedMedia)
+  if (ref.path && ref.url && ref.workspace) {
+    return (
+      <WorkspaceFilePreview
+        path={ref.path}
+        src={ref.url}
+        name={rest.alt}
+        linked={linked}
+        onOpenFile={ref.workspace.onOpenFile}
+      />
+    )
+  }
+  const src = ref.url
+  const kind = rest.src ? mediaKindFor(rest.src.split(/[?#]/)[0]) : null
   if (kind === 'video')
     return <video {...rest} src={src} controls className="max-w-full" />
   if (kind === 'audio')
@@ -266,7 +335,12 @@ function Media(tag: 'video' | 'audio') {
     const src = useResolved(rest.src)
     const Tag = tag
     return (
-      <Tag {...rest} src={src}>
+      <Tag
+        {...rest}
+        src={src}
+        controls
+        className={`max-w-full ${props.className ?? ''}`}
+      >
         {props.children}
       </Tag>
     )
@@ -289,6 +363,17 @@ const COMPONENTS = {
   source: Source,
   mermaid: MermaidTag
 }
+const WORKSPACE_COMPONENTS = {
+  ...COMPONENTS,
+  div: (props: ComponentProps) => (
+    <div
+      {...domProps(props)}
+      className={`msa-md-paragraph ${props.className ?? ''}`}
+    >
+      {props.children}
+    </div>
+  )
+}
 const CONFIG = { extensions: Latex() }
 
 /**
@@ -309,20 +394,31 @@ export function Markdown({
   content,
   streaming,
   frontmatter,
-  resolveRef
+  resolveRef,
+  workspace,
+  onOpenFile
 }: Props) {
   const { theme } = useTheme()
+  const projectId = useWorkspaceProjectId()
+  const workspaceRefs = useMemo(
+    () => (workspace ? { projectId, onOpenFile } : null),
+    [workspace, projectId, onOpenFile]
+  )
   return (
     <RefResolver.Provider value={resolveRef ?? null}>
-      <XMarkdown
-        className={`msa-md-body ${
-          theme === 'dark' ? 'x-markdown-dark' : 'x-markdown-light'
-        }`}
-        content={frontmatter ? withFrontmatterAsYaml(content) : content}
-        components={COMPONENTS}
-        config={CONFIG}
-        streaming={streaming ? { hasNextChunk: true } : undefined}
-      />
+      <WorkspaceRefs.Provider value={workspaceRefs}>
+        <XMarkdown
+          className={`msa-md-body ${
+            theme === 'dark' ? 'x-markdown-dark' : 'x-markdown-light'
+          }`}
+          content={frontmatter ? withFrontmatterAsYaml(content) : content}
+          components={workspaceRefs ? WORKSPACE_COMPONENTS : COMPONENTS}
+          paragraphTag={workspaceRefs ? 'div' : undefined}
+          config={CONFIG}
+          openLinksInNewTab
+          streaming={streaming ? { hasNextChunk: true } : undefined}
+        />
+      </WorkspaceRefs.Provider>
     </RefResolver.Provider>
   )
 }

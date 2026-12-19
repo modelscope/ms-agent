@@ -83,7 +83,8 @@ export interface ChatFileRef {
   path: string;
   url?: string;
   size?: number;
-  type?: "file" | "image" | "audio" | "video";
+  reference?: boolean;
+  type?: "file" | "folder" | "image" | "audio" | "video";
   // False when reconstructed from history and the workspace file has since been
   // deleted — the bubble then shows a generic card + "deleted" note. Live
   // uploads leave this undefined (treated as present).
@@ -106,6 +107,8 @@ export type MessageSegment =
 export interface AgentInput {
   input_id?: string;
   expected_turn_id?: string | null;
+  expected_input_id?: string | null;
+  delivery?: 'queue' | 'steer';
   session_id?: string | null;
   model_id?: string;
   reasoning_effort?: ReasoningEffort;
@@ -353,37 +356,7 @@ export class AgentChatProvider extends AbstractChatProvider<
           typeof meta.category === "string" ? meta.category : undefined;
         this.onSessionMeta?.({ sessionId: sid, title, category });
       }
-      // The loop boundary (SDK loop_end): its wall-clock duration is what the
-      // turn header shows once processing is done; changed_files are the
-      // turn's deliverables (file cards after the summary).
-      const durationMs =
-        typeof meta.duration_ms === "number" ? meta.duration_ms : undefined;
-      const changed = Array.isArray(meta.changed_files)
-        ? (meta.changed_files as unknown[]).filter(
-            (p): p is string => typeof p === "string" && !!p,
-          )
-        : undefined;
-      const planFile =
-        typeof meta.plan_file === "string" && meta.plan_file
-          ? meta.plan_file
-          : undefined;
-      let out = base;
-      if (typeof meta.fork_after_seq === "number") out = { ...out, forkAfterSeq: meta.fork_after_seq };
-      if (typeof meta.log_seq === "number") out = { ...out, logSeq: meta.log_seq };
-      if (durationMs != null) out = { ...out, loopDurationMs: durationMs };
-      if (changed?.length) out = { ...out, changedFiles: changed };
-      if (planFile) out = { ...out, planFile };
-      // The turn is over: close any thought still marked live. A thought
-      // normally closes on `reasoning_ended`, so this only bites when an error
-      // ended the turn while reasoning was still streaming AND the `error` frame
-      // didn't already run this cleanup (e.g. it was suppressed as a duplicate) —
-      // last-resort stop for the "thinking Ns" counter.
-      if (out.parts?.some((p) => p.kind === "thought" && !p.done)) {
-        const parts = [...out.parts];
-        finalizeOpenThoughts(parts);
-        out = { ...out, parts };
-      }
-      return out;
+      return applyChunk(base, c);
     }
     // Content-bearing frames fold in via the shared reducer (also used by the
     // attach reader, so live turns and rejoined turns render identically).
@@ -394,8 +367,7 @@ export class AgentChatProvider extends AbstractChatProvider<
 /**
  * Fold one streamed AgentChunk into an assistant message (immutably). Shared
  * by the useXChat provider (live turns) and the attach reader (re-joining a
- * background turn), so both render identically. `done` is a no-op here —
- * terminal handling is the caller's business.
+ * background turn), so both render identically.
  */
 export function applyChunk(base: AgentMessage, c: AgentChunk): AgentMessage {
   const parts: AgentPart[] = base.parts ? [...base.parts] : [];
@@ -406,6 +378,22 @@ export function applyChunk(base: AgentMessage, c: AgentChunk): AgentMessage {
   if (base.turnStartedAt == null) base = { ...base, turnStartedAt: Date.now() };
 
   switch (c.type) {
+    case "done": {
+      let out = base;
+      if (typeof meta.duration_ms === "number") out = { ...out, loopDurationMs: meta.duration_ms };
+      if (typeof meta.fork_after_seq === "number") out = { ...out, forkAfterSeq: meta.fork_after_seq };
+      if (typeof meta.log_seq === "number") out = { ...out, logSeq: meta.log_seq };
+      const changed = Array.isArray(meta.changed_files)
+        ? meta.changed_files.filter((p): p is string => typeof p === "string" && !!p)
+        : [];
+      if (changed.length) out = { ...out, changedFiles: changed };
+      if (typeof meta.plan_file === "string" && meta.plan_file) out = { ...out, planFile: meta.plan_file };
+      if (parts.some((p) => p.kind === "thought" && !p.done)) {
+        finalizeOpenThoughts(parts);
+        out = { ...out, parts };
+      }
+      return out;
+    }
     case "turn": {
       // Server-reported age of the running turn: re-base the local counter so
       // it survives a reload (re-attach) and can't drift from the server.
@@ -700,7 +688,17 @@ function appendStepPart(parts: AgentPart[], meta: Record<string, unknown>): void
   }
   if (meta.kind === CONTEXT_COMPACTION) {
     // No tool merge, placeholder sweep or workspace notification for upkeep.
-    parts.push({ kind: "step", step: { kind: CONTEXT_COMPACTION, meta } });
+    const index = meta.operation_id ? parts.findIndex(
+      p => p.kind === "step" && p.step.kind === CONTEXT_COMPACTION &&
+        p.step.meta.operation_id === meta.operation_id
+    ) : -1;
+    if (meta.status === "not_needed") {
+      if (index >= 0) parts.splice(index, 1);
+      return;
+    }
+    const part: AgentPart = { kind: "step", step: { kind: CONTEXT_COMPACTION, meta } };
+    if (index >= 0) parts[index] = part;
+    else parts.push(part);
     return;
   }
   // "Still writing this call" placeholders: one per tool-call index, updated in

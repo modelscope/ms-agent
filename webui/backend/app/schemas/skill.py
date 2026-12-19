@@ -17,9 +17,10 @@ class Skill(BaseModel):
     # old sidecar-only row.  The UI uses this to describe deletion accurately.
     origin: str = "content"
     removable: bool = True
+    backup_at: str | None = None
     installation: dict | None = None
     update: dict | None = None
-    capabilities: dict[str, bool] = Field(default_factory=dict)
+    capabilities: dict[str, bool] = Field(default_factory=lambda: {'can_link': True})
 
 
 class SkillCreate(BaseModel):
@@ -87,7 +88,9 @@ class SkillLinkPlan(BaseModel):
 class SkillPlanApply(BaseModel):
     local_changes_policy: Literal["abort", "replace"] = "abort"
     request_id: str = Field(min_length=1, max_length=128)
-    acknowledge_risk: bool = False
+    acknowledge_risk: bool = Field(
+        default=False, deprecated=True, description="Legacy field; ignored."
+    )
 
 
 class SkillManagementSettings(BaseModel):

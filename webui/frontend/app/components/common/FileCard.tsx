@@ -46,6 +46,7 @@ import CloseIcon from '~/assets/icons/close.svg?react'
 import JumpIcon from '~/assets/icons/jump.svg?react'
 import RefreshIcon from '~/assets/icons/refresh.svg?react'
 import SpinnerIcon from '~/assets/icons/generating.svg?react'
+import FolderIcon from '~/assets/icons/folder.svg?react'
 
 /** Upload lifecycle of an attached file. Selection triggers an immediate
  * upload to the project workspace; the composer blocks send until every file
@@ -57,7 +58,7 @@ export interface AttachedFile {
   file: File
   name: string
   byte: number
-  type: 'file' | 'image' | 'audio' | 'video'
+  type: 'file' | 'folder' | 'image' | 'audio' | 'video'
   src?: string
   /** Upload lifecycle; undefined is treated as 'done' (already-persisted). */
   status?: UploadStatus
@@ -419,17 +420,20 @@ function DocCard({
   name,
   byte,
   note,
+  folder,
   removable,
   onRemove
 }: {
   name: string
   byte?: number
+  folder?: boolean
   /** Replaces the ext/size line with a note (e.g. "this file was deleted"). */
   note?: string
   removable?: boolean
   onRemove?: () => void
 }) {
-  const ext = getFileExt(name)
+  const { t } = useT()
+  const ext = folder ? t.workspace.folderLabel : getFileExt(name)
 
   // `min-w-0` and the breakpoint on the floor are what keep this card inside a
   // phone. The name is `truncate` (so `white-space: nowrap`), which makes the
@@ -450,7 +454,8 @@ function DocCard({
     <div className="group relative min-w-0">
       {removable && <RemoveButton onClick={onRemove} />}
       <div className="flex min-w-0 items-center gap-3 rounded-xl border border-msa-line-2 bg-msa-fill-0 px-3 py-2.5 transition-colors group-hover/filecard:bg-msa-fill-4 sm:min-w-[300px]">
-        <FileTypeIcon name={name} className="h-9 w-9 shrink-0" />
+        {folder ? <FolderIcon className="h-9 w-9 shrink-0 text-msa-text-2" />
+          : <FileTypeIcon name={name} className="h-9 w-9 shrink-0" />}
         <div className="flex min-w-0 flex-col">
           <span className="truncate text-sm text-msa-text-1">{name}</span>
           {note ? (
@@ -472,7 +477,7 @@ function DocCard({
 interface FileCardProps {
   name: string
   byte?: number
-  type?: 'file' | 'image' | 'audio' | 'video'
+  type?: 'file' | 'folder' | 'image' | 'audio' | 'video'
   src?: string
   removable?: boolean
   onRemove?: () => void
@@ -541,6 +546,7 @@ export function FileCard({
         <DocCard
           name={name}
           note={note}
+          folder={type === 'folder'}
           removable={removable}
           onRemove={onRemove}
         />
@@ -579,6 +585,7 @@ export function FileCard({
           <DocCard
             name={name}
             byte={byte}
+            folder={type === 'folder'}
             removable={removable}
             onRemove={onRemove}
           />

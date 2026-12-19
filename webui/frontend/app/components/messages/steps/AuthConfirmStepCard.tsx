@@ -1,11 +1,12 @@
 import { Typography } from 'antd'
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { MsaButton } from '~/components/common/MsaButton'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import { useCollapseTransition } from '../useCollapseTransition'
 import { deniedNote } from '../authOutcome'
 import type { AgentStep } from '~/lib/agentProvider'
+import { MessageErrorContext } from '../types'
 import { InlineCode, stepTitleLine } from '../InlineCode'
 import InvokeIcon from '~/assets/icons/invoke.svg?react'
 import ArrowDownIcon from '~/assets/icons/arrow-down.svg?react'
@@ -29,9 +30,10 @@ export function AuthConfirmStepCard({
   isLast?: boolean
 }) {
   const { t } = useT()
+  const onError = useContext(MessageErrorContext)
   const metaState = (step.meta.state as AuthState) ?? 'pending'
   const [localState, setLocalState] = useState<AuthState | null>(null)
-  const state = localState ?? metaState
+  const state = metaState !== 'pending' ? metaState : localState ?? metaState
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(
     (isLast ?? false) || metaState === 'pending'
@@ -75,14 +77,17 @@ export function AuthConfirmStepCard({
       // allow_always: the SDK also records the tool into the project's
       // permission memory (.ms_agent/permission_memory.json), so future calls
       // of the same tool skip the ask entirely.
-      const { resolved } = await api.resolvePermission({
-        session_id: sessionId,
-        request_id: requestId,
-        action
-      })
-      setState(resolved ? next : 'rejected')
-    } catch {
-      // Global error toast handles it.
+      const { resolved } = await api.resolvePermission(
+        {
+          session_id: sessionId,
+          request_id: requestId,
+          action
+        },
+        { silent: !!onError }
+      )
+      if (resolved) setState(next)
+    } catch (error) {
+      onError?.(error)
     } finally {
       setBusy(false)
     }

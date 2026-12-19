@@ -1,0 +1,80 @@
+"""Upgrading a key-only StepFun configuration preserves WebUI model access."""
+import json
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.backends.ms_agent import common, session_models
+from app.backends.ms_agent.config import build_agent
+from app.backends.ms_agent.mapping import encode_model_id
+from app.core import model_discovery
+from ms_agent.llm import model_catalog, router, spec
+from ms_agent.ui.events import RecordingSink
+
+MODEL = "step-3.5-flash"
+KEY = "stepfun-upgrade-placeholder-not-a-real-key"
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    from app.core.settings import settings
+
+    monkeypatch.setenv("MS_AGENT_HOME", str(tmp_path))
+    monkeypatch.setattr(settings, "ms_agent_llm_model", "")
+    monkeypatch.setattr(model_catalog, "_cache", model_catalog.validate_bundle())
+    monkeypatch.setattr(spec, "_registry", None)
+    return tmp_path
+
+
+def data(response):
+    assert response.status_code < 300, response.text
+    assert KEY not in response.text
+    return response.json()["data"]
+
+
+@pytest.mark.parametrize("provider,key_source,override,endpoint", [
+    ("stepfun", "providers", None, "https://api.stepfun.com/v1"),
+    ("stepfun-ai", "llm", None, "https://api.stepfun.ai/v1"),
+    ("stepfun", "providers", "https://gateway.example.invalid/v1", "https://gateway.example.invalid/v1"),
+])
+def test_old_stepfun_settings_survive_upgrade_and_restart(
+    state, monkeypatch, provider, key_source, override, endpoint,
+):
+    from app.main import create_app
+
+    legacy = {"default_model": f"{provider}/{MODEL}"}
+    credentials = {"api_key": KEY}
+    if override:
+        credentials["base_url"] = override
+    if key_source == "providers":
+        legacy["providers"] = {provider: {**credentials, "models": [MODEL]}}
+    else:
+        legacy["llm"] = {"provider": provider, "model": MODEL, **credentials}
+    # An old settings file has no new registration or endpoint migration.
+    (state / "settings.json").write_text(json.dumps(legacy))
+    discover = Mock(return_value=[MODEL])
+    monkeypatch.setattr(model_discovery, "fetch_model_ids", discover)
+
+    for _ in range(2):
+        with TestClient(create_app()) as client:
+            row = data(client.get(f"/api/providers/{provider}"))
+            assert row["kind"] == "builtin" and row["base_url"] == endpoint
+            assert row["api_key_masked"]
+            assert data(client.get(f"/api/providers/{provider}/available-models")) == [MODEL]
+            discover.assert_called_with(endpoint, "openai", KEY)
+            assert data(client.get("/api/agent-settings"))["default_model_id"] == encode_model_id(provider, MODEL)
+
+    # Verify the same saved selection reaches the actual SDK transport builder.
+    project = common.pm().create(name="StepFun upgrade", memory_enabled=False)
+    session = session_models.create(project)
+    session, snapshot = session_models.prepare(project, session)
+    transport = Mock()
+    monkeypatch.setattr(router, "_build_transport", transport)
+    agent = build_agent(project, session, event_sink=RecordingSink(),
+                        input_source=None, mcp_config={}, model_snapshot=snapshot)
+    routed = router.ProviderRouter().create(agent.config)
+    registered, model, key, base_url, _ = transport.call_args.args
+    assert routed.spec.name == registered.name == provider
+    assert registered.transport == "openai_compat"
+    assert (model, key, base_url) == (MODEL, KEY, endpoint)

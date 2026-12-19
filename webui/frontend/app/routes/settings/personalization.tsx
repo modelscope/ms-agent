@@ -1,4 +1,4 @@
-import { Input, Radio } from 'antd'
+import { App, Input, Radio } from 'antd'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   MemoryModelConfig,
@@ -6,7 +6,10 @@ import {
 } from '~/components/project/MemoryModelConfig'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { MsaTextArea } from '~/components/common/MsaTextArea'
-import { api } from '~/lib/api'
+import { api, orThrow } from '~/lib/api'
+import { confirmDocumentOverwrite } from '~/lib/documentConflict'
+import { useLoaderData } from 'react-router'
+import { loadResourceSnapshot, useAgentSettings } from '~/lib/resources'
 import { useOnProjectSettingsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, Profile } from '~/lib/types'
@@ -18,49 +21,140 @@ export function meta({ matches }: Route.MetaArgs) {
   return [{ title: pageTitle(t, t.settings.navPersonalization, t.settings.title) }]
 }
 
+export async function loader() {
+  const [instruction, profile, agentSettings] = await orThrow(Promise.all([
+    api.getInstruction('global'), api.getProfile(), api.getAgentSettings()
+  ]))
+  return { instruction, profile, agentSettings }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader, [{ kind: 'agentSettings', scope: 'global' }])
+}
+
+const PROFILE_FIELDS = ['agent_calls_user', 'description'] as const
+
 export default function PersonalizationSettings() {
   const { t } = useT()
-  const [content, setContent] = useState('')
-  const [loaded, setLoaded] = useState(false)
-  const [profile, setProfile] = useState<Profile | null>(null)
-  const [settings, setSettings] = useState<AgentSettings | null>(null)
+  const { modal } = App.useApp()
+  const mounted = useRef(false)
+  const confirmation = useRef<{ destroy: () => void } | null>(null)
+  const instructionPending = useRef(false)
+  const [instructionSaving, setInstructionSaving] = useState(false)
+  const initial = useLoaderData<typeof loader>()
+  const settingsResource = useAgentSettings()
+  const [content, setContent] = useState(initial.instruction.content)
+  const instructionBaseline = useRef(initial.instruction.content)
+  const draftRef = useRef(initial.instruction.content)
+  const profileBaseline = useRef(initial.profile)
+  const [profile, setProfile] = useState<Profile | null>(initial.profile)
+  const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
   const settingsVersion = useRef(0)
   const pendingWrites = useRef(0)
-  const saveQueue = useRef<Promise<unknown>>(Promise.resolve())
+  const profilePending = useRef({ agent_calls_user: false, description: false })
 
-  const load = useCallback(() => {
-    api.getInstruction('global').then((r) => {
+  const loadInstruction = useCallback(() => {
+    void api.getInstruction('global', { fresh: true }).then((r) => {
+      if (!mounted.current || instructionPending.current || confirmation.current) return
+      if (draftRef.current !== instructionBaseline.current) return
+      instructionBaseline.current = r.content
+      draftRef.current = r.content
       setContent(r.content)
-      setLoaded(true)
-    })
-    api.getProfile().then(setProfile)
-    const version = settingsVersion.current
-    api.getAgentSettings().then((next) => {
-      if (!pendingWrites.current && version === settingsVersion.current) setSettings(next)
-    })
+    }).catch(() => {})
   }, [])
-
-  useEffect(load, [load])
-  // These same globals are edited from the project rail (InstructionsCard,
-  // memory config) and by external API calls, all relayed as a project-settings
-  // change — re-read so this page reflects them without a manual reload.
-  useOnProjectSettingsChanged(load)
+  const loadProfile = useCallback(() => {
+    void api.getProfile({ fresh: true }).then((next) => {
+      if (!mounted.current) return
+      const previous = profileBaseline.current
+      profileBaseline.current = next
+      setProfile((current) => {
+        const merged = { ...next }
+        for (const field of PROFILE_FIELDS) {
+          if (current && (profilePending.current[field] || current[field] !== previous?.[field])) {
+            merged[field] = current[field]
+          }
+        }
+        return merged
+      })
+    }).catch(() => {})
+  }, [])
+  useEffect(() => {
+    mounted.current = true
+    loadInstruction()
+    loadProfile()
+    return () => {
+      mounted.current = false
+      confirmation.current?.destroy()
+      confirmation.current = null
+    }
+  }, [loadInstruction, loadProfile])
+  useOnProjectSettingsChanged(loadInstruction, ['instructions'], 'global')
+  useOnProjectSettingsChanged(loadProfile, ['profile'], 'global')
+  useEffect(() => {
+    if (!pendingWrites.current && settingsResource.items) setSettings(settingsResource.items)
+  }, [settingsResource.items])
 
   const saveInstruction = async () => {
-    if (!loaded) return
+    if (!mounted.current || instructionPending.current || confirmation.current) return
+    const draft = draftRef.current
+    if (draft === instructionBaseline.current) return
+    instructionPending.current = true
+    setInstructionSaving(true)
+    const accept = (next: { content: string }) => {
+      if (!mounted.current) return
+      instructionBaseline.current = next.content
+    }
     try {
-      await api.putInstruction('global', content)
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
+      accept(await api.putInstruction('global', draft, instructionBaseline.current, { silent: [409] }))
+    } catch (error) {
+      await confirmDocumentOverwrite({
+        error,
+        t,
+        modal,
+        confirmation,
+        isCurrent: () => mounted.current,
+        draftUnchanged: () => draftRef.current === draft,
+        fetchLatest: () => api.getInstruction('global', { fresh: true }),
+        overwrite: async (latestContent) => {
+          accept(await api.putInstruction('global', draft, latestContent))
+        }
+      })
+    } finally {
+      instructionPending.current = false
+      if (mounted.current) setInstructionSaving(false)
     }
   }
 
-  const saveProfile = async (patch: Partial<Profile>) => {
+  const saveProfile = async (patch: Partial<Pick<Profile, 'agent_calls_user' | 'description'>>) => {
+    if (!mounted.current) return
+    const changed: typeof patch = {}
+    for (const field of PROFILE_FIELDS) {
+      if (patch[field] === undefined) continue
+      if (!profilePending.current[field] && patch[field] !== profileBaseline.current?.[field]) {
+        changed[field] = patch[field]
+      }
+    }
+    if (!Object.keys(changed).length) return
+    for (const field of PROFILE_FIELDS) {
+      if (changed[field] !== undefined) profilePending.current[field] = true
+    }
     try {
-      const next = await api.putProfile(patch)
-      setProfile(next)
-    } catch {
-      // API errors surface via the global toast (see root ApiErrorBridge).
+      const next = await api.putProfile(changed)
+      if (!mounted.current) return
+      profileBaseline.current = next
+      setProfile((current) => {
+        const merged = { ...next }
+        for (const field of PROFILE_FIELDS) {
+          if (current && current[field] !== (changed[field] ?? next[field])) {
+            merged[field] = current[field]
+          }
+        }
+        return merged
+      })
+    } catch {} finally {
+      for (const field of PROFILE_FIELDS) {
+        if (changed[field] !== undefined) profilePending.current[field] = false
+      }
     }
   }
 
@@ -72,15 +166,14 @@ export default function PersonalizationSettings() {
     const version = ++settingsVersion.current
     pendingWrites.current++
     setSettings((current) => current ? { ...current, ...patch } : current)
-    const write = saveQueue.current.then(() => api.putAgentSettings(patch))
-    saveQueue.current = write.catch(() => {})
+    const write = api.putAgentSettings(patch)
     try {
       const next = await write
       if (version === settingsVersion.current) setSettings(next)
     } catch {
       // API errors surface via the global toast (see root ApiErrorBridge).
       if (version === settingsVersion.current) {
-        const next = await api.getAgentSettings()
+        const next = await api.getAgentSettings({ fresh: true })
         if (version === settingsVersion.current) setSettings(next)
       }
     } finally {
@@ -97,7 +190,10 @@ export default function PersonalizationSettings() {
         </div>
         <MsaTextArea
           value={content}
-          onChange={(e) => setContent(e.target.value)}
+          onChange={(e) => {
+            draftRef.current = e.target.value
+            setContent(e.target.value)
+          }}
           onBlur={saveInstruction}
           placeholder={t.settings.personalizationDesc}
           autoSize={{ minRows: 8, maxRows: 8 }}
@@ -117,13 +213,10 @@ export default function PersonalizationSettings() {
             <Input
               value={profile?.agent_calls_user ?? ''}
               placeholder={t.profile.callsPlaceholder}
-              onChange={(e) =>
-                setProfile(
-                  profile
-                    ? { ...profile, agent_calls_user: e.target.value }
-                    : null
-                )
-              }
+              onChange={(e) => {
+                const value = e.target.value
+                setProfile((current) => current ? { ...current, agent_calls_user: value } : current)
+              }}
               onBlur={() =>
                 profile &&
                 saveProfile({ agent_calls_user: profile.agent_calls_user })
@@ -138,11 +231,10 @@ export default function PersonalizationSettings() {
               value={profile?.description ?? ''}
               placeholder={t.profile.descPlaceholder}
               autoSize={{ minRows: 3, maxRows: 8 }}
-              onChange={(e) =>
-                setProfile(
-                  profile ? { ...profile, description: e.target.value } : null
-                )
-              }
+              onChange={(e) => {
+                const value = e.target.value
+                setProfile((current) => current ? { ...current, description: value } : current)
+              }}
               onBlur={() =>
                 profile && saveProfile({ description: profile.description })
               }
@@ -160,15 +252,21 @@ export default function PersonalizationSettings() {
           onChange={e => updateSettings({ follow_up_behavior: e.target.value })}
         >
           {(['queue', 'steer'] as const).map(mode => (
-            <label key={mode} className={`rounded-xl border px-4 py-3 transition-colors ${
-              (settings?.follow_up_behavior ?? 'queue') === mode
-                ? 'border-msa-brand bg-msa-fill-1' : 'border-msa-line-1'
-            }`}>
-              <Radio value={mode}>{t.followUp[mode]}</Radio>
-              <p className="mt-1 pl-6 text-xs leading-relaxed text-msa-text-3">
+            <Radio
+              key={mode}
+              value={mode}
+              className={`m-0! w-full items-start! rounded-xl border px-4 py-3 transition-colors ${
+                (settings?.follow_up_behavior ?? 'queue') === mode
+                  ? 'border-msa-purple-5 bg-msa-fill-2'
+                  : `border-msa-line-1 bg-transparent ${settings ? 'hover:border-msa-line-3 hover:bg-msa-fill-2' : ''}`
+              }`}
+              classNames={{ icon: 'mt-0.5 self-start!', label: 'min-w-0 flex-1!' }}
+            >
+              <span className="block leading-5">{t.followUp[mode]}</span>
+              <span className="mt-1 block text-xs leading-relaxed text-msa-text-3">
                 {mode === 'queue' ? t.followUp.queueDesc : t.followUp.steerDesc}
-              </p>
-            </label>
+              </span>
+            </Radio>
           ))}
         </Radio.Group>
       </section>
@@ -182,19 +280,14 @@ export default function PersonalizationSettings() {
           {t.personalization.memorySectionDesc}
         </div>
         <div className="space-y-5">
-          <div>
-            <div className="flex items-center gap-3">
-              <span className="text-sm text-msa-text-2">
-                {t.personalization.memoryDefaultLabel}
-              </span>
-              <MsaSwitch
-                checked={settings?.default_memory_enabled}
-                onChange={(v) => updateSettings({ default_memory_enabled: v })}
-              />
-            </div>
-            <div className="mt-1.5 text-xs text-msa-text-3">
-              {t.personalization.memoryDefaultDesc}
-            </div>
+          <div className="flex items-center gap-3">
+            <span className="text-sm text-msa-text-2">
+              {t.personalization.memoryDefaultLabel}
+            </span>
+            <MsaSwitch
+              checked={settings?.default_memory_enabled}
+              onChange={(v) => updateSettings({ default_memory_enabled: v })}
+            />
           </div>
           <div>
             <div className="flex items-center gap-3">
@@ -203,6 +296,7 @@ export default function PersonalizationSettings() {
               </span>
               <Radio.Group
                 value={settings?.default_memory_backend}
+                disabled={!settings?.default_memory_enabled}
                 onChange={(e) =>
                   updateSettings({ default_memory_backend: e.target.value })
                 }
@@ -216,13 +310,10 @@ export default function PersonalizationSettings() {
             </div>
           </div>
 
-          {/* Vector defaults (extraction / embedding / recall) — gated on the
-              default backend: under defaults-only semantics these rows only
-              pre-fill projects created as vector; the modal remains the full
-              per-project surface. */}
-          {settings?.default_memory_backend === 'vector' && settings && (
+          {settings?.default_memory_backend === 'vector' && (
             <MemoryModelConfig
               value={settings as MemoryModelValue}
+              disabled={!settings.default_memory_enabled}
               onChange={(patch) => updateSettings(patch)}
             />
           )}

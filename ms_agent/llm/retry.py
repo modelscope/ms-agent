@@ -13,8 +13,8 @@ from enum import Enum
 from typing import Callable
 
 from ms_agent.utils import get_logger
-from ms_agent.utils.llm_utils import (raise_if_cancelled, request_cancellation,
-                                      wait_before_retry)
+from ms_agent.utils.llm_utils import (exception_summary, raise_if_cancelled,
+                                      request_cancellation, wait_before_retry)
 
 logger = get_logger()
 
@@ -66,8 +66,9 @@ def smart_retry(max_attempts: int = 3,
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
             owner = cancellation_owner(args[0]) if cancellation_owner else None
-            scope = (request_cancellation(owner)
-                     if owner is not None else nullcontext())
+            scope = (
+                request_cancellation(owner)
+                if owner is not None else nullcontext())
             with scope as cancelled:
                 last_error = None
                 for attempt in range(max_attempts):
@@ -80,9 +81,11 @@ def smart_retry(max_attempts: int = 3,
                         raise_if_cancelled(cancelled, owner)
                         last_error = e
                         category = classify_error(e)
+                        detail = exception_summary(e)
                         if category in _NON_RETRYABLE:
                             logger.warning(
-                                f'Non-retryable error ({category.value}): {e}')
+                                f'Non-retryable error ({category.value}): {detail}'
+                            )
                             raise
                         if attempt < max_attempts - 1:
                             delay = min(base_delay * (2**attempt), max_delay)
@@ -92,13 +95,15 @@ def smart_retry(max_attempts: int = 3,
                                     delay = max(delay, float(retry_after))
                                 except (TypeError, ValueError):
                                     pass
-                            logger.info(f'Retrying in {delay:.1f}s '
-                                        f'(attempt {attempt + 1}/{max_attempts}, '
-                                        f'category={category.value}): {e}')
+                            logger.info(
+                                f'Retrying in {delay:.1f}s '
+                                f'(attempt {attempt + 1}/{max_attempts}, '
+                                f'category={category.value}): {detail}')
                             wait_before_retry(delay, cancelled, owner)
                         else:
                             logger.error(
-                                f'All {max_attempts} attempts failed: {e}')
+                                f'All {max_attempts} attempts failed: {detail}'
+                            )
                 raise last_error
 
         return wrapper

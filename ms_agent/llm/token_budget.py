@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -28,20 +29,40 @@ def estimate_text_tokens(text: str) -> int:
     return (len(text) - non_ascii + 3) // 4 + non_ascii
 
 
+# Tables and JSON often contain many short fields. Four characters per
+# token alone undercounts these tool results before the next model call.
+_TOOL_PIECES = re.compile(r'[A-Za-z]+|[0-9]{1,3}|[^\sA-Za-z0-9]+')
+
+
+def _estimate_tool_tokens(text: str) -> int:
+    return max(
+        estimate_text_tokens(text),
+        sum(1 for _ in _TOOL_PIECES.finditer(text)))
+
+
 def estimate_message_tokens(message: Any) -> int:
+    estimate = (
+        _estimate_tool_tokens
+        if field(message, 'role') == 'tool' else estimate_text_tokens)
     content = field(message, 'content', '')
     refs = multimodal.image_refs(field(message, 'attachments', []))
     if refs:
         # The transport rebuilds image blocks from references. An old inline
         # representation alongside them must not charge the same pixels twice.
-        total = estimate_text_tokens(flatten_message_text(content))
+        total = estimate(flatten_message_text(content))
         total += len(refs) * multimodal.IMAGE_TOKEN_ESTIMATE
     else:
-        total = multimodal.estimate_content_tokens(content,
-                                                   estimate_text_tokens)
+        total = multimodal.estimate_content_tokens(content, estimate)
     calls = field(message, 'tool_calls')
     if calls:
-        total += estimate_text_tokens(json.dumps(calls))
+        total += estimate_text_tokens(json.dumps(calls, ensure_ascii=False))
+    # Hooks expand into separate user messages just before the model call.
+    # Expansion clears the attachments, so this also works after expansion.
+    hooks = field(message, 'hook_attachments')
+    if hooks:
+        from ms_agent.hooks.context import hook_attachment_text
+        total += sum(4 + estimate_text_tokens(hook_attachment_text(att))
+                     for att in hooks)
     total += estimate_text_tokens(
         field(message, 'reasoning_content', '') or '')
     return 4 + total
@@ -51,7 +72,8 @@ def estimate_total_tokens(messages: list, tool_tokens: int = 0) -> int:
     heuristic = tool_tokens + sum(estimate_message_tokens(m) for m in messages)
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
-        if field(msg, 'role') != 'assistant' or field(msg, '_usage_invalidated'):
+        if field(msg, 'role') != 'assistant' or field(msg,
+                                                      '_usage_invalidated'):
             continue
         # Continuation totals are billing evidence; only the latest request
         # describes the current context. Tool schemas are already in its usage.

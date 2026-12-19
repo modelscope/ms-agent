@@ -21,7 +21,7 @@ SDK_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_WEBUI_BACKEND = Path(
     os.environ.get(
         'MS_AGENT_WEBUI_BACKEND',
-        '/Users/luyan/workspace/ms-agent-webui-feat-tui-align/backend',
+        SDK_ROOT / 'webui' / 'backend',
     ))
 
 try:
@@ -71,6 +71,10 @@ def stub_llm_rebuild(monkeypatch):
             str(OmegaConf.select(config, 'llm.model', default='') or ''),
         )
 
+    from ms_agent.llm.model_discovery import CatalogProbe
+    monkeypatch.setattr(
+        'ms_agent.llm.model_discovery.probe_model_catalog',
+        lambda *_a, **_kw: CatalogProbe('no_catalog', 404, []))
     monkeypatch.setattr('ms_agent.llm.LLM.from_config', _from_config)
     return _from_config
 

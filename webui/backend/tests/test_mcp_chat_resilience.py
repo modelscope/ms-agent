@@ -65,16 +65,20 @@ async def test_first_token_notice_replay_and_same_session_reconnect(tmp_path, mo
     try:
         first = await asyncio.wait_for(turn('first question'), 15)
         assert any(f.get('type') == 'text' and f['content'] == 'answer' for f in first), first
-        assert any(f.get('type') == 'notice' for f in first)
+        assert any(f.get('type') == 'notice' and
+                   f.get('meta', {}).get('code') == 'mcp_unavailable'
+                   for f in first)
         assert not any(f.get('type') == 'error' for f in first)
         before = registry._runtimes[session.id]
         history = sessions.list_messages(session.id)
-        assert any(p.kind == 'notice' for m in history for p in m.parts)
+        assert any(p.kind == 'notice' and p.code == 'mcp_unavailable'
+                   for m in history for p in m.parts)
         assert any('optional MCP servers are unavailable' in (c or '') for c in observed[0][0])
         assert secret not in json.dumps(first)
         assert secret not in str(history)
         assert secret not in str(observed)
-        assert not any('403' in (c or '') for c in observed[0][0])
+        # A workspace path or generated project ID can contain the digits 403.
+        assert not any('HTTP 403' in (c or '') for c in observed[0][0])
         ready.touch()
         reply = await mcps.reconnect(row.id)
         assert reply.scheduled == 1

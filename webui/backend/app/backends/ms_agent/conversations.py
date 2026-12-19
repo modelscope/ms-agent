@@ -22,6 +22,8 @@ from ms_agent.session.input_controller import InputConflict, SessionInputControl
 
 logger = logging.getLogger(__name__)
 conversations: dict[str, Conversation] = {}
+_admissions: set[asyncio.Task] = set()
+_closing = False
 
 
 class Conversation:
@@ -32,6 +34,9 @@ class Conversation:
         self.events = deque(maxlen=2048)
         self.pulse = asyncio.Event()
         self.worker = None
+        self.admissions = set()
+        self.edits = set()
+        self.retirement = None
         self.viewers = 0
         self.last_active = time.monotonic()
         self.turn_id = None
@@ -48,10 +53,18 @@ class Conversation:
         return [m.model_dump(mode='json') for m in list_messages(self.session.id)]
 
     def state(self):
+        from app.backends.ms_agent.context import is_busy
+
+        items = self.controller.pending()
+        dispatching = self.controller.active_input
+        if not self.controller.active_turn and not self.controller.stopping and not is_busy(self.session.id):
+            dispatching = next((item['input_id'] for item in items if not item.get('held')), None)
         # Prepared prompts/hook context are SDK-only; never send them to the UI.
-        pending = [{k: deepcopy(v) for k, v in item.items()
-                    if k not in ('prepared', 'claimed')}
-                   for item in self.controller.pending()]
+        pending = [{**{k: deepcopy(v) for k, v in item.items()
+                       if k not in ('prepared', 'claimed')},
+                    'dispatching': item['input_id'] == dispatching and not item.get('held')
+                                   and not self.controller.stopping}
+                   for item in items]
         return dict(pending=pending, turn_id=self.turn_id or self.controller.active_turn,
                     running=bool(self.turn_id), stopping=self.controller.stopping)
 
@@ -79,6 +92,7 @@ class Conversation:
     async def prepare(self, request):
         from app.backends.ms_agent import chat
         from app.backends.ms_agent.runtime import registry
+        from fastapi import HTTPException
         from ms_agent.hooks.context import apply_hook_result_to_messages
         from ms_agent.llm.utils import Message
         req = ChatRequest.model_validate(request)
@@ -88,16 +102,34 @@ class Conversation:
         typed, skills = chat._content_parts(req.message)
         if not prompt and not skills:
             raise BadRequest('The message is empty')
-        rt = await registry.get(self.project, self.session)
+        marker = {'original_text': prompt, 'skill_ids': skills}
+        file_references = [f.path for f in req.message.files if f.reference]
+        if file_references:
+            marker['file_references'] = file_references
+        if isinstance(req.message.content, list):
+            marker['segments'] = [s.model_dump() for s in req.message.content]
+        prepared = dict(prompt=prompt, attachments=attachments, marker=marker)
+        if prompt.startswith('/'):
+            from ms_agent.command import CommandRouter, register_builtin_commands
+            router = CommandRouter()
+            register_builtin_commands(router)
+            if router.resolve(router.parse_input(prompt)[0]) is not None:
+                prepared['command'] = True
+        try:
+            rt = await registry.get(self.project, self.session)
+        except Exception as exc:
+            message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+            return {**prepared, 'initialization_error': message}
         rt.agent._input_controller = self.controller
         # On cold build the SDK initializes hooks/tools before reading input.
-        if not getattr(rt.agent, 'session_log', None):
+        if not getattr(rt.agent, 'session_log', None) or rt.run_task.done():
             waiting = asyncio.create_task(rt.input_source.waiting.wait())
             try:
                 done, _ = await asyncio.wait(
                     [waiting, rt.run_task], return_when=asyncio.FIRST_COMPLETED)
-                if waiting not in done:
-                    raise BadRequest('The agent could not initialize')
+                if rt.run_task in done:
+                    return {**prepared, 'initialization_error': rt.sink.error_message
+                            or 'The agent stopped before it could accept input.'}
             finally:
                 waiting.cancel()
                 await asyncio.gather(waiting, return_exceptions=True)
@@ -107,16 +139,15 @@ class Conversation:
         command = router.resolve(router.parse_input(prompt)[0]) if prompt.startswith('/') else None
         if command is not None and self.controller.active_turn:
             raise Conflict('Administrative commands are available after the current task finishes')
-        marker = None
         if skills or '/' in prompt:
             expanded = chat._expand_skill_request(rt, prompt, skills)
             if expanded:
-                kind, prompt, marker = expanded
+                kind, prompt, expanded_marker = expanded
                 if kind != 'submit':
                     raise BadRequest('This command cannot be submitted as a message')
-        # Always preserve the original display text, including attachment refs.
-        marker = marker or {'original_text': chat._compose_turn(req.message)[0],
-                            'skill_ids': skills}
+                marker = expanded_marker or marker
+        if file_references:
+            marker['file_references'] = file_references
         if isinstance(req.message.content, list):
             marker['segments'] = [s.model_dump() for s in req.message.content]
         message = Message(role='user', content=prompt)
@@ -136,17 +167,37 @@ class Conversation:
                     model_id=model_id, reasoning_effort=effort,
                     hook_attachments=[asdict(a) for a in message.hook_attachments or []])
 
+    async def edit(self, input_id, revision, request):
+        if self.retirement is not None:
+            raise Conflict('The conversation is closing')
+        task = asyncio.current_task()
+        self.edits.add(task)
+
+        async def prepare(request):
+            prepared = await self.prepare(request)
+            if self.retirement is not None:
+                raise Conflict('The conversation is closing')
+            return prepared
+        try:
+            return await self.controller.edit(input_id, revision, request, prepare)
+        finally:
+            self.edits.discard(task)
+
     def kick(self):
+        if self.retirement is not None:
+            return
         self.last_active = time.monotonic()
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self._run())
 
     async def _run(self):
-        from app.backends.ms_agent.chat import run_turn, _LOCK_ACQUIRE_TIMEOUT
-        from app.backends.ms_agent.runtime import registry
+        from app.backends.ms_agent.chat import run_turn, _seal_errored_turn, _LOCK_ACQUIRE_TIMEOUT
+        from fastapi import HTTPException
+        from app.backends.ms_agent.runtime import RuntimeRetired, registry
         from ms_agent.config.skills_manager import SkillsConfigManager
         from ms_agent.skill.management.io import complete_io
-        from ms_agent.skill.management.usage import SkillUseLease
+        from ms_agent.skill.management.usage import (
+            SkillUseLease, close_skill_lease)
 
         lease = None
         try:
@@ -156,39 +207,45 @@ class Conversation:
                 # messages that still belong to that operation.
                 rt = registry.peek_exact(self.session.id)
                 if rt is not None and rt.turn_lock.locked():
-                    await asyncio.wait_for(rt.turn_lock.acquire(), _LOCK_ACQUIRE_TIMEOUT)
+                    try:
+                        await asyncio.wait_for(rt.turn_lock.acquire(), _LOCK_ACQUIRE_TIMEOUT)
+                    except RuntimeRetired:
+                        continue
                     rt.turn_lock.release()
                     continue
                 item = self.controller.start_next()
                 if item is None:
                     break
+                self.started_at = time.monotonic() - item['prepared'].get('preparation_ms', 0) / 1000
                 if lease is None:
                     # Keep managed skill mutations blocked across consecutive
                     # queued turns, including the gap between runtime locks.
                     manager = SkillsConfigManager(home())
-                    lease = SkillUseLease([
-                        manager.global_skills_tree(),
-                        manager.project_skills_tree(self.project.path),
-                    ])
+                    lease = SkillUseLease(manager=manager, project_path=self.project.path)
                     await complete_io(lease.__enter__)
                 self.history = self._history()
                 self.turn_id = self.controller.active_turn
-                self.started_at = time.monotonic()
                 self.active_frames = []
-                self.publish({'type': 'begin', 'turn_id': self.turn_id})
+                self.publish({'type': 'begin', 'turn_id': self.turn_id,
+                              'elapsed_ms': int((time.monotonic() - self.started_at) * 1000)})
                 # A queue item keeps its selected model even if settings changed
                 # while it waited. The normal SDK resolver revalidates access.
                 from app.backends.ms_agent import session_models
                 from app.backends.ms_agent.mapping import decode_model_id
                 current = sm_for(self.project).get(self.session.id)
                 model_id = item['prepared'].get('model_id')
+                prepared = item['prepared']
                 if model_id:
-                    key = decode_model_id(model_id)
-                    session_models.validate_selection(*key)
-                    efforts = deepcopy(current.reasoning_efforts)
-                    efforts.setdefault(key[0], {})[key[1]] = item['prepared']['reasoning_effort']
-                    self.session = sm_for(self.project).update(
-                        current.id, model_provider=key[0], model=key[1], reasoning_efforts=efforts)
+                    try:
+                        key = decode_model_id(model_id)
+                        session_models.validate_selection(*key)
+                        efforts = deepcopy(current.reasoning_efforts)
+                        efforts.setdefault(key[0], {})[key[1]] = prepared['reasoning_effort']
+                        self.session = sm_for(self.project).update(
+                            current.id, model_provider=key[0], model=key[1], reasoning_efforts=efforts)
+                    except Exception as exc:
+                        message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+                        prepared = {**prepared, 'initialization_error': message}
                 is_command = item['prepared'].get('command')
                 if is_command:
                     self.controller.deliver_command(item['input_id'])
@@ -201,18 +258,29 @@ class Conversation:
                 req = ChatRequest.model_validate({**item['request'],
                                                   'session_id': self.session.id})
                 failed = False
-                async for frame in run_turn(req, prepared=item['prepared']):
+                command_output = []
+                async for frame in run_turn(req, prepared={**prepared, 'started_at': self.started_at,
+                                                         '_input_controller': self.controller}):
                     chunk = json.loads(frame['data'])
                     if chunk['type'] == 'done' and not self.viewers and not self.controller.stopping:
                         from app.backends.ms_agent import sidecar
                         sidecar.merge('sessions', self.session.id, {'unread': True})
                     failed = failed or chunk['type'] == 'error'
+                    # InteractiveSession emits command replies as untagged info
+                    # notices. Runtime warnings/status and coded notices already
+                    # have their own display records; do not duplicate them.
+                    meta = chunk.get('meta') or {}
+                    if is_command and (chunk['type'] == 'text' or (
+                            chunk['type'] == 'notice' and not meta.get('code')
+                            and meta.get('level', 'info') == 'info')):
+                        command_output.append(chunk.get('content', ''))
                     self._append_frame(chunk)
                     self.publish({'type': 'chunk', 'chunk': chunk,
                                   'turn_id': self.turn_id})
-                if is_command:
-                    self.controller.complete_command(item['input_id'], ''.join(
-                        frame['content'] for frame in self.active_frames if frame['type'] == 'text'))
+                if self.controller.stopping:
+                    return
+                if is_command and command_output:
+                    self.controller.complete_command(item['input_id'], ''.join(command_output))
                 if failed:
                     self.controller.hold('error')
                     self.controller.stopped()
@@ -228,16 +296,31 @@ class Conversation:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if self.controller.stopping:
+                raise
             logger.exception('Conversation task failed')
+            message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+            active = self.controller.inputs.get(self.controller.active_input)
+            if active is not None:
+                _seal_errored_turn(
+                    None, self.session.id, active['prepared']['prompt'], message=message,
+                    controller=self.controller, attachments=active['prepared'].get('attachments'))
+                self.controller.log.record_loop_end({
+                    'duration_ms': int((time.monotonic() - self.started_at) * 1000),
+                    'changed_files': []})
+                if not self.viewers:
+                    from app.backends.ms_agent import sidecar
+                    sidecar.merge('sessions', self.session.id, {'unread': True})
             self.controller.hold('error')
             self.controller.stopped()
             self.turn_id = None
             self.active_frames = []
             self.publish(self.snapshot())
-            self.publish({'type': 'failure', 'message': str(exc)})
+            if active is None:
+                self.publish({'type': 'failure', 'message': message})
         finally:
             if lease is not None:
-                lease.close()
+                close_skill_lease(lease)
             self.last_active = time.monotonic()
 
     def _append_frame(self, chunk):
@@ -291,39 +374,113 @@ class Conversation:
             await self.pulse.wait()
 
 
+def pending_status(state):
+    items = [item for item in state['pending']
+             if item.get('held') or (not item['dispatching'] and
+                                     item.get('submitted_at') is None)]
+    if any(item.get('held') for item in items):
+        return 'paused'
+    return 'queued' if items else None
+
+
 def get(session_id):
     found = find_session(session_id)
     if not found:
         raise NotFound('Conversation not found')
     if session_id not in conversations:
         conversations[session_id] = Conversation(found[0], found[1])
-    conversations[session_id].last_active = time.monotonic()
-    return conversations[session_id]
+    conversation = conversations[session_id]
+    if conversation.retirement is not None:
+        raise Conflict('The conversation is closing')
+    conversation.last_active = time.monotonic()
+    return conversation
+
+
+def _admission_done(task):
+    _admissions.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 async def submit(req: ChatRequest):
-    from app.backends.ms_agent.chat import _resolve_or_create
+    if _closing:
+        raise Conflict('Conversations are closing')
     if not req.input_id:
         req = req.model_copy(update={'input_id': uuid4().hex})
-    project, session = _resolve_or_create(req)
+    # Own the entire admission-to-kick operation, for existing sessions too.
+    # HTTP cancellation only detaches its waiter; retirement cancels and joins
+    # these tasks together with the controller's preparation tasks.
+    task = asyncio.create_task(_submit(req))
+    _admissions.add(task)
+    task.add_done_callback(_admission_done)
+    return await asyncio.shield(task)
+
+
+async def _submit(req):
+    started_at = time.monotonic()
+    from app.backends.ms_agent.chat import _resolve_or_create
+
+    _, session = _resolve_or_create(req)
     conversation = get(session.id)
-    request = req.model_dump(exclude={'input_id', 'expected_turn_id', 'session_id', 'project_id'})
-    mode = InteractionSettings(home()).get()
-    if mode == 'steer' and conversation.controller.active_turn:
+    task = asyncio.current_task()
+    conversation.admissions.add(task)
+    try:
+        return await _accept(req, conversation, started_at)
+    finally:
+        conversation.admissions.discard(task)
+
+
+async def _accept(req, conversation, started_at):
+    from app.backends.ms_agent.context import is_busy
+
+    async def prepare(request):
+        prepared = await conversation.prepare(request)
+        if admission_mode == 'steer' and 'initialization_error' in prepared:
+            raise BadRequest(str(prepared['initialization_error']))
+        return {**prepared, 'preparation_ms': int((time.monotonic() - started_at) * 1000)}
+
+    project, session = conversation.project, conversation.session
+    request = req.model_dump(exclude={
+        'input_id', 'expected_turn_id', 'expected_input_id', 'session_id', 'project_id', 'delivery'})
+    mode = req.delivery or InteractionSettings(home()).get()
+    controller = conversation.controller
+    known_input = req.input_id in controller.inputs or req.input_id in controller._preparing
+    if not known_input and is_busy(session.id):
+        if req.delivery == 'steer':
+            raise Conflict('Wait for context compaction to finish before inserting a message.')
+        mode = 'queue'
+    if mode == 'steer' and controller.active_turn and not known_input:
         if req.model_id or req.reasoning_effort:
             raise Conflict('An in-task input cannot change the model')
+    target = req.expected_turn_id
+    if mode == 'steer' and req.expected_input_id and not known_input:
+        anchor = controller.inputs.get(req.expected_input_id)
+        if (not anchor or anchor['state'] == 'cancelled'
+                or (not controller.active_turn and anchor['state'] != 'pending')):
+            raise Conflict('The target input is no longer available; submit again')
+        if controller.active_turn:
+            if (controller.active_input != req.expected_input_id
+                    and anchor.get('turn_id') != controller.active_turn):
+                raise Conflict('The target task has ended; submit again')
+            if target and target != controller.active_turn:
+                raise Conflict('The target task has ended; submit again')
+            target = controller.active_turn
+    admission_mode = mode if controller.active_turn else 'queue'
     try:
-        receipt = await conversation.controller.accept(
-            req.input_id, request, conversation.prepare, mode, req.expected_turn_id)
+        receipt = await controller.accept(
+            req.input_id, request, prepare, mode, target)
     except InputConflict as exc:
         raise Conflict(str(exc)) from None
     except ValueError as exc:
         raise BadRequest(str(exc)) from None
     conversation.kick()
+    state = conversation.state()
     return dict(session_id=session.id, project_id=project.id,
                 cursor=f'{conversation.epoch}:{conversation.sequence}',
-                input={k: v for k, v in receipt.items() if k != 'prepared'},
-                **conversation.state())
+                input={**{k: v for k, v in receipt.items() if k not in ('prepared', 'claimed')},
+                       'dispatching': any(item['input_id'] == req.input_id and item['dispatching']
+                                          for item in state['pending'])},
+                **state)
 
 
 async def interrupt(session_id, expected_turn_id=None):
@@ -332,41 +489,94 @@ async def interrupt(session_id, expected_turn_id=None):
     if expected_turn_id and expected_turn_id != conversation.controller.active_turn:
         raise Conflict('The target task has ended')
     conversation.controller.hold('stopped')
-    try:
+    rt = registry.peek_exact(session_id)
+    context_task = getattr(rt, 'context_task', None)
+    if rt is not None and (context_task is None or context_task.done()):
+        rt.explicit_stop_turn = getattr(getattr(rt, 'sink', None), '_events', None)
+
+    async def cleanup():
         # Stop also owns the startup window before the SDK has a live turn.
         # Cancel admission-to-execution first, so it cannot rebuild a runtime
         # after registry.interrupt has closed the previous one.
         if conversation.worker and not conversation.worker.done():
             conversation.worker.cancel()
             await asyncio.gather(conversation.worker, return_exceptions=True)
-        return await registry.interrupt(session_id)
-    finally:
+        stopped = await registry.interrupt(session_id)
         conversation.controller.stopped()
         conversation.turn_id = None
         conversation.active_frames = []
         conversation.publish(conversation.snapshot())
+        return stopped
+
+    return await registry._complete_cleanup(cleanup())
 
 
 async def close_all():
-    for session_id in list(conversations):
-        await discard(session_id)
+    from app.backends.ms_agent.runtime import registry
+
+    async def cleanup():
+        global _closing
+        _closing = True
+        try:
+            admissions = list(_admissions)
+            for task in admissions:
+                task.cancel()
+            error = None
+            for session_id in list(conversations):
+                try:
+                    await discard(session_id)
+                except (Exception, asyncio.CancelledError) as exc:
+                    error = error or exc
+            await asyncio.gather(*admissions, return_exceptions=True)
+            if error is not None:
+                raise error
+        finally:
+            _closing = False
+
+    await registry._complete_cleanup(cleanup())
+
+
+async def _retire(conversation):
+    controller = conversation.controller
+    tasks = set(conversation.admissions) | conversation.edits
+    tasks.update(task for _, task in controller._preparing.values())
+    if conversation.worker is not None:
+        tasks.add(conversation.worker)
+    for task in tasks:
+        task.cancel()
+    try:
+        try:
+            controller.hold('restart')
+        finally:
+            await controller.close()
+    finally:
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if conversations.get(conversation.session.id) is conversation:
+            conversations.pop(conversation.session.id)
 
 
 async def discard(session_id):
-    conversation = conversations.pop(session_id, None)
+    from app.backends.ms_agent.runtime import registry
+
+    conversation = conversations.get(session_id)
     if conversation is None:
         return
-    conversation.controller.hold('restart')
-    await conversation.controller.close()
-    if conversation.worker and not conversation.worker.done():
-        conversation.worker.cancel()
-        await asyncio.gather(conversation.worker, return_exceptions=True)
+    if conversation.retirement is None:
+        conversation.retirement = asyncio.create_task(_retire(conversation))
+        conversation.retirement.add_done_callback(
+            lambda task: None if task.cancelled() else task.exception())
+
+    async def join():
+        await conversation.retirement
+
+    await registry._complete_cleanup(join())
 
 
 def sweep_idle(ttl, limit):
     from app.backends.ms_agent.runtime import registry
     idle = sorted((c for c in conversations.values()
                    if not c.viewers and not c.controller._preparing
+                   and not c.admissions and not c.edits and c.retirement is None
                    and registry.peek_exact(c.session.id) is None
                    and (c.worker is None or c.worker.done())),
                   key=lambda c: c.last_active)

@@ -4,7 +4,7 @@ A model ID selects the model, a provider defines the connection, and a protocol 
 
 ## Registered providers
 
-These entries come from the current `ProviderRegistry`. Use model IDs actually served by your endpoint.
+These entries come from `ProviderRegistry` with the bundled catalog. Use model IDs actually served by your endpoint.
 
 | service | Key environment variables | Default endpoint |
 | --- | --- | --- |
@@ -56,6 +56,8 @@ In the Provider router, `llm.protocol` can select `openai` or `anthropic`; the w
 - Generation parameters depend on the protocol/service. Unknown parameters may be filtered; do not copy another provider's entire parameter set.
 - Caching, reasoning budgets, continuation, and rate limiting differ. Anthropic protocol support does not imply that every caching control is implemented.
 - For 401/403, check keys/access; for 404, URL/model ID; for 400, parameters, tools, and content types; for timeouts, connectivity and budgets.
+
+Some ModelScope models use capability metadata from models.dev's `alibaba-cn` entries or official Alibaba Model Studio documentation. Reasoning options vary by model, and `auto` uses server defaults. Actual capabilities and limits depend on the serving endpoint.
 
 ## Usage and cost
 

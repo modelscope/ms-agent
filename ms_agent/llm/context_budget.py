@@ -119,21 +119,9 @@ def resolve_context_budget(config, *, metadata=None) -> dict:
         0, min(_positive(_get(limits, 'input')) or context, context - output))
     ratio = _get(compaction, 'compression_ratio',
                  _get(session, 'compression_ratio', 0.85))
-    try:
-        ratio = float(ratio)
-        if not 0 < ratio <= 1:
-            ratio = 0.85
-    except (TypeError, ValueError):
-        ratio = 0.85
     reserved = _get(compaction, 'reserved_buffer',
                     _get(session, 'reserved_buffer'))
-    threshold = int(context * ratio)
-    if reserved is not None:
-        try:
-            threshold = max(0, context - max(0, int(reserved)))
-        except (TypeError, ValueError):
-            pass
-    threshold = min(input_limit, threshold)
+    threshold = min(input_limit, compression_trigger(context, ratio, reserved))
     return dict(
         context_limit=context,
         model_context_limit=model_limit,
@@ -141,3 +129,24 @@ def resolve_context_budget(config, *, metadata=None) -> dict:
         output_reserve=output,
         compression_threshold=threshold,
         compression_ratio=threshold / context)
+
+
+def compression_trigger(context: int, ratio=0.85, reserved=None) -> int:
+    """Resolve a ratio or legacy buffer before applying the hard input cap."""
+    try:
+        ratio = float(ratio)
+        if not 0 < ratio <= 1:
+            ratio = 0.85
+    except (TypeError, ValueError):
+        ratio = 0.85
+    if reserved is not None:
+        try:
+            # A buffer inherited from a larger model may consume the entire
+            # new window. Fall back to the ratio instead of triggering on
+            # every request with zero tokens available for a summary.
+            buffer = int(reserved)
+            if 0 <= buffer < context:
+                return context - buffer
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return int(context * ratio)

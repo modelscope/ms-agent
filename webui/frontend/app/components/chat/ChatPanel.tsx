@@ -1,18 +1,21 @@
-import { App, Button } from 'antd'
+import { Button } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useRevalidator } from 'react-router'
-import { StableSender as Sender } from '~/components/common/StableSender'
-import { api } from '~/lib/api'
+import { Composer } from '~/components/common/Composer'
+import type { ContextActivity } from '~/components/common/ContextMeter'
+import { isTurnInterrupted } from '~/components/messages/turnSplit'
+import { CompactionDock } from '~/components/messages/CompactionStatus'
+import { ApiError, api, describeFailure } from '~/lib/api'
 import { dispatchUrlChange, dispatchSessionDone, dispatchSessionStarted, dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import { useHydrated } from '~/lib/useHydrated'
-import { useSessionChat } from '~/lib/sessionChat'
+import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
+import { conversationMessages, useSessionChat, type PendingInput } from '~/lib/sessionChat'
 import { ArtifactDeletedProvider } from '~/lib/workspaceFiles'
 import { MessageList, type MessageListHandle } from '~/components/messages/MessageList'
 import { MessageListSkeleton } from '~/components/messages/MessageListSkeleton'
 import { MessageNavRail } from '~/components/messages/MessageNavRail'
-import { PendingInputs } from './PendingInputs'
-import type { AgentMessage, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
+import type { AgentInput, AgentMessage, ChatFileRef, MessageSegment } from '~/lib/agentProvider'
 import type { Artifact, SessionPlan, SessionPlanTask, ReasoningEffort } from '~/lib/types'
 import type { ArtifactRef, OnOpenStep, OnOpenFile } from '~/components/messages/types'
 import type { ThinkingFile, ThinkingState, ThinkingTask } from '~/components/common/Composer'
@@ -20,18 +23,27 @@ import type { ThinkingFile, ThinkingState, ThinkingTask } from '~/components/com
 export type { ArtifactRef }
 
 export interface ChatComposerCtx {
+  onError: (error: unknown, message?: AgentInput['message']) => void
   refreshMessages: () => void
+  onContextActivityChange: (activity: ContextActivity) => void
   submit: (
     text: string,
     files?: ChatFileRef[],
-    segments?: MessageSegment[]
+    segments?: MessageSegment[],
+    modelId?: string,
+    reasoningEffort?: ReasoningEffort,
+    delivery?: 'queue' | 'steer'
   ) => Promise<void>
   loading: boolean
+  isEmpty: boolean
   abort: () => void
   /** Update the project context (only meaningful when sessionId is null). */
   setProjectOverride: (projectId: string | null) => void
   /** Live thinking state derived from the latest assistant message. */
   thinking: ThinkingState | null
+  pendingInputs: PendingInput[]
+  onInputPromoted: (item: PendingInput) => void
+  turnId: string | null
   /** Jump the message list to the latest message (e.g. when the user types). */
   scrollToBottom: () => void
 }
@@ -40,6 +52,7 @@ interface ChatPanelProps {
   sessionId: string | null
   prepareModel?: () => Promise<{ modelId: string; reasoningEffort?: ReasoningEffort }>
   projectId: string | null
+  onProjectChange?: (projectId: string | null) => void
   /**
    * Whether the workspace rail is open in side-by-side (lg) mode. When true
    * the content column narrows to w-[80%]; otherwise it fills the width
@@ -54,16 +67,7 @@ interface ChatPanelProps {
   /** Fired when a user-attached file card is clicked (host opens the rail and
    * selects that workspace file). */
   onOpenFile?: OnOpenFile
-  /**
-   * Custom composer rendered in place of the default Welcome+Sender empty
-   * state. Receives the session's durable submission callback.
-   */
-  renderEmpty?: (ctx: ChatComposerCtx) => React.ReactNode
-  /**
-   * Custom sender rendered at the bottom in the message-list state. Passing
-   * this also forces the message-list layout — useful when the host wants the
-   * "chat" look even before any messages exist (e.g. session view).
-   */
+  renderWelcome?: (ctx: ChatComposerCtx) => React.ReactNode
   renderSender?: (ctx: ChatComposerCtx) => React.ReactNode
   /**
    * Submit this message exactly once on mount. Used by ProjectOverview to
@@ -129,45 +133,73 @@ function toThinkingTasks(tasks: SessionPlanTask[]): ThinkingTask[] {
 }
 
 export function ChatPanel({
-  sessionId, prepareModel, projectId, workspaceOpen, onOpenStep, onOpenFile,
-  renderEmpty, renderSender, autoSubmitMessage, autoSubmitFiles,
+  sessionId, prepareModel, projectId, onProjectChange, workspaceOpen, onOpenStep, onOpenFile,
+  renderWelcome, renderSender, autoSubmitMessage, autoSubmitFiles,
   autoSubmitSegments, initialMessages, initialPlan, initialArtifacts,
   initialRunning, onSessionStarted
 }: ChatPanelProps) {
   const { t } = useT()
-  const { message: toast } = App.useApp()
   const revalidator = useRevalidator()
   const revalidateRef = useRef(revalidator.revalidate)
   revalidateRef.current = revalidator.revalidate
   const hydrated = useHydrated()
   const listRef = useRef<MessageListHandle>(null)
-  const [projectOverride, setProjectOverride] = useState<string | null>(null)
-  const [startedSessionId, setStartedSessionId] = useState<string | null>(null)
-  const sid = sessionId ?? startedSessionId
-  const effectiveProject = projectOverride ?? projectId
-  const chat = useSessionChat(sid, initialMessages)
+  const scope = useMemo(() => ({ announcedSession: sessionId }), [sessionId, projectId])
+  const currentScope = useRef(scope)
+  currentScope.current = scope
+  const [started, setStarted] = useState<{ scope: typeof scope; sessionId: string } | null>(null)
+  const mounted = useRef(true)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  const sid = sessionId ?? (started?.scope === scope ? started.sessionId : null)
+  const chat = useSessionChat(sessionId, initialMessages, projectId)
   const { state } = chat
-  const items = useMemo(() => [...state.history, ...state.active], [state.history, state.active])
+  const onError = useCallback((error: unknown, message?: AgentInput['message']) => {
+    chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
+      : error instanceof Error && error.message ? error.message : t.errors.requestFailed, message)
+  }, [chat.reportFailure, t.errors])
+  const items = useMemo(() => conversationMessages(state, chat.sending, chat.failures),
+    [state, chat.sending, chat.failures])
+  const [hasConversation, setHasConversation] = useState(false)
+  useEffect(() => {
+    if (state.history.length || state.active.length || state.pending.length) setHasConversation(true)
+  }, [state.history.length, state.active.length, state.pending.length])
   const [stopping, setStopping] = useState(false)
+  const [contextActivity, setContextActivity] = useState<ContextActivity>(null)
+  // Stop can publish the terminal transcript before the meter poll returns.
+  const recorded = contextActivity?.id && state.history.at(-1)?.message.parts?.some(
+    part => part.kind === 'step' && part.step.kind === 'context_compaction'
+      && part.step.meta.operation_id === contextActivity.id
+  )
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
+  const [autoFailed, setAutoFailed] = useState(false)
   const refreshPlan = useCallback(() => {
-    if (sid) void api.getSessionPlan(sid).then(setPlan).catch(() => {})
-  }, [sid])
+    if (sid) void api.getSessionPlan(sid).then(value => {
+      if (mounted.current && currentScope.current === scope) setPlan(value)
+    }).catch(() => {})
+  }, [sid, scope])
   const refreshArtifacts = useCallback(() => {
-    if (sid) void api.listArtifacts(sid).then(setArtifacts).catch(() => {})
-  }, [sid])
+    if (sid) void api.listArtifacts(sid).then(value => {
+      if (mounted.current && currentScope.current === scope) setArtifacts(value)
+    }).catch(() => {})
+  }, [sid, scope])
   useEffect(refreshPlan, [refreshPlan])
   useEffect(refreshArtifacts, [refreshArtifacts])
-  useOnWorkspaceChanged(refreshArtifacts)
+  const onWorkspaceChanged = useCallback((_created?: string[], refresh = true) => {
+    if (refresh) refreshArtifacts()
+  }, [refreshArtifacts])
+  useOnWorkspaceChanged(onWorkspaceChanged, projectId ?? undefined)
 
   const latest = [...state.active].reverse().find(item => item.message.role === 'assistant')?.message
-  const tasks = [...(latest?.parts ?? [])].reverse().find(part => part.kind === 'tasks')
+  const planTurn = latest ?? (!state.running
+    ? [...state.history].reverse().find(item => item.message.role === 'assistant')?.message : undefined)
+  const tasks = [...(planTurn?.parts ?? [])].reverse().find(part => part.kind === 'tasks')
   const thinking: ThinkingState | null = tasks || plan?.tasks.length || artifacts.length
     ? {
         tasks: tasks?.kind === 'tasks' ? tasks.tasks : toThinkingTasks(plan?.tasks ?? []),
         planActive: !!(state.running && (tasks || plan?.active)),
+        planInterrupted: !!(!state.running && tasks && isTurnInterrupted(planTurn?.parts ?? [])),
         files: toThinkingFiles(artifacts)
       } : null
   const artifactDeleted = useMemo(() => new Map(artifacts.map(item => [item.path, !!item.deleted])), [artifacts])
@@ -178,43 +210,67 @@ export function ChatPanel({
   const fileSignature = filePaths.join('|')
   useEffect(() => {
     if (!fileSignature) return
-    dispatchWorkspaceChanged(fileSignature.split('|'))
+    dispatchWorkspaceChanged(fileSignature.split('|'), projectId ?? undefined)
     const timer = setTimeout(refreshArtifacts, 400)
     return () => clearTimeout(timer)
-  }, [fileSignature, refreshArtifacts])
+  }, [fileSignature, projectId, refreshArtifacts])
 
   const wasRunning = useRef(false)
+  const completedHistory = useRef(initialMessages?.length ?? 0)
+  const [renderedScope, setRenderedScope] = useState(scope)
+  if (renderedScope !== scope) {
+    setRenderedScope(scope)
+    setStarted(null)
+    setHasConversation(false)
+    setStopping(false)
+    setContextActivity(null)
+    setPlan(initialPlan ?? null)
+    setArtifacts(initialArtifacts ?? [])
+    setAutoFailed(false)
+    wasRunning.current = false
+    completedHistory.current = initialMessages?.length ?? 0
+  }
   useEffect(() => {
     if (!sid) return
     if (state.running && !wasRunning.current) dispatchSessionStarted(sid)
-    else if (!state.running && wasRunning.current) {
+    else if (!state.running && (wasRunning.current || state.history.length !== completedHistory.current)) {
       dispatchSessionDone(sid)
       revalidateRef.current()
       refreshPlan()
       refreshArtifacts()
-      dispatchWorkspaceChanged()
+      dispatchWorkspaceChanged(undefined, projectId ?? undefined)
     }
     wasRunning.current = state.running
-  }, [sid, state.running, refreshPlan, refreshArtifacts])
+    completedHistory.current = state.history.length
+  }, [sid, projectId, state.running, state.history.length, refreshPlan, refreshArtifacts])
 
-  const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[]) => {
-    if (chat.submitting) return
+  const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[],
+    modelId?: string, reasoningEffort?: ReasoningEffort, delivery?: 'queue' | 'steer') => {
     const text = value.trim()
     if (!text && !files?.length && !segments?.length) return
     // Session model controls already persist selection. Steer never overrides
     // the active task's model; queued inputs keep their admission-time choice.
-    const selection = sid ? undefined : await prepareModel?.()
+    const selection = sid ? undefined : modelId ? { modelId, reasoningEffort } : await prepareModel?.()
     const receipt = await chat.submit({
-      session_id: sid, project_id: effectiveProject,
+      session_id: sid, project_id: projectId, delivery,
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    if (!sid) {
-      setStartedSessionId(receipt.session_id)
+    const sessionStarted = !sid && scope.announcedSession !== receipt.session_id
+    if (sessionStarted) {
+      scope.announcedSession = receipt.session_id
+      // Admission binding must survive viewer unmount for later failure recovery.
+      onSessionStarted?.(receipt.session_id, receipt.project_id)
+    }
+    if (!mounted.current || currentScope.current !== scope) return
+    if (sessionStarted) {
+      preserveComposerDraft('new-chat')
+      const draft = readComposerDraft('new-chat')
+      if (draft) saveComposerDraft(receipt.session_id, draft)
+      setStarted({ scope, sessionId: receipt.session_id })
       window.history.replaceState(window.history.state, '',
         `/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
       dispatchUrlChange()
-      onSessionStarted?.(receipt.session_id, receipt.project_id)
       revalidator.revalidate()
     }
     refreshPlan()
@@ -224,16 +280,21 @@ export function ChatPanel({
     if (!sid || stopping) return
     setStopping(true)
     try { await api.interruptChat(sid, state.turn_id) }
-    catch (error) { toast.error(error instanceof Error ? error.message : t.errors.requestFailed) }
-    finally { setStopping(false); chat.refresh() }
+    catch (error) { onError(error) }
+    finally {
+      if (mounted.current && currentScope.current === scope) { setStopping(false); chat.refresh() }
+    }
   }
 
   const autoSent = useRef(false)
-  const [autoFailed, setAutoFailed] = useState(false)
   const submitPrefill = async () => {
-    setAutoFailed(false)
+    if (mounted.current && currentScope.current === scope) setAutoFailed(false)
     try { await handleSubmit(autoSubmitMessage ?? '', autoSubmitFiles, autoSubmitSegments) }
-    catch { setAutoFailed(true); toast.error(t.errors.requestFailed) }
+    catch (error) {
+      if (!mounted.current || currentScope.current !== scope) return
+      setAutoFailed(true)
+      onError(error, { role: 'user', content: autoSubmitSegments?.length ? autoSubmitSegments : autoSubmitMessage ?? '', files: autoSubmitFiles })
+    }
   }
   useEffect(() => {
     if (autoSent.current || (!autoSubmitMessage && !autoSubmitSegments?.length && !autoSubmitFiles?.length)) return
@@ -243,42 +304,52 @@ export function ChatPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoSubmitMessage, autoSubmitSegments, autoSubmitFiles])
 
+  const isEmpty = !!renderWelcome && !hasConversation && !items.length
+    && !state.pending.length && !loading
+  const [columnMotion, setColumnMotion] = useState({ isEmpty, workspaceOpen, animate: true })
+  if (columnMotion.isEmpty !== isEmpty || columnMotion.workspaceOpen !== workspaceOpen) {
+    setColumnMotion({ isEmpty, workspaceOpen, animate: columnMotion.isEmpty === isEmpty })
+  }
+  const widthTransitionCls = columnMotion.animate
+    ? 'motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)]' : ''
   const ctx: ChatComposerCtx = {
-    refreshMessages: chat.refresh, submit: handleSubmit, loading,
-    abort: () => { void stop() }, setProjectOverride, thinking,
+    refreshMessages: chat.refresh, onContextActivityChange: setContextActivity,
+    submit: handleSubmit, onError, loading, isEmpty,
+    abort: () => { void stop() }, setProjectOverride: onProjectChange ?? (() => {}), thinking,
+    pendingInputs: chat.pendingInputs, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
     scrollToBottom: () => listRef.current?.scrollToBottom()
   }
-  if (!items.length && !state.pending.length && !loading && renderEmpty) {
-    return <div className="flex min-h-0 flex-1 flex-col rounded-[16px] bg-msa-fill-0">{renderEmpty(ctx)}</div>
-  }
-  const columnCls = `mx-auto flex w-full flex-col transition-[width] duration-300 ${!workspaceOpen ? 'xl:w-[80%]' : ''}`
+  const columnCls = `mx-auto flex w-full max-w-full flex-col ${widthTransitionCls} ${workspaceOpen ? 'xl:w-[calc(100cqw-var(--chat-rail-width)-72px)]' : 'xl:w-[calc((100cqw-72px)*0.8)]'}`
+  const senderColumnCls = isEmpty
+    ? `mx-auto flex w-full flex-col ${widthTransitionCls} ease-[cubic-bezier(0.4,0,0.2,1)] ${workspaceOpen ? 'max-w-[900px] xl:w-[calc(100cqw-var(--chat-rail-width)-48px)]' : 'xl:max-w-[900px] xl:w-[calc((100cqw-48px)*0.8)]'}`
+    : columnCls
   return (
-    <div className="flex min-h-0 flex-1 flex-col py-[14px]">
-      <div className="relative flex min-h-0 flex-1 flex-col px-4 sm:px-9">
-        {hydrated && <MessageNavRail items={items} listRef={listRef} />}
+    <div className={`flex min-h-0 flex-1 flex-col ${isEmpty ? 'rounded-[16px] bg-msa-fill-0' : 'py-[14px]'}`}>
+      <div className={`relative min-h-0 flex-1 flex-col px-4 sm:px-9 ${isEmpty ? 'hidden' : 'flex'}`}>
+        {hydrated && !isEmpty && <MessageNavRail items={items} listRef={listRef} />}
         <div className={`${columnCls} min-h-0 flex-1`}>
-          {hydrated ? <ArtifactDeletedProvider value={artifactDeleted}>
-            <MessageList ref={listRef} items={items} sessionId={sid}
-              onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
-          </ArtifactDeletedProvider> : <MessageListSkeleton items={items} />}
+          <CompactionDock
+            activity={recorded || state.running ? null : contextActivity}
+            stopping={stopping || state.stopping}
+          >
+            {hydrated ? <ArtifactDeletedProvider value={artifactDeleted}>
+              <MessageList ref={listRef} items={items} sessionId={sid}
+                onOpenStep={onOpenStep} onOpenFile={onOpenFile} onError={onError} />
+            </ArtifactDeletedProvider> : <MessageListSkeleton items={items} />}
+          </CompactionDock>
         </div>
       </div>
-      <div className="px-4 sm:px-9">
-        <div className={columnCls}>
-          {sid && <PendingInputs sessionId={sid} inputs={state.pending} onSend={handleSubmit} />}
-          {(chat.confirming || chat.connectionError) && <p role="status" className="mb-2 text-xs text-msa-text-3">
-            {chat.confirming ? t.followUp.confirming : t.followUp.reconnecting}
+      <div className={`px-4 ${isEmpty ? 'flex min-h-0 flex-1 flex-col justify-center sm:px-[24px]' : 'shrink-0 sm:px-9'}`}>
+        <div className={senderColumnCls}>
+          {isEmpty && renderWelcome?.(ctx)}
+          {chat.connectionError && <p role="status" className="mb-2 text-xs text-msa-text-3">
+            {t.followUp.reconnecting}
           </p>}
-          {state.failure && <p role="alert" className="mb-2 text-sm text-msa-text-2">{state.failure}</p>}
-          {autoFailed && <div role="alert" className="mb-3 rounded-lg border border-msa-line-1 p-3 text-sm">
-            <p className="whitespace-pre-wrap">{autoSubmitMessage}</p>
-            <p>{autoSubmitFiles?.map(file => file.name).join(', ')}</p>
-            <Button onClick={() => void submitPrefill()}>{t.home.send}</Button>
-          </div>}
-          {renderSender ? renderSender(ctx) : <div className="px-3 py-2 sm:px-4 sm:py-3">
-            <Sender onSubmit={text => { void handleSubmit(text).catch(() => toast.error(t.errors.requestFailed)) }} placeholder={t.chat.placeholder} autoSize={{ minRows: 1, maxRows: 6 }} />
-            {loading && <Button type="text" onClick={() => void stop()}>{t.home.stop}</Button>}
-          </div>}
+          {autoFailed && <Button className="mb-3" onClick={() => void submitPrefill()}>{t.home.send}</Button>}
+          {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid ?? 'new-chat'}
+            onContextActivityChange={setContextActivity} onContextComplete={chat.refresh}
+            onSubmit={handleSubmit} onError={onError} loading={loading} onCancel={() => void stop()}
+            thinking={thinking} pendingInputs={chat.pendingInputs} onInputPromoted={chat.onInputPromoted} turnId={state.turn_id} />}
         </div>
       </div>
     </div>

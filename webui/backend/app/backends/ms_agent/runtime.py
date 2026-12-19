@@ -13,6 +13,8 @@ import os
 import time
 
 from app.backends.ms_agent.config import build_agent
+from ms_agent.skill.management.usage import SkillTurnLock
+from ms_agent.utils.llm_utils import exception_summary
 
 logger = logging.getLogger("app.ms_agent.runtime")
 
@@ -159,6 +161,11 @@ class QueueEventSink:
     def size(self) -> int:
         return len(self._events)
 
+    @property
+    def error_message(self) -> str | None:
+        return next((event.get('message') for event in reversed(self._events)
+                     if event['type'] in (DRIVER_ERROR, 'error') and event.get('message')), None)
+
     def emit(self, event) -> None:  # ms_agent.ui.events.AgentEventSink
         try:
             self.push(event.to_dict())
@@ -223,8 +230,10 @@ def _mcp_fingerprint(project) -> str:
 def _settings_fingerprint(project, model_snapshot=None) -> str:
     """Detect imports and file edits before reusing a session's frozen config."""
     import hashlib
+    import json
     from pathlib import Path
 
+    from app.backends.ms_agent import sidecar
     from app.backends.ms_agent.common import home
     from ms_agent.config.resolver import _project_internal_file
 
@@ -236,8 +245,17 @@ def _settings_fingerprint(project, model_snapshot=None) -> str:
     digest = hashlib.sha256()
     from ms_agent.config.secrets import master_fingerprint
     digest.update(master_fingerprint(home()).encode())
+    project_id = getattr(project, "id", None)
+    project_meta = ((model_snapshot.metadata.get("projects", {}).get(project_id) or {})
+                    if model_snapshot is not None else sidecar.get("projects", project_id, {}) or {})
+    # SDK project metadata is separate from config.yaml and model snapshots.
+    # Track the memory toggle/backend too, even if a discard missed this build.
+    digest.update(json.dumps({
+        "memory_enabled": getattr(project, "memory_enabled", False),
+        "memory_backend": getattr(project, "memory_backend", None),
+        "memory_models": project_meta.get("memory_models"),
+    }, sort_keys=True).encode())
     if model_snapshot is not None:
-        import json
         digest.update(json.dumps(model_snapshot.settings, sort_keys=True).encode())
         # Session display fields change on every turn and do not configure the agent.
         meta = {k: v for k, v in model_snapshot.metadata.items()
@@ -269,33 +287,8 @@ def _ask_timeout_for(permission_mode: str | None) -> float | None:
     return None
 
 
-# The SDK's WebPermissionHandler stamps this feedback on the ONE path that denies
-# with nobody having decided: its ask() hitting the timeout (permission/handler.py).
-# Nothing else here ever sets feedback — resolve_permission() builds its
-# PermissionResponse from the action alone — so the string is what tells an
-# expired ask apart from a human's "Reject". Compared exactly on purpose: if the
-# SDK ever rewords it, a timeout degrades to a plain rejection (how it has always
-# looked), whereas a looser test risks labelling a deliberate refusal a timeout.
-_TIMEOUT_FEEDBACK = "Permission request timed out"
-
-
 def _persisting_permission_handler(sink, session_log_getter, timeout=None):
-    """WebPermissionHandler that also persists each resolved authorization to the
-    session log (``record_permission``), so history can replay the card in its
-    approved/rejected state. The record is display-only (filtered out of the LLM
-    context by SessionLog). ``session_log_getter`` is called lazily at ask() time
-    because the log is created when the agent's run loop starts (after this
-    handler is built).
-
-    It also ANNOUNCES a refusal (``permission_resolved``): the SDK's ask() returns
-    DENY silently on timeout, so without this the only hint reaching live viewers
-    is the gated call's errored result — the card sat there offering buttons for a
-    decision that had already been made for it.
-
-    A refusal nobody made carries ``reason: "timeout"`` — both on the wire and in
-    the persisted record, so a reload keeps it — because "rejected" alone reads as
-    a deliberate decision, and which one it was is exactly what tells the user
-    whether to just approve the retry."""
+    """Persist display-only authorization outcomes for history replay."""
     from ms_agent.permission.handler import (
         PermissionAction,
         WebPermissionHandler,
@@ -303,12 +296,13 @@ def _persisting_permission_handler(sink, session_log_getter, timeout=None):
 
     class _PersistingWebPermissionHandler(WebPermissionHandler):
         async def ask(self, tool_name, tool_args, context, suggestions=None,
-                      call_id=""):
+                      call_id="", forced=False, recheck=None):
             response = await super().ask(
-                tool_name, tool_args, context, suggestions, call_id=call_id)
+                tool_name, tool_args, context, suggestions, call_id=call_id,
+                forced=forced, recheck=recheck)
             denied = response.action == PermissionAction.DENY
-            timed_out = denied and str(
-                response.feedback or "") == _TIMEOUT_FEEDBACK
+            timed_out = (denied and self._timeout is not None
+                         and response == self._timeout_response())
             try:
                 log = session_log_getter()
                 if log is not None and hasattr(log, "record_permission"):
@@ -328,22 +322,6 @@ def _persisting_permission_handler(sink, session_log_getter, timeout=None):
                     log.record_permission(record)
             except Exception:  # never let persistence break the turn
                 logger.debug("permission record skipped", exc_info=True)
-            if denied:
-                # Announce the refusal NOW. Covers both ways one happens: the
-                # full-access timeout (no client action at all) and a deny in
-                # ANOTHER tab. Carries no request_id — the decision is final, so
-                # the card must render its rejected state, not live buttons. The
-                # frontend merges it onto the ask by call_id.
-                event = {
-                    "type": "permission_resolved",
-                    "call_id": str(call_id or ""),
-                    "tool_name": tool_name,
-                    "tool_args": tool_args,
-                    "state": "rejected",
-                }
-                if timed_out:
-                    event["reason"] = "timeout"
-                sink.push(event)
             return response
 
     return _PersistingWebPermissionHandler(
@@ -398,6 +376,40 @@ def _persisting_question_handler(sink, session_log_getter):
     return _PersistingWebQuestionHandler(_QuestionEmitter(sink))
 
 
+class RuntimeRetired(Exception):
+    pass
+
+
+class RuntimeTurnLock(SkillTurnLock):
+
+    def __init__(self):
+        super().__init__()
+        self.retired = False
+
+    async def acquire(self):
+        if self.retired:
+            raise RuntimeRetired
+        await super().acquire()
+        if self.retired:
+            asyncio.Lock.release(self)
+            raise RuntimeRetired
+        return True
+
+    def release(self):
+        if not self.retired:
+            super().release()
+
+    def retire(self):
+        if self.retired:
+            return
+        self.retired = True
+        if self.locked():
+            asyncio.Lock.release(self)
+
+    def finish_retirement(self):
+        self.release_skill_lease()
+
+
 class SessionRuntime:
     def __init__(self, project, session, mcp_config: dict | None = None, model_snapshot=None) -> None:
         from app.backends.ms_agent import model_link
@@ -417,13 +429,12 @@ class SessionRuntime:
         self.needs_rebuild = False
         self.input_queue: "asyncio.Queue[str]" = asyncio.Queue()
         self.sink = QueueEventSink()
+        self.explicit_stop_turn = None
         self.input_source = WebInputSource(
             self.input_queue, self.sink,
             log_getter=lambda: getattr(self.agent, "session_log", None),
         )
-        from ms_agent.skill.management.usage import SkillTurnLock
-
-        self.turn_lock = SkillTurnLock()
+        self.turn_lock = RuntimeTurnLock()
         # The user message that opened the CURRENT turn, as the composer showed
         # it (pre-expansion text plus any configuration segments), or None
         # between turns. Handed to re-attaching viewers on the `turn` frame,
@@ -491,8 +502,9 @@ class SessionRuntime:
         except (EOFError, asyncio.CancelledError):
             self.sink.push({"type": DRIVER_DONE})
         except Exception as exc:  # noqa: BLE001 — surface, don't crash the server
-            logger.warning("agent loop error", exc_info=True)
-            self.sink.push({"type": DRIVER_ERROR, "message": f"{type(exc).__name__}: {exc}"})
+            detail = exception_summary(exc)
+            logger.warning("agent loop error: %s", detail)
+            self.sink.push({"type": DRIVER_ERROR, "message": detail})
         else:
             self.sink.push({"type": DRIVER_DONE})
 
@@ -511,6 +523,13 @@ class SessionRuntime:
             await self.input_queue.put(text)
 
     async def aclose(self) -> None:
+        self.turn_lock.retire()
+        try:
+            await self._cleanup()
+        finally:
+            self.turn_lock.finish_retirement()
+
+    async def _cleanup(self) -> None:
         retry_task = getattr(self, 'context_retry_task', None)
         if retry_task is not None and not retry_task.done():
             retry_task.cancel()
@@ -554,8 +573,6 @@ class SessionRuntime:
             await self.agent.cleanup_tools()
         except Exception:
             logger.debug("agent cleanup skipped", exc_info=True)
-        if self.turn_lock.locked():
-            self.turn_lock.release()
 
 
 class RuntimeRegistry:
@@ -685,8 +702,7 @@ class RuntimeRegistry:
         """Return a live runtime for the session, (re)building if the driver has
         exited (e.g. after an error) or the active model changed (in-conversation
         model switch) so a fresh agent restores from SessionLog with the new model."""
-        from app.backends.ms_agent import model_link
-        from app.backends.ms_agent.common import home
+        from app.backends.ms_agent.common import home, resolve_project
         from app.backends.ms_agent.tool_settings import ensure_tool_settings
 
         async with self._create_lock:
@@ -699,6 +715,9 @@ class RuntimeRegistry:
             await asyncio.to_thread(ensure_tool_settings, home())
             from app.backends.ms_agent.session_models import prepare
 
+            # The caller may have read the project before waiting for this lock.
+            # Reload persisted memory state before fingerprinting or building.
+            project = await asyncio.to_thread(resolve_project, project.id)
             session, model_snapshot = await asyncio.to_thread(prepare, project, session)
             # Rebuild on a model switch or a superseded config, but never
             # mid-turn: an in-flight turn holds turn_lock, so defer the swap to
@@ -724,10 +743,19 @@ class RuntimeRegistry:
                 rt.touch()
                 return rt
             if rt is not None:
-                await rt.aclose()
-            rt = SessionRuntime(project, session, await self._resolve_mcp(project), model_snapshot=model_snapshot)
-            self._runtimes[session.id] = rt
-            return rt
+                self._runtimes.pop(session.id)
+            try:
+                if rt is not None:
+                    # A successful replacement reuses the shared store.
+                    await self._close_runtime(rt, release_memory=False)
+                rt = SessionRuntime(project, session, await self._resolve_mcp(project), model_snapshot=model_snapshot)
+                self._runtimes[session.id] = rt
+                return rt
+            except BaseException:
+                # A cancelled/failed rebuild leaves no replacement owner.
+                if rt is not None:
+                    await self._complete_cleanup(self._release_project_memory(rt.project))
+                raise
 
     # -- idle eviction -------------------------------------------------------
 
@@ -770,9 +798,8 @@ class RuntimeRegistry:
             if rt is None or rt.turn_lock.locked():
                 return  # a turn started while we decided; leave it alone
             self._runtimes.pop(session_id, None)
-        logger.info("evicting idle runtime for session %s", session_id)
-        await rt.aclose()  # cancels the driver; cleanup flushes pending ingest
-        await self._release_project_memory(rt.project)
+            logger.info("evicting idle runtime for session %s", session_id)
+            await self._close_runtime(rt)
 
     async def _release_project_memory(self, project) -> None:
         """Close the project's shared memory store once its LAST runtime is
@@ -870,27 +897,22 @@ class RuntimeRegistry:
             logger.warning("scheduling live MCP toggle failed: %s", name, exc_info=True)
 
     async def _discard_project(self, project_id: str) -> int:
-        mine = [
-            rt for rt in list(self._runtimes.values())
-            if getattr(rt.project, "id", None) == project_id
-        ]
+        # Cold builds must register before the invalidation snapshot is taken.
+        async with self._create_lock:
+            candidates = [rt for rt in self._runtimes.values()
+                          if getattr(rt.project, "id", None) == project_id]
         dropped = 0
-        for rt in mine:
-            # Whether a runtime is busy is decided INSIDE the create lock, right
-            # before removing it: a turn can start between any two awaits here,
-            # and dropping it then cancels an answer mid-generation.
+        for rt in candidates:
             async with self._create_lock:
                 if self._runtimes.get(rt.session.id) is not rt:
-                    continue  # already replaced/evicted while we waited
+                    continue
+                # A sibling's cleanup may have let this runtime start a turn.
                 if rt.turn_lock.locked():
-                    # Cannot drop an in-flight turn — mark it so the NEXT one
-                    # gets a rebuilt agent instead of reusing this config.
                     rt.needs_rebuild = True
                     continue
-                self._runtimes.pop(rt.session.id, None)
-            await rt.aclose()  # flushes pending ingest before tearing down
-            await self._release_project_memory(rt.project)
-            dropped += 1
+                self._runtimes.pop(rt.session.id)
+                await self._close_runtime(rt)
+                dropped += 1
         return dropped
 
     def discard_project(self, project_id: str) -> int:
@@ -905,8 +927,8 @@ class RuntimeRegistry:
         Returns how many runtimes were dropped (flagged ones are not counted).
         """
         loop = self._loop
-        if loop is None or not self._runtimes:
-            return 0  # nothing live; the next build reads the new config anyway
+        if loop is None or loop.is_closed():
+            return 0
         try:
             future = asyncio.run_coroutine_threadsafe(
                 self._discard_project(project_id), loop)
@@ -983,16 +1005,17 @@ class RuntimeRegistry:
         return handler.resolve(request_id, answers_from_dicts(answers or []))
 
     def set_project_permission_mode(self, project_id: str, mode: str) -> int:
-        """Hot-apply a project's permission mode to its LIVE runtimes.
+        """Schedule a project mode change on the live runtimes' event loop."""
+        loop = self._loop
+        if loop is None or not self._runtimes:
+            return 0
+        n = sum(getattr(rt.project, "id", None) == project_id
+                for rt in list(self._runtimes.values()))
+        loop.call_soon_threadsafe(self._apply_project_permission_mode, project_id, mode)
+        return n
 
-        The SDK's ``set_permission_mode`` swaps the enforcer's frozen config in
-        place, so the next tool call obeys the new mode without rebuilding the
-        agent (an in-flight turn is unaffected until its next call). Runtimes
-        built later pick the mode up from the project sidecar at build time.
-        Returns how many runtimes were updated.
-        """
-        n = 0
-        for rt in self._runtimes.values():
+    def _apply_project_permission_mode(self, project_id: str, mode: str) -> None:
+        for rt in list(self._runtimes.values()):
             if getattr(rt.project, "id", None) != project_id:
                 continue
             agent = getattr(rt, "agent", None)
@@ -1000,10 +1023,8 @@ class RuntimeRegistry:
                 continue
             try:
                 agent.set_permission_mode(mode)
-                n += 1
             except Exception:  # never let a mode toggle break a live session
                 logger.debug("permission mode hot-apply skipped", exc_info=True)
-        return n
 
     async def interrupt(self, session_id: str) -> bool:
         """Explicit stop (POST /api/chat/interrupt): discard the live runtime so
@@ -1022,33 +1043,63 @@ class RuntimeRegistry:
         # sealing — the new runtime then clobbers the interrupted turn's history
         # (reproduced: the whole interrupted turn vanished from the log). With
         # the lock held, that get() waits and rebuilds from the sealed log.
-        async with self._create_lock:
-            current = self._runtimes.get(session_id)
-            task = getattr(current, 'context_task', None)
-            if task is not None and not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                return True
-            rt = self._runtimes.pop(session_id, None)
-            if rt is None:
-                return False
-            await rt.aclose()  # cancels the driver (SDK interrupt closes upstream)
-            try:
-                _seal_interrupted_turn(rt)
-            except Exception:  # never let sealing crash the stop
-                logger.debug("seal on interrupt skipped", exc_info=True)
-        # Every removal path must consider releasing the project's shared
-        # memory — a runtime popped here never reaches the idle sweeper, and
-        # without this the store's qdrant lock outlives its last runtime.
-        await self._release_project_memory(getattr(rt, "project", None))
-        return True
+        async def cleanup():
+            async with self._create_lock:
+                current = self._runtimes.get(session_id)
+                task = getattr(current, 'context_task', None)
+                if task is not None and not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    return True
+                rt = self._runtimes.pop(session_id, None)
+                if rt is None:
+                    return False
+                rt.explicit_stop_turn = getattr(getattr(rt, 'sink', None), '_events', None)
+                await self._close_runtime(rt, seal=_seal_interrupted_turn)
+            return True
 
-    async def close(self, session_id: str) -> None:
+        return await self._complete_cleanup(cleanup())
+
+    async def _close_runtime(self, rt, *, release_memory=True, seal=None) -> None:
+        async def cleanup():
+            try:
+                await rt.aclose()
+                if seal is not None:
+                    try:
+                        seal(rt)
+                    except Exception:  # never let sealing crash the stop
+                        logger.debug("seal on interrupt skipped", exc_info=True)
+            finally:
+                if release_memory:
+                    await self._release_project_memory(getattr(rt, "project", None))
+
+        await self._complete_cleanup(cleanup())
+
+    @staticmethod
+    async def _complete_cleanup(cleanup):
+        # Repeated cancellation must not release the registry lock before cleanup completes.
+        task = asyncio.create_task(cleanup)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not task.cancelled():
+                task.exception()
+            raise
+
+    async def close(self, session_id: str, *, expected_runtime=None) -> None:
         async with self._create_lock:
-            rt = self._runtimes.pop(session_id, None)
-        if rt is not None:
-            await rt.aclose()
-            await self._release_project_memory(getattr(rt, "project", None))
+            rt = self._runtimes.get(session_id)
+            if rt is None or (expected_runtime is not None and rt is not expected_runtime):
+                return
+            self._runtimes.pop(session_id)
+            await self._close_runtime(rt)
 
     def discard(self, session_id: str) -> None:
         """Sync best-effort stop (for use from sync routes, e.g. session delete):
@@ -1077,14 +1128,41 @@ class RuntimeRegistry:
 
     async def _discard_session(self, session_id: str) -> None:
         from app.backends.ms_agent.conversations import discard
-        await discard(session_id)
-        await self.close(session_id)
+
+        try:
+            await discard(session_id)
+        finally:
+            await self.close(session_id)
 
     async def close_all(self) -> None:
         from app.backends.ms_agent.conversations import close_all
-        await close_all()
-        for sid in list(self._runtimes):
-            await self.close(sid)
+
+        async def cleanup():
+            error = None
+            if self._sweeper is not None:
+                self._sweeper.cancel()
+                await asyncio.gather(self._sweeper, return_exceptions=True)
+                self._sweeper = None
+            # Workers can be waiting for get(); retire them before taking the
+            # creation lock, then keep that lock until every snapshot owner and
+            # its shared project memory have closed. A later get() owns a new
+            # runtime, not one of the objects this batch may remove.
+            try:
+                await close_all()
+            except (Exception, asyncio.CancelledError) as exc:
+                error = exc
+            async with self._create_lock:
+                for sid, rt in list(self._runtimes.items()):
+                    self._runtimes.pop(sid)
+                    try:
+                        await self._close_runtime(rt)
+                    except (Exception, asyncio.CancelledError) as exc:
+                        error = error or exc
+                self._starting.clear()
+            if error is not None:
+                raise error
+
+        await self._complete_cleanup(cleanup())
 
 
 registry = RuntimeRegistry()

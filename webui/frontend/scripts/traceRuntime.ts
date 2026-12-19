@@ -52,12 +52,9 @@ const ENTRIES = ['build/server/index.js', 'server.js',
  *  passes `fallthrough: true`, so a missing directory is a no-op. */
 const VERBATIM = ['build', 'server.js', 'package.json']
 
-/** Rendered by the smoke check. Chosen because it needs NO reachable backend:
- *  its loader degrades an API failure to empty lists (the project-wide
- *  convention), so the page still renders and a 200 means the whole antd +
- *  @ant-design/x + react-router import graph resolved and React ran. The home
- *  route would answer 500 here — it lets the API error through on purpose. */
-const SMOKE_PATH = '/settings/mcp-skills'
+/** Appearance renders the settings layout and Ant Design controls without
+ *  fetching backend data. Keep the API unreachable during this SSR check. */
+const SMOKE_PATH = '/settings/appearance'
 
 const mb = (bytes: number): string => (bytes / 1024 / 1024).toFixed(1) + ' MB'
 

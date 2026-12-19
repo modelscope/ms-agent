@@ -49,44 +49,39 @@ export function KeyStatusTag({
  * never taken back out, so a key pasted into the wrong place stays there for
  * good. Render it only when there is actually something to remove.
  */
-export function KeyResetButton({
-  /** Question — keep it short; the consequence belongs in `confirmDesc`. */
-  confirmTitle,
-  confirmDesc,
-  okText,
-  tooltip,
-  onConfirm
-}: {
-  confirmTitle: string
-  confirmDesc: string
-  okText: string
-  tooltip: string
-  onConfirm: () => void | Promise<void>
-}) {
+type ResetAction =
+  | { onClick: () => void }
+  | {
+      confirmTitle: string
+      confirmDesc: string
+      okText: string
+      onConfirm: () => void | Promise<void>
+    }
+
+export function KeyResetButton(props: ResetAction & { tooltip: string }) {
+  // Keep the suffix inside the input's 22px line box when a key is set.
+  const button = (
+    <Tooltip title={props.tooltip}>
+      <IconButton
+        variant="ghost"
+        size="xs"
+        aria-label={props.tooltip}
+        icon={<RefreshIcon className="h-3.5 w-3.5" />}
+        onClick={'onClick' in props ? props.onClick : undefined}
+      />
+    </Tooltip>
+  )
+  // A form draft is reversible until Save. Immediate resets need confirmation.
+  if ('onClick' in props) return button
   return (
     <Popconfirm
-      // Question in the title, consequence in the description: as one string it
-      // rendered as a single ~1100px line, since a Popconfirm sizes itself to
-      // its longest text. The width cap keeps that true for a long provider
-      // label too, instead of letting the label decide the layout.
-      title={<span className="block max-w-[260px]">{confirmTitle}</span>}
-      description={<span className="block max-w-[260px]">{confirmDesc}</span>}
-      okText={okText}
+      title={<span className="block max-w-[260px]">{props.confirmTitle}</span>}
+      description={<span className="block max-w-[260px]">{props.confirmDesc}</span>}
+      okText={props.okText}
       okButtonProps={{ danger: true }}
-      onConfirm={onConfirm}
+      onConfirm={props.onConfirm}
     >
-      <Tooltip title={tooltip}>
-        {/* xs (20px), not sm: an affix wrapper is as tall as its tallest
-            child, so a 28px control made the field 38px once configured and
-            32px before that — the block visibly jumped on save. Staying inside
-            the 22px line box keeps the height constant either way, and a 14px
-            glyph matches antd's own eye icon. */}
-        <IconButton
-          variant="ghost"
-          size="xs"
-          icon={<RefreshIcon className="h-3.5 w-3.5" />}
-        />
-      </Tooltip>
+      {button}
     </Popconfirm>
   )
 }

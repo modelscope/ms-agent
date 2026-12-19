@@ -1,22 +1,11 @@
-import { App, AutoComplete, Form, Input, InputNumber, Modal, Select, Typography } from 'antd'
+import { App, AutoComplete, Form, Input, InputNumber, Modal, Select } from 'antd'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
-import { effortLabel, thinkingHint } from './ModelCapabilities'
+import { effortLabel, parseParams } from './ModelCapabilities'
 import { api } from '~/lib/api'
 import { dispatchModelsChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
-import type { GenerationDefaults, Model, ModelPurpose, Provider, ReasoningEffort } from '~/lib/types'
-
-function parseParams(json: string): Record<string, unknown> | null {
-  try {
-    const value: unknown = JSON.parse(json || '{}')
-    return value !== null && typeof value === 'object' && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : null
-  } catch {
-    return null
-  }
-}
+import type { GenerationDefaults, Model, Provider, ReasoningEffort } from '~/lib/types'
 
 function sameParams(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
   // Whitespace and top-level key order in the escape hatch are not changes.
@@ -95,7 +84,6 @@ interface Props {
 }
 
 interface FormValues {
-  purpose: ModelPurpose
   provider_id: string
   name: string
   display_name: string
@@ -122,13 +110,11 @@ export function ModelEditModal({
   const [lookup, setLookup] = useState<{
     key: string
     data: GenerationDefaults | null
-    failed: boolean
   } | null>(null)
   const initialized = useRef<string | null>(null)
   const original = useRef<Model | null>(null)
   const providerId = Form.useWatch('provider_id', form) ?? ''
   const modelName = (Form.useWatch('name', form) ?? '').trim()
-  const contextLimit = Form.useWatch('context_limit', form)
   const lookupKey = JSON.stringify([providerId, modelName])
   const matchingLookup = lookup?.key === lookupKey ? lookup : null
   const defaults = matchingLookup?.data ?? (
@@ -136,12 +122,9 @@ export function ModelEditModal({
       ? original.current.generation_defaults
       : null
   )
-  const catalog = defaults?.catalog ?? null
-  const budget = defaults?.context_budget ?? null
-  const modelLimit = catalog?.context_limit ?? budget?.model_context_limit ?? null
+  const modelLimit = defaults?.catalog?.context_limit ?? defaults?.context_budget?.model_context_limit ?? null
   const lookupPending = !!providerId && !!modelName && !matchingLookup
   const advanced = useMemo(() => parseParams(advancedJson), [advancedJson])
-  const advancedChanged = advanced !== null && !sameParams(advanced, original.current?.advanced_params ?? {})
   // An absent canonical key is automatic, including after deleting it in JSON.
   // The lookup describes SAVED effective settings, not this unsaved draft.
   const effort = typeof advanced?.reasoning_effort === 'string'
@@ -149,13 +132,11 @@ export function ModelEditModal({
     : 'auto'
   const effortOptions = defaults?.effort_options ?? []
   const canChooseEffort = defaults?.reasoning !== false && defaults?.reasoning_control !== 'none' && effortOptions.length > 0
-  const catalogVision = catalog?.input_modalities.length
-    ? catalog.input_modalities.includes('image')
-    : null
-  // A saved manual override is not an automatic capability result.
-  const autoVision = catalogVision ?? (
-    original.current?.supports_vision == null ? defaults?.effective_supports_vision : null
-  )
+  const thinkingWarning = defaults?.configuration_error
+    ? t.modelsAdmin.configurationError
+    : advanced?.reasoning_effort !== undefined && defaults && !effortOptions.includes(effort as ReasoningEffort)
+      ? t.modelsAdmin.thinkingUnavailableOption
+      : defaults?.raw_override ? t.modelsAdmin.thinkingRawOverride : null
   const formatTokens = (value: number | null | undefined) =>
     value == null ? t.modelsAdmin.unknown : value.toLocaleString(lang)
 
@@ -182,7 +163,6 @@ export function ModelEditModal({
     form.resetFields()
     form.setFieldsValue({
       provider_id: pid,
-      purpose: model?.purpose ?? 'unknown',
       name: model?.name ?? '',
       display_name: model?.display_name ?? '',
       supports_vision: model?.supports_vision == null
@@ -199,10 +179,10 @@ export function ModelEditModal({
     const timer = setTimeout(() => {
       api.getGenerationDefaults(providerId, modelName, { silent: true, fresh: true })
         .then((data) => {
-          if (!cancelled) setLookup({ key: lookupKey, data, failed: false })
+          if (!cancelled) setLookup({ key: lookupKey, data })
         })
         .catch(() => {
-          if (!cancelled) setLookup({ key: lookupKey, data: null, failed: true })
+          if (!cancelled) setLookup({ key: lookupKey, data: null })
         })
     }, 250)
     return function cancelLookup() {
@@ -261,12 +241,11 @@ export function ModelEditModal({
     }
     if (!advanced) {
       submitPending.current = false
-      message.error(t.resources.jsonInvalid)
+      message.error(t.modelsAdmin.advancedInvalid)
       return
     }
     const baseline = original.current
     const patch: Parameters<typeof api.updateModel>[1] = {}
-    if (v.purpose !== (baseline?.purpose ?? 'unknown')) patch.purpose = v.purpose
     const vision = v.supports_vision === 'auto' ? null : v.supports_vision === 'on'
     if (v.display_name !== (baseline?.display_name ?? '')) patch.display_name = v.display_name
     if (vision !== (baseline?.supports_vision ?? null)) patch.supports_vision = vision
@@ -291,12 +270,17 @@ export function ModelEditModal({
         patch.advanced_params = advanced
       }
     }
+    if (baseline && Object.keys(patch).length === 0) {
+      submitPending.current = false
+      onClose()
+      return
+    }
     setSubmitting(true)
     try {
       const saved = baseline
-        ? Object.keys(patch).length ? await api.updateModel(baseline.id, patch) : baseline
+        ? await api.updateModel(baseline.id, patch)
         : await api.createModel({ provider_id: v.provider_id, name: v.name.trim(), ...patch })
-      dispatchModelsChanged()
+      dispatchModelsChanged({ kind: 'models', refresh: false })
       onSaved(saved)
     } catch {
       // API errors surface via the global toast (see root ApiErrorBridge).
@@ -322,9 +306,14 @@ export function ModelEditModal({
       width={480}
       styles={{ body: { maxHeight: '70vh', overflowY: 'auto' } }}
     >
-      <Form form={form} layout="vertical" disabled={submitting}>
+      <Form
+        form={form}
+        layout="vertical"
+        classNames={{ help: 'pt-1! pb-3! text-xs! leading-normal!' }}
+        disabled={submitting}
+      >
         <Form.Item
-          label={t.modelsAdmin.apiProviderLabel}
+          label={t.settings.provider}
           name="provider_id"
           rules={[{ required: true }]}
         >
@@ -340,21 +329,10 @@ export function ModelEditModal({
         <Form.Item
           label={t.modelsAdmin.modelName}
           name="name"
-          rules={[{ required: true, whitespace: true, max: 160 }]}
-          extra={
-            <div className="text-[11px]">
-              <div>{t.modelsAdmin.modelNameHint}</div>
-              <div role="status" title={catalog?.revision}>
-                {!modelName ? t.modelsAdmin.catalogPrompt
-                  : lookupPending ? t.modelsAdmin.catalogLoading
-                    : matchingLookup?.failed ? t.modelsAdmin.defaultsUnavailable
-                      : catalog ? t.modelsAdmin.catalogKnown
-                        .replace('{source}', catalog.source)
-                        .replace('{provider}', catalog.provider_id)
-                        : t.modelsAdmin.catalogUnknown}
-              </div>
-            </div>
-          }
+          rules={[
+            { required: true, whitespace: true, message: t.modelsAdmin.modelRequired },
+            { max: 160, message: t.modelsAdmin.modelTooLong }
+          ]}
         >
           {isEdit ? (
             <Input disabled />
@@ -392,35 +370,20 @@ export function ModelEditModal({
           )}
         </Form.Item>
         <Form.Item
-          label={t.modelsAdmin.modelDisplayNameLabel}
+          label={t.modelsAdmin.displayName}
           name="display_name"
         >
           <Input />
         </Form.Item>
         <Form.Item
-          label={t.modelsAdmin.thinkingLabel}
+          label={t.modelsAdmin.thinkingStrengthLabel}
           htmlFor="model-thinking-effort"
-          extra={
-            <div className="text-[11px]" id="model-thinking-hint">
-              <div>{thinkingHint(defaults, t)}</div>
-              {defaults?.raw_override ? (
-                <div className="text-msa-text-2">{t.modelsAdmin.thinkingRawOverride}</div>
-              ) : null}
-              {advancedChanged ? (
-                <div>{t.modelsAdmin.thinkingPending}</div>
-              ) : defaults && canChooseEffort && !defaults.raw_override && !lookupPending ? (
-                <div>{t.modelsAdmin.thinkingEffective.replace('{value}', effortLabel(defaults.effective, t))}</div>
-              ) : null}
-              {advanced?.reasoning_effort !== undefined && defaults && !effortOptions.includes(effort as ReasoningEffort) ? (
-                <div>{t.modelsAdmin.thinkingUnavailableOption}</div>
-              ) : null}
-            </div>
-          }
+          extra={thinkingWarning && <span className="text-[11px]" id="model-thinking-hint">{thinkingWarning}</span>}
         >
           <Select
             id="model-thinking-effort"
-            aria-label={t.modelsAdmin.thinkingLabel}
-            aria-describedby="model-thinking-hint"
+            aria-label={t.modelsAdmin.thinkingStrengthLabel}
+            aria-describedby={thinkingWarning ? 'model-thinking-hint' : undefined}
             value={canChooseEffort ? effort : undefined}
             placeholder={defaults?.reasoning === false ? t.modelsAdmin.thinkingUnsupported
               : defaults?.reasoning === true && defaults.reasoning_control === 'none'
@@ -435,22 +398,6 @@ export function ModelEditModal({
         <Form.Item
           label={t.modelsAdmin.supportsVisionLabel}
           name="supports_vision"
-          extra={
-            <div className="text-[11px]">
-              <div>{autoVision == null || lookupPending
-                ? t.modelsAdmin.visionAutoPending
-                : t.modelsAdmin.visionAutoResult.replace('{value}', effortLabel(autoVision ? 'on' : 'off', t))}</div>
-              {catalogVision === false ? <div>{t.modelsAdmin.visionNotSupported}</div> : null}
-              {catalog ? (
-                <div className="mt-1">
-                  {t.modelsAdmin.catalogModalities
-                    .replace('{input}', catalog.input_modalities.join(', ') || t.modelsAdmin.unknown)
-                    .replace('{output}', catalog.output_modalities.join(', ') || t.modelsAdmin.unknown)}
-                  <div>{t.modelsAdmin.catalogModalitiesHint}</div>
-                </div>
-              ) : null}
-            </div>
-          }
         >
           <Select
             aria-label={t.modelsAdmin.supportsVisionLabel}
@@ -462,38 +409,24 @@ export function ModelEditModal({
         <Form.Item
           label={t.modelsAdmin.contextLabel}
           name="context_limit"
-          rules={[{ type: 'number', min: 1024, max: modelLimit ?? 100_000_000 }]}
-          extra={
-            <div className="text-[11px]">
-              <div className="mt-1 flex flex-wrap gap-x-3">
-                <span>{t.modelsAdmin.contextModelLimit.replace('{tokens}', formatTokens(modelLimit))}</span>
-                <span>{t.modelsAdmin.contextBudget.replace('{tokens}', formatTokens(budget?.context_limit))}</span>
-              </div>
-              <div>{t.modelsAdmin.contextHint}</div>
-              {(contextLimit ?? null) !== (original.current?.context_limit ?? null) ? (
-                <div>{t.modelsAdmin.contextPending}</div>
-              ) : budget ? (
-                <div>{t.modelsAdmin.contextCompressionAt.replace('{tokens}', formatTokens(budget.compression_threshold))}</div>
-              ) : null}
-            </div>
-          }
+          rules={[{
+            type: 'number', min: 1024, max: modelLimit ?? 100_000_000,
+            message: t.modelsAdmin.contextRangeError
+              .replace('{min}', formatTokens(1024))
+              .replace('{max}', formatTokens(modelLimit ?? 100_000_000))
+          }]}
         >
+          {/* InputNumber min/max suppress out-of-range changes before Form can validate them. */}
           <InputNumber
             aria-label={t.modelsAdmin.contextLabel}
             className="!w-full"
-            min={1024}
-            max={modelLimit ?? 100_000_000}
+            aria-valuemin={1024}
+            aria-valuemax={modelLimit ?? 100_000_000}
             precision={0}
             changeOnBlur={false}
-            placeholder={t.modelsAdmin.contextDefault}
+            placeholder={modelLimit == null ? t.modelsAdmin.contextDefault
+              : t.modelsAdmin.contextModelLimit.replace('{tokens}', formatTokens(modelLimit))}
           />
-        </Form.Item>
-        <Form.Item label={t.modelsAdmin.purposeLabel} name="purpose">
-          <Select options={[
-            { value: 'unknown', label: t.modelsAdmin.purposeUnknown },
-            { value: 'chat', label: t.modelsAdmin.purposeChat },
-            { value: 'embedding', label: t.modelsAdmin.purposeEmbedding }
-          ]} />
         </Form.Item>
         <Form.Item label={t.modelsAdmin.advancedJson}>
           <div className="overflow-hidden rounded-md border border-msa-line-1">
@@ -505,15 +438,6 @@ export function ModelEditModal({
               readOnly={submitting}
             />
           </div>
-          <Typography.Paragraph
-            type="secondary"
-            className="!mt-1 !mb-0 !text-[11px]"
-          >
-            {t.modelsAdmin.generationParamsHint}
-            {defaults?.extra_hint ? ` · ${t.modelsAdmin.thinkingExtraHint.replace(
-              '{keys}', defaults.extra_hint
-            )}` : null}
-          </Typography.Paragraph>
         </Form.Item>
       </Form>
     </Modal>

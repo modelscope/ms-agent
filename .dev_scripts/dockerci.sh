@@ -12,7 +12,7 @@ ls  "${CODE_INTERPRETER_WORK_DIR}"
 # playwright install --with-deps chromium
 
 # install package
-pip install pytest
+pip install -r requirements/tests.txt
 python setup.py install
 
 # run ci

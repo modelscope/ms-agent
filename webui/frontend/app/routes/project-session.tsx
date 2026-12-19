@@ -5,7 +5,6 @@ import { ApiError, api, orThrow } from '~/lib/api'
 import { historyToAgentMessages } from '~/lib/agentProvider'
 import { metaDict, pageTitle } from '~/lib/pageTitle'
 import type { Route } from './+types/project-session'
-import { useMarkSessionRead } from '~/lib/sessionRead'
 
 /** "<session title> · <project> · <brand>" — falls back to the generic
  * "session" label when the turn hasn't been titled yet. */
@@ -55,10 +54,6 @@ export async function loader({ params }: Route.LoaderArgs) {
     sessionId,
     sessionModelId: session?.model_id || '',
     sessionReasoningEfforts: session?.reasoning_efforts,
-    // Whether a background turn's result is still unacknowledged — opening this
-    // page is the acknowledgement, so the flag is only carried here to decide
-    // whether that write (and its sidebar repaint) is needed at all.
-    sessionUnread: !!session?.unread,
     messages,
     plan,
     artifacts,
@@ -69,18 +64,15 @@ export async function loader({ params }: Route.LoaderArgs) {
 export default function ProjectSessionPage() {
   const {
     project,
+    session,
     sessionId,
     sessionModelId,
     sessionReasoningEfforts,
-    sessionUnread,
     messages,
     plan,
     artifacts,
     running
   } = useLoaderData<typeof loader>()
-  // Reading the conversation is what clears its "finished while you were away"
-  // dot in the sidebar.
-  useMarkSessionRead(sessionId, sessionUnread)
   const initialMessages = useMemo(
     () => historyToAgentMessages(messages),
     [messages]
@@ -92,6 +84,7 @@ export default function ProjectSessionPage() {
       initialReasoningEfforts={sessionReasoningEfforts}
       project={project}
       sessionId={sessionId}
+      unread={!!session?.unread}
       initialMessages={initialMessages}
       initialPlan={plan}
       initialArtifacts={artifacts}

@@ -1,30 +1,93 @@
 import {
+  Alert,
   App,
   Button,
   Checkbox,
   Dropdown,
   Pagination,
-  Segmented
+  Tooltip
 } from 'antd'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import MoreIcon from '~/assets/icons/more.svg?react'
+import { useEffect, useState } from 'react'
 import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
 import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
-import { api } from '~/lib/api'
-import { dispatchMcpSkillChanged, useOnMcpSkillChanged } from '~/lib/events'
+import { api, notifyApiChange } from '~/lib/api'
+import { useSkills, useSkillSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import {
   isCancelled,
   skillErrorText,
   useSkillOperation
 } from '~/lib/skillManagement'
-import type { Scope, Skill } from '~/lib/types'
+import type { Scope, SkillPlan } from '~/lib/types'
 import { SkillCard } from './SkillCard'
-import { SkillDetailDrawer } from './SkillDetailDrawer'
+import { SkillDetailDrawer, type SkillManagementView } from './SkillDetailDrawer'
 import { SkillsFromLinkModal } from './SkillsFromLinkModal'
 import { SkillsFromLocalModal } from './SkillsFromLocalModal'
 
 export type SkillImportSource = 'local' | 'link' | null
+
+export function SkillUpdateMenu({ scope }: { scope: Scope }) {
+  const { t } = useT()
+  const s = t.skillManagement
+  const { message } = App.useApp()
+  const operation = useSkillOperation()
+  const { items } = useSkills(scope)
+  const { items: settings } = useSkillSettings()
+  const [checking, setChecking] = useState(false)
+  const canCheck = items?.some((item) => item.capabilities?.can_check) ?? false
+
+  async function check() {
+    if (checking) return
+    setChecking(true)
+    try {
+      const result = await operation.run(() => api.checkSkillUpdates(scope, true)) as { remote_status: string }[]
+      notifyApiChange({ path: '/api/skills', scopes: scope === 'global' ? undefined : [scope] })
+      if (result.every((r) => r.remote_status !== 'available' && r.remote_status !== 'failed'))
+        message.info(s.none)
+    } catch (e) {
+      if (!isCancelled(e)) message.error(skillErrorText(e, s))
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  return (
+    <Dropdown
+      trigger={['click']}
+      menu={{
+        items: [
+          {
+            key: 'check',
+            label: items !== null && !canCheck ? (
+              <Tooltip title={s.noCheckableSkills}>
+                <span className="block">{s.checkNow}</span>
+              </Tooltip>
+            ) : s.checkNow,
+            disabled: checking || !canCheck,
+            onClick: check
+          },
+          {
+            key: 'auto',
+            label: (
+              <Checkbox
+                checked={settings?.auto_check ?? true}
+                disabled={!settings}
+                onClick={(e) => e.stopPropagation()}
+                onChange={async (e) => {
+                  await api.setSkillManagementSettings(e.target.checked).catch(() => {})
+                }}
+              >
+                {s.autoCheck}
+              </Checkbox>
+            )
+          }
+        ]
+      }}
+    >
+      <Button type="text" loading={checking}>{s.update}</Button>
+    </Dropdown>
+  )
+}
 
 export function SkillCollection({
   scope,
@@ -37,171 +100,54 @@ export function SkillCollection({
 }) {
   const { t } = useT()
   const s = t.skillManagement
-  const { message } = App.useApp()
-  const operation = useSkillOperation()
-  const [items, setItems] = useState<Skill[] | null>(null)
-  const [selected, setSelected] = useState<string | null>(null)
-  const [filter, setFilter] = useState('all')
+  const { items, refresh, failed: loadFailed, refreshing } = useSkills(scope)
+  const [selection, setSelection] = useState<{
+    id: string | null
+    open: boolean
+    view: SkillManagementView
+    plan?: SkillPlan
+  }>({ id: null, open: false, view: 'files' })
   const [page, setPage] = useState(1)
-  const [checking, setChecking] = useState(false)
-  const [autoCheck, setAutoCheck] = useState(true)
-  const [error, setError] = useState('')
-  const [loadFailed, setLoadFailed] = useState(false)
-  const [refreshing, setRefreshing] = useState(false)
-  const sequence = useRef(0)
+  const [dismissedUpdates, setDismissedUpdates] = useState('')
   const pageSize = 12
 
-  const refresh = useCallback(async () => {
-    const seq = ++sequence.current
-    setRefreshing(true)
-    try {
-      const rows = await api.listSkills(scope, { silent: true })
-      if (seq === sequence.current) {
-        setItems(rows)
-        setLoadFailed(false)
-      }
-    } catch {
-      // Keep the last successful snapshot. A failed request is not an empty
-      // library, and the inline retry also works before the first load.
-      if (seq === sequence.current) setLoadFailed(true)
-    } finally {
-      if (seq === sequence.current) setRefreshing(false)
-    }
-  }, [scope])
-
   useEffect(() => {
-    setItems(null)
     setPage(1)
-    setSelected(null)
-    setFilter('all')
-    setError('')
-    setLoadFailed(false)
-    refresh()
-    return () => {
-      sequence.current++
-    }
-  }, [refresh])
-  useOnMcpSkillChanged(refresh)
-
-  async function check(force: boolean) {
-    if (checking) return
-    setChecking(true)
-    if (force) setError('')
-    try {
-      const result = (await operation.run(() =>
-        api.checkSkillUpdates(scope, force)
-      )) as { remote_status: string }[]
-      await refresh()
-      if (
-        force &&
-        result.every(
-          (r) => r.remote_status !== 'available' && r.remote_status !== 'failed'
-        )
-      )
-        message.info(s.none)
-    } catch (e) {
-      if (force && !isCancelled(e)) setError(skillErrorText(e, s))
-    } finally {
-      setChecking(false)
-    }
-  }
-
-  useEffect(() => {
-    let disposed = false
-    api
-      .skillManagementSettings()
-      .then((settings) => {
-        if (disposed) return
-        setAutoCheck(settings.auto_check)
-      })
-      .catch(() => {})
-    return () => {
-      disposed = true
-    }
+    setSelection({ id: null, open: false, view: 'files' })
+    setDismissedUpdates('')
   }, [scope])
 
-  const updates =
-    items?.filter((item) => item.update?.remote_status === 'available')
-      .length ?? 0
-  const shown =
-    items?.filter(
-      (item) => filter === 'all' || item.update?.remote_status === 'available'
-    ) ?? []
+  const updates = items?.filter((item) => item.update?.remote_status === 'available') ?? []
+  const updatesKey = JSON.stringify(updates.map((item) => item.id).sort())
+  const shown = [...(items ?? [])].sort((a, b) =>
+    Number(b.update?.remote_status === 'available') - Number(a.update?.remote_status === 'available')
+  )
   const currentPage = Math.min(
     page,
     Math.max(1, Math.ceil(shown.length / pageSize))
   )
-  const detail = items?.find((item) => item.id === selected) ?? null
-  const changed = dispatchMcpSkillChanged
+  const detail = items?.find((item) => item.id === selection.id) ?? null
+  const linking = selection.open && selection.view === 'link' && !selection.plan
+  // A removed skill must close, not reopen if a later refresh restores its ID.
+  if (selection.open && !detail) {
+    setSelection({ ...selection, open: false })
+  }
   const imported = () => {
     onImportingChange(null)
-    setFilter('all')
     setPage(1)
-    changed()
   }
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-4">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3">
-        <Segmented
-          value={filter}
-          onChange={(value) => {
-            setFilter(value)
-            setPage(1)
-          }}
-          options={[
-            { value: 'all', label: s.all },
-            ...(updates || filter === 'updates'
-              ? [{ value: 'updates', label: `${s.updates} ${updates}` }]
-              : [])
-          ]}
+      {updates.length > 0 && dismissedUpdates !== updatesKey && (
+        <Alert
+          type="info"
+          showIcon
+          closable
+          title={s.updatesNotice.replace('{count}', String(updates.length))}
+          onClose={() => setDismissedUpdates(updatesKey)}
+          className="shrink-0"
         />
-        <div className="flex items-center gap-2">
-          <Button
-            loading={checking}
-            onClick={() => check(true)}
-            disabled={!items?.some((item) => item.capabilities?.can_check)}
-          >
-            {s.check}
-          </Button>
-          <Dropdown
-            trigger={['click']}
-            menu={{
-              items: [
-                {
-                  key: 'auto',
-                  label: (
-                    <Checkbox
-                      checked={autoCheck}
-                      onChange={async (e) => {
-                        const value = e.target.checked
-                        try {
-                          await api.setSkillManagementSettings(value)
-                          setAutoCheck(value)
-                        } catch {
-                          /* global API feedback */
-                        }
-                      }}
-                    >
-                      {s.autoCheck}
-                    </Checkbox>
-                  )
-                }
-              ]
-            }}
-          >
-            <Button
-              type="text"
-              aria-label={t.resources.more}
-              icon={<MoreIcon className="h-5 w-5" />}
-            />
-          </Dropdown>
-        </div>
-      </div>
-      {error && (
-        <p role="alert" className="text-sm text-msa-deco-red">
-          {error}
-        </p>
       )}
       {loadFailed && (
         <div
@@ -209,7 +155,11 @@ export function SkillCollection({
           className="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-lg bg-msa-fill-2 px-4 py-3 text-sm text-msa-text-2"
         >
           <span>{s.listFailed}</span>
-          <Button size="small" loading={refreshing} onClick={refresh}>
+          <Button
+            size="small"
+            loading={refreshing}
+            onClick={() => { void refresh().catch(() => {}) }}
+          >
             {s.retry}
           </Button>
         </div>
@@ -225,14 +175,28 @@ export function SkillCollection({
               size="lg"
               description={`${t.resources.skillEmpty}${t.resources.skillEmptyHint}`}
               action={
-                <EmptyStateAction onClick={() => onImportingChange('link')}>
-                  {t.resources.addNow}
-                </EmptyStateAction>
+                <Dropdown
+                  trigger={['click']}
+                  menu={{
+                    items: [
+                      {
+                        key: 'link',
+                        label: s.fromLink,
+                        onClick: () => onImportingChange('link')
+                      },
+                      {
+                        key: 'local',
+                        label: s.fromLocal,
+                        onClick: () => onImportingChange('local')
+                      }
+                    ]
+                  }}
+                >
+                  <EmptyStateAction>{t.resources.addNow}</EmptyStateAction>
+                </Dropdown>
               }
             />
           )
-        ) : shown.length === 0 ? (
-          <EmptyState description={s.none} />
         ) : (
           <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -242,16 +206,17 @@ export function SkillCollection({
                   <SkillCard
                     key={skill.id}
                     skill={skill}
-                    onView={() => setSelected(skill.id)}
+                    onView={() => setSelection({ id: skill.id, open: true, view: 'files' })}
+                    onUpdate={() => setSelection({ id: skill.id, open: true, view: 'update' })}
+                    onLink={() => setSelection({ id: skill.id, open: true, view: 'link' })}
+                    onRestore={() => setSelection({ id: skill.id, open: true, view: 'restore' })}
                     onToggle={async (enabled) => {
                       await api.updateSkill(skill.id, { enabled })
-                      changed()
                     }}
                     onRemove={
                       skill.removable
                         ? async () => {
                             await api.deleteSkill(skill.id)
-                            changed()
                           }
                         : undefined
                     }
@@ -273,9 +238,14 @@ export function SkillCollection({
         )}
       </div>
       <SkillsFromLinkModal
-        open={importing === 'link'}
-        scope={scope}
-        onClose={() => onImportingChange(null)}
+        open={importing === 'link' || (selection.open && linking && !!detail)}
+        scope={linking && detail ? detail.scope : scope}
+        linkSkill={linking ? detail ?? undefined : undefined}
+        onClose={() => {
+          if (linking) setSelection((current) => ({ ...current, open: false }))
+          else onImportingChange(null)
+        }}
+        onPrepared={(plan) => setSelection((current) => ({ ...current, plan }))}
         onImported={imported}
       />
       <SkillsFromLocalModal
@@ -285,11 +255,22 @@ export function SkillCollection({
         onImported={imported}
       />
       <SkillDetailDrawer
-        open={!!detail}
+        open={selection.open && !linking && !!detail}
         skill={detail}
+        initialView={linking ? 'files' : selection.view}
+        initialPlan={selection.plan}
         allSkills={items ?? []}
-        onClose={() => setSelected(null)}
-        onSkillChange={(skill) => setSelected(skill.id)}
+        onClose={() => setSelection((current) => ({ ...current, open: false }))}
+        afterOpenChange={(open) => {
+          if (open) return
+          // Only this close may clear its selection; a reopen/switch supersedes it.
+          setSelection((current) =>
+            current === selection && !current.open
+              ? { id: null, open: false, view: 'files' }
+              : current
+          )
+        }}
+        onSkillChange={(skill) => setSelection({ id: skill.id, open: true, view: 'files' })}
       />
     </div>
   )

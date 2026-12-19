@@ -11,9 +11,9 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Protocol
+from typing import Any, Awaitable, Callable, Protocol
 from uuid import uuid4
 
 
@@ -159,6 +159,9 @@ class _PendingAsk:
     tool_name: str
     tool_args: dict
     forced: bool = False
+    recheck: Callable[[], Awaitable[PermissionResponse | None]] | None = None
+    recheck_task: asyncio.Task | None = None
+    tasks: set[asyncio.Task] = field(default_factory=set)
 
 
 class WebPermissionHandler:
@@ -195,18 +198,21 @@ class WebPermissionHandler:
         suggestions: list[str] | None = None,
         call_id: str = '',
         forced: bool = False,
+        recheck: Callable[[], Awaitable[PermissionResponse | None]] | None = None,
     ) -> PermissionResponse:
         request_id = uuid4().hex
         loop = asyncio.get_running_loop()
         future: asyncio.Future[PermissionResponse] = loop.create_future()
         # What was asked is kept beside the future so an answer to ONE card can
         # be applied to the others it covers (see resolve_matching).
-        self._pending[request_id] = _PendingAsk(
+        pending = _PendingAsk(
             future=future,
             tool_name=tool_name,
             tool_args=dict(tool_args or {}),
             forced=forced,
+            recheck=recheck,
         )
+        self._pending[request_id] = pending
 
         self._event_emitter.emit({
             'type':
@@ -226,27 +232,72 @@ class WebPermissionHandler:
             'options': [a.value for a in PermissionAction],
         })
 
+        timed_out = False
         try:
-            if self._timeout is None:
-                return await future
-            return await asyncio.wait_for(future, timeout=self._timeout)
-        except asyncio.TimeoutError:
-            # Said plainly, and said to the MODEL: a timeout is not a person
-            # declining. Without the distinction the agent reads an ordinary
-            # refusal, tries a variation, and waits out the whole timeout
-            # again — one unattended prompt costing several times what the
-            # limit says it should.
-            return PermissionResponse(
-                action=PermissionAction.DENY,
-                feedback=(
-                    f'No response within {self._timeout:.0f}s, so this call '
-                    'was not run. This is a TIMEOUT, not a refusal by the '
-                    'user — nobody saw the request. Do not re-request the '
-                    'same approval; finish what you can without it and say '
-                    'plainly what is left waiting on approval.'),
-            )
+            try:
+                if self._timeout is None:
+                    response = await future
+                else:
+                    response = await asyncio.wait_for(future, timeout=self._timeout)
+            except asyncio.TimeoutError:
+                timed_out = True
+                response = self._timeout_response()
+            event = {
+                'type': 'permission_resolved',
+                'request_id': request_id,
+                'call_id': call_id,
+                'tool_name': tool_name,
+                'tool_args': tool_args,
+                'state': ('rejected' if response.action == PermissionAction.DENY
+                          else 'approved'),
+            }
+            if timed_out:
+                event['reason'] = 'timeout'
+            self._event_emitter.emit(event)
+            return response
         finally:
             self._pending.pop(request_id, None)
+            tasks = list(pending.tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _timeout_response(self) -> PermissionResponse:
+        return PermissionResponse(
+            action=PermissionAction.DENY,
+            feedback=(
+                f'No response within {self._timeout:.0f}s, so this call '
+                'was not run. This is a TIMEOUT, not a refusal by the '
+                'user — nobody saw the request. Do not re-request the '
+                'same approval; finish what you can without it and say '
+                'plainly what is left waiting on approval.'),
+        )
+
+    def reevaluate_pending(self, *, enabled: bool = True) -> None:
+        for pending in list(self._pending.values()):
+            pending.recheck_task = None
+            for task in pending.tasks:
+                task.cancel()
+            if not enabled or pending.future.done() or pending.recheck is None:
+                continue
+            task = pending.future.get_loop().create_task(self._reevaluate(pending))
+            pending.recheck_task = task
+            pending.tasks.add(task)
+            task.add_done_callback(pending.tasks.discard)
+
+    async def _reevaluate(self, pending: _PendingAsk) -> None:
+        if pending.future.done():
+            return
+        try:
+            response = await pending.recheck()
+        except Exception:
+            from ms_agent.utils import get_logger
+            get_logger().debug('pending permission recheck failed', exc_info=True)
+            return
+        if (asyncio.current_task() is pending.recheck_task
+                and not pending.future.done() and response is not None):
+            pending.future.set_result(response)
 
     def awaiting_request_ids(self) -> set:
         """Every request still open for an answer.

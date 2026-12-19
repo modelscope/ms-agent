@@ -3,6 +3,23 @@
 MS-Agent is a Python framework for agents, tools and workflows, with CLI, TUI
 and WebUI interfaces.
 
+## Git workflow
+
+- Never push directly to `upstream/main` (`modelscope/ms-agent`'s `main` branch).
+  This includes normal pushes, force pushes, ref-update APIs and emergency
+  reverts, regardless of remote aliases or available bypass permissions.
+- All changes to upstream `main`, including reverts, must go through a pull
+  request and satisfy the repository's required reviews and checks. Never bypass
+  these rules to complete a task.
+- Before every push, verify the current branch, destination repository and
+  destination branch. Push to the intended feature or PR branch. A request to
+  "push the current branch" never authorizes a direct push to upstream `main`.
+- Never make task changes on `main`; use the intended PR or feature branch
+  in an appropriate worktree.
+- Keep the current worktree on its task branch. Do not switch it to `main` or
+  another branch without an explicit request; use another idle local worktree
+  when a different checkout is needed.
+
 ## Architecture
 
 - `ms_agent/agent/`, `llm/`, `workflow/`: execution loops, model adapters and
@@ -43,7 +60,29 @@ integrations out of imports needed by unrelated SDK features.
 Follow `setup.cfg` for SDK Python formatting and the existing conventions within
 WebUI modules. Development skills are available in `.agents/skills/`.
 
-Use the tests nearest the changed behavior. WebUI commands and checks are in
-`webui/README.md`; installed-package behavior is checked by
-`.dev_scripts/webui/check_webui_install.py`. Keep English and Chinese user
-documentation aligned when changing commands, options or configuration.
+Keep English and Chinese user documentation aligned when changing commands,
+options or configuration.
+
+## Unit tests
+
+- Check existing coverage before adding tests. Extend the nearest suite and
+  reuse its fixtures. For behavior-preserving refactors, run the existing tests.
+- Each new case must catch a distinct, realistic regression. For bug fixes,
+  verify that the test fails before the fix and passes afterward when practical.
+- Assert observable behavior. Avoid coupling tests to private helpers or call
+  order. Never test only that a mock returns the value you configured.
+- Parameterize equivalent cases. Add a new test file only when no existing
+  suite fits. Keep one-off diagnostic scripts out of the repository.
+- Add platform-specific cases for a documented requirement or a reproduced
+  failure. Report which platforms you ran on and which checks were skipped.
+  Simulated paths do not establish native filesystem behavior.
+- Consolidate duplicate coverage as you work. When removing a feature, remove
+  its obsolete tests, fixtures and helpers in the same change.
+- Review the test diff before submitting. For routine production changes, aim
+  for about half as many new test lines as new production lines. Above 1:1,
+  simplify the tests or explain which risks justify the extra coverage.
+  Never sacrifice readability or coverage to meet a ratio. Test counts are
+  not a quality metric.
+
+WebUI test commands are in `webui/README.md`. Check installed-package behavior
+with `.dev_scripts/webui/check_webui_install.py`.

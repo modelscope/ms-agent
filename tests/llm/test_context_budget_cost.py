@@ -38,7 +38,8 @@ def test_budget_default_and_explicit_limits():
     assert budget['output_reserve'] == 24000
 
 
-@pytest.mark.parametrize('reserve,expected', [(0, 90000), (1000, 90000), (30000, 70000)])
+@pytest.mark.parametrize('reserve,expected', [
+    (0, 90000), (1000, 90000), (30000, 70000), (100000, 85000)])
 def test_explicit_legacy_reserve_never_crosses_hard_cap(reserve, expected):
     budget = resolve_context_budget({'session_log': {'reserved_buffer': reserve}}, metadata=META)
     assert budget['compression_threshold'] == expected
@@ -153,8 +154,8 @@ def test_actual_catalog_tier_does_not_raise_price_before_its_threshold():
     from ms_agent.llm.model_catalog import get_model
 
     model = get_model('openai', 'gpt-5.6-sol')
-    assert estimate_cost(model, {'prompt_tokens': 250000})['price']['input'] == 4
-    assert estimate_cost(model, {'prompt_tokens': 272001})['price']['input'] == 8
+    assert estimate_cost(model, {'prompt_tokens': 250000})['price']['input'] == 5
+    assert estimate_cost(model, {'prompt_tokens': 272001})['price']['input'] == 10
 
 
 def test_continued_records_price_individually_and_never_leak_wire():

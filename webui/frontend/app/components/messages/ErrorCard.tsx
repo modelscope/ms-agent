@@ -1,5 +1,19 @@
 import { ExclamationCircleFilled } from '@ant-design/icons'
-import { useT } from '~/lib/i18n'
+import { CompactionStatus } from './CompactionStatus'
+import { type Dict, useT } from '~/lib/i18n'
+
+// Match only the SDK's sanitized provider errors, including replayed turns.
+// Unrelated tool and application errors keep their own diagnostics.
+function errorDetail(text: string, t: Dict): string {
+  if (text === 'RuntimeError: Responses API call failed' || /^\w+: Provider request failed$/.test(text)) {
+    return t.chat.providerFailed
+  }
+  const status = /^\w+: HTTP ([1-5]\d{2})$/.exec(text)?.[1]
+  if (!status) return text
+  if (status === '429') return t.chat.providerRateLimit
+  const label = status === '401' || status === '403' ? t.chat.providerAuth : t.chat.providerStatus
+  return label.replace('{status}', status)
+}
 
 /**
  * ErrorCard — a turn/API failure as its own alert block.
@@ -23,6 +37,8 @@ export function ErrorCard({
 }) {
   const { t } = useT()
   if (!text) return null
+  // Older logs can contain the SDK exception without an operation.
+  if (text.startsWith('ContextBudgetExceeded:')) return <CompactionStatus meta={{ status: 'blocked' }} />
   return (
     <div
       role="alert"
@@ -36,7 +52,7 @@ export function ErrorCard({
             {recoverable ? t.chat.errorRecoverable : t.chat.errorTitle}
           </div>
           <div className="mt-1 break-words whitespace-pre-wrap text-xs leading-relaxed text-msa-text-2">
-            {text}
+            {errorDetail(text, t)}
           </div>
         </div>
       </div>

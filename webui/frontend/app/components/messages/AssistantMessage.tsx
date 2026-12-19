@@ -1,4 +1,3 @@
-import { useT } from '~/lib/i18n'
 import { Markdown } from '~/components/common/Markdown'
 import type { AgentMessage, AgentPart } from '~/lib/agentProvider'
 import type { OnOpenStep, OnOpenFile } from './types'
@@ -8,7 +7,7 @@ import { ToolBatch } from './ToolBatch'
 import { ToolComposing } from './ToolComposing'
 import { StepCard } from './StepCard'
 import { TurnProcess } from './TurnProcess'
-import { splitTurn } from './turnSplit'
+import { isCompaction, splitTurn, type TurnSplit } from './turnSplit'
 import { ArtifactFiles } from './ArtifactFiles'
 import { ErrorCard } from './ErrorCard'
 import { TurnPlan } from './TurnPlan'
@@ -100,6 +99,9 @@ function groupKey(g: RenderGroup, gi: number): string {
   }
   if (g.kind === 'composing') return `composing-${gi}`
   const p = g.part
+  if (p.kind === 'step' && p.step.kind === 'context_compaction') {
+    return `compression-${p.step.meta.operation_id ?? gi}`
+  }
   if (p.kind === 'thought') return `thought-${p.startedAt ?? gi}`
   return `${p.kind}-${gi}`
 }
@@ -118,30 +120,25 @@ function groupKey(g: RenderGroup, gi: number): string {
  */
 export function AssistantMessage({
   message,
+  turn,
   streaming,
   sessionId,
   onOpenStep,
   onOpenFile
 }: {
   message: AgentMessage
+  turn?: TurnSplit
   streaming: boolean
   /** Backend session id — the plan chip fetches the session plan with it. */
   sessionId?: string | null
   onOpenStep?: OnOpenStep
   onOpenFile?: OnOpenFile
 }) {
-  const { t } = useT()
-  const parts = message.parts
-
-  if (!parts || parts.length === 0) {
+  const { interrupted, loopDone, processParts, summary } = turn ?? splitTurn(message.parts ?? [], streaming)
+  if (!processParts.length && !summary) {
     return (
       <div className="space-y-3">
-        {/* A turn that has started but produced nothing yet still shows the
-            "processing Ns" header, so the counter is visible from 0 and grows
-            naturally. Without this the header first appeared with the first
-            part — after a slow model's think delay it popped in already
-            reading "8s". */}
-        {streaming && message.turnStartedAt != null && (
+        {streaming && (
           <TurnProcess
             done={false}
             live
@@ -152,16 +149,13 @@ export function AssistantMessage({
           </TurnProcess>
         )}
         {message.content && (
-          <Markdown content={message.content} streaming={streaming} />
+          <Markdown content={message.content} streaming={streaming} workspace onOpenFile={onOpenFile} />
         )}
       </div>
     )
   }
 
-  // An interrupted turn produced no summary — it stays in the "processing"
-  // presentation forever (per spec), so the partial work isn't hidden behind a
-  // "processed" header that never really happened.
-  const { loopDone, processParts, summary, trailingNotices } = splitTurn(parts, streaming)
+  const live = streaming && !interrupted
 
   const renderParts = (source: AgentPart[], frozen: boolean) =>
     groupParts(source).map((g, gi) => {
@@ -182,7 +176,7 @@ export function AssistantMessage({
         // backstop for a path that doesn't, e.g. a turn the user stopped, whose
         // parts are frozen exactly as the last frame left them. A pulsing
         // "preparing …" row over finished work is worse than no row at all.
-        if (!streaming || !isLast) return null
+        if (!live || !isLast) return null
         return <ToolComposing key={key} steps={g.parts} />
       }
       if (g.kind === 'steps') {
@@ -218,7 +212,7 @@ export function AssistantMessage({
         // point in the stream (each update appends a new one) — never animated,
         // even mid-turn. The composer's pinned panel is the live view.
         return (
-          <TaskPlan key={key} tasks={part.tasks} isLast={isLast} streaming={false} />
+          <TaskPlan key={key} tasks={part.tasks} isLast={isLast} streaming={false} interrupted={interrupted && part.tasks === turnPlanTasks} />
         )
       }
       if (part.kind === 'interrupted') {
@@ -230,7 +224,9 @@ export function AssistantMessage({
           <Markdown
             key={key}
             content={part.text}
-            streaming={streaming && isLast}
+            streaming={live && isLast}
+            workspace
+            onOpenFile={onOpenFile}
           />
         )
       )
@@ -253,7 +249,7 @@ export function AssistantMessage({
   // the session's current plan — an old turn's plan must not reflect a later
   // turn's edits. Undefined for a render-only turn (no snapshot); TurnPlan then
   // falls back to GET /plan.
-  const turnPlanTasks = [...parts]
+  const turnPlanTasks = [...processParts]
     .reverse()
     .find((p): p is Extract<AgentPart, { kind: 'tasks' }> => p.kind === 'tasks')
     ?.tasks
@@ -264,8 +260,13 @@ export function AssistantMessage({
   const noticeParts = processParts.filter(
     (p): p is Extract<AgentPart, { kind: 'notice' }> => p.kind === 'notice'
   )
+  // A blocked attempt also emits an SDK error. Keep just the actionable reason.
+  const compressionParts = processParts.filter(isCompaction)
+  const blocked = compressionParts.some(p => p.step.meta.status === 'blocked')
+  const showCompression = live && (blocked || compressionParts.some(p => p.step.meta.status === 'running'))
   const errorParts = processParts.filter(
-    (p): p is Extract<AgentPart, { kind: 'error' }> => p.kind === 'error'
+    (p): p is Extract<AgentPart, { kind: 'error' }> =>
+      p.kind === 'error' && !(blocked && p.text.startsWith('ContextBudgetExceeded:'))
   )
   const foldableParts = processParts.filter((p) => p.kind !== 'error' && p.kind !== 'notice')
 
@@ -274,10 +275,12 @@ export function AssistantMessage({
       {/* Header shows while the turn RUNS (even before its first block) or once
           it has folded content — never for a bare finished reply. */}
       {(foldableParts.length > 0 ||
-        (streaming && message.turnStartedAt != null)) && (
+        (streaming && !showCompression && message.turnStartedAt != null)) && (
         <TurnProcess
           done={loopDone}
-          live={streaming}
+          hideHeader={showCompression}
+          live={live}
+          interrupted={interrupted}
           startedAt={message.turnStartedAt}
           durationMs={message.loopDurationMs}
         >
@@ -286,7 +289,6 @@ export function AssistantMessage({
       )}
       {noticeParts.map((p, i) => (
         <div key={`notice-${i}`} role="status" className="rounded-xl bg-msa-fill-2 p-3 text-sm text-msa-text-2">
-          {p.code === 'mcp_unavailable' && <div>{t.resources.mcpUnavailable}</div>}
           <div className="whitespace-pre-line text-xs">{p.text}</div>
         </div>
       ))}
@@ -294,8 +296,7 @@ export function AssistantMessage({
       {errorParts.map((p, i) => (
         <ErrorCard key={`err-${i}`} text={p.text} recoverable={p.recoverable} />
       ))}
-      {summary && <Markdown content={summary.text} streaming={false} />}
-      {renderParts(trailingNotices, true)}
+      {summary && <Markdown content={summary.text} streaming={false} workspace onOpenFile={onOpenFile} />}
       {/* The turn's deliverables (files written/edited this loop) close the
           message, after the summary. */}
       {loopDone && deliverables.length > 0 && (

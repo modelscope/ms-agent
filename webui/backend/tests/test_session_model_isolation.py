@@ -7,11 +7,15 @@ import pytest
 
 from app.backends.errors import BadRequest, NotFound
 from app.backends.ms_agent import agent_settings, common, model_link, session_models, sessions, sidecar
+from app.backends.ms_agent import context, conversations
 from app.backends.ms_agent.mapping import encode_model_id
+from app.backends.ms_agent.runtime import registry
 from app.schemas.agent_settings import AgentSettings
 from app.schemas.session import SessionCreate
 from ms_agent.config.model_settings import ModelSettingsManager
 from ms_agent.config.secrets import resolve_secret
+from ms_agent.llm.router import LLMProvider
+from ms_agent.llm.utils import Message
 
 
 @pytest.fixture
@@ -118,6 +122,81 @@ def test_build_agent_uses_pinned_model_for_transport_and_generation(state):
     assert cfg.llm.supports_vision is True
     assert cfg.generation_config.temperature == 0.4 and cfg.generation_config.max_tokens == 101
     assert 'second_api_key' not in cfg.llm
+
+
+@pytest.fixture
+async def context_session(state):
+    from app.backends.ms_agent.bootstrap import bootstrap
+
+    bootstrap()
+    sid = _new().id
+    try:
+        yield sid
+    finally:
+        await registry.close(sid)
+        await conversations.discard(sid)
+
+
+async def test_context_overflow_then_larger_window_resumes_same_input(context_session, monkeypatch):
+    from app.schemas.chat import ChatRequest
+    from ms_agent.llm.cost import response_usage
+
+    calls = []
+
+    def generate(self, messages, **kwargs):
+        calls.append([m.content for m in messages if m.role == 'user'])
+        usage = response_usage({'prompt_tokens': 500, 'completion_tokens': 10})
+        return iter([Message('assistant', 'recovered', **usage)])
+
+    monkeypatch.setattr(LLMProvider, 'generate', generate)
+    sid = context_session
+    key = encode_model_id('first', 'M1')
+    sidecar.merge('models', key, {'context_limit': 2000})
+    await conversations.submit(ChatRequest(
+        session_id=sid, input_id='hello', message={'role': 'user', 'content': '你好'}))
+    conversation = conversations.get(sid)
+    await asyncio.wait_for(conversation.worker, 15)
+    blocked = context.status(sid)
+    assert blocked['pending']['status'] == 'paused'
+    assert blocked['compact_reason'] == 'protected' and not calls
+    assert len(conversation.controller.log.get_errors()) == 1
+
+    sidecar.merge('models', key, {'context_limit': 32000})
+    assert context.status(sid)['snapshot'] is None
+    await context.retry(sid)
+    await asyncio.wait_for(registry.peek_exact(sid).context_retry_task, 15)
+    assert calls == [['你好']]
+    resumed = context.status(sid)
+    assert not resumed['pending']
+    assert resumed['snapshot']['reported_usage'] == {'input': 500, 'output': 10}
+    assert resumed['compact_reason'] == 'below_threshold'
+    # A later reply must not erase the original failed attempt on refresh.
+    parts = [p for m in sessions.list_messages(sid) for p in (m.parts or [])]
+    assert not any(p.kind == 'error' for p in parts)
+    steps = [p.step.meta for p in parts if p.kind == 'step' and p.step.kind == 'context_compaction']
+    assert [(s['status'], s['reason']) for s in steps] == [('blocked', 'fixed_context')]
+
+
+async def test_manual_compaction_before_subscription_persists_once(state, context_session, monkeypatch):
+    sid = context_session
+    sidecar.merge('models', encode_model_id('first', 'M1'), {'context_limit': 32000})
+    _, project = state
+    manager = common.sm_for(project)
+    session = manager.get(sid)
+    manager.get_session_log(session).append_messages([
+        {'role': 'user', 'content': 'old evidence ' * 3200},
+        {'role': 'assistant', 'content': 'done'},
+        {'role': 'user', 'content': 'latest'},
+        {'role': 'assistant', 'content': 'answer'}])
+    monkeypatch.setattr(LLMProvider, 'generate', lambda *a, **kw: Message('assistant', 'Summary.'))
+    await context.start(sid)
+    await asyncio.wait_for(registry.peek_exact(sid).context_task, 15)
+    status = context.status(sid)
+    assert status['operation']['status'] == 'completed'
+    assert not status['can_compact']
+    restored = manager.get_session_log(session)
+    assert [m['content'] for m in restored.get_visible_messages()][-2:] == ['latest', 'answer']
+    assert len(restored.get_compaction_events()) == 1
 
 
 def test_default_change_does_not_invalidate_bound_session(state):

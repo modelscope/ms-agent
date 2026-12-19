@@ -14,11 +14,11 @@ function titleFor(step: AgentStep, t: Dict): string {
   const s = (v: unknown) => String(v ?? '')
   switch (step.kind) {
     case 'file_read':
-      return `${t.chat.stepFileRead}：${s(meta.path)}`
+      return `${t.chat.stepFileRead}${t.common.colon}${s(meta.path)}`
     case 'file_write':
-      return `${t.chat.stepFileWrite}：${s(meta.path)}`
+      return `${t.chat.stepFileWrite}${t.common.colon}${s(meta.path)}`
     case 'file_edit':
-      return `${t.chat.stepFileEdit}：${s(meta.path)}`
+      return `${t.chat.stepFileEdit}${t.common.colon}${s(meta.path)}`
     case 'skill_load':
       return `${t.chat.stepLoadSkill} ${s(meta.name)}`
     case 'skill_list':

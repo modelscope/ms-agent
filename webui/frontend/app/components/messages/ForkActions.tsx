@@ -2,12 +2,13 @@ import { preserveComposerDraft } from '~/lib/composerDraft'
 import { clientId } from '~/lib/clientId'
 import { App, Tooltip } from 'antd'
 import { BranchesOutlined } from '@ant-design/icons'
-import { useRef, useState } from 'react'
-import { Link, useNavigate, useRevalidator } from 'react-router'
-import { api, ApiError } from '~/lib/api'
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Link, useLocation, useNavigate, useRevalidator } from 'react-router'
+import { api, ApiError, describeFailure } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import type { ForkOrigin } from '~/lib/types'
 import { IconButton } from '../common/IconButton'
+import { MessageErrorContext } from './types'
 
 export function ForkReplyButton({
   sessionId,
@@ -17,39 +18,58 @@ export function ForkReplyButton({
   afterSeq: number
 }) {
   const { t } = useT()
+  const onError = useContext(MessageErrorContext)
   const { message } = App.useApp()
   const navigate = useNavigate()
   const revalidator = useRevalidator()
-  const [pending, setPending] = useState(false)
-  const request = useRef<{ seq: number; id: string } | null>(null)
-  const inFlight = useRef(false)
+  const location = useLocation()
+  const scope = useMemo(() => ({ sessionId, afterSeq }),
+    [sessionId, afterSeq, location.key, location.pathname, location.search, location.hash])
+  const currentScope = useRef<typeof scope | null>(null)
+  useLayoutEffect(function guardForkLifetime() {
+    currentScope.current = scope
+    return function detachForkLifetime() { currentScope.current = null }
+  }, [scope])
+  const [pendingScope, setPendingScope] = useState<typeof scope | null>(null)
+  const pending = pendingScope === scope
+  const request = useRef<{ scope: typeof scope; id: string } | null>(null)
+  const inFlight = useRef<typeof scope | null>(null)
   const fork = async () => {
-    if (inFlight.current) return
+    const isCurrent = () => currentScope.current === scope
+    if (!isCurrent() || inFlight.current === scope) return
     if (!preserveComposerDraft(sessionId)) {
       message.info(t.chat.forkUploadPending)
       return
     }
-    inFlight.current = true
-    setPending(true)
-    if (request.current?.seq !== afterSeq) {
-      request.current = { seq: afterSeq, id: clientId() }
+    inFlight.current = scope
+    setPendingScope(scope)
+    if (request.current?.scope !== scope) {
+      request.current = { scope, id: clientId() }
     }
     try {
       const child = await api.forkSession(
         sessionId,
         afterSeq,
-        request.current.id
+        request.current.id,
+        // Detached failures must not reach another chat's global reporter.
+        { silent: true }
       )
+      if (!isCurrent()) return
       revalidator.revalidate()
+      if (!isCurrent()) return
       navigate(
         `/projects/${encodeURIComponent(child.project_id!)}/sessions/${encodeURIComponent(child.id)}`,
         { state: { focusComposer: true } }
       )
     } catch (error) {
-      if (!(error instanceof ApiError)) message.error(t.chat.forkFailed)
+      if (!isCurrent()) return
+      if (onError) onError(error)
+      else message.error(error instanceof ApiError ? describeFailure(error, t.errors) : t.chat.forkFailed)
     } finally {
-      inFlight.current = false
-      setPending(false)
+      if (isCurrent()) {
+        inFlight.current = null
+        setPendingScope(null)
+      }
     }
   }
   return (

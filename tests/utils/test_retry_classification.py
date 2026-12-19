@@ -8,7 +8,7 @@ import asyncio
 
 import pytest
 from ms_agent.utils import async_retry, is_retryable_error
-from ms_agent.utils.llm_utils import http_status_of
+from ms_agent.utils.llm_utils import exception_summary, http_status_of
 
 
 class _ApiError(Exception):
@@ -37,6 +37,12 @@ class _ApiError(Exception):
 )
 def test_http_status_extraction(exc, expected):
     assert http_status_of(exc) == expected
+
+
+def test_wrapped_provider_error_omits_response_body():
+    error = RuntimeError('Upstream failed: private response')
+    error.__cause__ = _ApiError('private response', 401)
+    assert exception_summary(error) == '_ApiError: HTTP 401'
 
 
 @pytest.mark.parametrize('status', [400, 401, 403, 404, 422])
