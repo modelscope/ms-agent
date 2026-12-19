@@ -163,6 +163,18 @@ class TestArxivSearch(unittest.TestCase):
         self.assertEqual(search_engine.engine_type, SearchEngineType.ARXIV)
         self.assertIsNotNone(search_engine.client)
 
+    def test_filter_dates_before_limiting_results(self):
+        from unittest.mock import patch
+
+        engine = ArxivSearch()
+        request = ArxivSearchRequest(query='agent OR robot', num_results=1,
+                                     date_to='2015-12-31')
+        with patch.object(engine.client, 'results', return_value=[]) as results:
+            engine.search(request)
+        search = results.call_args.kwargs['search']
+        self.assertEqual(search.query, '(agent OR robot) AND submittedDate:[199101010000 TO 201512312359]')
+        self.assertEqual(search.max_results, 1)
+
     @unittest.skipUnless(test_level() >= 2, 'skip test in current test level')
     def test_search(self):
         """Test search functionality."""
