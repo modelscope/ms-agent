@@ -139,9 +139,15 @@ class ArxivSearch(SearchEngine):
                     search_request.date_to, end_of_day=True)
 
             if date_from_dt or date_to_dt:
-                desired = int(search_request.num_results or 10)
-                search_args['max_results'] = min(
-                    max(desired + 10, desired), 50)
+                # Filter before arXiv ranks and limits the results.
+                start = date_from_dt.strftime(
+                    '%Y%m%d') if date_from_dt else '19910101'
+                end = date_to_dt.strftime(
+                    '%Y%m%d') if date_to_dt else '29991231'
+                window = f'submittedDate:[{start}0000 TO {end}2359]'
+                query = search_args['query']
+                search_args[
+                    'query'] = f'({query}) AND {window}' if query else window
 
             response = []
             for paper in self.client.results(
