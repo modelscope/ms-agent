@@ -679,7 +679,10 @@ class JavaScriptImportParser(BaseImportParser):
                     aliases['~'] = root
                     break
 
-        return aliases
+        # TypeScript prefers the longest matching prefix, regardless of order.
+        return dict(
+            sorted(
+                aliases.items(), key=lambda item: len(item[0]), reverse=True))
 
     def _parse_tsconfig_aliases(self, tsconfig_path: str, base_dir: str,
                                 aliases: Dict[str, str]):
