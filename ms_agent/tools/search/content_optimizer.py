@@ -857,8 +857,8 @@ class SearchResultReranker:
 
         # Log reranking results
         if len(results) > k:
-            original_top = [r.get('title', '')[:30] for r in results[:k]]
-            new_top = [r.get('title', '')[:30] for r in top_results]
+            original_top = [(r.get('title') or '')[:30] for r in results[:k]]
+            new_top = [(r.get('title') or '')[:30] for r in top_results]
             logger.debug(
                 f'Reranked {len(results)} results to top {k}: '
                 f"original=[{', '.join(original_top)}] -> new=[{', '.join(new_top)}]"

@@ -4,9 +4,21 @@ from arxiv import Result, SortCriterion, SortOrder
 from ms_agent.tools.search.arxiv.schema import (ArxivSearchRequest,
                                                 ArxivSearchResult)
 from ms_agent.tools.search.arxiv.search import ArxivSearch
+from ms_agent.tools.search.content_optimizer import (ContentOptimizerConfig,
+                                                     SearchResultReranker)
 from ms_agent.tools.search.search_base import SearchEngineType
 
 from modelscope.utils.test_utils import test_level
+
+
+class TestSearchResultReranker(unittest.TestCase):
+
+    def test_rerank_with_null_title(self):
+        reranker = SearchResultReranker(ContentOptimizerConfig(enable_rerank=True))
+        results = [{'url': 'https://example.com/a', 'title': None},
+                   {'url': 'https://example.com/b', 'title': 'Python'}]
+        self.assertEqual(reranker.rerank(results, 'Python', top_k=1),
+                         results[1:])
 
 
 class MockArxivResult(Result):
