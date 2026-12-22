@@ -23,7 +23,10 @@ vi.mock('~/lib/resources', () => ({ useProviders: () => ui.providers, useModels:
 vi.mock('~/components/models/AddProviderModal', () => ({ AddProviderModal: () => null }))
 vi.mock('~/components/models/ModelEditModal', () => ({ ModelEditModal: () => null }))
 vi.mock('~/components/models/CatalogSettings', () => ({ CatalogSettings: () => null }))
-vi.mock('~/components/models/ModelCapabilities', () => ({ ModelCapabilities: () => null }))
+vi.mock('~/components/models/ModelCapabilities', async original => ({
+  ...await original<typeof import('~/components/models/ModelCapabilities')>(), ModelCapabilities: () => null
+}))
+vi.mock('~/components/common/CodeEditor', () => ({ CodeEditor: () => null }))
 vi.mock('~/components/models/ProviderTags', () => ({ ProviderTags: () => null }))
 vi.mock('~/components/models/ProviderLogo', () => ({ ProviderLogo: () => null }))
 vi.mock('~/components/common/EmptyState', () => ({ EmptyState: () => null, EmptyStateAction: () => null }))
@@ -34,7 +37,7 @@ vi.mock('~/assets/icons/edit.svg?react', () => ({ default: () => null }))
 vi.mock('~/assets/icons/delete.svg?react', () => ({ default: () => null }))
 vi.mock('~/assets/icons/add.svg?react', () => ({ default: () => null }))
 import ModelsSettings from '~/routes/settings/models'
-import { Select } from 'antd'
+import { App, Form, Input, Select } from 'antd'
 import { api, waitForApiWrites } from '~/lib/api'
 
 type Props = { value: string; onChange: (value: string) => Promise<void>; draggable?: boolean;
@@ -51,6 +54,25 @@ function render() {
   return { selects: nodes.filter(node => node.type === Select), rows: nodes.filter(node => node.props.draggable) }
 }
 beforeEach(() => { ui.slots = []; vi.stubGlobal('window', new EventTarget()); ui.settings.items.default_model_id = 'a' })
+
+it('keeps raw context-limit text and rejects invalid values before saving', async () => {
+  vi.spyOn(Form, 'useForm').mockReturnValue([{} as never])
+  vi.spyOn(Form, 'useWatch').mockReturnValue('')
+  vi.spyOn(App, 'useApp').mockReturnValue({ message: {} } as never)
+  const { ModelEditModal } = await vi.importActual<typeof import('~/components/models/ModelEditModal')>(
+    '~/components/models/ModelEditModal')
+  const dialog = ModelEditModal({
+    open: true, model: null, defaultProvider: null, providers: [], onClose: vi.fn(), onSaved: vi.fn()
+  })
+  const field = dialog.props.children.props.children.find(
+    (child: ReactElement<{ name?: string }>) => child.props.name === 'context_limit') as ReactElement<{
+      children: ReactElement; rules: { validator: (rule: unknown, value: string) => Promise<void> }[]
+    }>
+  expect(field.props.children.type).toBe(Input)
+  const validate = (value: string) => field.props.rules[0].validator({}, value)
+  for (const value of ['abc', '1024.5', '1023', '100000001']) await expect(validate(value)).rejects.toThrow('integer')
+  for (const value of ['', '1024', '2048', '100000000']) await expect(validate(value)).resolves.toBeUndefined()
+})
 
 it('keeps the latest default model while older writes and resource refreshes complete', async () => {
   let finish!: (value: Awaited<ReturnType<typeof api.putAgentSettings>>) => void

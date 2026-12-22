@@ -2,13 +2,26 @@ import { createMemoryRouter } from 'react-router'
 import { describe, expect, it, vi } from 'vitest'
 import { ApiError, isNetworkError } from '~/lib/api'
 import { clientLoader as loadApp } from '~/layouts/app'
-import { clientLoader as loadSession } from '~/routes/project-session'
+import { clientLoader as loadSession, meta } from '~/routes/project-session'
+import { dictFor } from '~/lib/i18n'
 import { createInitializedRevalidator } from '~/lib/serverEvents'
 
 vi.mock('~/components/layout/Sidebar', () => ({ Sidebar: () => null }))
 vi.mock('~/components/common/IconButton', () => ({ IconButton: () => null }))
 vi.mock('~/assets/icons/sidebar-toggle.svg?react', () => ({ default: () => null }))
 vi.mock('~/components/chat/ChatView', () => ({ ChatView: () => null }))
+
+it.each(['zh', 'en'])('localizes untitled conversations without replacing real titles in %s', lang => {
+  const t = dictFor(lang)
+  for (const title of ['', 'Session 4d673e', '太阳系八大行星特点简介', 'Session notes', 'Session 4d673e (2)']) {
+    expect(meta({
+      matches: [{ id: 'root', loaderData: { initialLang: lang } }],
+      loaderData: { session: { id: '4d673eabcdef', title }, project: { name: 'Project' } }
+    } as unknown as Parameters<typeof meta>[0])).toEqual([
+      { title: `${!title || title === 'Session 4d673e' ? t.pageTitle.session : title} · Project · ${t.brand}` }
+    ])
+  }
+})
 
 const path = '/projects/one/sessions/first'
 const sessionData = {

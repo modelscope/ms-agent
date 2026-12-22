@@ -176,7 +176,7 @@ export function SkillCollection({
               description={`${t.resources.skillEmpty}${t.resources.skillEmptyHint}`}
               action={
                 <Dropdown
-                  trigger={['click']}
+                  trigger={['hover']}
                   menu={{
                     items: [
                       {
