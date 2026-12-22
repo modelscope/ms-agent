@@ -1,5 +1,5 @@
-import { useEffect, useRef } from 'react'
-import { useRevalidator } from 'react-router'
+import { useCallback, useContext, useEffect, useRef } from 'react'
+import { UNSAFE_DataRouterContext, type DataRouter } from 'react-router'
 import { api, invalidateSkillSettings, subscribeApiChanges, type ApiChange } from '~/lib/api'
 import { signInUrl } from '~/lib/auth'
 import { invalidateResources } from '~/lib/resources'
@@ -103,15 +103,58 @@ export function createServerChangeQueue(revalidate: () => void) {
   }
 }
 
+export function createInitializedRevalidator(router: DataRouter) {
+  let disposed = false
+  let stop: (() => void) | undefined
+  const canRefresh = (state: DataRouter['state']) => state.initialized
+    && state.navigation.state === 'idle' && state.revalidation === 'idle'
+  function revalidate() {
+    if (disposed || stop) return
+    if (canRefresh(router.state)) {
+      void router.revalidate()
+      return
+    }
+    stop = router.subscribe(state => {
+      if (!canRefresh(state)) return
+      stop?.()
+      // Finish the current commit before starting another load.
+      queueMicrotask(() => {
+        stop = undefined
+        revalidate()
+      })
+    })
+  }
+  return {
+    revalidate,
+    dispose() {
+      disposed = true
+      stop?.()
+    }
+  }
+}
+
+export function useBackgroundRevalidate() {
+  const { router } = useContext(UNSAFE_DataRouterContext)!
+  const refresh = useRef<ReturnType<typeof createInitializedRevalidator> | null>(null)
+  useEffect(() => {
+    const current = createInitializedRevalidator(router)
+    refresh.current = current
+    return () => {
+      current.dispose()
+      refresh.current = null
+    }
+  }, [router])
+  return useCallback(() => refresh.current?.revalidate(), [])
+}
+
 export function ServerEventsBridge() {
-  const revalidator = useRevalidator()
-  const revalidateRef = useRef(revalidator.revalidate)
-  revalidateRef.current = revalidator.revalidate
+  const { router } = useContext(UNSAFE_DataRouterContext)!
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
     let disposed = false
-    const queue = createServerChangeQueue(() => { revalidateRef.current() })
+    const refresh = createInitializedRevalidator(router)
+    const queue = createServerChangeQueue(refresh.revalidate)
     const stopLocal = subscribeApiChanges(queue.enqueue)
 
     const onChange = (event: MessageEvent) => {
@@ -126,7 +169,7 @@ export function ServerEventsBridge() {
       }
     }
     const onReady = () => {
-      resyncResources(revalidateRef.current)
+      resyncResources(refresh.revalidate)
     }
     const onError = () => {
       if (es.readyState !== EventSource.CLOSED) return
@@ -141,6 +184,7 @@ export function ServerEventsBridge() {
     es.addEventListener('error', onError)
     return () => {
       disposed = true
+      refresh.dispose()
       stopLocal()
       queue.dispose()
       es.removeEventListener('change', onChange)
@@ -148,6 +192,6 @@ export function ServerEventsBridge() {
       es.removeEventListener('error', onError)
       es.close()
     }
-  }, [])
+  }, [router])
   return null
 }

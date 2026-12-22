@@ -12,7 +12,7 @@ import IconTask from '~/assets/icons/task.svg?react'
 import TaskPausedIcon from '~/assets/icons/task-paused.svg?react'
 import { NewProjectModal } from '~/components/project/NewProjectModal'
 import { PillButton } from './PillButton'
-import { api } from '~/lib/api'
+import { api, enqueueApiWrite } from '~/lib/api'
 import { useAgentSettings, useMcps, useModels, useProviders, useSearchSettings, useSkills } from '~/lib/resources'
 import { useSessionModel, type SessionModelSelection } from '~/lib/sessionModel'
 import { dispatchModelsChanged, useOnWorkspaceReferenceDrag } from '~/lib/events'
@@ -241,9 +241,8 @@ export function Composer({
   // Project-level authorization mode selector (ask / auto / full-access).
   const [permMenuOpen, setPermMenuOpen] = useState(false)
   // Optimistic override after a switch — reset when the project changes.
-  const [permModeLocal, setPermModeLocal] = useState<PermissionMode | null>(
-    null
-  )
+  const [permModeLocal, setPermModeLocal] = useState<{ projectId: string; mode: PermissionMode } | null>(null)
+  const permissionSelection = useRef<{ projectId: string | null; version: number; saved: PermissionMode } | null>(null)
   const [pillsExpanded, setPillsExpanded] = useState(false)
   const [pillsInline, setPillsInline] = useState(false)
   const toolbarRef = useRef<HTMLDivElement>(null)
@@ -640,23 +639,28 @@ export function Composer({
   // wins until the project changes). Persisted project-side; live runtimes are
   // hot-switched by the backend, so it applies to the current turn's next call.
   const permMode: PermissionMode =
-    permModeLocal ?? effectiveProject?.permission_mode ?? 'ask'
-  useEffect(() => {
-    setPermModeLocal(null)
-  }, [effectiveProjectId])
+    permModeLocal?.projectId === effectiveProjectId ? permModeLocal.mode : effectiveProject?.permission_mode ?? 'ask'
+  if (permissionSelection.current?.projectId !== effectiveProjectId) {
+    permissionSelection.current = { projectId: effectiveProjectId, version: 0,
+      saved: effectiveProject?.permission_mode ?? 'ask' }
+  }
 
   const switchPermMode = async (mode: PermissionMode) => {
     if (!effectiveProjectId || mode === permMode) return
-    setPermModeLocal(mode)
+    const target = permissionSelection.current!
+    const version = ++target.version
+    setPermModeLocal({ projectId: effectiveProjectId, mode })
     try {
-      await api.updateProject(effectiveProjectId, { permission_mode: mode }, { silent: true })
-      // See updateSettings: the loader snapshot backing `projects` must not stay
-      // on the old mode, or the composer remounted by the first message reads it
-      // back out of `effectiveProject`.
-      revalidator.revalidate()
+      await enqueueApiWrite(`project-permission:${effectiveProjectId}`, async () => {
+        const next = await api.updateProject(effectiveProjectId, { permission_mode: mode }, { silent: true })
+        target.saved = next.permission_mode ?? mode
+      })
+      if (modelsMounted.current && permissionSelection.current === target && target.version === version) revalidator.revalidate()
     } catch (error) {
-      setPermModeLocal(null)
-      onError(error)
+      if (modelsMounted.current && permissionSelection.current === target && target.version === version) {
+        setPermModeLocal({ projectId: effectiveProjectId, mode: target.saved })
+        onError(error)
+      }
     }
   }
 

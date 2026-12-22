@@ -22,6 +22,7 @@ import {
   type SessionExportFormat
 } from '~/lib/download'
 import { useT } from '~/lib/i18n'
+import { sessionTitle } from '~/lib/pageTitle'
 import { usePresence } from '~/lib/presenceContext'
 import { useUrlPath } from '~/lib/useUrlPath'
 import type { Project, Session, Skill } from '~/lib/types'
@@ -937,10 +938,11 @@ function SessionItem({
   const isRunning = running.has(session.id) || (!seeded && !!session.running)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameValue, setRenameValue] = useState('')
+  const displayTitle = sessionTitle(t, session)
 
   const handleRename = async () => {
     const title = renameValue.trim()
-    if (!title || title === session.title) {
+    if (!title || title === displayTitle) {
       setRenameOpen(false)
       return
     }
@@ -1017,7 +1019,7 @@ function SessionItem({
         key: 'rename',
         label: t.sidebar.renameSession,
         onClick: () => {
-          setRenameValue(session.title)
+          setRenameValue(displayTitle)
           setRenameOpen(true)
         }
       },
@@ -1068,7 +1070,7 @@ function SessionItem({
             ? 'bg-msa-fill-2 font-medium text-msa-text-1'
             : 'text-msa-text-2 hover:bg-msa-fill-2'
         }`}
-        title={session.title}
+        title={displayTitle}
       >
         {/* Title and indicator travel together, trailing the text the way the
             project row's count badge does. `flex-1` belongs to this wrapper and
@@ -1077,7 +1079,7 @@ function SessionItem({
             refers to. The wrapper still absorbs the same slack, so the more-menu
             stays pinned right. */}
         <span className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="min-w-0 truncate">{session.title}</span>
+          <span className="min-w-0 truncate">{displayTitle}</span>
           {isRunning ? (
             <span
               role="img"

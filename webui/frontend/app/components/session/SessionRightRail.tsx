@@ -11,6 +11,7 @@ import {
 import type { MenuProps, TreeDataNode } from 'antd'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject, SetStateAction } from 'react'
+import { useWorkspaceNavigationGuard } from '~/lib/workspaceNavigation'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { EmptyState } from '~/components/common/EmptyState'
 import { FolderTree } from '~/components/common/FolderTree'
@@ -1292,6 +1293,27 @@ export function SessionRightRail({
     reloadDialog.current = dialog
   }
 
+  const [leaving, setLeaving] = useState(false)
+  const leaveRequest = useRef<{ proceed: () => void; cancel: () => void } | null>(null)
+  useWorkspaceNavigationGuard({
+    dirty: () => collectUnsaved().length > 0 || pendingWrites.current.size > 0 || savingAllRef.current,
+    confirm: (proceed, cancel) => {
+      leaveRequest.current = { proceed, cancel }
+      setLeaving(true)
+      setUnsavedPrompt(true)
+      return () => {
+        leaveRequest.current = null
+        setLeaving(false)
+        setUnsavedPrompt(false)
+      }
+    }
+  })
+
+  const cancelClose = () => {
+    leaveRequest.current?.cancel()
+    setUnsavedPrompt(false)
+  }
+
   // ---- Unsaved buffers vs. closing the rail ----
 
   // Answer the container's "may I close?". Registered only when one asks, which
@@ -1317,9 +1339,12 @@ export function SessionRightRail({
   // the state that answers it (an emptied stash) has not re-rendered yet — so the
   // guard is told to stand down for this one close.
   const closeAnyway = () => {
-    skipGuard.current = true
     setUnsavedPrompt(false)
-    onClose?.()
+    if (leaveRequest.current) leaveRequest.current.proceed()
+    else {
+      skipGuard.current = true
+      onClose?.()
+    }
   }
 
   const discardAllAndClose = async () => {
@@ -1712,22 +1737,22 @@ export function SessionRightRail({
           question a list of paths only half answers. */}
       <Modal
         open={unsavedPrompt}
-        onCancel={() => setUnsavedPrompt(false)}
+        onCancel={cancelClose}
         title={t.workspace.unsavedTitle}
         footer={
           <>
-            <Button onClick={() => setUnsavedPrompt(false)}>
+            <Button onClick={cancelClose}>
               {t.workspace.cancel}
             </Button>
             <Button danger disabled={savingAll} onClick={discardAllAndClose}>
-              {t.workspace.discardAndClose}
+              {leaving ? t.workspace.discardAndLeave : t.workspace.discardAndClose}
             </Button>
             <Button
               type="primary"
               loading={savingAll}
               onClick={saveAllAndClose}
             >
-              {t.workspace.saveAllAndClose}
+              {leaving ? t.workspace.saveAllAndLeave : t.workspace.saveAllAndClose}
             </Button>
           </>
         }
@@ -1741,7 +1766,7 @@ export function SessionRightRail({
                   type="button"
                   title={path}
                   onClick={() => {
-                    setUnsavedPrompt(false)
+                    cancelClose()
                     selectPath(path)
                   }}
                   className="max-w-full cursor-pointer truncate border-none bg-transparent p-0 text-sm text-msa-text-brand1"

@@ -322,7 +322,8 @@
     "cancel": "Cancel",
     "memorySaved": "Memory saved",
     "documentConflictTitle": "Document changed elsewhere",
-    "documentConflictHint": "Overwrite the latest document with your draft? Cancel to keep editing."
+    "documentConflictHint": "Overwrite the latest document with your draft? Cancel to keep editing.",
+    "documentConflictNoticeHint": "Overwrite the latest document with your draft? You can keep editing or navigate away. Editing the draft requires a new confirmation."
   },
   "resources": {
     "add": "Add",
@@ -539,6 +540,8 @@
     "unsavedHint": "These files have edits that are not on disk yet — click one to view it:",
     "saveAllAndClose": "Save all and close",
     "discardAndClose": "Discard and close",
+    "saveAllAndLeave": "Save all and leave",
+    "discardAndLeave": "Discard and leave",
     "externalChanged": "Changed elsewhere",
     "externalChangedHint": "This file changed elsewhere. Click to discard your current edits and load the latest content.",
     "reload": "Reload",

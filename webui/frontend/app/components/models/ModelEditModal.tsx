@@ -1,4 +1,4 @@
-import { App, AutoComplete, Form, Input, InputNumber, Modal, Select } from 'antd'
+import { App, AutoComplete, Form, Input, Modal, Select } from 'antd'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { effortLabel, parseParams } from './ModelCapabilities'
@@ -88,7 +88,7 @@ interface FormValues {
   name: string
   display_name: string
   supports_vision: 'auto' | 'on' | 'off'
-  context_limit: number | null
+  context_limit: string
 }
 
 export function ModelEditModal({
@@ -167,7 +167,7 @@ export function ModelEditModal({
       display_name: model?.display_name ?? '',
       supports_vision: model?.supports_vision == null
         ? 'auto' : model.supports_vision ? 'on' : 'off',
-      context_limit: model?.context_limit ?? null
+      context_limit: model?.context_limit?.toString() ?? ''
     })
     setAdvancedJson(JSON.stringify(model?.advanced_params ?? {}, null, 2))
     setLookup(null)
@@ -249,8 +249,9 @@ export function ModelEditModal({
     const vision = v.supports_vision === 'auto' ? null : v.supports_vision === 'on'
     if (v.display_name !== (baseline?.display_name ?? '')) patch.display_name = v.display_name
     if (vision !== (baseline?.supports_vision ?? null)) patch.supports_vision = vision
-    if ((v.context_limit ?? null) !== (baseline?.context_limit ?? null)) {
-      patch.context_limit = v.context_limit ?? null
+    const contextLimit = v.context_limit.trim() ? Number(v.context_limit) : null
+    if (contextLimit !== (baseline?.context_limit ?? null)) {
+      patch.context_limit = contextLimit
     }
     const initialParams = baseline?.advanced_params ?? {}
     if (!sameParams(advanced, initialParams)) {
@@ -410,20 +411,20 @@ export function ModelEditModal({
           label={t.modelsAdmin.contextLabel}
           name="context_limit"
           rules={[{
-            type: 'number', min: 1024, max: modelLimit ?? 100_000_000,
-            message: t.modelsAdmin.contextRangeError
-              .replace('{min}', formatTokens(1024))
-              .replace('{max}', formatTokens(modelLimit ?? 100_000_000))
+            validator: async (_, value: string) => {
+              const text = value.trim()
+              if (!text) return
+              if (!/^\d+$/.test(text) || Number(text) < 1024 || Number(text) > (modelLimit ?? 100_000_000)) {
+                throw new Error(t.modelsAdmin.contextRangeError
+                  .replace('{min}', formatTokens(1024))
+                  .replace('{max}', formatTokens(modelLimit ?? 100_000_000)))
+              }
+            }
           }]}
         >
-          {/* InputNumber min/max suppress out-of-range changes before Form can validate them. */}
-          <InputNumber
+          <Input
             aria-label={t.modelsAdmin.contextLabel}
-            className="!w-full"
-            aria-valuemin={1024}
-            aria-valuemax={modelLimit ?? 100_000_000}
-            precision={0}
-            changeOnBlur={false}
+            inputMode="numeric"
             placeholder={modelLimit == null ? t.modelsAdmin.contextDefault
               : t.modelsAdmin.contextModelLimit.replace('{tokens}', formatTokens(modelLimit))}
           />

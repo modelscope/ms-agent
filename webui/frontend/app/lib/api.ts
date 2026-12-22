@@ -94,6 +94,12 @@ export class ApiError extends Error {
   }
 }
 
+export function isNetworkError(error: unknown): boolean {
+  return (error instanceof ApiError && error.status === 0)
+    || (error instanceof TypeError
+      && /^(Failed to fetch|fetch failed|Load failed|NetworkError when attempting to fetch resource\.?)$/i.test(error.message))
+}
+
 /** User-facing text for a failed request: the backend's own message when it
  * sent one, otherwise the HTTP status first (`502 Bad Gateway`) and a
  * server-vs-client headline second. `code` — not `status` — picks both the

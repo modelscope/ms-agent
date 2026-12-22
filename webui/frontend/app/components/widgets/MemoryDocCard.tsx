@@ -27,7 +27,7 @@ type DraftView = 'edit' | 'preview'
  */
 export function MemoryDocCard({ project }: { project: Project }) {
   const { t } = useT()
-  const { message, modal } = App.useApp()
+  const { message, notification } = App.useApp()
   const confirmation = useRef<{ destroy: () => void } | null>(null)
   const [draftBase, setDraftBase] = useState('')
   const [content, setContent] = useState('')
@@ -127,12 +127,14 @@ export function MemoryDocCard({ project }: { project: Project }) {
   const changeDraft = (next: string) => {
     if (!loaded || !memoryOn || !open || editingProjectId !== project.id || !isCurrent()) return
     editRevision.current++
+    confirmation.current?.destroy()
     setDraft(next)
   }
 
   const resetDraft = () => {
     if (!loaded || !memoryOn || !open || editingProjectId !== project.id || !isCurrent()) return
     editRevision.current++
+    confirmation.current?.destroy()
     setDraft(content)
     setDraftBase(content)
   }
@@ -176,7 +178,7 @@ export function MemoryDocCard({ project }: { project: Project }) {
       await confirmDocumentOverwrite({
         error,
         t,
-        modal,
+        notification,
         confirmation,
         isCurrent: isSameEpoch,
         draftUnchanged: () => editRevision.current === revision,

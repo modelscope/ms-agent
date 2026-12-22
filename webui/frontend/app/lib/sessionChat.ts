@@ -44,6 +44,7 @@ export interface ConversationEvent extends Partial<ConversationState> {
 
 export interface ChatState extends ConversationState {
   cursor?: string
+  sessionCursor?: string
   history: ChatMessageItem[]
   active: ChatMessageItem[]
   origin?: number
@@ -143,7 +144,7 @@ export function acknowledgePromotion(state: ChatState, input: PendingInput): Cha
 
 function chunkState(state: ChatState, chunk: AgentChunk): ChatState {
   const meta = chunk.meta ?? {}
-  if (chunk.type === 'session') return state
+  if (chunk.type === 'session') return { ...state, sessionCursor: state.cursor }
   if (chunk.type === 'turn') {
     const elapsed = Number(meta.elapsed_ms ?? 0)
     const origin = Date.now() - elapsed

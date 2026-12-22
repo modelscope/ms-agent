@@ -10,11 +10,13 @@ import {
 } from 'react-router'
 import { IconButton } from '~/components/common/IconButton'
 import { Sidebar } from '~/components/layout/Sidebar'
-import { api, orThrow } from '~/lib/api'
+import { api, isNetworkError, orThrow } from '~/lib/api'
 import { recordLastAppRoute } from '~/lib/lastAppRoute'
 import { useModelChanged } from '~/lib/modelChanged'
+import { useBackgroundRevalidate } from '~/lib/serverEvents'
 import { PresenceProvider } from '~/lib/presenceContext'
 import { loadResourceSnapshot } from '~/lib/resources'
+import { WorkspaceNavigationProvider } from '~/lib/workspaceNavigation'
 import type { Route } from './+types/app'
 import SidebarToggleIcon from '~/assets/icons/sidebar-toggle.svg?react'
 
@@ -77,11 +79,23 @@ export async function loader() {
   }
 }
 
-export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
-  return loadResourceSnapshot(serverLoader, (
-    ['providers', 'models', 'agentSettings', 'mcps', 'skills', 'searchSettings'] as const
-  ).map((kind) => ({ kind, scope: 'global' })))
+let loaded: Awaited<ReturnType<typeof loader>> | undefined
+
+export async function clientLoader({ request, serverLoader }: Route.ClientLoaderArgs) {
+  try {
+    const data = await loadResourceSnapshot(serverLoader, (
+      ['providers', 'models', 'agentSettings', 'mcps', 'skills', 'searchSettings'] as const
+    ).map((kind) => ({ kind, scope: 'global' })))
+    if (!request.signal.aborted) loaded = data
+    return data
+  } catch (error) {
+    if (loaded && !request.signal.aborted && isNetworkError(error)) return loaded
+    throw error
+  }
 }
+
+// Hydration seeds from SSR data without another network request.
+clientLoader.hydrate = true as const
 
 // Moving between sessions re-ran this whole loader — eight backend calls, six of
 // which (providers/models/agentSettings/global MCPs/global skills/search) are
@@ -132,7 +146,7 @@ export default function AppLayout() {
   const location = useLocation()
 
   const revalidator = useRevalidator()
-  const { revalidate } = revalidator
+  const revalidate = useBackgroundRevalidate()
   useModelChanged(revalidate)
 
   // Every channel above reaches this loader through `revalidate()`, and any of
@@ -239,7 +253,9 @@ export default function AppLayout() {
             className="absolute left-3 top-3 z-10 rounded-lg md:hidden"
           />
 
-          <Outlet />
+          <WorkspaceNavigationProvider>
+            <Outlet />
+          </WorkspaceNavigationProvider>
         </main>
       </div>
     </PresenceProvider>

@@ -1,4 +1,11 @@
 import { dictFor, type Dict } from '~/lib/i18n'
+import type { Session } from '~/lib/types'
+
+export function sessionTitle(dict: Dict, session?: Pick<Session, 'id' | 'title'> | null): string {
+  return !session?.title || session.title === `Session ${session.id.slice(0, 6)}`
+    ? dict.pageTitle.session
+    : session.title
+}
 
 /**
  * Localized document titles, resolved inside route `meta` functions.

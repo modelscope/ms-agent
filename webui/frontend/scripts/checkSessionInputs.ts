@@ -192,6 +192,19 @@ describe('pending input status', () => {
 })
 
 describe('session event replay', () => {
+  it.each([false, true])('exposes session readiness before turn completion, replay: %s', replay => {
+    const session = { type: 'session', content: '', meta: { session_id: 'created', project_id: 'project' } } as AgentChunk
+    const running = { ...initialChatState(), running: true, turn_id: 'task' }
+    const state = reduceConversation(running, replay
+      ? { type: 'snapshot', cursor: 'epoch:2', running: true, turn_id: 'task', history: [], frames: [session] }
+      : { ...chunk(session), cursor: 'epoch:2' })
+    expect(state.sessionCursor).toBe('epoch:2')
+    expect(state.running).toBe(true)
+    expect(state.active).toEqual([])
+    const next = reduceConversation(state, { ...chunk(delivered('initial')), cursor: 'epoch:3' })
+    expect(next.sessionCursor).toBe('epoch:2')
+  })
+
   it('orders multiple steering inputs, preserves notices and deduplicates delivery', () => {
     const { beforeDuplicate, live } = prepareLive()
     expect(beforeDuplicate.active.filter(i => i.message.role === 'user').map(i => i.message.content)).toStrictEqual(['initial', 'steer1', 'steer2'])
@@ -841,6 +854,46 @@ describe('serial input admission', () => {
 })
 
 describe('session model recovery', () => {
+  it('keeps the last rapid thinking choice over older writes and a late loader snapshot', async () => {
+    type Session = Awaited<ReturnType<typeof api.getSession>>
+    const session = (effort: 'auto' | 'off' | 'on'): Session => ({
+      id: 'rapid-thinking', title: '', updated_at: '', model_id: 'model', reasoning_efforts: { model: effort }
+    })
+    const first = deferred<Session>()
+    const latest = deferred<Session>()
+    let saved: 'auto' | 'off' | 'on' = 'auto'
+    vi.stubGlobal('window', new EventTarget())
+    vi.spyOn(api, 'getSession').mockImplementation(async () => session(saved))
+    const put = vi.spyOn(api, 'updateSessionThinking').mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => latest.promise)
+    const selection = createSessionModelState('model', { model: 'auto' }, () => {})
+    const disconnect = selection.connect('rapid-thinking', () => {})
+    try {
+      await selection.ready()
+      const off = selection.setThinking('model', 'off')
+      const on = selection.setThinking('model', 'on')
+      expect(selection.getSnapshot().reasoningEfforts.model).toBe('on')
+      await vi.waitFor(() => expect(put).toHaveBeenCalledOnce())
+      saved = 'off'
+      first.resolve(session(saved))
+      await off
+      expect(selection.getSnapshot().reasoningEfforts.model).toBe('on')
+      saved = 'on'
+      latest.resolve(session(saved))
+      await on
+      selection.captureInitial('rapid-thinking')('model', { model: 'off' })
+      expect(selection.getSnapshot().reasoningEfforts.model).toBe('on')
+      expect(await selection.readySelection()).toEqual({ modelId: 'model', reasoningEffort: 'on' })
+      saved = 'auto'
+      selection.captureInitial('rapid-thinking')('model', { model: 'auto' })
+      await vi.waitFor(() => expect(selection.getSnapshot().reasoningEfforts.model).toBe('auto'))
+    } finally {
+      disconnect()
+      first.resolve(session('off'))
+      latest.resolve(session('on'))
+    }
+  })
+
   it('keeps rollback B over a stale refresh A and accepts a settled authoritative refresh D', async () => {
     type Session = Awaited<ReturnType<typeof api.getSession>>
     const session = (modelId: string) => ({ model_id: modelId, reasoning_efforts: {} }) as Session

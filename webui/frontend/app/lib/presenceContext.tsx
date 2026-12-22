@@ -8,11 +8,12 @@ import {
   useState
 } from 'react'
 import type { ReactNode } from 'react'
-import { useRevalidator } from 'react-router'
+import { UNSAFE_DataRouterContext } from 'react-router'
 import { api } from '~/lib/api'
 import { useOnSessionDone, useOnSessionInputsChanged, useOnSessionStarted } from '~/lib/events'
 import type { SessionInputsStatus } from '~/lib/events'
 import type { Session } from '~/lib/types'
+import { createInitializedRevalidator } from '~/lib/serverEvents'
 
 /**
  * Live running-session state poll.
@@ -58,9 +59,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   const [pending, setPending] = useState<Record<string, Session['pending_status']>>({})
   const pendingRef = useRef(pending)
   const pendingRevision = useRef(0)
-  const revalidator = useRevalidator()
-  const revalidateRef = useRef(revalidator.revalidate)
-  revalidateRef.current = revalidator.revalidate
+  const { router } = useContext(UNSAFE_DataRouterContext)!
   // Sessions this tab just started, with the instant they were marked. Merged
   // into every heartbeat result.
   const optimisticRef = useRef<Map<string, number>>(new Map())
@@ -68,6 +67,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   const beatRef = useRef<() => void>(() => {})
 
   useEffect(() => {
+    const refresh = createInitializedRevalidator(router)
     let alive = true
     let timer = 0
     let requestSequence = 0
@@ -123,7 +123,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
           pendingRef.current = nextPending
           setPending(nextPending)
         }
-        if (changed || pendingChanged) revalidateRef.current()
+        if (changed || pendingChanged) refresh.revalidate()
       } catch {
         // Offline/unreachable backend: keep beating; the next success resyncs.
       } finally {
@@ -142,10 +142,11 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
 
     return () => {
       alive = false
+      refresh.dispose()
       window.clearTimeout(timer)
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [])
+  }, [router])
 
   // A turn was sent from this tab: mark it running now and poll immediately.
   const handleStarted = useCallback((sid: string) => {
