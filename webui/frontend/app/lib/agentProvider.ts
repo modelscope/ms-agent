@@ -1,6 +1,4 @@
-import type { ForkOrigin } from "./types";
-
-import type { ReasoningEffort } from './types';
+import type { ForkOrigin, ReasoningEffort, SessionMessage } from "./types";
 import {
   AbstractChatProvider,
   type TransformMessage,
@@ -98,10 +96,11 @@ export interface ChatFileRef {
 
 /** Request body sent to the backend. */
 /** One segment of a configuration-style message content array. Skills are
- * inline segments (no separate field); the backend parses the array and the
- * session history echoes the same shape back for re-rendering. */
+ * inline, and file segments refer to attachments by path. The backend and
+ * session history echo the same shape back for re-rendering. */
 export type MessageSegment =
   | { type: "text"; text: string }
+  | { type: "file"; path: string }
   | { type: "skill"; id: string; name?: string };
 
 export interface AgentInput {
@@ -916,10 +915,10 @@ export interface HistoryMessage {
   // User turns only: files attached to the message, reconstructed by the
   // backend from the persisted attachment block (with an `exists` flag).
   files?: ChatFileRef[];
-  // User turns only: configuration-style content echo (skill pills + text),
+  // User turns only: content echo (skills, workspace references and text),
   // same segment shape the composer sent (loose backend shape, narrowed in
   // historyToAgentMessages).
-  segments?: { type: "text" | "skill"; text?: string; id?: string; name?: string }[];
+  segments?: SessionMessage["segments"];
   // Assistant turns only: this is the trailing message of a turn that is STILL
   // RUNNING — the rounds it finished are on disk, the rest is still coming over
   // the live stream. A viewer attached to that stream is receiving the same
@@ -949,12 +948,11 @@ export function historyToAgentMessages(
     if (row.partial) msg.partial = true;
     if (row.files && row.files.length > 0) msg.files = row.files;
     if (row.segments && row.segments.length > 0)
-      msg.segments = row.segments.map(
-        (s): MessageSegment =>
-          s.type === "skill"
-            ? { type: "skill", id: s.id ?? "", name: s.name }
-            : { type: "text", text: s.text ?? "" },
-      );
+      msg.segments = row.segments.map((s): MessageSegment => {
+        if (s.type === "file") return { type: "file", path: s.path ?? "" };
+        if (s.type === "skill") return { type: "skill", id: s.id ?? "", name: s.name };
+        return { type: "text", text: s.text ?? "" };
+      });
     if (row.parts && row.parts.length > 0) {
       msg.parts = row.parts.map((part): AgentPart => {
         if (part.kind === "tasks") {

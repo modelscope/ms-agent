@@ -37,10 +37,18 @@ from app.schemas.chat import ChatChunk, ChatRequest
 logger = logging.getLogger("app.ms_agent.chat")
 
 
+def _inline_path(path: str) -> str:
+    # Use a longer code span for filenames containing backticks.
+    if "`" in path:
+        fence = "`" * (1 + max(map(len, re.findall(r"`+", path))))
+        return f"{fence} {path} {fence}"
+    return f"`{path}`"
+
+
 def _content_parts(msg) -> tuple[str, list[str]]:
     """Extract ``(plain_text, skill_ids)`` from a message whose ``content`` is
     either a plain string or a configuration-style segment array
-    (``[{type: text|skill, ...}]``). Legacy ``msg.skills`` ids are merged in
+    (``[{type: text|skill|file, ...}]``). Legacy ``msg.skills`` ids are merged in
     for wire compatibility."""
     if msg is None:
         return "", []
@@ -48,9 +56,26 @@ def _content_parts(msg) -> tuple[str, list[str]]:
     if isinstance(content, str):
         text, ids = content.strip(), []
     else:
-        text = " ".join(
-            s.text for s in content if s.type == "text" and s.text
-        ).strip()
+        if any(s.type == "file" for s in content):
+            # Inline clients keep text verbatim, including spaces around tags.
+            # A skill expands separately and still separates adjacent words.
+            parts = []
+            previous_file = False
+            for segment in content:
+                if segment.type == "text" and not segment.text:
+                    continue
+                if segment.type == "file":
+                    if previous_file:
+                        parts.append(" ")
+                    parts.append(_inline_path(segment.path))
+                else:
+                    parts.append(segment.text if segment.type == "text" else " ")
+                previous_file = segment.type == "file"
+            text = "".join(parts).strip()
+        else:
+            text = " ".join(
+                s.text for s in content if s.type == "text" and s.text
+            ).strip()
         # Candidates for the SDK's find_skill (slug / frontmatter name): the
         # display name the composer sent resolves there; the WebUI asset id
         # (``src::…``) is kept as a fallback candidate.

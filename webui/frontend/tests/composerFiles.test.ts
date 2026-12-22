@@ -42,6 +42,14 @@ describe('workspace references', () => {
     expect(mentionEntries(files, 'docs/ma').map(file => file.path)).toEqual(['docs/match.txt'])
   })
 
+  it('allows another mention of an existing reference even at the attachment limit', () => {
+    const files = prepareWorkspaceReferences(Array.from({ length: 10 }, (_, i) => entry(String(i))), [], 'one').added
+    const again = prepareWorkspaceReferences([entry('0'), entry('new')], files, 'one')
+    expect(again.limited).toBe(true)
+    expect(again.added.map(file => file.path)).toEqual(['0'])
+    expect(again.added[0].slotKeys?.[0]).not.toEqual(files[0].slotKeys?.[0])
+  })
+
   it('deduplicates by path and limits attachments within the current project', () => {
     const existing = Array.from({ length: 8 }, (_, i) => folderToAttached([local('local' + i + '/a.txt')], 'one'))
     const result = prepareWorkspaceReferences([

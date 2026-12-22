@@ -17,7 +17,8 @@ import { PendingInputs } from '~/components/chat/PendingInputs'
 
 it('shows workspace paths and upload names alongside the queued skill', () => {
   const message: PendingInput['request']['message'] = {
-    role: 'user', content: [{ type: 'text', text: 'before' }, { type: 'skill', id: 'writer', name: 'Writer' }],
+    role: 'user', content: [{ type: 'text', text: 'before' }, { type: 'file', path: 'src/config.json' },
+      { type: 'skill', id: 'writer', name: 'Writer' }],
     files: [{ name: 'config.json', path: 'src/config.json', reference: true },
       { name: 'local.txt', path: 'user_files/local.txt' }]
   }
@@ -28,8 +29,8 @@ it('shows workspace paths and upload names alongside the queued skill', () => {
   const html = renderToStaticMarkup(createElement(PendingInputs, {
     sessionId: 'session', inputs: [input], turnId: 'turn', onEdit: vi.fn(), onError: vi.fn()
   }))
-  expect(html).toContain('@src/config.json')
+  expect(html.match(/@src\/config.json/g)).toHaveLength(1)
   expect(html).toContain('local.txt')
   expect(html).not.toContain('@user_files/local.txt')
-  expect(html).toMatch(/before.*\/Writer/)
+  expect(html).toMatch(/before.*@src\/config.json.*\/Writer/)
 })

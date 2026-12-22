@@ -32,6 +32,19 @@ def test_compose_prompt_appends_attached_files_block():
     assert "user_files/b.png" in prompt
 
 
+def test_inline_references_preserve_position_independently_of_attachment_order():
+    parts = [{"type": "text", "text": "将 "}, {"type": "file", "path": "src/note.txt"},
+             {"type": "text", "text": " 复制到 "}, {"type": "file", "path": "my folder"}]
+    files = [ChatFile(name="my folder", path="my folder", reference=True, type="folder"),
+             ChatFile(name="note.txt", path="src/note.txt", reference=True)]
+    prompt = chat._compose_prompt(ChatMessage(role="user", content=parts, files=files))
+    assert prompt.split("\n\n")[0] == "将 `src/note.txt` 复制到 `my folder`"
+    assert prompt.endswith("- my folder\n- src/note.txt")
+    adjacent = [parts[1], parts[3], {"type": "text", "text": "，继续"}]
+    prompt = chat._compose_prompt(ChatMessage(role="user", content=adjacent, files=files))
+    assert prompt.startswith("`src/note.txt` `my folder`，继续")
+
+
 def test_compose_prompt_files_only_turn():
     msg = ChatMessage(role="user",
                       content="",

@@ -157,6 +157,8 @@ export function UserBubble({
   const files = message.files ?? []
   const uploads = files.filter(file => !file.reference)
   const references = files.filter(file => file.reference)
+  const byPath = new Map(references.map(file => [file.path, file]))
+  const inline = new Set(message.segments?.filter(s => s.type === 'file').map(s => s.path))
   return (
     <div className="flex flex-col gap-2" data-msa-msg-key={id}>
       {uploads.length > 0 && (
@@ -168,13 +170,19 @@ export function UserBubble({
       )}
       {(references.length > 0 || message.content || message.segments?.length) ? (
         <div className="whitespace-pre-wrap text-sm leading-[22px]">
-          {references.map(file => <UserFileReference key={file.path} file={file} onOpenFile={onOpenFile} />)}
+          {references.filter(file => !inline.has(file.path)).map(file => <UserFileReference key={file.path} file={file} onOpenFile={onOpenFile} />)}
           {message.segments && message.segments.length > 0
-            ? message.segments.map((seg, i) => seg.type === 'skill' ? (
-              <span key={i} className="msa-inline-reference">/{seg.name || seg.id}</span>
-            ) : (
-              <span key={i}>{seg.text}</span>
-            ))
+            ? message.segments.map((seg, i) => {
+              if (seg.type === 'file') {
+                const file = byPath.get(seg.path)
+                return file
+                  ? <UserFileReference key={i} file={file} onOpenFile={onOpenFile} />
+                  : <span key={i}>@{seg.path}</span>
+              }
+              return seg.type === 'skill'
+                ? <span key={i} className="msa-inline-reference">/{seg.name || seg.id}</span>
+                : <span key={i}>{seg.text}</span>
+            })
             : message.content}
         </div>
       ) : null}

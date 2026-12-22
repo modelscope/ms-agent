@@ -292,6 +292,27 @@ def test_install_update_restore_preserves_binary_disabled_and_local_customizatio
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+async def test_same_name_in_two_source_folders_is_a_choice(setup):
+    service, provider, scope = setup
+    for channel in ('discord', 'telegram'):
+        write_skill(provider.root / channel, 'access', channel)
+    preview = await service.inspect_source(scope, 'source')
+    choices = [c for c in preview.candidates if c.name == 'access']
+    assert len(choices) == 2 and all(c.conflict is None for c in choices)
+    with pytest.raises(SkillManagementError) as exc:
+        await service.prepare_install(scope, preview.id, [c.id for c in choices])
+    assert exc.value.code == 'NAME_CONFLICT'
+    plan = await service.prepare_install(scope, preview.id, [choices[1].id])
+    assert plan.items[0].source.subdir == choices[1].subdir
+    await service.apply_plan(plan.id, request_id='choose')
+    again = await service.inspect_source(scope, 'source')
+    assert {c.subdir: c.conflict for c in again.candidates if c.name == 'access'} == {
+        choices[0].subdir: 'NAME_CONFLICT',
+        choices[1].subdir: 'ALREADY_INSTALLED',
+    }
+
+
 def test_install_multi_select_and_partial_conflict_retry(setup):
 
     async def run():

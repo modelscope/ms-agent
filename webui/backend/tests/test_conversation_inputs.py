@@ -1209,6 +1209,8 @@ def test_input_action_body_validation_and_bounds(client):
     assert client.post('/api/chat/inputs', json={
         'session_id': sid, 'input_id': 'bad', 'delivery': 'unknown',
         'message': {'role': 'user', 'content': 'hello'}}).status_code == 422
+    unmatched = send(client, 'unmatched', sid, [{'type': 'file', 'path': 'not-attached.txt'}])
+    assert unmatched.status_code == 422 and 'not-attached.txt' not in unmatched.text
 
 
 def test_promote_api_active_preserves_id_and_only_changes_target(client, monkeypatch):

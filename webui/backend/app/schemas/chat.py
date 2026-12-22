@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from app.schemas.model import ReasoningEffort
 
 
@@ -35,15 +35,30 @@ class ContentSegment(BaseModel):
     name: str = ""  # type == "skill": display name the user saw (e.g. slug)
 
 
+class FileSegment(BaseModel):
+    """Position of a workspace reference. Its metadata lives in files."""
+    type: Literal["file"]
+    path: str = Field(min_length=1)
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant", "system"]
     # Configuration-style content: a plain string, or an ordered segment array
-    # (text + inline skill invocations — no separate skills field needed).
-    content: str | list[ContentSegment] = ""
+    # (text, inline skills and workspace references).
+    content: str | list[ContentSegment | FileSegment] = ""
     files: list[ChatFile] = Field(default_factory=list)
     # Deprecated: legacy structured skill ids. Prefer inline
     # ``{"type": "skill"}`` segments in ``content``.
     skills: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_references(self):
+        if isinstance(self.content, list):
+            paths = {file.path for file in self.files if file.reference}
+            for part in self.content:
+                if isinstance(part, FileSegment) and part.path not in paths:
+                    raise ValueError("Missing workspace reference.")
+        return self
 
 
 class ChatRequest(BaseModel):

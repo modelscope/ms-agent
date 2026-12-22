@@ -24,24 +24,26 @@ import '~/components/common/InlineReference.css'
 import './PendingInputs.css'
 
 function PendingInputMessage({ message }: { message: PendingInput['request']['message'] }) {
+  const inline = new Set(Array.isArray(message.content)
+    ? message.content.filter(s => s.type === 'file').map(s => s.path) : [])
   // Clip without a formatting context so the inline-block retains its text baseline.
   return (
     <div className="pi-message line-clamp-2 whitespace-pre-wrap leading-[22px]">
-      {message.files?.map((file) => (
+      {message.files?.filter(file => !file.reference || !inline.has(file.path)).map((file) => (
         <span key={file.path} title={file.path}
           className={`msa-inline-reference${file.reference ? '' : ' pi-upload'}`}>
           <span className="block overflow-clip whitespace-nowrap text-ellipsis">{file.reference ? `@${file.path}` : file.name}</span>
         </span>
       ))}
-      {typeof message.content === 'string' ? message.content : message.content.map((segment, index) =>
-        segment.type === 'text' ? (
-          <span key={index}>{segment.text}</span>
-        ) : (
-          <span key={index} className="msa-inline-reference" title={segment.name || segment.id}>
-            <span className="block overflow-clip whitespace-nowrap text-ellipsis">/{segment.name || segment.id}</span>
+      {typeof message.content === 'string' ? message.content : message.content.map((segment, index) => {
+        if (segment.type === 'text') return <span key={index}>{segment.text}</span>
+        const name = segment.type === 'file' ? segment.path : segment.name || segment.id
+        return (
+          <span key={index} className="msa-inline-reference" title={name}>
+            <span className="block overflow-clip whitespace-nowrap text-ellipsis">{segment.type === 'file' ? '@' : '/'}{name}</span>
           </span>
         )
-      )}
+      })}
     </div>
   )
 }
@@ -159,6 +161,7 @@ export function PendingInputs({
     [displayedInputs, inputs, visibleInputs, reorderable, dragPreview, disabled, compact]
   )
   const held = visibleInputs.some((item) => item.held)
+  const promoteLabel = turnId ? t.followUp.steer : t.home.send
   const locked = disabled || busy || !sessionId || !inputs.length
   const act = async (action: () => Promise<unknown>) => {
     if (disabled || !sessionId || acting.current) return false
@@ -462,12 +465,12 @@ export function PendingInputs({
                   </div>
                 </div>
                 <div className="pi-actions flex items-center gap-2 text-msa-text-3">
-                  <Tooltip title={t.followUp.insert}>
+                  <Tooltip title={promoteLabel}>
                     <IconButton
                       size="sm"
                       disabled={locked || !item.revision || promoteDisabled}
                       className="text-msa-text-3"
-                      aria-label={t.followUp.insert}
+                      aria-label={promoteLabel}
                       icon={<InsertIcon className="text-base" />}
                       onClick={() =>
                         void act(async () => {

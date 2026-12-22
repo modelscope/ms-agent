@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 import os
 import shutil
 import tempfile
+import time
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -24,6 +28,8 @@ class ProjectManager:
     META_DIR = '.ms_agent'
     LEGACY_META_DIR = '.ms-agent'
     META_FILE = 'project.json'
+    _DELETE_PREFIX = '.deleting-ms-agent-'
+    _active_stages: set[Path] = set()  # The projects lock is reentrant.
 
     def _meta_file(self, project_id: str) -> Path:
         """Project meta path — new ``.ms_agent`` first, legacy ``.ms-agent`` if
@@ -52,6 +58,7 @@ class ProjectManager:
     @locked(lambda self: self._projects_root)
     def initialize(self) -> None:
         """Prepare first-use storage; never recreate lost project metadata."""
+        self._recover_staged_deletes()
         marker = JSONFileStore(self._base / '.projects.initialized')
         project = self.get(DEFAULT_PROJECT_ID)
         if project is None:
@@ -172,7 +179,7 @@ class ProjectManager:
         from ms_agent.project.paths import project_key
 
         work_dir = str(Path(os.path.expanduser(path)).resolve())
-        existing = self.find_by_path(work_dir)
+        existing = self.find_for_open(work_dir)
         if existing is not None:
             return existing
         project_id = project_key(work_dir)
@@ -187,6 +194,20 @@ class ProjectManager:
         self._init_project_dirs(project, init_workspace=False)
         self._save_meta(project)
         return project
+
+    @locked(lambda self, *args, **kwargs: self._projects_root)
+    def find_for_open(self, path: str) -> Project | None:
+        """Resolve interrupted unregisters before reusing a mount's stable ID."""
+        from ms_agent.project.paths import project_key
+
+        # create(path=...) uses a random ID. Match the registered path as
+        # well as checking the stable ID used by open_folder().
+        self._recover_staged_deletes(opening=Path(path).expanduser().resolve())
+        existing = self.find_by_path(path)
+        project_id = project_key(path)
+        if existing is None and (self.has_pending_delete(project_id) or self.get(project_id)):
+            raise FileExistsError('Project registration already exists')
+        return existing
 
     def get(self, project_id: str) -> Project | None:
         store = self._meta_store(project_id)
@@ -290,13 +311,141 @@ class ProjectManager:
                 with file_lock(self._projects_root):
                     yield self.get(project_id)
 
-    def delete(self, project_id: str) -> None:
+    def _delete_prefix(self, project_id: str) -> str:
+        # Mounted folder IDs may already be at the filesystem name limit.
+        return self._DELETE_PREFIX + hashlib.sha256(project_id.encode()).hexdigest() + '-'
+
+    def has_pending_delete(self, project_id: str) -> bool:
+        return any((stage / 'pending').exists() for stage in
+                   self._projects_root.glob(self._delete_prefix(project_id) + '*'))
+
+    def _staged_project(self, directory: Path) -> tuple[str, str]:
+        meta = self._meta_file(str(directory.relative_to(self._projects_root)))
+        if directory.is_symlink() or meta.parent.is_symlink() or meta.is_symlink():
+            raise ValueError('Linked project metadata')
+        record = JSONFileStore(meta).read()
+        pid = record.get('id')
+        path = record.get('path')
+        if (not isinstance(pid, str) or not pid or Path(pid).name != pid
+                or pid in ('.', '..', DEFAULT_PROJECT_ID)
+                or not directory.parent.name.startswith(self._delete_prefix(pid))
+                or not isinstance(path, str) or not path):
+            raise ValueError('Invalid staged project')
+        return pid, path
+
+    def _recover_staged_deletes(self, *, opening: Path | None = None) -> None:
+        # Both startup and re-opening a mount hold the projects lock.
+        for stage in self._projects_root.glob(self._DELETE_PREFIX + '*'):
+            if stage in self._active_stages or stage.is_symlink() or not stage.is_dir():
+                continue
+            pending = stage / 'pending'
+            if not pending.is_dir():
+                if opening is None and (stage / 'committed').is_dir():
+                    self._purge_committed(stage)
+                continue
+            matched = False
+            try:
+                pid, path = self._staged_project(pending)
+                if opening is not None:
+                    if Path(path).expanduser().resolve() != opening:
+                        continue
+                    matched = True
+                target = self._projects_root / pid
+                if target.exists() or target.is_symlink():
+                    raise FileExistsError(target)
+                pending.rename(target)
+                stage.rmdir()
+            except (OSError, ValueError) as exc:
+                if matched:
+                    raise FileExistsError('Cannot recover the existing project') from exc
+                logging.getLogger(__name__).warning(
+                    'Inspect interrupted project deletion at %s', stage, exc_info=True)
+
+    @contextmanager
+    def staged_delete(self, project_id: str, *,
+                      on_rollback: Callable[[], None] | None = None):
+        """Detach managed storage and roll it back if related metadata fails.
+
+        The wrapper keeps staged projects out of list() on the same filesystem.
+        Never move the user's mounted workspace (project.path).
+        """
         with self.deleting(project_id) as project:
             if project is None:
+                yield None
                 return
-            project_dir = self._projects_root / project_id
-            if project_dir.exists():
-                shutil.rmtree(project_dir)
+            source = self._projects_root / project_id
+            if (source.is_symlink() or source.parent != self._projects_root
+                    or source.name != project.id):
+                raise ValueError('Invalid project storage directory')
+            if self.has_pending_delete(project.id):
+                raise FileExistsError('An interrupted project deletion needs recovery')
+            stage = Path(tempfile.mkdtemp(
+                prefix=self._delete_prefix(project.id), dir=self._projects_root))
+            self._active_stages.add(stage)
+            pending = stage / 'pending'
+            try:
+                source.rename(pending)
+                yield project
+                # Publish the decision before releasing the lock. A crash
+                # during recursive cleanup must never revive a partial tree.
+                pending.rename(stage / 'committed')
+            except BaseException:
+                if pending.exists():
+                    if source.exists() or source.is_symlink():
+                        raise FileExistsError(f'Recover project manually from {pending}')
+                    pending.rename(source)
+                    # Restore related metadata before letting another writer in.
+                    if on_rollback is not None:
+                        on_rollback()
+                if not (stage / 'committed').exists():
+                    stage.rmdir()
+                raise
+            finally:
+                self._active_stages.discard(stage)
+
+        # Release all open locks inside the project before removing their files.
+        self._purge_committed(stage)
+
+    def _purge_committed(self, stage: Path) -> None:
+        """Serialize cleanup with startup and never sweep unverified directories."""
+        committed = stage / 'committed'
+        marker = stage / 'purging.json'
+        try:
+            with file_lock(stage, directory=True, timeout=0):
+                pending = stage / 'pending'
+                if (stage.is_symlink() or committed.is_symlink() or marker.is_symlink()
+                        or not committed.is_dir() or pending.is_symlink() or pending.exists()):
+                    return
+                # A partial rmtree can remove project.json first. Remember which
+                # directory we verified, outside the tree being removed.
+                info = committed.stat()
+                owner = {'stage': stage.name, 'dev': info.st_dev, 'ino': info.st_ino}
+                if marker.exists():
+                    record = JSONFileStore(marker).read()
+                    pid = record.pop('id', None)
+                    if (not isinstance(pid, str) or not stage.name.startswith(self._delete_prefix(pid))
+                            or record != owner):
+                        return
+                else:
+                    pid, _ = self._staged_project(committed)
+                    JSONFileStore(marker).write({**owner, 'id': pid})
+                for attempt in range(2):
+                    try:
+                        shutil.rmtree(committed)
+                        break
+                    except OSError:
+                        if attempt:
+                            raise
+                        time.sleep(0.1)
+                marker.unlink()
+                stage.rmdir()
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning(
+                'Could not purge deleted project at %s', stage, exc_info=True)
+
+    def delete(self, project_id: str) -> None:
+        with self.staged_delete(project_id):
+            pass
 
     def get_default_project(self) -> Project:
         project = self.get(DEFAULT_PROJECT_ID)

@@ -108,10 +108,11 @@ export interface SessionMessage {
   // Configuration-style content echo (user rows only): same segment shape the
   // composer sends, rebuilt by the backend so skill pills re-render on replay.
   segments?: {
-    type: 'text' | 'skill'
+    type: 'text' | 'skill' | 'file'
     text?: string
     id?: string
     name?: string
+    path?: string
   }[]
 }
 
