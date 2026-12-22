@@ -19,7 +19,6 @@ import { HtmlPreview } from '~/components/common/HtmlPreview'
 import { Markdown } from '~/components/common/Markdown'
 import { docKindFor, languageFor } from '~/lib/editorLanguage'
 import { extensionOf, mediaKindFor } from '~/lib/mediaKind'
-import { makeRefResolver } from '~/lib/previewRefs'
 import { ScrollArea } from '~/components/common/ScrollArea'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import type { FolderTreeActions } from '~/components/common/FolderTree'
@@ -412,17 +411,6 @@ export function SessionRightRail({
   // DISK — it has to reload whenever that changes, ours or anyone else's write.
   const [diskRevision, setDiskRevision] = useState(0)
   useEffect(() => setDiskRevision((n) => n + 1), [fileContent])
-  // Relative references inside a rendered markdown file point at its neighbours
-  // in the workspace, not at anything under the current route.
-  const previewRefs = useMemo(
-    () =>
-      selectedFile
-        ? makeRefResolver(selectedFile, (path) =>
-            api.workspaceFileRawUrl(project.id, path)
-          )
-        : undefined,
-    [project.id, selectedFile]
-  )
 
   // Everything holding text that is not on disk: the parked buffers plus the open
   // one, if it has been edited.
@@ -1655,7 +1643,8 @@ export function SessionRightRail({
                         <Markdown
                           content={draft}
                           frontmatter
-                          resolveRef={previewRefs}
+                          file={{ projectId: project.id, path: selectedFile }}
+                          onOpenFile={selectPath}
                         />
                       </div>
                     ) : previewKind === 'text' &&
