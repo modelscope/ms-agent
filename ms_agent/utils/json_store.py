@@ -7,14 +7,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from ms_agent.utils.atomic_file import atomic_write_json
+from ms_agent.utils.atomic_file import atomic_write_json, retry_file_access
 from ms_agent.utils.file_lock import file_lock
 
 
 def read_json(path: str | Path) -> dict[str, Any]:
     path = Path(path)
     try:
-        with path.open(encoding='utf-8') as stream:
+        with retry_file_access(lambda: path.open(encoding='utf-8')) as stream:
             data = json.load(stream)
     except FileNotFoundError:
         return {}
