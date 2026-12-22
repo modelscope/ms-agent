@@ -11,6 +11,16 @@ vi.mock('~/lib/imageDelivery', () => ({ useImageDelivery: () => new Map() }))
 vi.mock('antd', () => ({ Tooltip: ({ children }: { children: React.ReactNode }) => children }))
 vi.mock('~/components/common/FileCard', () => ({ FileCard: () => null }))
 
+it('replays inline references exactly once in text order', () => {
+  const [message] = historyToAgentMessages([{ role: 'user', content: 'read note', files: [
+    { name: 'note', path: 'docs/note', reference: true, exists: true }
+  ], segments: [{ type: 'text', text: 'read ' }, { type: 'file', path: 'docs/note' },
+    { type: 'text', text: ' first' }] }])
+  const html = renderToStaticMarkup(createElement(UserBubble, { message, onOpenFile: vi.fn() }))
+  expect(html.match(/@docs\/note/g)).toHaveLength(1)
+  expect(html).toMatch(/read .*@docs\/note.* first/)
+})
+
 it('replays explicit references as paths and disables deleted ones', () => {
   const [message] = historyToAgentMessages([{ role: 'user', content: 'read', files: [
     { name: 'picked.txt', path: 'user_files/picked.txt', reference: true, exists: true },

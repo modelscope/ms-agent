@@ -1,10 +1,11 @@
 """Projects adapter — ProjectManager + sidecar (description / auto-attach)."""
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from ms_agent.utils.file_lock import file_lock, locked
 
-from app.backends.errors import BadRequest, NotFound
+from app.backends.errors import BadRequest, Conflict, NotFound
 from app.backends.ms_agent import sidecar
 from app.backends.ms_agent.common import home, pm
 from app.backends.ms_agent.mapping import _memory_backend, project_to_schema
@@ -68,8 +69,12 @@ def create_project(body: ProjectCreate) -> Project:
         mem_backend = "file"
 
     if body.local_path:
-        existing = manager.find_by_path(body.local_path)
+        try:
+            existing = manager.find_for_open(body.local_path)
+        except FileExistsError as exc:
+            raise Conflict() from exc
         if existing is not None:
+            sidecar.reconcile_project_drops(manager)
             return project_to_schema(existing)
         # "use an existing folder": path is identity, dedups on reopen.
         proj = manager.open_folder(
@@ -213,16 +218,25 @@ def delete_project(pid: str) -> None:
     manager = pm()
     if _is_default(pid):
         raise BadRequest("The default project cannot be deleted.")
+    staged = False
+
+    def restore_metadata():
+        if staged:
+            sidecar.reconcile_project_drops(manager)
+
     try:
-        # SDK admission owns lifecycle/content gates BEFORE project metadata.
-        # Keep index and sidecar cleanup in that same deletion transaction.
-        with manager.deleting(pid) as proj:
+        with manager.staged_delete(pid, on_rollback=restore_metadata) as proj:
             if proj is None:
                 raise NotFound("Project not found.")
-            manager.delete(pid)  # removes the project dir incl. its sessions
+            # A project release also invalidates its runtime scope.
             skill_index.release(f"project:{pid}")
-            skill_index.release(f"runtime:{pid}")
-            sidecar.drop("projects", pid)
-            sidecar.drop("memory", pid)
+            staged = sidecar.stage_project_drop(proj)
     except SkillManagementError as exc:
         raise HTTPException(409, str(exc)) from exc
+    if staged:
+        try:
+            sidecar.reconcile_project_drops(manager)
+        except (OSError, ValueError):
+            # Only a committed delete may defer cleanup to startup.
+            logging.getLogger(__name__).warning(
+                "Project metadata cleanup deferred to startup", exc_info=True)

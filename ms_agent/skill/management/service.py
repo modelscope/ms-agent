@@ -495,7 +495,6 @@ class SkillManagementService:
             for skill in loader.discover_skills(str(path)).values()
         ]
         candidates = []
-        seen = set()
         for skill in rows:
             metadata = loader.parser.parse_yaml_frontmatter(
                 skill.content) or {}
@@ -507,24 +506,17 @@ class SkillManagementService:
                     == root else skill.skill_path.name)).strip()
             description = str(metadata.get('description') or display_name)
             name = skill_directory_name(display_name)
-            conflict = self._conflict(scope, name, display_name, source)
-            if name in seen:
-                conflict = 'NAME_CONFLICT'
-            seen.add(name)
+            # Same-name candidates are alternatives. Only the target can
+            # block a candidate here. The plan enforces one choice per ID.
+            subdir = skill.skill_path.relative_to(root).as_posix()
+            conflict = self._conflict(scope, name, display_name,
+                                      replace(source, subdir=subdir))
             version = str(skill.version or '')
             candidates.append(
                 SourceCandidate(
-                    _id(), display_name, description,
-                    skill.skill_path.relative_to(root).as_posix(), name,
+                    _id(), display_name, description, subdir, name,
                     version if version not in ('', 'latest') else None,
                     conflict))
-        counts = {}
-        for candidate in candidates:
-            counts[candidate.runtime_skill_id] = counts.get(
-                candidate.runtime_skill_id, 0) + 1
-        for candidate in candidates:
-            if counts[candidate.runtime_skill_id] > 1:
-                candidate.conflict = 'NAME_CONFLICT'
         if not candidates:
             raise SkillManagementError('SKILL_NOT_FOUND',
                                        'No Skill was found at this location.')
@@ -544,9 +536,11 @@ class SkillManagementService:
         tree = self.tree(scope)
         if (tree / runtime_id).exists():
             for row in self.installations(scope).values():
-                if (row['runtime_skill_id'] == runtime_id and source
-                        and ManagedSource(**row['source']).identity
-                        == source.identity):
+                if not source or row['runtime_skill_id'] != runtime_id:
+                    continue
+                installed = ManagedSource(**row['source'])
+                if (installed.identity == source.identity
+                        and Path(installed.subdir) == Path(source.subdir)):
                     return 'ALREADY_INSTALLED'
             return 'NAME_CONFLICT'
         from ms_agent.skill.sources import SkillSourceType, parse_skill_source

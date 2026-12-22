@@ -240,11 +240,14 @@ async def _validation_exception_handler(
     message = "Please check your input and try again."
     if errors:
         message = _friendly_validation_message(errors[0])
-    # Keep the raw error list in `data` for debugging / field-level UIs.
-    # Validation input can contain a submitted credential, including an entire
-    # malformed body. Field locations/types suffice for client diagnostics.
-    safe_errors = [{key: value for key, value in error.items() if key != "input"}
-                   for error in errors]
+    # Never echo input (which may include credentials) or a validator's
+    # exception in ctx.error. Exception objects are not JSON serializable.
+    safe_errors = []
+    for error in errors:
+        detail = {key: value for key, value in error.items() if key != "input"}
+        if "error" in (detail.get("ctx") or {}):
+            detail.pop("ctx")
+        safe_errors.append(detail)
     return error_response(422, message, data=safe_errors)
 
 

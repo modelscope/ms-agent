@@ -29,7 +29,7 @@ import type {
   WorkspaceFile
 } from '~/lib/types'
 import { FileCard, FileTypeIcon, fileToAttached } from './FileCard'
-import { folderToAttached, MAX_COMPOSER_FILES, prepareWorkspaceReferences, syncWorkspaceFiles, uploadComposerFile, workspaceFileSlot, type ComposerFile } from '~/lib/composerFiles'
+import { combineFiles, folderToAttached, MAX_COMPOSER_FILES, prepareWorkspaceReferences, syncWorkspaceFiles, uploadComposerFile, workspaceFileSlot, type ComposerFile } from '~/lib/composerFiles'
 import { FileMentionPicker } from './FileMentionPicker'
 import { IconButton } from './IconButton'
 import { StableSender } from './StableSender'
@@ -105,7 +105,7 @@ interface ComposerProps {
   onSubmit: (
     text: string,
     files?: ChatFileRef[],
-    /** Ordered configuration-style segments (text + skill pills) exactly as
+    /** Ordered segments (text, references and skill pills) exactly as
      * laid out in the input — present only when at least one pill was used. */
     segments?: MessageSegment[],
     modelId?: string,
@@ -668,7 +668,7 @@ export function Composer({
   useEffect(() => {
     if (uploadProject.current === effectiveProjectId) return
     uploadProject.current = effectiveProjectId
-    const alive = new Set(draftSnapshot.current.files.filter(file => file.projectId === effectiveProjectId).map(file => file.slotKey))
+    const alive = new Set(draftSnapshot.current.files.filter(file => file.projectId === effectiveProjectId).flatMap(file => file.slotKeys ?? []))
     const slots = senderRef.current?.getValue()?.slotConfig ?? []
     const next = slots.filter(slot => slot.type !== 'tag' || !slot.key?.startsWith('workspace-') || alive.has(slot.key))
     if (next.length !== slots.length) {
@@ -873,23 +873,26 @@ export function Composer({
       url: f.url,
       size: f.byte,
       type: f.type,
-      reference: !!f.slotKey
+      reference: !!f.slotKeys
     }))
-    // Rebuild the ORDERED segments from the editable area's document-order
-    // slot structure (free text nodes interleaved with skill pills) — the
-    // flat (text, ids) pair would lose the interleaving.
+    // Keep the attachment array in image-delivery order. Slots carry the
+    // independent order of text, workspace references and skill pills.
     const slotCfg = senderRef.current?.getValue()?.slotConfig ?? []
     const segments: MessageSegment[] = []
+    const hasReferences = ready.some(file => file.slotKeys)
     for (const node of slotCfg) {
       if (node.type === 'text') {
-        const t = String((node as { value?: unknown }).value ?? '').trim()
-        if (t) segments.push({ type: 'text', text: t })
+        const raw = String(node.value ?? '')
+        const text = hasReferences ? raw : raw.trim()
+        if (text) segments.push({ type: 'text', text })
       } else if (node.type === 'tag') {
-        const pick = pickedSkills.find((p) => p.key === node.key)
+        const file = ready.find(f => node.key && f.slotKeys?.includes(node.key))
+        if (file?.path) segments.push({ type: 'file', path: file.path })
+        const pick = pickedSkills.find(p => p.key === node.key)
         if (pick) segments.push({ type: 'skill', id: pick.id, name: pick.name })
       }
     }
-    const hasSkill = segments.some((s) => s.type === 'skill')
+    const inline = segments.some(s => s.type !== 'text') ? segments : undefined
     const originalKey = draftKey ?? sessionId
     const sentDraft: ComposerDraft = { text: value, slots: slotCfg, skills: pickedSkills, files, delivery: draftDelivery }
     submitting.current = true
@@ -930,11 +933,11 @@ export function Composer({
         recover()
         return
       }
-      await onSubmit(text, refs, hasSkill ? segments : undefined, selection.modelId, selection.reasoningEffort,
+      await onSubmit(text, refs, inline, selection.modelId, selection.reasoningEffort,
         contextBusy || contextStopping ? 'queue' : draftDelivery ?? settings?.follow_up_behavior ?? 'queue')
     } catch (error) {
       recover()
-      if (isCurrent()) onError(error, { role: 'user', content: hasSkill ? segments : text, files: refs })
+      if (isCurrent()) onError(error, { role: 'user', content: inline ?? text, files: refs })
     }
   }
 
@@ -1012,8 +1015,8 @@ export function Composer({
     const { added, limited } = prepareWorkspaceReferences(entries, files, effectiveProjectId)
     if (limited) message.warning(t.home.maxFilesReached)
     if (!added.length) return
-    senderRef.current.insert(added.map(workspaceFileSlot), position)
-    setFiles(prev => [...prev, ...added])
+    senderRef.current.insert(added.map(file => workspaceFileSlot(file, file.slotKeys![0])), position)
+    setFiles(prev => combineFiles([...prev, ...added]))
     senderRef.current.focus()
   }
 
@@ -1025,7 +1028,7 @@ export function Composer({
   useEffect(() => { setWorkspaceDragging(false) }, [effectiveProjectId, preparing, attachable])
 
   const isMaxFiles = files.length >= MAX_FILES
-  const uploadedFiles = files.filter(file => !file.slotKey)
+  const uploadedFiles = files.filter(file => !file.slotKeys)
 
   const removeFile = (id: string) => {
     setFiles((prev) => prev.filter((f) => f.id !== id))
@@ -1036,7 +1039,7 @@ export function Composer({
   // area is truly empty — no text AND no skill pills — so pill backspacing (the
   // Sender's own handling) is never pre-empted.
   const backspaceRemovesFile =
-    draft === '' && pickedSkills.length === 0 && !files.some(file => file.slotKey) && uploadedFiles.length > 0
+    draft === '' && pickedSkills.length === 0 && !files.some(file => file.slotKeys) && uploadedFiles.length > 0
   const removeLastFile = () => {
     setFiles((prev) => prev.slice(0, -1))
   }
@@ -1260,6 +1263,10 @@ export function Composer({
           <FileMentionPicker key={`${draftKey ?? sessionId}:${effectiveProjectId}`}
             senderRef={senderRef} projectId={effectiveProjectId}
             disabled={!attachable || preparing} atLimit={isMaxFiles}
+            canPickWorkspace={entry => {
+              const existing = files.find(f => f.projectId === effectiveProjectId && f.path === entry.path)
+              return entry.project_id === effectiveProjectId && (existing ? !!existing.slotKeys : !isMaxFiles)
+            }}
             onOpen={closeSuggestions} onPickWorkspace={entry => pickWorkspaceFiles([entry])}
             onPickExternal={kind => (kind === 'file' ? fileInputRef : folderInputRef).current?.click()}>
           <div onKeyDown={handleSuggestionKeyDown}>

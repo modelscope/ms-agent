@@ -1,5 +1,5 @@
 import type { SlotConfigType } from '@ant-design/x/es/sender'
-import { workspaceFileSlot, type ComposerFile } from '~/lib/composerFiles'
+import { combineFiles, workspaceFileSlot, type ComposerFile } from '~/lib/composerFiles'
 import type { AgentInput } from '~/lib/agentProvider'
 
 export interface ComposerDraft {
@@ -14,20 +14,34 @@ export function draftFromMessage(message: AgentInput['message']): ComposerDraft 
   const segments = typeof message.content === 'string'
     ? [{ type: 'text' as const, text: message.content }] : message.content
   const skills: ComposerDraft['skills'] = []
-  const slots: SlotConfigType[] = segments.map(segment => {
-    if (segment.type === 'text') return { type: 'text', value: segment.text }
-    const key = `skill-${crypto.randomUUID()}`
-    const name = segment.name || segment.id
-    skills.push({ key, id: segment.id, name })
-    return { type: 'tag', key, props: { label: `/${name}`, value: segment.id }, formatResult: () => '' }
-  })
-  const files: ComposerFile[] = (message.files ?? []).map(file => ({
+  const files = combineFiles((message.files ?? []).map(file => ({
     id: crypto.randomUUID(), file: new File([], file.name), name: file.name,
     byte: file.size ?? 0, type: file.type ?? 'file', status: 'done',
     path: file.path, url: file.url, src: file.url,
-    slotKey: file.reference ? `workspace-${crypto.randomUUID()}` : undefined
-  }))
-  slots.push(...files.filter(file => file.slotKey).map(workspaceFileSlot))
+    slotKeys: file.reference ? [] : undefined
+  })))
+  const references = new Map(files.filter(file => file.slotKeys).map(file => [file.path, file]))
+  const slots: SlotConfigType[] = []
+  const addReference = (file: ComposerFile) => {
+    const key = `workspace-${crypto.randomUUID()}`
+    file.slotKeys!.push(key)
+    slots.push(workspaceFileSlot(file, key))
+  }
+  for (const segment of segments) {
+    if (segment.type === 'text') {
+      slots.push({ type: 'text', value: segment.text })
+    } else if (segment.type === 'file') {
+      const file = references.get(segment.path)
+      if (file) addReference(file)
+    } else {
+      const key = `skill-${crypto.randomUUID()}`
+      const name = segment.name || segment.id
+      skills.push({ key, id: segment.id, name })
+      slots.push({ type: 'tag', key, props: { label: `/${name}`, value: segment.id }, formatResult: () => '' })
+    }
+  }
+  // Older queued messages have no positions for workspace references.
+  for (const file of references.values()) if (!file.slotKeys?.length) addReference(file)
   return {
     text: segments.map(segment => segment.type === 'text' ? segment.text : '').join(''),
     slots,
@@ -50,7 +64,7 @@ export function mergeComposerDrafts(current: ComposerDraft | undefined, incoming
     text: current.text + separator + incoming.text,
     slots: [...slots(current), ...(separator ? [{ type: 'text' as const, value: separator }] : []), ...slots(incoming)],
     skills: [...current.skills, ...incoming.skills],
-    files: [...current.files, ...incoming.files],
+    files: combineFiles([...current.files, ...incoming.files]),
     delivery: incoming.delivery ?? current.delivery
   }
 }

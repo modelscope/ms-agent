@@ -39,6 +39,52 @@ def _new_project(name: str) -> str:
     return create_project(ProjectCreate(name=name)).id
 
 
+def test_failed_project_metadata_write_keeps_workspace_for_retry(monkeypatch):
+    from app.backends.ms_agent import projects, sidecar
+
+    pid = _new_project("delete-retry")
+    workspace.save_upload(pid, "note.txt", b"keep me")
+    sidecar.put("memory", pid, ["saved"])
+    with monkeypatch.context() as patch:
+        def unwritable(*args, **kwargs):
+            raise PermissionError("read-only metadata directory")
+        patch.setattr(sidecar, "atomic_write_json", unwritable)
+        with pytest.raises(PermissionError):
+            projects.delete_project(pid)
+    assert workspace.get_file(pid, "note.txt").content == "keep me"
+    assert sidecar.get("memory", pid) == ["saved"]
+    projects.delete_project(pid)
+    assert projects.pm().get(pid) is None
+    assert sidecar.get("projects", pid) is sidecar.get("memory", pid) is None
+
+
+def test_reopening_interrupted_mount_restores_original_registration(tmp_path, monkeypatch):
+    from app.backends.ms_agent import projects, sidecar
+
+    bootstrap()
+    folder = tmp_path / "mounted"
+    folder.mkdir()
+    body = ProjectCreate(name="old", local_path=str(folder), description="keep")
+    project = create_project(body)
+    # Simulate a process exiting before commit, leaving both journals behind.
+    rename = Path.rename
+
+    def block_rollback(path, dest):
+        if path.name == "pending":
+            raise PermissionError("busy")
+        return rename(path, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", block_rollback)
+        with pytest.raises(PermissionError):
+            projects.delete_project(project.id)
+    reopened = create_project(ProjectCreate(name="new", local_path=str(folder)))
+    assert (reopened.created_at, reopened.description) == (project.created_at, "keep")
+    assert not sidecar.section("pending_project_deletes")
+    projects.delete_project(project.id)
+    assert folder.is_dir()
+
+
 def test_upload_text_roundtrips_content_and_type():
     pid = _new_project("ws-text")
     body = "hello\nworld\n"

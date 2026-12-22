@@ -16,12 +16,13 @@ interface Props {
   disabled: boolean
   atLimit: boolean
   onOpen: () => void
+  canPickWorkspace?: (file: WorkspaceFile) => boolean
   onPickWorkspace: (file: WorkspaceFile) => void
   onPickExternal: (kind: 'file' | 'folder') => void
 }
 
 export function FileMentionPicker({ children, senderRef, projectId, disabled, atLimit,
-  onOpen, onPickWorkspace, onPickExternal }: Props) {
+  onOpen, canPickWorkspace, onPickWorkspace, onPickExternal }: Props) {
   const { t } = useT()
   const id = useId()
   const [query, setQuery] = useState<string | null>(null)
@@ -100,9 +101,11 @@ export function FileMentionPicker({ children, senderRef, projectId, disabled, at
     setQuery('')
     setIndex(0)
   }
+  const canSelect = (option: typeof options[number]) =>
+    !!projectId && (option.file && canPickWorkspace ? canPickWorkspace(option.file) : !atLimit)
   const select = (picked: number) => {
     const option = options[picked]
-    if (!option || atLimit || !projectId || !replaceQuery('')) return
+    if (!option || !canSelect(option) || !replaceQuery('')) return
     close()
     if (option.external) onPickExternal(option.external)
     else if (option.file) onPickWorkspace(option.file)
@@ -127,11 +130,12 @@ export function FileMentionPicker({ children, senderRef, projectId, disabled, at
       <div ref={list} id={id} role="listbox" aria-label={t.home.fileReferences}
         className="max-h-64 overflow-y-auto overscroll-contain">
         {options.map((option, position) => {
+          const selectable = canSelect(option)
           const folder = option.file?.kind === 'folder' || option.external === 'folder'
           return <div key={option.file?.path ?? option.external}
             ref={active === position ? activeRow : undefined}
             id={`${id}-${position}`} role="option" aria-selected={active === position}
-            aria-disabled={!projectId || (atLimit && option.file?.kind !== 'folder')}
+            aria-disabled={!projectId || (!selectable && option.file?.kind !== 'folder')}
             className={`flex w-full items-center rounded-lg text-sm ${active === position
               ? 'bg-msa-fill-4 text-msa-text-brand1' : 'text-msa-text-1 hover:bg-msa-fill-4'
             } ${showExternal && position === 2 ? 'relative mt-3 before:pointer-events-none before:absolute before:inset-x-2 before:-top-1.5 before:border-t before:border-msa-line-1' : ''}`}
@@ -146,15 +150,16 @@ export function FileMentionPicker({ children, senderRef, projectId, disabled, at
               {option.file?.kind === 'folder' && <span aria-hidden="true" className="ml-auto shrink-0 text-msa-text-3">›</span>}
             </button>
             {option.file?.kind === 'folder' && <button type="button" tabIndex={-1}
-              aria-label={`${t.home.addFolder}: ${option.name}`} aria-disabled={atLimit || !projectId}
+              aria-label={`${t.home.addFolder}: ${option.name}`} aria-disabled={!selectable}
               onMouseDown={event => { event.preventDefault(); select(position) }}
-              className={`mr-2 shrink-0 rounded-lg border-none bg-transparent px-2 py-1 text-xs ${atLimit || !projectId
+              className={`mr-2 shrink-0 rounded-lg border-none bg-transparent px-2 py-1 text-xs ${!selectable
                 ? 'cursor-not-allowed text-msa-text-disabled' : 'cursor-pointer text-msa-text-brand1 hover:bg-msa-fill-3'}`}>
               {t.resources.add}
             </button>}
           </div>
         })}
       </div>
+      {/* Varying the footer height on hover moves the top-aligned menu under the pointer. */}
       {atLimit ? <div className="px-3 py-2 text-xs text-msa-text-3">{t.home.maxFilesReached}</div>
         : !projectId ? <div className="px-3 py-2 text-xs text-msa-text-3">{t.home.selectProjectForFiles}</div>
         : failed ? <button type="button" onMouseDown={event => event.preventDefault()} onClick={() => void refresh().catch(() => {})}

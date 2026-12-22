@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { acknowledgeInput, acknowledgePromotion, conversationMessages, conversationPendingInputs, conversationPendingStatus, createInputSubmitter, failureMessages, initialChatState, isChatRequestRejected, reduceConversation, type ChatState, type ConversationEvent, type InputReceipt, type PendingInput } from '~/lib/sessionChat'
 import type { AgentChunk, AgentInput } from '~/lib/agentProvider'
 import { ApiError, api } from '~/lib/api'
-import { draftFromMessage, readComposerDraft, saveComposerDraft, shouldRestoreSubmittedDraft } from '~/lib/composerDraft'
+import { syncWorkspaceFiles } from '~/lib/composerFiles'
+import { draftFromMessage, mergeComposerDrafts, readComposerDraft, saveComposerDraft, shouldRestoreSubmittedDraft } from '~/lib/composerDraft'
 import { createSessionModelState } from '~/lib/sessionModel'
 
 const input = (id: string): PendingInput => ({ input_id: id,
@@ -543,14 +544,16 @@ describe('composer drafts and authorization replay', () => {
 
   it('round-trips duplicate skill slots and files while editing a queued draft', () => {
     const editable = draftFromMessage({ role: 'user', content: [
-      { type: 'text', text: 'before\n' }, { type: 'skill', id: 'writer', name: 'Writer' },
+      { type: 'text', text: 'before\n' }, { type: 'file', path: 'note.txt' },
+      { type: 'skill', id: 'writer', name: 'Writer' },
       { type: 'text', text: '\nafter' }, { type: 'skill', id: 'writer', name: 'Writer' }
     ], files: [{ name: 'note.txt', path: 'note.txt', size: 12, type: 'file', reference: true },
       { name: 'image.png', path: 'image.png', size: 24, type: 'image', url: '/image.png' }] })
     expect(editable.delivery).toBe('queue')
     expect(editable.text).toBe('before\n\nafter')
-    expect(editable.slots.map(slot => slot.type)).toStrictEqual(['text', 'tag', 'text', 'tag', 'tag'])
-    expect(editable.files.map(file => !!file.slotKey)).toEqual([true, false])
+    expect(editable.slots.map(slot => slot.type)).toStrictEqual(['text', 'tag', 'tag', 'text', 'tag'])
+    expect(editable.slots[1]).toMatchObject({ key: editable.files[0].slotKeys?.[0] })
+    expect(editable.files.map(file => !!file.slotKeys)).toEqual([true, false])
     expect(new Set(editable.skills.map(skill => skill.key)).size).toBe(2)
     expect(editable.files.map(file => [file.path, file.byte, file.status])).toStrictEqual([['note.txt', 12, 'done'], ['image.png', 24, 'done']])
     try {
@@ -560,6 +563,20 @@ describe('composer drafts and authorization replay', () => {
       expect(readComposerDraft('queued-edit')).toBe(undefined)
     } finally {
       saveComposerDraft('queued-edit', { text: '', skills: [], slots: [], files: [] })
+    }
+  })
+
+  it('keeps each mention editable with one attachment after withdrawal or merge', () => {
+    const file = { type: 'file' as const, path: 'a.txt' }
+    const files = [{ name: 'a.txt', path: file.path, reference: true }]
+    const one = () => draftFromMessage({ role: 'user', content: [file], files })
+    const repeated = draftFromMessage({ role: 'user', content: [file, { type: 'text', text: ' then ' }, file], files })
+    for (const draft of [repeated, mergeComposerDrafts(one(), one())]) {
+      const tags = draft.slots.filter(slot => slot.type === 'tag')
+      expect(new Set(tags.map(tag => tag.key)).size).toBe(2)
+      expect(draft.files).toHaveLength(1)
+      expect(syncWorkspaceFiles(draft.files, tags.slice(1))).toHaveLength(1)
+      expect(syncWorkspaceFiles(draft.files, [])).toHaveLength(0)
     }
   })
 

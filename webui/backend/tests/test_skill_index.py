@@ -254,6 +254,19 @@ def test_started_snapshot_cannot_recreate_deleted_project(tmp_path, monkeypatch,
         index.stop()
 
 
+def test_list_skills_skips_project_deleted_after_enumeration(tmp_path, monkeypatch):
+    from app.backends.ms_agent import projects, skills
+
+    _home(tmp_path, monkeypatch)
+    project = skill_index_module.pm().create('list-delete')
+    scope = f'project:{project.id}'
+    scopes = skills._scopes_to_scan(scope)
+    projects.delete_project(project.id)
+    monkeypatch.setattr(skills, '_scopes_to_scan', lambda _: scopes)
+    assert skills.list_skills(scope) == []
+    assert not Path(project.path).exists()
+
+
 def test_unchanged_scope_has_one_builder_for_concurrent_reads(tmp_path, monkeypatch):
     home_dir = tmp_path / "home"
     _make_skill(home_dir / "skills", "alpha")

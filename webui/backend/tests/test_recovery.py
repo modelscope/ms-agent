@@ -8,6 +8,24 @@ from app.core.settings import settings
 from ms_agent.project import ProjectManager
 
 
+@pytest.mark.parametrize('broken', ['{', 'invalid-record'])
+def test_broken_webui_metadata_does_not_block_startup_or_get_overwritten(tmp_path, monkeypatch, broken):
+    import json
+    from app.main import create_app
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path))
+    meta = tmp_path / 'webui_meta.json'
+    manager = ProjectManager(str(tmp_path))
+    project = manager.create(name='Recovering')
+    manager.session_manager(project).create(name='Existing session')
+    if broken == 'invalid-record':
+        broken = json.dumps({'pending_project_deletes': {
+            project.id: {'created_at': project.created_at, 'projects': None}}})
+    meta.write_text(broken)
+    with TestClient(create_app()) as client:
+        assert client.get('/api/health').status_code == 200
+    assert meta.read_text() == broken
+
+
 @pytest.fixture
 def lost_home(tmp_path, monkeypatch):
     monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path))

@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import uuid
+from contextlib import nullcontext
 from functools import wraps
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -248,6 +249,9 @@ def _scopes_to_scan(scope: str | None) -> list[tuple[str, str | None]]:
 
 
 def list_skills(scope: str | None = None) -> list[Skill]:
+    from ms_agent.skill.management import SkillManagementError
+    from app.backends.ms_agent.skill_management import enrich
+
     rows = [
         Skill.model_validate(r)
         for r in sidecar.section("skills").values()
@@ -255,38 +259,47 @@ def list_skills(scope: str | None = None) -> list[Skill]:
     ]
     seen = {(r.name, r.scope) for r in rows}
     for sc, pp in _scopes_to_scan(scope):
-        context = _origin_context(sc, pp)
-        # SDK catalog registration is last-source-wins.  Collapse in that same
-        # direction before applying the sidecar compatibility layer, otherwise
-        # the card can point at a different directory than the running agent.
-        effective_by_id: dict[str, Skill] = {}
-        for skill_id, skill, enabled in _discovered_for_scope(sc, pp):
-            item = _discovered_to_schema(
-                sc,
-                skill_id,
-                skill,
-                enabled,
-                origin_context=context,
-            )
-            effective_by_id[skill_id] = item
-        # Keep the existing UI rule that one display name produces one card,
-        # but only after resolving the SDK's real identity (directory-derived
-        # skill_id). Otherwise a standard and managed Skill with the same id but
-        # different frontmatter names produced two cards that both addressed
-        # the same id, and one card could delete/read the wrong source.
-        discovered: dict[str, Skill] = {}
-        for item in effective_by_id.values():
-            discovered[_slug(item.name)] = item
-        for item in discovered.values():
-            if (item.name, item.scope) in seen:
-                continue  # a webui-local skill of the same name/scope wins
-            seen.add((item.name, item.scope))
-            rows.append(item)
+        # A project can disappear between enumeration and lookup. Keep the
+        # same lifecycle gate through discovery and installation enrichment.
+        try:
+            lifecycle = pm().skill_lifecycle(pp) if pp is not None else nullcontext()
+            with lifecycle:
+                for item in _list_discovered(sc, pp):
+                    if (item.name, item.scope) not in seen:
+                        seen.add((item.name, item.scope))
+                        rows.append(item)
+                enrich(rows, sc)
+        except SkillManagementError as exc:
+            if pp is None or exc.code != "PROJECT_NOT_FOUND":
+                raise
     rows.sort(key=lambda r: (r.scope, r.name))
-    from app.backends.ms_agent.skill_management import enrich
-    for sc, _ in _scopes_to_scan(scope):
-        enrich(rows, sc)
     return rows
+
+
+def _list_discovered(scope: str, path: str | None) -> list[Skill]:
+    context = _origin_context(scope, path)
+    # SDK catalog registration is last-source-wins.  Collapse in that same
+    # direction before applying the sidecar compatibility layer, otherwise
+    # the card can point at a different directory than the running agent.
+    effective_by_id: dict[str, Skill] = {}
+    for skill_id, skill, enabled in _discovered_for_scope(scope, path):
+        item = _discovered_to_schema(
+            scope,
+            skill_id,
+            skill,
+            enabled,
+            origin_context=context,
+        )
+        effective_by_id[skill_id] = item
+    # Keep the existing UI rule that one display name produces one card,
+    # but only after resolving the SDK's real identity (directory-derived
+    # skill_id). Otherwise a standard and managed Skill with the same id but
+    # different frontmatter names produced two cards that both addressed
+    # the same id, and one card could delete/read the wrong source.
+    discovered: dict[str, Skill] = {}
+    for item in effective_by_id.values():
+        discovered[_slug(item.name)] = item
+    return list(discovered.values())
 
 
 def _safe_relpath(path: str) -> Path:

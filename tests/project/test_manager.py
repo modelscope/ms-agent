@@ -1,4 +1,7 @@
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 from ms_agent.project.manager import ProjectManager
@@ -90,6 +93,43 @@ class TestProjectManager:
         project = pm.create(name='ToDelete')
         pm.delete(project.id)
         assert pm.get(project.id) is None
+
+    @pytest.mark.parametrize('reopen', [False, True])
+    def test_restart_recovers_uncommitted_delete(self, pm, reopen):
+        folder = str(pm.base_dir / 'mounted') if reopen else None
+        project = pm.create(name='Interrupted', path=folder)
+        note = Path(project.path) / 'note.txt'
+        note.write_text('keep')
+        child = subprocess.run([sys.executable, '-c', """
+import os, sys
+from ms_agent.project.manager import ProjectManager
+with ProjectManager(sys.argv[1]).staged_delete(sys.argv[2]):
+    os._exit(91)
+""", str(pm.base_dir), project.id], timeout=30)
+        assert child.returncode == 91
+        if reopen:
+            assert pm.open_folder(folder) == project
+        restarted = ProjectManager(str(pm.base_dir))
+        assert restarted.get(project.id) == project
+        assert note.read_text() == 'keep'
+        restarted.delete(project.id)
+        assert ProjectManager(str(pm.base_dir)).get(project.id) is None
+
+    def test_restart_finishes_committed_delete_without_removing_other_files(self, pm, monkeypatch):
+        project = pm.create(name='Committed')
+        note = Path(project.path) / 'note.txt'
+        note.write_text('remove')
+        unrelated = pm.base_dir / 'projects' / '.deleting-ms-agent-other' / 'committed'
+        unrelated.mkdir(parents=True)
+        with monkeypatch.context() as patch:
+            def busy(*args, **kwargs):
+                raise PermissionError('busy')
+            patch.setattr('shutil.rmtree', busy)
+            pm.delete(project.id)
+        assert list(pm.base_dir.rglob('note.txt'))
+        assert ProjectManager(str(pm.base_dir)).get(project.id) is None
+        assert not list(pm.base_dir.rglob('note.txt'))
+        assert unrelated.is_dir()
 
     def test_delete_default_raises(self, pm):
         with pytest.raises(ValueError, match='Cannot delete'):

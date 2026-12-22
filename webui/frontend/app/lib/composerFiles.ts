@@ -12,7 +12,8 @@ export type ComposerFile = AttachedFile & {
   sourceFile?: File
   sourceFiles?: File[]
   uploadPath?: string
-  slotKey?: string
+  // One workspace attachment can be mentioned at several positions.
+  slotKeys?: string[]
 }
 
 export const MAX_COMPOSER_FILES = 10
@@ -24,31 +25,52 @@ export function workspaceToAttached(entry: WorkspaceFile, projectId: string): Co
   return {
     id: clientId(), file: new File([], name), name, byte: entry.size,
     type, status: 'done', projectId, path: entry.path, url, src: url,
-    slotKey: `workspace-${clientId()}`
+    slotKeys: [`workspace-${clientId()}`]
   }
+}
+
+// Attachments are unique per project and path. Each mention keeps its own key.
+export function combineFiles(files: ComposerFile[]): ComposerFile[] {
+  const combined: ComposerFile[] = []
+  for (const file of files) {
+    const existing = file.slotKeys && combined.find(f =>
+      f.slotKeys && f.path === file.path && f.projectId === file.projectId)
+    if (existing?.slotKeys && file.slotKeys) {
+      existing.slotKeys = [...existing.slotKeys, ...file.slotKeys]
+    } else {
+      combined.push({ ...file })
+    }
+  }
+  return combined
 }
 
 export function prepareWorkspaceReferences(entries: WorkspaceFile[], files: ComposerFile[], projectId: string) {
-  const paths = new Set(files.filter(file => file.projectId === projectId).map(file => file.path))
-  const unique = entries.filter(entry => {
-    if (entry.project_id !== projectId || paths.has(entry.path)) return false
-    paths.add(entry.path)
-    return true
-  })
-  const remaining = Math.max(0, MAX_COMPOSER_FILES - files.length)
-  return {
-    added: unique.slice(0, remaining).map(entry => workspaceToAttached(entry, projectId)),
-    limited: unique.length > remaining
+  const existing = new Map(files.filter(file => file.projectId === projectId).map(file => [file.path, file]))
+  const batch = new Set<string>()
+  const added: ComposerFile[] = []
+  let remaining = MAX_COMPOSER_FILES - files.length
+  let limited = false
+  for (const entry of entries) {
+    if (entry.project_id !== projectId || batch.has(entry.path)) continue
+    batch.add(entry.path)
+    const previous = existing.get(entry.path)
+    if (previous && !previous.slotKeys) continue
+    if (!previous) {
+      if (remaining <= 0) { limited = true; continue }
+      remaining--
+    }
+    added.push(workspaceToAttached(entry, projectId))
   }
+  return { added, limited }
 }
 
-export function workspaceFileSlot(file: ComposerFile): SlotConfigType {
-  return { type: 'tag', key: file.slotKey!, props: { label: `@${file.path}`, value: file.path }, formatResult: () => '' }
+export function workspaceFileSlot(file: ComposerFile, key: string): SlotConfigType {
+  return { type: 'tag', key, props: { label: `@${file.path}`, value: file.path }, formatResult: () => '' }
 }
 
 export function syncWorkspaceFiles(files: ComposerFile[], slots: SlotConfigType[]): ComposerFile[] {
   const alive = new Set(slots.filter(slot => slot.type === 'tag').map(slot => slot.key))
-  const next = files.filter(file => !file.slotKey || alive.has(file.slotKey))
+  const next = files.filter(file => !file.slotKeys || file.slotKeys.some(key => alive.has(key)))
   return next.length === files.length ? files : next
 }
 

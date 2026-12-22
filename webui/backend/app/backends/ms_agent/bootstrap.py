@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-from ms_agent.utils.file_lock import locked
+from ms_agent.utils.file_lock import file_lock, locked
 from ms_agent.utils.json_store import read_json
 from ms_agent.utils.atomic_file import atomic_write_json
 
@@ -31,15 +31,27 @@ _PROVIDER_BRAND_NAME_MIGRATIONS = {
 def bootstrap() -> None:
     from app.backends.ms_agent.common import apply_home_env, home, pm
 
-    from app.backends.ms_agent import model_link
+    from app.backends.ms_agent import model_link, sidecar
 
     apply_home_env()
     _export_env()
     manager = pm()
-    manager.initialize()
+    metadata_ready = True
+    with file_lock(Path(home()) / "projects"):
+        manager.initialize()
+        try:
+            sidecar.reconcile_project_drops(manager)
+        except (OSError, ValueError):
+            metadata_ready = False
+            import logging
+            logging.getLogger(__name__).warning(
+                "Project recovery deferred. Check permissions or restore webui_meta.json "
+                "from a backup before restarting.", exc_info=True)
     for project in manager.list():
         sessions = manager.session_manager(project, auto_initialize=False)
         sessions.initialize()
+        if not metadata_ready:
+            continue  # Model migration also reads webui_meta.json.
         from app.backends.ms_agent.session_models import migrate
         for session in sessions.list():
             migrate(project, session)
@@ -57,7 +69,8 @@ def bootstrap() -> None:
     _ensure_prompt_files(home())
     _seed_tools_settings(home())
     _seed_llm_settings(home())
-    _migrate_provider_brand_names(home())
+    if metadata_ready:
+        _migrate_provider_brand_names(home())
     # Normalize the model link so the chat dropdown lists the active model and
     # default_model is a full "provider/model" (see model_link).
     model_link.ensure_link()
