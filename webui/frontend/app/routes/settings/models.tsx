@@ -1,5 +1,5 @@
 import { Button, Popconfirm, Select, Tooltip } from 'antd'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams, type ShouldRevalidateFunctionArgs } from 'react-router'
 import { AddProviderModal } from '~/components/models/AddProviderModal'
 import { ModelEditModal } from '~/components/models/ModelEditModal'
@@ -11,7 +11,7 @@ import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
 import { KeyStatusTag } from '~/components/common/KeyStatus'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { ScrollArea } from '~/components/common/ScrollArea'
-import { api, orThrow } from '~/lib/api'
+import { api, enqueueApiWrite, orThrow } from '~/lib/api'
 import { loadResourceSnapshot, useAgentSettings, useModels, useProviders } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, Model, Provider } from '~/lib/types'
@@ -54,6 +54,11 @@ export default function ModelsSettings() {
   const [providers, setProviders] = useState<Provider[] | null>(providerResource.items)
   const [models, setModels] = useState<Model[]>(modelResource.items ?? [])
   const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
+  const defaultProviderDraft = useRef<string | null>(null)
+  const settingsVersion = useRef(0)
+  const settingsPending = useRef(0)
+  const reorderVersion = useRef(0)
+  const reorderPending = useRef(0)
   // `?provider=` lets a caller open this page on the provider it was talking
   // about — the composer's model picker sends the one whose list it found empty.
   // A seed only: the selection is the user's from here on.
@@ -87,6 +92,7 @@ export default function ModelsSettings() {
   ]).catch(() => {}), [providerResource.refresh, modelResource.refresh, settingsResource.refresh])
 
   useEffect(() => {
+    if (reorderPending.current) return
     const rows = providerResource.items
     if (!rows) {
       if (providerResource.failed) setProviders([])
@@ -99,7 +105,10 @@ export default function ModelsSettings() {
     if (modelResource.items) setModels(modelResource.items)
   }, [modelResource.items])
   useEffect(() => {
-    if (settingsResource.items) setSettings(settingsResource.items)
+    if (!settingsPending.current && settingsResource.items && !settingsResource.refreshing && !settingsResource.failed) {
+      setSettings(defaultProviderDraft.current ? { ...settingsResource.items,
+        default_provider_id: defaultProviderDraft.current, default_model_id: null } : settingsResource.items)
+    }
   }, [settingsResource.items])
 
   const activeProvider = useMemo(
@@ -120,8 +129,26 @@ export default function ModelsSettings() {
 
   const updateSettings = async (patch: Partial<AgentSettings>) => {
     if (!settings) return
-    const next = await api.putAgentSettings(patch)
-    setSettings(next)
+    const version = ++settingsVersion.current
+    settingsPending.current++
+    setSettings(current => current ? { ...current, ...patch } : current)
+    try {
+      const next = await api.putAgentSettings(patch)
+      if (settingsVersion.current === version) {
+        defaultProviderDraft.current = null
+        setSettings(next)
+      }
+    } catch {
+      if (settingsVersion.current === version) {
+        const next = await api.getAgentSettings({ fresh: true }).catch(() => null)
+        if (next && settingsVersion.current === version) {
+          defaultProviderDraft.current = null
+          setSettings(next)
+        }
+      }
+    } finally {
+      settingsPending.current--
+    }
   }
 
   // Move `fromId` to `toId`'s slot and persist the whole list. Optimistic: the
@@ -134,11 +161,26 @@ export default function ModelsSettings() {
     const next = [...providers]
     const [moved] = next.splice(from, 1)
     next.splice(to, 0, moved)
+    const version = ++reorderVersion.current
+    reorderPending.current++
     setProviders(next)
-    api.reorderProviders(next.map((p) => p.id)).catch(() => refresh())
+    void enqueueApiWrite('provider-order', async () => {
+      try {
+        await api.reorderProviders(next.map((p) => p.id))
+      } catch {
+        if (reorderVersion.current === version) {
+          const rows = await api.listProviders({ fresh: true }).catch(() => null)
+          if (rows && reorderVersion.current === version) setProviders(rows)
+        }
+      } finally {
+        reorderPending.current--
+      }
+    })
   }
 
   const selectDefaultProvider = (providerId: string) => {
+    defaultProviderDraft.current = providerId
+    ++settingsVersion.current
     setSettings((prev) =>
       prev
         ? {

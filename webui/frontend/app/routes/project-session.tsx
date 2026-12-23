@@ -1,9 +1,9 @@
 import { useMemo } from 'react'
 import { useLoaderData } from 'react-router'
 import { ChatView } from '~/components/chat/ChatView'
-import { ApiError, api, orThrow } from '~/lib/api'
+import { ApiError, api, isNetworkError, orThrow } from '~/lib/api'
 import { historyToAgentMessages } from '~/lib/agentProvider'
-import { metaDict, pageTitle } from '~/lib/pageTitle'
+import { metaDict, pageTitle, sessionTitle } from '~/lib/pageTitle'
 import type { Route } from './+types/project-session'
 
 /** "<session title> · <project> · <brand>" — falls back to the generic
@@ -14,7 +14,7 @@ export function meta({ loaderData, matches }: Route.MetaArgs) {
     {
       title: pageTitle(
         t,
-        loaderData?.session?.title || t.pageTitle.session,
+        sessionTitle(t, loaderData?.session),
         loaderData?.project?.name
       )
     }
@@ -60,6 +60,22 @@ export async function loader({ params }: Route.LoaderArgs) {
     running: !!session?.running
   }
 }
+
+let loaded: Awaited<ReturnType<typeof loader>> | undefined
+
+export async function clientLoader({ request, params, serverLoader }: Route.ClientLoaderArgs) {
+  try {
+    const data = await serverLoader()
+    if (!request.signal.aborted) loaded = data
+    return data
+  } catch (error) {
+    if (loaded?.sessionId === params.sessionId && loaded?.project.id === params.projectId
+      && !request.signal.aborted && isNetworkError(error)) return loaded
+    throw error
+  }
+}
+
+clientLoader.hydrate = true as const
 
 export default function ProjectSessionPage() {
   const {

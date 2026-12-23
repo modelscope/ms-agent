@@ -11,7 +11,7 @@ import InstructionIcon from '~/assets/icons/custom-instruction.svg?react'
 
 export function InstructionsCard({ scope }: { scope: Scope }) {
   const { t } = useT()
-  const { modal } = App.useApp()
+  const { notification } = App.useApp()
   const [saving, setSaving] = useState(false)
   const pendingWrite = useRef(false)
   const conflicted = useRef(false)
@@ -111,7 +111,7 @@ export function InstructionsCard({ scope }: { scope: Scope }) {
       await confirmDocumentOverwrite({
         error,
         t,
-        modal,
+        notification,
         confirmation,
         isCurrent,
         draftUnchanged: () => draftRevision.current === draftAtSave,
@@ -127,7 +127,7 @@ export function InstructionsCard({ scope }: { scope: Scope }) {
         setSaving(false)
       }
     }
-  }, [loaded, content, scope, modal, t, editorLifetime])
+  }, [loaded, content, scope, notification, t, editorLifetime])
 
   // Replay only an actual blur, not subsequent focused typing.
   useEffect(() => {
@@ -146,6 +146,7 @@ export function InstructionsCard({ scope }: { scope: Scope }) {
         onChange={(e) => {
           if (activeScope.current !== scope || scopeRevision.current !== editorLifetime) return
           draftRevision.current++
+          confirmation.current?.destroy()
           if (!pendingWrite.current && !conflicted.current && !confirmation.current && e.target.value === savedContent.current) {
             savedDraftRevision.current = draftRevision.current
           }

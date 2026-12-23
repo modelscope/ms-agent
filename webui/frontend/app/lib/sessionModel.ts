@@ -126,6 +126,11 @@ export function createSessionModelState(initialId: string, initialEfforts: Effor
         updateDefault(initialId)
         return
       }
+      // Loader requests can predate settled writes; reread after local mutations.
+      if (target.modelRevision || target.thinkingRevision) {
+        void refresh(sessionId).catch(() => {})
+        return
+      }
       const applyModel = modelSettled && target.modelRevision === modelVersion
         && target.settledModelRevision === modelVersion
       const applyThinking = applyModel && thinkingSettled

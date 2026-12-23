@@ -1,16 +1,11 @@
-import { useCallback, useEffect, useRef } from 'react'
-import { useRevalidator } from 'react-router'
+import { useCallback, useEffect } from 'react'
+import { useBackgroundRevalidate } from '~/lib/serverEvents'
 import { api } from '~/lib/api'
 import { useOnSessionDone } from '~/lib/events'
 
 /** A mounted conversation is read even before router navigation catches up. */
 export function useMarkSessionRead(sessionId: string | null, unread: boolean): void {
-  const revalidator = useRevalidator()
-  // The revalidator object is a fresh identity on every render; keeping the
-  // function in a ref keeps it out of the effect's deps, which must be only
-  // "which session, and was it unread".
-  const revalidateRef = useRef(revalidator.revalidate)
-  revalidateRef.current = revalidator.revalidate
+  const revalidate = useBackgroundRevalidate()
 
   useEffect(() => {
     if (!sessionId || !unread) return
@@ -18,7 +13,7 @@ export function useMarkSessionRead(sessionId: string | null, unread: boolean): v
     api
       .markSessionRead(sessionId)
       .then(() => {
-        if (!cancelled) revalidateRef.current()
+        if (!cancelled) revalidate()
       })
       .catch(() => {
         // Best effort: a stale dot is a far smaller problem than an error page
@@ -27,15 +22,15 @@ export function useMarkSessionRead(sessionId: string | null, unread: boolean): v
     return () => {
       cancelled = true
     }
-  }, [sessionId, unread])
+  }, [sessionId, unread, revalidate])
 
   useOnSessionDone(
     useCallback(
       (sid: string) => {
         if (!sessionId || sid !== sessionId) return
-        api.markSessionRead(sessionId).then(() => revalidateRef.current()).catch(() => {})
+        api.markSessionRead(sessionId).then(() => revalidate()).catch(() => {})
       },
-      [sessionId]
+      [sessionId, revalidate]
     )
   )
 }

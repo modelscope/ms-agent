@@ -37,6 +37,7 @@ interface Props {
    */
   resolveRef?: (ref: string) => string | undefined
   workspace?: boolean
+  file?: { projectId: string; path: string }
   onOpenFile?: (path: string) => void
 }
 
@@ -48,6 +49,7 @@ const RefResolver = createContext<((ref: string) => string | undefined) | null>(
 
 interface WorkspaceReferences {
   projectId: string | null
+  filePath?: string
   onOpenFile?: (path: string) => void
 }
 
@@ -70,7 +72,7 @@ function useReference(ref: unknown): {
   ) {
     return { url: raw == null ? undefined : (resolve?.(raw) ?? raw) }
   }
-  const file = resolveFileRef('', raw)
+  const file = resolveFileRef(workspace.filePath ?? '', raw)
   return {
     url:
       file && workspace.projectId
@@ -306,7 +308,7 @@ function Image(props: ComponentProps) {
   const rest = domProps(props) as { src?: string; alt?: string }
   const ref = useReference(rest.src)
   const linked = useContext(LinkedMedia)
-  if (ref.path && ref.url && ref.workspace) {
+  if (ref.path && ref.url && ref.workspace && !ref.workspace.filePath) {
     return (
       <WorkspaceFilePreview
         path={ref.path}
@@ -396,13 +398,21 @@ export function Markdown({
   frontmatter,
   resolveRef,
   workspace,
+  file,
   onOpenFile
 }: Props) {
   const { theme } = useTheme()
   const projectId = useWorkspaceProjectId()
   const workspaceRefs = useMemo(
-    () => (workspace ? { projectId, onOpenFile } : null),
-    [workspace, projectId, onOpenFile]
+    () =>
+      workspace || file
+        ? {
+            projectId: file?.projectId ?? projectId,
+            filePath: file?.path,
+            onOpenFile
+          }
+        : null,
+    [workspace, file?.projectId, file?.path, projectId, onOpenFile]
   )
   return (
     <RefResolver.Provider value={resolveRef ?? null}>
@@ -412,8 +422,8 @@ export function Markdown({
             theme === 'dark' ? 'x-markdown-dark' : 'x-markdown-light'
           }`}
           content={frontmatter ? withFrontmatterAsYaml(content) : content}
-          components={workspaceRefs ? WORKSPACE_COMPONENTS : COMPONENTS}
-          paragraphTag={workspaceRefs ? 'div' : undefined}
+          components={workspace ? WORKSPACE_COMPONENTS : COMPONENTS}
+          paragraphTag={workspace ? 'div' : undefined}
           config={CONFIG}
           openLinksInNewTab
           streaming={streaming ? { hasNextChunk: true } : undefined}

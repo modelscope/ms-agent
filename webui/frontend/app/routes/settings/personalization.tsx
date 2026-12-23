@@ -36,10 +36,11 @@ const PROFILE_FIELDS = ['agent_calls_user', 'description'] as const
 
 export default function PersonalizationSettings() {
   const { t } = useT()
-  const { modal } = App.useApp()
+  const { notification } = App.useApp()
   const mounted = useRef(false)
   const confirmation = useRef<{ destroy: () => void } | null>(null)
   const instructionPending = useRef(false)
+  const instructionPendingBlur = useRef(false)
   const [instructionSaving, setInstructionSaving] = useState(false)
   const initial = useLoaderData<typeof loader>()
   const settingsResource = useAgentSettings()
@@ -95,7 +96,11 @@ export default function PersonalizationSettings() {
   }, [settingsResource.items])
 
   const saveInstruction = async () => {
-    if (!mounted.current || instructionPending.current || confirmation.current) return
+    if (!mounted.current || confirmation.current) return
+    if (instructionPending.current) {
+      instructionPendingBlur.current = true
+      return
+    }
     const draft = draftRef.current
     if (draft === instructionBaseline.current) return
     instructionPending.current = true
@@ -110,7 +115,7 @@ export default function PersonalizationSettings() {
       await confirmDocumentOverwrite({
         error,
         t,
-        modal,
+        notification,
         confirmation,
         isCurrent: () => mounted.current,
         draftUnchanged: () => draftRef.current === draft,
@@ -121,7 +126,13 @@ export default function PersonalizationSettings() {
       })
     } finally {
       instructionPending.current = false
-      if (mounted.current) setInstructionSaving(false)
+      if (mounted.current) {
+        setInstructionSaving(false)
+        if (instructionPendingBlur.current) {
+          instructionPendingBlur.current = false
+          void saveInstruction()
+        }
+      }
     }
   }
 
@@ -191,9 +202,11 @@ export default function PersonalizationSettings() {
         <MsaTextArea
           value={content}
           onChange={(e) => {
+            confirmation.current?.destroy()
             draftRef.current = e.target.value
             setContent(e.target.value)
           }}
+          onFocus={() => { instructionPendingBlur.current = false }}
           onBlur={saveInstruction}
           placeholder={t.settings.personalizationDesc}
           autoSize={{ minRows: 8, maxRows: 8 }}

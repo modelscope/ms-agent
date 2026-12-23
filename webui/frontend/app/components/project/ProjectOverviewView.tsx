@@ -14,17 +14,16 @@ import {
   Typography
 } from 'antd'
 import type { MenuProps } from 'antd'
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useRevalidator, useSearchParams } from 'react-router'
+import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { UNSAFE_DataRouterContext, useNavigate, useSearchParams } from 'react-router'
 import { Composer } from '~/components/common/Composer'
 import { IconButton } from '~/components/common/IconButton'
 import { McpTabPanel } from '~/components/project/McpTabPanel'
 import { SkillTabPanel } from '~/components/project/SkillTabPanel'
 import { ProjectWidgetRail } from '~/components/project/ProjectWidgetRail'
 import { ApiError, api, describeFailure } from '~/lib/api'
-import { conversationMessages, useSessionChat } from '~/lib/sessionChat'
 import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
-import { MessageList } from '~/components/messages/MessageList'
+import { prepareProjectChat } from '~/lib/projectChat'
 import { dispatchWorkspaceChanged } from '~/lib/events'
 import { useWorkspaceFiles } from '~/lib/resources'
 import { useSpin } from '~/lib/useSpin'
@@ -41,6 +40,7 @@ import { SessionRightRail } from '~/components/session/SessionRightRail'
 import { RailDrawer } from '~/components/common/RailDrawer'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { useT } from '~/lib/i18n'
+import { sessionTitle } from '~/lib/pageTitle'
 import type { Project, Session, WorkspaceFile } from '~/lib/types'
 import EditIcon from '~/assets/icons/edit.svg?react'
 import DetailsIcon from '~/assets/icons/custom-instruction.svg?react'
@@ -75,21 +75,14 @@ export function ProjectOverviewView({
 }: Props) {
   const { t } = useT()
   const navigate = useNavigate()
-  const revalidator = useRevalidator()
+  const { router } = useContext(UNSAFE_DataRouterContext)!
   const [searchParams, setSearchParams] = useSearchParams()
-  const chat = useSessionChat(null, undefined, project.id)
+  const { message } = App.useApp()
   const draftKey = `project:${project.id}:new`
-  const scope = useMemo(() => ({ navigating: false }), [project.id])
-  const currentScope = useRef<typeof scope | null>(scope)
-  currentScope.current = scope
-  useLayoutEffect(() => {
-    currentScope.current = scope
-    return () => { currentScope.current = null }
-  }, [scope])
-  const items = conversationMessages(chat.state, chat.sending, chat.failures)
-  const onError = (error: unknown, message?: AgentInput['message']) => {
-    chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
-      : error instanceof Error && error.message ? error.message : t.errors.requestFailed, message)
+  const scope = useMemo(() => ({ navigating: false, inputs: [] as AgentInput[] }), [project.id])
+  const onError = (error: unknown) => {
+    message.error(error instanceof ApiError ? describeFailure(error, t.errors)
+      : error instanceof Error && error.message ? error.message : t.errors.requestFailed)
   }
   const VALID_TABS = ['recent', 'workspace', 'mcps', 'skills'] as const
   const tabFromUrl = searchParams.get('tab') ?? 'recent'
@@ -116,22 +109,27 @@ export function ProjectOverviewView({
     reasoningEffort?: ReasoningEffort,
     delivery?: 'queue' | 'steer'
   ) => {
-    const receipt = await chat.submit({
+    scope.inputs.push({
       project_id: project.id, model_id: modelId, reasoning_effort: reasoningEffort, delivery,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
-    if (currentScope.current !== scope || scope.navigating) return
+    if (scope.navigating) return
     scope.navigating = true
-    await chat.settled()
-    if (currentScope.current !== scope) return
-    await revalidator.revalidate()
-    if (currentScope.current !== scope) return
-    await chat.settled()
-    if (currentScope.current !== scope) return
     preserveComposerDraft(draftKey)
     const draft = readComposerDraft(draftKey)
-    if (draft) saveComposerDraft(receipt.session_id, draft)
-    navigate(`/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
+    saveComposerDraft('new-chat', draft ?? { text: '', slots: [], skills: [], files: [] })
+    const release = prepareProjectChat(project, scope.inputs)
+    try { await navigate(`/projects/${project.id}/new`) }
+    finally {
+      if (router.state.navigation.state === 'idle') release()
+      else {
+        const stop = router.subscribe(state => {
+          if (state.navigation.state !== 'idle') return
+          stop()
+          release()
+        })
+      }
+    }
   }
 
   // Right widget rail is side-by-side on >=lg; on smaller screens it collapses
@@ -232,17 +230,10 @@ export function ProjectOverviewView({
             </Tooltip>
           </div>
 
-          {items.length > 0 && <div className="flex max-h-[240px] min-h-0 flex-col">
-            <MessageList items={items} />
-          </div>}
           {/* Composer */}
           <Composer
             project={project}
             draftKey={draftKey}
-            sessionId={chat.sessionId}
-            pendingInputs={chat.pendingInputs}
-            turnId={chat.state.turn_id}
-            onInputPromoted={chat.onInputPromoted}
             onSubmit={handleSubmit}
             onError={onError}
             autoSize={{
@@ -451,7 +442,7 @@ function RecentChats({
           {/* Title + preview */}
           <div className="min-w-0 flex-1">
             <div className="truncate text-sm font-medium text-msa-text-1">
-              {s.title}
+              {sessionTitle(t, s)}
             </div>
             {s.preview && (
               <div className="mt-0.5 truncate text-xs text-msa-text-3">

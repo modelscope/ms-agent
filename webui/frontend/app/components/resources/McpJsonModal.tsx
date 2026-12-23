@@ -45,7 +45,7 @@ export function McpJsonModal({
   onClose
 }: McpJsonModalProps) {
   const { t } = useT()
-  const { message, modal } = App.useApp()
+  const { message, modal, notification } = App.useApp()
   const original = useMemo(() => items === null ? null : snapshot(items), [items])
   const [text, setText] = useState(original?.text ?? '')
   const [baseline, setBaseline] = useState<Snapshot | null>(original)
@@ -120,7 +120,7 @@ export function McpJsonModal({
   const save = async () => {
     const expected = baselineRef.current
     if (!expected || !editorOpen.current || activeScope.current !== scope
-      || pendingWrite.current || reloading) return
+      || pendingWrite.current || confirmation.current || reloading) return
     let parsed
     try {
       parsed = fromMcpServers(draftRef.current)
@@ -151,7 +151,7 @@ export function McpJsonModal({
       await confirmDocumentOverwrite({
         error,
         t,
-        modal,
+        notification,
         confirmation,
         isCurrent,
         draftUnchanged: () => draftRef.current === sentText,
@@ -209,6 +209,7 @@ export function McpJsonModal({
         <CodeEditor
           value={text}
           onChange={(next) => {
+            confirmation.current?.destroy()
             draftRef.current = next
             setText(next)
           }}

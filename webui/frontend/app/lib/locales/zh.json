@@ -322,7 +322,8 @@
     "cancel": "取消",
     "memorySaved": "记忆已保存",
     "documentConflictTitle": "文档已在其他位置修改",
-    "documentConflictHint": "用当前草稿覆盖最新文档？取消可继续编辑。"
+    "documentConflictHint": "用当前草稿覆盖最新文档？取消可继续编辑。",
+    "documentConflictNoticeHint": "用当前草稿覆盖最新文档？你可以继续编辑或切换页面；修改草稿后需重新确认。"
   },
   "resources": {
     "add": "添加",
@@ -539,6 +540,8 @@
     "unsavedHint": "以下文件的改动尚未保存，点击文件名可查看：",
     "saveAllAndClose": "全部保存并关闭",
     "discardAndClose": "丢弃改动并关闭",
+    "saveAllAndLeave": "全部保存并离开",
+    "discardAndLeave": "丢弃改动并离开",
     "externalChanged": "文件已变更",
     "externalChangedHint": "该文件已在别处被修改，点击可放弃当前编辑内容并加载最新内容。",
     "reload": "重新加载",

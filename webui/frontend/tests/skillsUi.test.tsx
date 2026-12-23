@@ -88,6 +88,16 @@ function collection() {
 const cards = () => collection().filter(node => node.type === SkillCard)
 beforeEach(() => { state.values = []; state.effects = []; state.cursor = 0; state.skills = []; vi.clearAllMocks() })
 
+it('offers both empty-state import choices on hover', () => {
+  const onImportingChange = vi.fn()
+  const empty = elements(SkillCollection({ scope: 'global', importing: null, onImportingChange }))
+    .find(node => node.type === 'empty')!
+  const dropdown = empty.props.action
+  expect(dropdown.props.trigger).toEqual(['hover'])
+  dropdown.props.menu.items.forEach((item: { onClick: () => void }) => item.onClick())
+  expect(onImportingChange.mock.calls).toEqual([['link'], ['local']])
+})
+
 it('shows an update notice and puts all available skills before current ones without mutating the resource list', () => {
   state.skills = [skill('current-a'), skill('update-a', true), skill('current-b'), skill('update-b', true)]
   state.skills[0].update!.local_status = 'modified'

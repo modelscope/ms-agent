@@ -1,11 +1,14 @@
-import type { ModalFuncProps } from 'antd'
+import { Button, type NotificationArgsProps } from 'antd'
+import { createElement } from 'react'
 import { ApiError } from '~/lib/api'
 import type { Dict } from '~/lib/i18n'
+
+let confirmationId = 0
 
 export async function confirmDocumentOverwrite({
   error,
   t,
-  modal,
+  notification,
   confirmation,
   isCurrent,
   draftUnchanged,
@@ -16,7 +19,7 @@ export async function confirmDocumentOverwrite({
 }: {
   error: unknown
   t: Dict
-  modal: { confirm: (config: ModalFuncProps) => { destroy: () => void } }
+  notification: { open: (config: NotificationArgsProps) => void; destroy: (key: string) => void }
   confirmation: { current: { destroy: () => void } | null }
   isCurrent: () => boolean
   draftUnchanged: () => boolean
@@ -30,16 +33,44 @@ export async function confirmDocumentOverwrite({
   const latest = await fetchLatest().catch(() => null)
   if (!latest || !isCurrent() || !draftUnchanged()) return
   onLatest?.(latest.content)
-  confirmation.current = modal.confirm({
-    focusable: { autoFocusButton: 'cancel' },
-    title: t.widgets.documentConflictTitle,
-    content: t.widgets.documentConflictHint,
-    okText: t.resources.jsonOverwrite,
-    cancelText: t.widgets.cancel,
-    onOk: async () => {
-      if (!isCurrent() || !draftUnchanged()) return
-      await overwrite(latest.content)
-    },
-    afterClose: () => { confirmation.current = null }
+  await new Promise<void>((resolve) => {
+    const key = `document-conflict-${++confirmationId}`
+    let writing = false
+    let dismissed = false
+    const finish = () => {
+      dismissed = true
+      if (confirmation.current === handle) confirmation.current = null
+      if (!writing) resolve()
+    }
+    const handle = { destroy: () => { notification.destroy(key); finish() } }
+    const confirm = async () => {
+      if (writing || dismissed) return
+      if (!isCurrent() || !draftUnchanged()) { handle.destroy(); return }
+      writing = true
+      show()
+      try {
+        await overwrite(latest.content)
+      } catch {
+        // The API reports write errors; keep the draft for a fresh decision.
+      } finally {
+        writing = false
+        handle.destroy()
+      }
+    }
+    const show = () => notification.open({
+      key,
+      title: t.widgets.documentConflictTitle,
+      description: t.widgets.documentConflictNoticeHint,
+      duration: 0,
+      role: 'alert',
+      actions: createElement('div', { className: 'flex justify-end gap-2' },
+        createElement(Button, { size: 'small', onClick: handle.destroy }, t.widgets.cancel),
+        createElement(Button, { size: 'small', type: 'primary', loading: writing,
+          disabled: writing, onClick: confirm }, t.resources.jsonOverwrite)
+      ),
+      onClose: finish
+    })
+    confirmation.current = handle
+    show()
   })
 }

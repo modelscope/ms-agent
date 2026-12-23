@@ -14,8 +14,7 @@ import { useT } from '~/lib/i18n'
 import { WorkspaceFilesProvider } from '~/lib/workspaceFiles'
 import { useMatchMedia } from '~/lib/useMatchMedia'
 import type { Project } from '~/lib/types'
-import type { AgentMessage } from '~/lib/agentProvider'
-import type { ChatFileRef, MessageSegment } from '~/lib/agentProvider'
+import type { AgentInput, AgentMessage } from '~/lib/agentProvider'
 import type { ReasoningEffort } from '~/lib/types'
 import { useSessionModel } from '~/lib/sessionModel'
 import { useAgentSettings } from '~/lib/resources'
@@ -33,13 +32,7 @@ interface Props {
   unread?: boolean
   initialModelId?: string
   initialReasoningEfforts?: Record<string, ReasoningEffort>
-  /** Auto-submit this message once on mount (carried draft from overview). */
-  autoSubmitMessage?: string
-  /** Files attached to the auto-submitted draft (carried from overview). */
-  autoSubmitFiles?: ChatFileRef[]
-  /** Ordered text+skill-pill segments of the auto-submitted draft. Present
-   * only when the carried draft used at least one skill pill. */
-  autoSubmitSegments?: MessageSegment[]
+  autoSubmitInputs?: AgentInput[]
   /** History messages to seed the chat with (existing-session detail mode). */
   initialMessages?: AgentMessage[]
   /** Todo plan to seed the pinned plan box on SSR (existing-session mode). */
@@ -57,9 +50,7 @@ export function ChatView({
   unread = false,
   initialModelId,
   initialReasoningEfforts,
-  autoSubmitMessage,
-  autoSubmitFiles,
-  autoSubmitSegments,
+  autoSubmitInputs,
   initialMessages,
   initialPlan,
   initialArtifacts,
@@ -67,50 +58,12 @@ export function ChatView({
 }: Props) {
   const { t } = useT()
   const location = useLocation()
-  const prefill =
-    autoSubmitMessage ??
-    (location.state as { prefill?: string } | null)?.prefill
-  const prefillFiles =
-    autoSubmitFiles ??
-    (location.state as { prefillFiles?: ChatFileRef[] } | null)?.prefillFiles
-  const prefillSegments =
-    autoSubmitSegments ??
-    (location.state as { prefillSegments?: MessageSegment[] } | null)
-      ?.prefillSegments
-
-  // The carried draft lives in the history entry's state, which survives a
-  // browser refresh — and ChatPanel's fire-once guard resets on a full reload,
-  // so an unstripped prefill would silently re-submit the first message on
-  // every refresh (and on back/forward). Strip it from the entry once
-  // consumed; React Router's in-memory location.state keeps the value for
-  // this mount, so the auto-submit itself is unaffected.
-  useEffect(() => {
-    const hs = window.history.state as {
-      usr?: {
-        prefill?: unknown
-        prefillFiles?: unknown
-        prefillSegments?: unknown
-      }
-    } | null
-    if (
-      hs?.usr?.prefill == null &&
-      hs?.usr?.prefillFiles == null &&
-      hs?.usr?.prefillSegments == null
-    )
-      return
-    window.history.replaceState(
-      {
-        ...hs,
-        usr: {
-          ...hs.usr,
-          prefill: undefined,
-          prefillFiles: undefined,
-          prefillSegments: undefined
-        }
-      },
-      ''
-    )
-  }, [])
+  const [initialInputs] = useState(() => autoSubmitInputs ?? [])
+  const firstInput = initialInputs[0]
+  const initialEfforts = useMemo(() => initialReasoningEfforts ?? (
+    firstInput?.model_id && firstInput.reasoning_effort
+      ? { [firstInput.model_id]: firstInput.reasoning_effort } : undefined
+  ), [initialReasoningEfforts, firstInput])
 
   // A homepage new chat creates its session mid-stream and only swaps the URL
   // via replaceState (no navigation, so this component is NOT remounted). Track
@@ -152,8 +105,8 @@ export function ChatView({
     activeSessionId,
     sessionId
       ? (initialModelId ?? '')
-      : ((agentSettings ?? appData?.agentSettings)?.default_model_id ?? ''),
-    true, initialReasoningEfforts
+      : (firstInput?.model_id ?? (agentSettings ?? appData?.agentSettings)?.default_model_id ?? ''),
+    true, initialEfforts
   )
   const isNewChat = activeSessionId === null
   const showWorkspace = activeProject !== null
@@ -362,9 +315,7 @@ export function ChatView({
       projectId={projectId}
       onProjectChange={setPickedProjectId}
       workspaceOpen={railOpen}
-      autoSubmitMessage={prefill}
-      autoSubmitFiles={prefillFiles}
-      autoSubmitSegments={prefillSegments}
+      autoSubmitInputs={initialInputs}
       initialMessages={initialMessages}
       initialPlan={initialPlan}
       initialArtifacts={initialArtifacts}

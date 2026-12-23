@@ -145,6 +145,37 @@ def test_retry_of_first_input_reuses_session_and_acceptance(client):
     assert 'prepared' not in first['pending'][0]
 
 
+@pytest.mark.parametrize('message,title', [
+    ({'content': 'hello\nsecond line'}, 'hello'),
+    ({'content': 'x' * 60}, 'x' * 40),
+    ({'content': [{'type': 'skill', 'id': 'writer'}]}, '/writer'),
+    ({'content': '', 'files': [{'name': 'notes.txt', 'path': 'user_files/notes.txt'}]}, 'notes.txt'),
+])
+def test_first_input_title_is_visible_during_preparation(client, monkeypatch, message, title):
+    from app.backends.ms_agent.common import resolve_project
+    from app.backends.ms_agent.sessions import list_sessions
+    from ms_agent.project import Workspace
+
+    project_id = client.post('/api/projects', json={'name': 'Title project'}).json()['data']['id']
+    for file in message.get('files', []):
+        Workspace(resolve_project(project_id).path).write_file(file['path'], 'fixture')
+    observed_titles = []
+    async def prepare(self, request):
+        observed_titles.extend(session.title for session in list_sessions())
+        return {'prompt': request['message']['content']}
+    monkeypatch.setattr(module.Conversation, 'prepare', prepare)
+    receipt = client.post('/api/chat/inputs', json={
+        'input_id': 'title', 'project_id': project_id,
+        'message': {'role': 'user', **message}}).json()['data']
+    sid = receipt['session_id']
+    assert observed_titles == [title]
+    assert module.get(sid).worker is None
+    assert client.get(f'/api/sessions/{sid}').json()['data']['title'] == title
+    assert client.patch(f'/api/sessions/{sid}', json={'title': 'Custom'}).status_code == 200
+    send(client, identity='followup', session_id=sid, content='followup')
+    assert client.get(f'/api/sessions/{sid}').json()['data']['title'] == 'Custom'
+
+
 def test_idle_input_dispatches_without_becoming_a_queue_item(client):
     first = send(client).json()['data']
     sid = first['session_id']

@@ -40,7 +40,8 @@ function ModelThinkingControl({ model, effort, disabled, onChange }: {
   useEffect(() => {
     let current = true
     setResolved(null)
-    if (effort !== undefined && effort !== model.generation_defaults?.effort) {
+    if (effort !== undefined && effort !== model.generation_defaults?.effort
+      && !model.generation_defaults?.effort_options.includes(effort)) {
       api.getGenerationDefaults(model.provider_id, model.name, undefined, effort)
         .then((defaults) => { if (current) setResolved({ effort, defaults }) })
         .catch(() => {})

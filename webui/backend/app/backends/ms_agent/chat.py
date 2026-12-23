@@ -18,6 +18,7 @@ from mimetypes import guess_type
 from app.backends.ms_agent.common import (
     _is_cheap_title,
     _is_default_name,
+    _title_from_text,
     autoname_session,
     find_session,
     home,
@@ -225,8 +226,11 @@ def _resolve_or_create(req: ChatRequest):
         project = resolve_project(None)  # unknown id -> default project
     from app.backends.ms_agent import session_models
 
-    session = session_models.create(project, model_id=req.model_id,
-                                    reasoning_effort=req.reasoning_effort,
+    text, skills = _content_parts(req.message)
+    first_text = text or (f'/{skills[0]}' if skills else
+                          req.message.files[0].name if req.message and req.message.files else '')
+    session = session_models.create(project, name=_title_from_text(first_text),
+                                    model_id=req.model_id, reasoning_effort=req.reasoning_effort,
                                     request_id=req.input_id)
     return project, session
 

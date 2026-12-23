@@ -1,6 +1,6 @@
 import { Button } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useRevalidator } from 'react-router'
+import { useBackgroundRevalidate } from '~/lib/serverEvents'
 import { Composer } from '~/components/common/Composer'
 import type { ContextActivity } from '~/components/common/ContextMeter'
 import { isTurnInterrupted } from '~/components/messages/turnSplit'
@@ -69,19 +69,7 @@ interface ChatPanelProps {
   onOpenFile?: OnOpenFile
   renderWelcome?: (ctx: ChatComposerCtx) => React.ReactNode
   renderSender?: (ctx: ChatComposerCtx) => React.ReactNode
-  /**
-   * Submit this message exactly once on mount. Used by ProjectOverview to
-   * carry a draft over when creating a new session.
-   */
-  autoSubmitMessage?: string
-  /**
-   * Files attached to the auto-submitted message (carried from ProjectOverview
-   * when a draft with uploads created the session). Uploaded already, so these
-   * are workspace-relative refs the turn sends straight through.
-   */
-  autoSubmitFiles?: ChatFileRef[]
-  /** Ordered text+skill-pill segments of the carried draft (skill pills only). */
-  autoSubmitSegments?: MessageSegment[]
+  autoSubmitInputs?: AgentInput[]
   /**
    * History messages to seed the message list with when entering an existing
    * session. Re-seeded whenever the session (or its loaded history) changes.
@@ -134,14 +122,11 @@ function toThinkingTasks(tasks: SessionPlanTask[]): ThinkingTask[] {
 
 export function ChatPanel({
   sessionId, prepareModel, projectId, onProjectChange, workspaceOpen, onOpenStep, onOpenFile,
-  renderWelcome, renderSender, autoSubmitMessage, autoSubmitFiles,
-  autoSubmitSegments, initialMessages, initialPlan, initialArtifacts,
+  renderWelcome, renderSender, autoSubmitInputs, initialMessages, initialPlan, initialArtifacts,
   initialRunning, onSessionStarted
 }: ChatPanelProps) {
   const { t } = useT()
-  const revalidator = useRevalidator()
-  const revalidateRef = useRef(revalidator.revalidate)
-  revalidateRef.current = revalidator.revalidate
+  const revalidate = useBackgroundRevalidate()
   const hydrated = useHydrated()
   const listRef = useRef<MessageListHandle>(null)
   const scope = useMemo(() => ({ announcedSession: sessionId }), [sessionId, projectId])
@@ -153,6 +138,9 @@ export function ChatPanel({
   const sid = sessionId ?? (started?.scope === scope ? started.sessionId : null)
   const chat = useSessionChat(sessionId, initialMessages, projectId)
   const { state } = chat
+  useEffect(() => {
+    if (state.sessionCursor) revalidate()
+  }, [state.sessionCursor, revalidate])
   const onError = useCallback((error: unknown, message?: AgentInput['message']) => {
     chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
       : error instanceof Error && error.message ? error.message : t.errors.requestFailed, message)
@@ -173,7 +161,7 @@ export function ChatPanel({
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
-  const [autoFailed, setAutoFailed] = useState(false)
+  const [autoFailed, setAutoFailed] = useState<AgentInput[]>([])
   const refreshPlan = useCallback(() => {
     if (sid) void api.getSessionPlan(sid).then(value => {
       if (mounted.current && currentScope.current === scope) setPlan(value)
@@ -226,7 +214,7 @@ export function ChatPanel({
     setContextActivity(null)
     setPlan(initialPlan ?? null)
     setArtifacts(initialArtifacts ?? [])
-    setAutoFailed(false)
+    setAutoFailed([])
     wasRunning.current = false
     completedHistory.current = initialMessages?.length ?? 0
   }
@@ -235,14 +223,14 @@ export function ChatPanel({
     if (state.running && !wasRunning.current) dispatchSessionStarted(sid)
     else if (!state.running && (wasRunning.current || state.history.length !== completedHistory.current)) {
       dispatchSessionDone(sid)
-      revalidateRef.current()
+      revalidate()
       refreshPlan()
       refreshArtifacts()
       dispatchWorkspaceChanged(undefined, projectId ?? undefined)
     }
     wasRunning.current = state.running
     completedHistory.current = state.history.length
-  }, [sid, projectId, state.running, state.history.length, refreshPlan, refreshArtifacts])
+  }, [sid, projectId, state.running, state.history.length, refreshPlan, refreshArtifacts, revalidate])
 
   const handleSubmit = async (value: string, files?: ChatFileRef[], segments?: MessageSegment[],
     modelId?: string, reasoningEffort?: ReasoningEffort, delivery?: 'queue' | 'steer') => {
@@ -271,7 +259,7 @@ export function ChatPanel({
       window.history.replaceState(window.history.state, '',
         `/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
       dispatchUrlChange()
-      revalidator.revalidate()
+      revalidate()
     }
     refreshPlan()
   }
@@ -287,22 +275,25 @@ export function ChatPanel({
   }
 
   const autoSent = useRef(false)
-  const submitPrefill = async () => {
-    if (mounted.current && currentScope.current === scope) setAutoFailed(false)
-    try { await handleSubmit(autoSubmitMessage ?? '', autoSubmitFiles, autoSubmitSegments) }
-    catch (error) {
+  const submitPrefill = async (input: AgentInput) => {
+    if (mounted.current && currentScope.current === scope)
+      setAutoFailed(previous => previous.filter(failed => failed !== input))
+    const { message, model_id, reasoning_effort, delivery } = input
+    try {
+      await handleSubmit(typeof message.content === 'string' ? message.content : '', message.files,
+        Array.isArray(message.content) ? message.content : undefined, model_id, reasoning_effort, delivery)
+    } catch (error) {
       if (!mounted.current || currentScope.current !== scope) return
-      setAutoFailed(true)
-      onError(error, { role: 'user', content: autoSubmitSegments?.length ? autoSubmitSegments : autoSubmitMessage ?? '', files: autoSubmitFiles })
+      setAutoFailed(previous => [...previous, input])
+      onError(error, message)
     }
   }
   useEffect(() => {
-    if (autoSent.current || (!autoSubmitMessage && !autoSubmitSegments?.length && !autoSubmitFiles?.length)) return
+    if (autoSent.current || !autoSubmitInputs?.length) return
     autoSent.current = true
-    void submitPrefill()
-    // The carried draft belongs to this keyed ChatPanel, exactly once.
+    autoSubmitInputs.forEach(input => { void submitPrefill(input) })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoSubmitMessage, autoSubmitSegments, autoSubmitFiles])
+  }, [autoSubmitInputs])
 
   const isEmpty = !!renderWelcome && !hasConversation && !items.length
     && !state.pending.length && !loading
@@ -345,7 +336,9 @@ export function ChatPanel({
           {chat.connectionError && <p role="status" className="mb-2 text-xs text-msa-text-3">
             {t.followUp.reconnecting}
           </p>}
-          {autoFailed && <Button className="mb-3" onClick={() => void submitPrefill()}>{t.home.send}</Button>}
+          {!!autoFailed.length && <Button className="mb-3" onClick={() => {
+            autoFailed.forEach(input => { void submitPrefill(input) })
+          }}>{t.home.send}</Button>}
           {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid ?? 'new-chat'}
             onContextActivityChange={setContextActivity} onContextComplete={chat.refresh}
             onSubmit={handleSubmit} onError={onError} loading={loading} onCancel={() => void stop()}
