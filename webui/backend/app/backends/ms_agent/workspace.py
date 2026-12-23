@@ -28,6 +28,7 @@ from fastapi import HTTPException
 from app.backends.errors import BadRequest, Conflict, NotFound
 from app.backends.ms_agent.common import pm
 from app.core.filetypes import guess_type, is_binary_ext
+from app.schemas.chat import ChatFile
 from app.schemas.workspace import WorkspaceFile, WorkspaceFileCreate, WorkspaceFileUpdate
 
 _HIDDEN_TOP = {"sessions", ".fork-staging"}
@@ -314,6 +315,17 @@ def _dir_size(root: Path, target: Path) -> int:
     """Total bytes of visible regular files, matching the listing boundary."""
     return sum(metadata.st_size for _, metadata in _walk(root, target)
                if stat.S_ISREG(metadata.st_mode))
+
+
+def uploads_available(pid: str, files: list[ChatFile]) -> bool:
+    ws = _ws(pid)
+    try:
+        for file in files:
+            _safe(ws, file.path)
+        ws.validate_attachments([{'path': f.path, 'type': f.type} for f in files])
+    except (BadRequest, NotFound, ValueError):
+        return False
+    return True
 
 
 def list_files(pid: str) -> list[WorkspaceFile]:

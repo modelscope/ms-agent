@@ -202,6 +202,46 @@ def _steps(msgs, kind):
     ]
 
 
+@pytest.mark.parametrize("args", [
+    {"path": "gone.md"},
+    {"paths": ["gone.md", "data.bin"]},
+    {"paths": ["gone.md", "ok.md", "data.bin"]},
+])
+async def test_read_failures_match_live_and_replay(tmp_path, args):
+    from omegaconf import OmegaConf
+    from ms_agent.tools.filesystem_tool import FileSystemTool
+    from app.backends.ms_agent.chat import _TurnMapper
+
+    tool = FileSystemTool(OmegaConf.create({"output_dir": str(tmp_path), "tools": {"file_system": {}}}))
+    (tmp_path / "data.bin").write_bytes(b"\xff")
+    (tmp_path / "ok.md").write_text("Read file <other.md> failed: FileNotFound")
+    result = await tool.read_file(**args)
+    name = "file_system---read_file"
+    mapper = _TurnMapper()
+    mapper.map({"type": "tool_call_started", "name": name, "call_id": "c", "arguments": args})
+    live, = mapper.map({"type": "tool_call_completed", "name": name, "call_id": "c", "result": result})
+    (tmp_path / "gone.md").write_text("created later")
+    replay, = _steps(_reconstruct([
+        {"seq": 0, "role": "assistant", "content": "", "tool_calls": [
+            {"id": "c", "tool_name": name, "arguments": args}]},
+        {"seq": 1, "role": "tool", "tool_call_id": "c", "content": result},
+    ], _project(tmp_path)), "file_read")
+    for meta in (live.meta, replay.meta):
+        assert meta["arguments"] == args
+        if "ok.md" in args.get("paths", []):
+            assert meta["paths"] == ["ok.md"] and not meta.get("status")
+        else:
+            assert meta["status"] == "error"
+        if "paths" in args:
+            missing, binary = meta["read_failures"]
+            assert binary["arguments"]["paths"] == ["data.bin"]
+            assert "binary" in binary["error"] and "gone.md" not in binary["error"]
+            assert missing["arguments"]["paths"] == ["gone.md"]
+        else:
+            missing = meta
+        assert missing["error"] == "Read file <gone.md> failed: FileNotFound"
+
+
 @pytest.mark.parametrize("name", ["python_executor", "notebook_executor"])
 def test_reconstruct_keeps_removed_local_tool_history(tmp_path, name):
     """Historical calls and current sandbox calls still need terminal cards."""

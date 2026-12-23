@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { useT } from '~/lib/i18n'
 import type { AgentPart } from '~/lib/agentProvider'
 import { StepCard } from './StepCard'
@@ -64,17 +64,32 @@ export function ToolBatch({
       >
         <div className="overflow-hidden">
           <div className="space-y-3 pt-3">
-            {steps.map((p, i) => (
-              <StepCard
-                key={i}
-                step={p.step}
-                onOpenStep={onOpenStep}
-                onOpenFile={onOpenFile}
-                // Inner accordions keep their own live-expansion rule: only
-                // the round's newest card counts as "last".
-                isLast={isLast && i === steps.length - 1}
-              />
-            ))}
+            {steps.map(({ step }, i) => {
+              // One read still counts once, even if several files failed.
+              const failures = step.kind === 'file_read' && Array.isArray(step.meta.read_failures)
+                ? step.meta.read_failures
+                : []
+              const last = isLast && i === steps.length - 1
+              return (
+                <Fragment key={i}>
+                  {(!failures.length || step.meta.status !== 'error') && (
+                    <StepCard
+                      step={step}
+                      onOpenStep={onOpenStep}
+                      onOpenFile={onOpenFile}
+                      isLast={last && !failures.length}
+                    />
+                  )}
+                  {failures.map((meta, index) => (
+                    <StepCard
+                      key={meta.path}
+                      step={{ kind: 'file_read', meta }}
+                      isLast={last && index === failures.length - 1}
+                    />
+                  ))}
+                </Fragment>
+              )
+            })}
           </div>
         </div>
       </div>

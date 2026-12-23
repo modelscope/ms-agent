@@ -12,6 +12,7 @@ const ui = vi.hoisted(() => ({ navigate: vi.fn(), error: vi.fn(),
   composer: undefined as Parameters<typeof Composer>[0] | undefined }))
 vi.mock('react-router', async (original) => ({ ...await original<typeof import('react-router')>(),
   useNavigate: () => ui.navigate,
+  useRouteLoaderData: () => undefined,
   useSearchParams: () => [new URLSearchParams(), vi.fn()] }))
 vi.mock('~/lib/i18n', () => ({ useT: () => ({ t: en }) }))
 vi.mock('antd', () => ({ App: { useApp: () => ({ message: { error: ui.error } }) },
@@ -46,7 +47,7 @@ function deferred<T>() {
   const promise = new Promise<T>(accept => { resolve = accept })
   return { promise, resolve }
 }
-function render(projectId: string, router = { state: { navigation: { state: 'idle' } } } as ReturnType<typeof createMemoryRouter>) {
+function render(projectId: string, router = { state: { navigation: { state: 'idle' }, location: { pathname: '/projects/' + projectId + '/new' } } } as ReturnType<typeof createMemoryRouter>) {
   renderToStaticMarkup(createElement(UNSAFE_DataRouterContext.Provider, {
     value: { router } as NonNullable<React.ContextType<typeof UNSAFE_DataRouterContext>>,
     children: createElement(ProjectOverviewView, {
@@ -68,6 +69,7 @@ it('enters new chat before any admission or server loader and preserves consecut
   const files = [{ name: 'note.txt', path: 'docs/note.txt', reference: true }]
   const segments = [{ type: 'text' as const, text: 'hello' }, { type: 'skill' as const, id: 'writer', name: 'Writer' }]
   const draft = { text: 'newer draft', slots: [], skills: [], files: [] }
+  saveComposerDraft('new-chat', { ...draft, text: 'home' })
   saveComposerDraft(composer.draftKey!, draft)
   const sending = composer.onSubmit('hello', files, segments, 'model', 'high', 'queue')
   const followup = composer.onSubmit('followup')
@@ -82,7 +84,8 @@ it('enters new chat before any admission or server loader and preserves consecut
       message: { role: 'user', content: segments, files } },
     { project_id: 'immediate', message: { role: 'user', content: 'followup' } }
   ])
-  expect(readComposerDraft('new-chat')).toEqual(draft)
+  expect(readComposerDraft('new-chat')?.text).toBe('home')
+  expect(readComposerDraft(composer.draftKey!)).toEqual(draft)
   navigation.resolve()
   await Promise.all([sending, followup])
   await load('immediate', serverLoader.mockResolvedValue({ project: data.project, inputs: [] }))
@@ -123,10 +126,14 @@ it('keeps handed-off inputs when revalidation interrupts navigation', async () =
   } finally { gate.resolve(); router.dispose() }
 })
 
-it('never applies another project handoff and discards one abandoned by navigation', async () => {
+it('restores an interrupted handoff to its project and allows another send', async () => {
   const navigation = deferred<void>()
   ui.navigate.mockReturnValue(navigation.promise)
-  const sending = render('abandoned').onSubmit('hello')
+  const router = createMemoryRouter([{ path: '/projects/abandoned' }], {
+    initialEntries: ['/projects/abandoned?tab=workspace']
+  })
+  const composer = render('abandoned', router)
+  const sending = composer.onSubmit('hello')
   const serverLoader = vi.fn().mockResolvedValue({ project: { id: 'other' }, inputs: [] })
   await load('other', serverLoader)
   expect(serverLoader).toHaveBeenCalledOnce()
@@ -134,4 +141,8 @@ it('never applies another project handoff and discards one abandoned by navigati
   await sending
   await load('abandoned', serverLoader)
   expect(serverLoader).toHaveBeenCalledTimes(2)
+  expect(readComposerDraft(composer.draftKey!)?.text).toBe('hello')
+  await composer.onSubmit('again')
+  expect(ui.navigate).toHaveBeenCalledTimes(2)
+  router.dispose()
 })

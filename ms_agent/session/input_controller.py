@@ -176,21 +176,9 @@ class SessionInputController:
         return [item for item in inputs.values() if item['state'] == 'pending']
 
     def validate_files(self, request):
-        if self.workspace is None:
-            return
-        for file in (request.get('message') or {}).get('files') or []:
-            try:
-                path = self.workspace._resolve_safe(file['path'])
-            except PermissionError:
-                raise ValueError(
-                    f'Attachment is outside the workspace: {file["path"]}'
-                ) from None
-            available = (
-                path.is_dir()
-                if file.get('type') == 'folder' else path.is_file())
-            if not available:
-                raise ValueError(
-                    f'Attachment is no longer available: {file["path"]}')
+        if self.workspace is not None:
+            files = (request.get('message') or {}).get('files') or []
+            self.workspace.validate_attachments(files)
 
     def _validate_delivery(self, items):
         for item in items:

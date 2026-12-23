@@ -7,7 +7,7 @@ from ms_agent.session.input_controller import SessionInputController
 
 from app.backends import get_backend
 from app.core.envelope import EnvelopeRoute
-from app.schemas.chat import ChatRequest
+from app.schemas.chat import ChatFile, ChatRequest
 
 router = APIRouter(prefix="/api/chat", tags=["chat"], route_class=EnvelopeRoute)
 
@@ -108,6 +108,13 @@ async def interrupt_chat(body: ChatInterrupt) -> dict:
 
     stopped = await interrupt(body.session_id, body.expected_turn_id)
     return {"stopped": stopped}
+
+
+@router.post('/uploads/check')
+def check_uploads(project_id: str, files: list[ChatFile]) -> bool:
+    """Advisory check before the composer navigates. Admission rechecks."""
+    from app.backends.ms_agent import workspace
+    return workspace.uploads_available(project_id, files)
 
 
 @router.post('/inputs')
