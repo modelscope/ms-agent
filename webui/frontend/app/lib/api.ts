@@ -1,5 +1,5 @@
 import { SERVER_API_BASE } from './env'
-import type { AgentInput } from './agentProvider'
+import type { AgentInput, ChatFileRef } from './agentProvider'
 import type { InputReceipt, ConversationState } from './sessionChat'
 import { redirectIfSignedOut, type AuthStatus } from './auth'
 import type {
@@ -985,6 +985,11 @@ export const api = {
       body: JSON.stringify({ session_id: sessionId, expected_turn_id: expectedTurnId })
     }, opts),
 
+  checkUploads: (projectId: string, files: ChatFileRef[]) =>
+    json<boolean>(`/api/chat/uploads/check?project_id=${pid(projectId)}`, {
+      method: 'POST', signal: AbortSignal.timeout(15000),
+      body: JSON.stringify(files.map(({ name, path, type }) => ({ name, path, type })))
+    }, { silent: true }),
   submitInput: (body: AgentInput) => json<InputReceipt>('/api/chat/inputs', {
     method: 'POST', body: JSON.stringify(body), signal: AbortSignal.timeout(15000)
   }, { silent: true }),

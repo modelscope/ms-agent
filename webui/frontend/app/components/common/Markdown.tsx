@@ -68,7 +68,7 @@ function useReference(ref: unknown): {
     !workspace ||
     raw == null ||
     isExternalRef(raw) ||
-    raw.startsWith('/api/')
+    (!workspace.filePath && raw.startsWith('/api/'))
   ) {
     return { url: raw == null ? undefined : (resolve?.(raw) ?? raw) }
   }

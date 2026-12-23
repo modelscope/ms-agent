@@ -405,6 +405,8 @@ def _admission_done(task):
 async def submit(req: ChatRequest):
     if _closing:
         raise Conflict('Conversations are closing')
+    if req.message is None or req.message.role != 'user':
+        raise BadRequest('A user message is required')
     if not req.input_id:
         req = req.model_copy(update={'input_id': uuid4().hex})
     # Own the entire admission-to-kick operation, for existing sessions too.

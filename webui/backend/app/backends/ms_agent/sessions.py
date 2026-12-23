@@ -151,7 +151,7 @@ def _history_step(
     frontend can open it (or render a non-clickable "deleted" card when it's
     gone).
     """
-    from app.backends.ms_agent.chat import _as_dict, _tool_step_meta
+    from app.backends.ms_agent.chat import _apply_read_errors, _as_dict, _tool_step_meta
 
     fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
     name = tc.get("tool_name") or fn.get("name") or ""
@@ -181,6 +181,8 @@ def _history_step(
         # the timeline never showed.
         if has_auth_card and "denied" in str(errored[call_id]).lower():
             return None
+    elif kind == "file_read":
+        _apply_read_errors(meta)
     # NOTE: an errored/interrupted file step used to be re-kinded to `tool_call`
     # here, to get the rich accordion (arguments + error) instead of the
     # simplified "wrote x" one-liner. The file card renders that accordion itself

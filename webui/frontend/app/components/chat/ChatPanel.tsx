@@ -1,4 +1,4 @@
-import { Button } from 'antd'
+import { App } from 'antd'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useBackgroundRevalidate } from '~/lib/serverEvents'
 import { Composer } from '~/components/common/Composer'
@@ -9,7 +9,9 @@ import { ApiError, api, describeFailure } from '~/lib/api'
 import { dispatchUrlChange, dispatchSessionDone, dispatchSessionStarted, dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
 import { useT } from '~/lib/i18n'
 import { useHydrated } from '~/lib/useHydrated'
-import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
+import { useAuth } from '~/lib/auth'
+import { recordLastAppRoute } from '~/lib/lastAppRoute'
+import { preserveComposerDraft, readComposerDraft, recoverFailedInput, saveComposerDraft } from '~/lib/composerDraft'
 import { conversationMessages, useSessionChat, type PendingInput } from '~/lib/sessionChat'
 import { ArtifactDeletedProvider } from '~/lib/workspaceFiles'
 import { MessageList, type MessageListHandle } from '~/components/messages/MessageList'
@@ -23,7 +25,7 @@ import type { ThinkingFile, ThinkingState, ThinkingTask } from '~/components/com
 export type { ArtifactRef }
 
 export interface ChatComposerCtx {
-  onError: (error: unknown, message?: AgentInput['message']) => void
+  onError: (error: unknown, source?: 'submit') => void
   refreshMessages: () => void
   onContextActivityChange: (activity: ContextActivity) => void
   submit: (
@@ -70,6 +72,7 @@ interface ChatPanelProps {
   renderWelcome?: (ctx: ChatComposerCtx) => React.ReactNode
   renderSender?: (ctx: ChatComposerCtx) => React.ReactNode
   autoSubmitInputs?: AgentInput[]
+  newDraftKey?: string
   /**
    * History messages to seed the message list with when entering an existing
    * session. Re-seeded whenever the session (or its loaded history) changes.
@@ -123,9 +126,11 @@ function toThinkingTasks(tasks: SessionPlanTask[]): ThinkingTask[] {
 export function ChatPanel({
   sessionId, prepareModel, projectId, onProjectChange, workspaceOpen, onOpenStep, onOpenFile,
   renderWelcome, renderSender, autoSubmitInputs, initialMessages, initialPlan, initialArtifacts,
-  initialRunning, onSessionStarted
+  initialRunning, onSessionStarted, newDraftKey = 'new-chat'
 }: ChatPanelProps) {
   const { t } = useT()
+  const { message: toast } = App.useApp()
+  const { username } = useAuth()
   const revalidate = useBackgroundRevalidate()
   const hydrated = useHydrated()
   const listRef = useRef<MessageListHandle>(null)
@@ -141,10 +146,15 @@ export function ChatPanel({
   useEffect(() => {
     if (state.sessionCursor) revalidate()
   }, [state.sessionCursor, revalidate])
-  const onError = useCallback((error: unknown, message?: AgentInput['message']) => {
-    chat.reportFailure(error instanceof ApiError ? describeFailure(error, t.errors)
-      : error instanceof Error && error.message ? error.message : t.errors.requestFailed, message)
-  }, [chat.reportFailure, t.errors])
+  const onError = useCallback((error: unknown, source?: 'submit') => {
+    const reason = error instanceof ApiError ? describeFailure(error, t.errors)
+      : error instanceof Error && error.message ? error.message : t.errors.requestFailed
+    if (source === 'submit') {
+      // Rejected submissions belong to the composer, never to the transcript.
+      void toast.error(error instanceof ApiError && error.message.startsWith('Attachment is ')
+        ? t.home.attachmentUnavailable : reason)
+    } else chat.reportFailure(reason)
+  }, [chat.reportFailure, t, toast])
   const items = useMemo(() => conversationMessages(state, chat.sending, chat.failures),
     [state, chat.sending, chat.failures])
   const [hasConversation, setHasConversation] = useState(false)
@@ -161,7 +171,6 @@ export function ChatPanel({
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
-  const [autoFailed, setAutoFailed] = useState<AgentInput[]>([])
   const refreshPlan = useCallback(() => {
     if (sid) void api.getSessionPlan(sid).then(value => {
       if (mounted.current && currentScope.current === scope) setPlan(value)
@@ -214,7 +223,6 @@ export function ChatPanel({
     setContextActivity(null)
     setPlan(initialPlan ?? null)
     setArtifacts(initialArtifacts ?? [])
-    setAutoFailed([])
     wasRunning.current = false
     completedHistory.current = initialMessages?.length ?? 0
   }
@@ -252,12 +260,13 @@ export function ChatPanel({
     }
     if (!mounted.current || currentScope.current !== scope) return
     if (sessionStarted) {
-      preserveComposerDraft('new-chat')
-      const draft = readComposerDraft('new-chat')
+      preserveComposerDraft(newDraftKey)
+      const draft = readComposerDraft(newDraftKey)
       if (draft) saveComposerDraft(receipt.session_id, draft)
       setStarted({ scope, sessionId: receipt.session_id })
       window.history.replaceState(window.history.state, '',
         `/projects/${receipt.project_id}/sessions/${receipt.session_id}`)
+      recordLastAppRoute(window.location.pathname + window.location.search)
       dispatchUrlChange()
       revalidate()
     }
@@ -276,16 +285,13 @@ export function ChatPanel({
 
   const autoSent = useRef(false)
   const submitPrefill = async (input: AgentInput) => {
-    if (mounted.current && currentScope.current === scope)
-      setAutoFailed(previous => previous.filter(failed => failed !== input))
     const { message, model_id, reasoning_effort, delivery } = input
     try {
       await handleSubmit(typeof message.content === 'string' ? message.content : '', message.files,
         Array.isArray(message.content) ? message.content : undefined, model_id, reasoning_effort, delivery)
     } catch (error) {
-      if (!mounted.current || currentScope.current !== scope) return
-      setAutoFailed(previous => [...previous, input])
-      onError(error, message)
+      recoverFailedInput(scope.announcedSession ?? newDraftKey, username, input)
+      if (mounted.current && currentScope.current === scope) onError(error, 'submit')
     }
   }
   useEffect(() => {
@@ -336,10 +342,7 @@ export function ChatPanel({
           {chat.connectionError && <p role="status" className="mb-2 text-xs text-msa-text-3">
             {t.followUp.reconnecting}
           </p>}
-          {!!autoFailed.length && <Button className="mb-3" onClick={() => {
-            autoFailed.forEach(input => { void submitPrefill(input) })
-          }}>{t.home.send}</Button>}
-          {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid ?? 'new-chat'}
+          {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid ?? newDraftKey}
             onContextActivityChange={setContextActivity} onContextComplete={chat.refresh}
             onSubmit={handleSubmit} onError={onError} loading={loading} onCancel={() => void stop()}
             thinking={thinking} pendingInputs={chat.pendingInputs} onInputPromoted={chat.onInputPromoted} turnId={state.turn_id} />}

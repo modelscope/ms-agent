@@ -4,7 +4,8 @@ import { acknowledgeInput, acknowledgePromotion, conversationMessages, conversat
 import type { AgentChunk, AgentInput } from '~/lib/agentProvider'
 import { ApiError, api } from '~/lib/api'
 import { syncWorkspaceFiles } from '~/lib/composerFiles'
-import { draftFromMessage, mergeComposerDrafts, readComposerDraft, saveComposerDraft, shouldRestoreSubmittedDraft } from '~/lib/composerDraft'
+import { draftFromMessage, draftParts, failedDraftKey, loadFailedDraft, mergeComposerDrafts, readComposerDraft,
+  recoverFailedInput, saveComposerDraft, shouldRestoreSubmittedDraft, storeFailedDraft } from '~/lib/composerDraft'
 import { createSessionModelState } from '~/lib/sessionModel'
 
 const input = (id: string): PendingInput => ({ input_id: id,
@@ -330,18 +331,26 @@ describe('dispatching and local input projection', () => {
     expect(conversationMessages(initialChatState(), []).length, 'rejection removes only the local input').toBe(0)
   })
 
-  it('projects a rejected input and keeps the local error through snapshots', () => {
-    const { sending } = prepareProcessing()
-    const rejected = failureMessages('ValueError: The selected model is not available', sending.message)
-    expect(rejected.map(item => item.message.role)).toStrictEqual(['user', 'assistant'])
-    expect(rejected[0].message.content).toBe('normal input')
-    expect(rejected[0].message.segments?.[1].type).toBe('skill')
-    expect(rejected[0].message.files?.[0].path).toBe('note.txt')
-    expect(rejected[1].message.parts).toStrictEqual([{ kind: 'error', text: 'ValueError: The selected model is not available', recoverable: false }])
-    expect(rejected[1].status).toBe('error')
-    expect(conversationMessages(initialChatState(), [], rejected).length).toBe(2)
-    const rejectedSnapshot = reduceConversation(initialChatState(), { type: 'snapshot', cursor: 'epoch:failure', history: [], frames: [], pending: [] })
-    expect(conversationMessages(rejectedSnapshot, [], rejected).length, 'snapshot must not erase the local rejection').toBe(2)
+  it('recovers rejected input as an editable, tab-local draft without file data', () => {
+    const storage = new Map<string, string>()
+    vi.stubGlobal('sessionStorage', {
+      getItem: storage.get.bind(storage), setItem: storage.set.bind(storage), removeItem: storage.delete.bind(storage)
+    })
+    const id = 'rejected'
+    const key = failedDraftKey(id, 'alice', 'p')
+    const file = { type: 'file' as const, path: 'note.txt' }
+    const content = [file, { type: 'text', text: ' and ' }, { type: 'skill', id: 'writer', name: 'Writer' }, file] as const
+    recoverFailedInput(id, 'alice', { project_id: 'p', message: {
+      role: 'user', content: [...content],
+      files: [{ name: file.path, path: file.path, reference: true, url: 'blob:local' }]
+    } })
+    const restored = loadFailedDraft(key, 'p')!
+    expect(draftParts(restored, 'p').inline).toEqual(content)
+    expect(restored.files).toHaveLength(1)
+    expect(storage.get(key)).not.toContain('blob:')
+    expect(loadFailedDraft(failedDraftKey(id, 'bob', 'p'), 'p')).toBeUndefined()
+    storeFailedDraft(key, 'p')
+    expect(storage.size).toBe(0)
   })
 })
 
@@ -811,8 +820,7 @@ describe('serial input admission', () => {
       await failed
       expect(control.sending.map(item => item.input_id)).toEqual(ids.slice(1))
       expect(conversationPendingInputs(control.state, control.sending).map(item => item.input_id)).toEqual(ids.slice(1))
-      const errors = failureMessages(rejection.message, request.message)
-      expect(conversationMessages(control.state, control.sending, errors).at(-1)?.status).toBe('error')
+      expect(conversationMessages(control.state, control.sending).some(item => item.status === 'error')).toBe(false)
       const following = await control.call(1)
       expect(following.request.input_id).toBe(ids[1])
       following.response.resolve(receiptFor(following.request, control.state))

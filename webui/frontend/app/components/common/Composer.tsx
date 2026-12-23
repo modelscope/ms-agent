@@ -1,4 +1,6 @@
-import { draftFromMessage, takeComposerDraft, transferComposerDraft, saveComposerDraft, registerComposer, type ComposerDraft } from '~/lib/composerDraft'
+import { draftFromMessage, draftParts, failedDraftKey, loadFailedDraft, recoverFailedDraft, registerComposer,
+  saveComposerDraft, storeFailedDraft, takeComposerDraft, transferComposerDraft, type ComposerDraft } from '~/lib/composerDraft'
+import { useAuth } from '~/lib/auth'
 import { PendingInputs } from '~/components/chat/PendingInputs'
 import type { PendingInput } from '~/lib/sessionChat'
 import { App, Button, Dropdown, Tooltip, Typography } from 'antd'
@@ -16,7 +18,7 @@ import { api, enqueueApiWrite } from '~/lib/api'
 import { useAgentSettings, useMcps, useModels, useProviders, useSearchSettings, useSkills } from '~/lib/resources'
 import { useSessionModel, type SessionModelSelection } from '~/lib/sessionModel'
 import { dispatchModelsChanged, useOnWorkspaceReferenceDrag } from '~/lib/events'
-import type { AgentInput, ChatFileRef } from '~/lib/agentProvider'
+import type { ChatFileRef } from '~/lib/agentProvider'
 import { useT } from '~/lib/i18n'
 import { clientId } from '~/lib/clientId'
 import type {
@@ -101,7 +103,7 @@ interface ComposerProps {
   onContextActivityChange?: (activity: ContextActivity) => void
   modelSelection?: SessionModelSelection
   modelSelectionDisabled?: boolean
-  onError: (error: unknown, message?: AgentInput['message']) => void
+  onError: (error: unknown, source?: 'submit') => void
   onSubmit: (
     text: string,
     files?: ChatFileRef[],
@@ -344,7 +346,7 @@ export function Composer({
   useLayoutEffect(function scopeSubmissions() {
     const previous = submissionScope.current
     const sameConversation = previous.conversation === draftConversation && previous.projectId === effectiveProjectId &&
-      (previous.key === submissionKey || (previous.key === 'new-chat' && !!draftConversation?.sessionId &&
+      (previous.key === submissionKey || (previous.key === previous.initialKey && !!draftConversation?.sessionId &&
         submissionKey === draftConversation.sessionId && draftConversation.projectId === effectiveProjectId))
     if (sameConversation) previous.key = submissionKey
     else submissionScope.current = { key: submissionKey, initialKey: submissionKey, projectId: effectiveProjectId, conversation: draftConversation }
@@ -449,23 +451,40 @@ export function Composer({
   }, [preparing])
 
   const draftSnapshot = useRef<ComposerDraft>({ text: draft, slots: [], skills: pickedSkills, files, delivery: draftDelivery })
-  useLayoutEffect(function switchComposerDraft() {
-    submitting.current = false
-    setPreparing(false)
-    focusAfterEdit.current = false
-    const saved: ComposerDraft = (draftKey && takeComposerDraft(draftKey)) ||
-      { text: '', slots: [], skills: [], files: [] }
-    if (submissionScope.current.initialKey === 'new-chat' && draftKey === draftConversation?.sessionId &&
-      draftConversation?.projectId === effectiveProjectId) {
-      takeComposerDraft('new-chat')
-      saveComposerDraft('new-chat', { text: '', slots: [], skills: [], files: [] })
-    }
+  const { username } = useAuth()
+  const recoveryStorage = draftKey ? failedDraftKey(draftKey, username, effectiveProjectId) : null
+  const applyDraft = useCallback((saved: ComposerDraft) => {
     restoreSenderSlots(saved.slots)
     setDraft(saved.text)
     setPickedSkills(saved.skills)
     setFiles(saved.files)
     setDraftDelivery(saved.delivery)
     draftSnapshot.current = saved
+  }, [restoreSenderSlots])
+  useLayoutEffect(function captureComposerDraft() {
+    const failed = draftSnapshot.current.failed
+    draftSnapshot.current = {
+      text: draft, skills: pickedSkills, files, delivery: draftDelivery,
+      slots: senderRef.current?.getValue()?.slotConfig ?? [],
+      failed: failed && !!(draft || files.length || pickedSkills.length)
+    }
+    if (failed && recoveryStorage) storeFailedDraft(recoveryStorage, effectiveProjectId, draftSnapshot.current)
+  }, [draft, pickedSkills, files, draftDelivery])
+  useLayoutEffect(function switchComposerDraft() {
+    submitting.current = false
+    setPreparing(false)
+    focusAfterEdit.current = false
+    const saved = (draftKey && takeComposerDraft(draftKey)) ||
+      (recoveryStorage && loadFailedDraft(recoveryStorage, effectiveProjectId)) ||
+      { text: '', slots: [], skills: [], files: [] }
+    const { initialKey } = submissionScope.current
+    if (initialKey && initialKey !== draftKey && draftKey === draftConversation?.sessionId &&
+      draftConversation?.projectId === effectiveProjectId) {
+      takeComposerDraft(initialKey)
+      saveComposerDraft(initialKey, { text: '', slots: [], skills: [], files: [] })
+      storeFailedDraft(failedDraftKey(initialKey, username, effectiveProjectId), effectiveProjectId)
+    }
+    applyDraft(saved)
     setSuggestOpen(false)
     suggestOpenRef.current = false
     const save = (allowPending = false) => {
@@ -473,23 +492,17 @@ export function Composer({
       if (draftKey) saveComposerDraft(draftKey, draftSnapshot.current)
       return true
     }
-    const unregister = draftKey ? registerComposer(draftKey, save) : undefined
+    const unregister = draftKey ? registerComposer(draftKey, save, applyDraft) : undefined
     return () => {
       // Pending uploads retain their sourceFile bytes in this tab-local snapshot.
       // Save the outgoing key before the next setup replaces the editor state.
       if (draftKey) saveComposerDraft(draftKey, draftSnapshot.current)
       unregister?.()
     }
-  }, [draftKey, restoreSenderSlots])
+  }, [draftKey, applyDraft])
   useEffect(() => {
     if (focusOnMount) senderRef.current?.focus()
   }, [draftKey, focusOnMount])
-  useLayoutEffect(function captureComposerDraft() {
-    draftSnapshot.current = {
-      text: draft, skills: pickedSkills, files, delivery: draftDelivery,
-      slots: senderRef.current?.getValue()?.slotConfig ?? []
-    }
-  }, [draft, pickedSkills, files, draftDelivery])
 
   // ---- Slash-command suggestion panel ----
   const [suggestOpen, setSuggestOpen] = useState(false)
@@ -624,16 +637,38 @@ export function Composer({
     [filteredSuggestions, suggestIndex, selectSuggestion, closeSuggestions]
   )
 
+  // Changing project remounts the sender. Restore its slots only after the
+  // matching project has been committed, otherwise the old editor drops them.
+  const pendingHomeDraft = useRef<ComposerDraft | null>(null)
   // Default the picker to the default project when nothing is picked yet.
   // `effectiveProject` already reads through to it, but the pick still has to be
   // committed here: this is what tells the host, which routes the project_id the
   // request is sent with.
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (pendingHomeDraft.current) {
+      applyDraft(pendingHomeDraft.current)
+      pendingHomeDraft.current = null
+      return
+    }
     if (hasProjectPicker && defaultProject && pickedProjectId === null) {
+      // The homepage URL carries no project. A failed upload reference must
+      // reopen with its original picker selection, never the default workspace.
+      const current = draftSnapshot.current
+      if (draftKey && !current.text && !current.files.length && !current.skills.length) {
+        for (const candidate of projects) {
+          if (candidate.id === defaultProject.id) continue
+          const saved = loadFailedDraft(failedDraftKey(draftKey, username, candidate.id), candidate.id)
+          if (!saved) continue
+          setPickedProjectId(candidate.id)
+          onProjectChange?.(candidate.id)
+          pendingHomeDraft.current = saved
+          return
+        }
+      }
       setPickedProjectId(defaultProject.id)
       onProjectChange?.(defaultProject.id)
     }
-  }, [hasProjectPicker, defaultProject, pickedProjectId, onProjectChange])
+  }, [hasProjectPicker, defaultProject, pickedProjectId, onProjectChange, projects, draftKey, username, applyDraft])
 
   // Authorization mode of the effective project (optimistic local override
   // wins until the project changes). Persisted project-side; live runtimes are
@@ -824,8 +859,7 @@ export function Composer({
   const editPendingInput = async (item: PendingInput) => {
     if (submitting.current || !senderRef.current || !item.revision) return
     const originalKey = draftKey ?? sessionId!
-    const withdrawn = draftFromMessage(item.request.message)
-    withdrawn.files = withdrawn.files.map((file) => ({ ...file, projectId: effectiveProjectId }))
+    const withdrawn = draftFromMessage(item.request.message, effectiveProjectId)
     submitting.current = true
     setPreparing(true)
     try {
@@ -834,13 +868,7 @@ export function Composer({
       // Only UI restoration belongs to this component lifetime. The durable
       // handoff above is required even if this editor has left its scope.
       if (!modelsMounted.current || !senderRef.current) return
-      const restored = takeComposerDraft(originalKey)!
-      restoreSenderSlots(restored.slots)
-      setDraft(restored.text)
-      setPickedSkills(restored.skills)
-      setFiles(restored.files)
-      setDraftDelivery(restored.delivery)
-      draftSnapshot.current = restored
+      applyDraft(takeComposerDraft(originalKey)!)
       closeSuggestions()
       focusAfterEdit.current = true
     } finally {
@@ -855,6 +883,10 @@ export function Composer({
     if (submitting.current || modelWritePending.current) return
     const text = value.trim()
     if (hasUploading) return
+    if (files.some(file => file.status === 'error')) {
+      void message.error(t.home.retryUpload)
+      return
+    }
     // Enter reaches here without passing the button's disabled state, so the
     // guard is repeated — and surfaces the same tooltip the button shows, since
     // a keystroke that silently does nothing reads as a broken composer.
@@ -869,36 +901,36 @@ export function Composer({
     // so a fast upload never jumps ahead of a slow one), and filter/map both
     // preserve it — which is what keeps the numbering aligned with the chips the
     // user is looking at. Do not sort or re-group this list.
-    const ready = files.filter((f) => f.status === 'done' && f.path && f.projectId === effectiveProjectId)
-    if (!text && ready.length === 0 && pickedSkills.length === 0) return
-    const refs: ChatFileRef[] = ready.map((f) => ({
-      name: f.name,
-      path: f.path!,
-      url: f.url,
-      size: f.byte,
-      type: f.type,
-      reference: !!f.slotKeys
-    }))
-    // Keep the attachment array in image-delivery order. Slots carry the
-    // independent order of text, workspace references and skill pills.
     const slotCfg = senderRef.current?.getValue()?.slotConfig ?? []
-    const segments: MessageSegment[] = []
-    const hasReferences = ready.some(file => file.slotKeys)
-    for (const node of slotCfg) {
-      if (node.type === 'text') {
-        const raw = String(node.value ?? '')
-        const text = hasReferences ? raw : raw.trim()
-        if (text) segments.push({ type: 'text', text })
-      } else if (node.type === 'tag') {
-        const file = ready.find(f => node.key && f.slotKeys?.includes(node.key))
-        if (file?.path) segments.push({ type: 'file', path: file.path })
-        const pick = pickedSkills.find(p => p.key === node.key)
-        if (pick) segments.push({ type: 'skill', id: pick.id, name: pick.name })
+    const sentDraft: ComposerDraft = { text: value, slots: slotCfg, skills: pickedSkills, files, delivery: draftDelivery }
+    const { refs, inline } = draftParts(sentDraft, effectiveProjectId)
+    if (!text && !refs.length && !pickedSkills.length) return
+    const originalKey = draftKey ?? sessionId
+    const originalScope = submissionScope.current
+    const isCurrent = () => modelsMounted.current && submissionScope.current === originalScope
+    // Keep the original editor intact until uploads are known to exist. A
+    // workspace mention only names a path, so it needs no extra round trip.
+    const uploads = refs.filter(file => !file.reference)
+    if (uploads.length && effectiveProjectId) {
+      const snapshot = draftSnapshot.current
+      submitting.current = true
+      let failure: string | undefined
+      try {
+        if (!await api.checkUploads(effectiveProjectId, uploads)) failure = t.home.attachmentUnavailable
+      } catch {
+        failure = t.errors.requestFailed
+      } finally {
+        submitting.current = false
+      }
+      // Don't clear edits made while the validation request was in flight.
+      if (!isCurrent() || snapshot !== draftSnapshot.current) return
+      if (failure) {
+        draftSnapshot.current = { ...sentDraft, failed: true }
+        if (recoveryStorage) storeFailedDraft(recoveryStorage, effectiveProjectId, draftSnapshot.current)
+        void message.error({ key: 'upload-check', content: failure })
+        return
       }
     }
-    const inline = segments.some(s => s.type !== 'text') ? segments : undefined
-    const originalKey = draftKey ?? sessionId
-    const sentDraft: ComposerDraft = { text: value, slots: slotCfg, skills: pickedSkills, files, delivery: draftDelivery }
     submitting.current = true
     setDraft('')
     setFiles([])
@@ -908,28 +940,21 @@ export function Composer({
     const emptyDraft: ComposerDraft = { text: '', slots: [], skills: [], files: [] }
     draftSnapshot.current = emptyDraft
     if (originalKey) saveComposerDraft(originalKey, emptyDraft)
+    if (recoveryStorage) storeFailedDraft(recoveryStorage, effectiveProjectId)
     closeSuggestions()
     submitting.current = false
-    const originalScope = submissionScope.current
-    const recoveryKey = () => originalKey === 'new-chat' && originalScope.conversation?.sessionId &&
+    const recoveryKey = () => originalKey === originalScope.initialKey && originalScope.conversation?.sessionId &&
       originalScope.conversation.projectId === originalScope.projectId
       ? originalScope.conversation.sessionId : originalKey
-    const isCurrent = () => modelsMounted.current && submissionScope.current === originalScope
     let recovered = false
     const recover = () => {
       if (recovered) return
       recovered = true
       // Admission rebinds this conversation, never the session reached by navigation.
       const key = recoveryKey()
-      if (key) transferComposerDraft(key, sentDraft)
-      if (!isCurrent() || !senderRef.current) return
-      restoreSenderSlots(sentDraft.slots)
-      setDraft(sentDraft.text)
-      setFiles(sentDraft.files)
-      setPickedSkills(sentDraft.skills)
-      setDraftDelivery(sentDraft.delivery)
-      draftSnapshot.current = sentDraft
-      senderRef.current.focus()
+      if (key) recoverFailedDraft(key, username, originalScope.projectId, sentDraft)
+      else if (isCurrent()) applyDraft(sentDraft)
+      if (isCurrent()) senderRef.current?.focus()
     }
     try {
       const selection = await modelSelection.readySelection()
@@ -941,7 +966,7 @@ export function Composer({
         contextBusy || contextStopping ? 'queue' : draftDelivery ?? settings?.follow_up_behavior ?? 'queue')
     } catch (error) {
       recover()
-      if (isCurrent()) onError(error, { role: 'user', content: inline ?? text, files: refs })
+      if (isCurrent()) onError(error, 'submit')
     }
   }
 

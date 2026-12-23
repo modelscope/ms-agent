@@ -58,19 +58,9 @@ export function initialChatState(messages: AgentMessage[] = []): ChatState {
   }
 }
 
-export function failureMessages(text: string, message?: AgentInput['message']): ChatMessageItem[] {
-  const items: ChatMessageItem[] = []
-  if (message) {
-    const { content, files } = message
-    items.push({ id: 'failed-input', status: 'error', message: {
-      role: 'user', content: typeof content === 'string' ? content
-        : content.filter(segment => segment.type === 'text').map(segment => segment.text).join('\n'),
-      segments: Array.isArray(content) ? content : undefined, files
-    } })
-  }
-  items.push({ id: 'request-error', status: 'error', message: applyChunk({ role: 'assistant', content: '' },
-    { type: 'error', content: '', meta: { message: text, recoverable: false } }) })
-  return items
+export function failureMessages(text: string): ChatMessageItem[] {
+  return [{ id: 'request-error', status: 'error', message: applyChunk({ role: 'assistant', content: '' },
+    { type: 'error', content: '', meta: { message: text, recoverable: false } }) }]
 }
 
 export function conversationPendingInputs(state: ChatState, sending: readonly AgentInput[] = []): PendingInput[] {
@@ -313,10 +303,10 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
   const sid = sessionId ?? (renderedScope === scope ? createdSessionId : null)
   const [sending, setSending] = useState<AgentInput[]>([])
   const [failures, setFailures] = useState<ChatMessageItem[]>([])
-  const reportFailure = useCallback((text: string, message?: AgentInput['message']) => {
+  const reportFailure = useCallback((text: string) => {
     const id = crypto.randomUUID()
     if (alive.current && currentScope.current === scope) setFailures(previous => [...previous,
-      ...failureMessages(text, message).map(item => ({ ...item, id: `${id}-${item.id}` }))])
+      ...failureMessages(text).map(item => ({ ...item, id: `${id}-${item.id}` }))])
   }, [scope])
   const [connectionError, setConnectionError] = useState(false)
   const stateRef = useRef(state)

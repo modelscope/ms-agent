@@ -21,7 +21,7 @@ it('replays inline references exactly once in text order', () => {
   expect(html).toMatch(/read .*@docs\/note.* first/)
 })
 
-it('replays explicit references as paths and disables deleted ones', () => {
+it('replays explicit references as paths and disables unavailable ones', () => {
   const [message] = historyToAgentMessages([{ role: 'user', content: 'read', files: [
     { name: 'picked.txt', path: 'user_files/picked.txt', reference: true, exists: true },
     { name: 'gone.txt', path: 'docs/gone.txt', reference: true, exists: false },
@@ -32,5 +32,6 @@ it('replays explicit references as paths and disables deleted ones', () => {
   expect(html).not.toContain('@docs/legacy.txt')
   expect(html).toContain('@docs/gone.txt')
   expect(html).toContain('disabled=""')
-  expect(html).toContain(en.home.fileDeleted)
+  expect(html).toContain(en.home.fileUnavailable)
+  expect(html).not.toContain(en.home.fileDeleted)
 })

@@ -351,10 +351,34 @@ async def test_missing_attachment_is_held_before_delivery_and_survives_restart(
     assert path in restored.pending()[0]['error']
 
 
+@pytest.mark.asyncio
+async def test_renamed_references_still_reach_queued_and_steered_turns(tmp_path):
+    from ms_agent.project import Workspace
+    c = controller(tmp_path)
+    c.workspace = Workspace(tmp_path / 'workspace')
+    c.workspace.write_file('note.txt', 'fixture')
+    await accept(c, 'active')
+    deliver(c, c.start_next())
+    request = {'message': {'content': 'read', 'files': [{
+        'path': 'note.txt', 'reference': True
+    }]}}
+    await c.accept('queued', request, prepare)
+    c.workspace.delete('note.txt')
+    await accept(c, 'update')
+    edited = await c.edit('update', 1, request, prepare)
+    c.promote('update', edited['revision'], c.active_turn)
+    update, = c.take_steering()
+    assert update['input_id'] == 'update'
+    deliver(c, update)
+    assert c.finish()
+    assert c.start_next()['input_id'] == 'queued'
+
+
 @pytest.mark.parametrize('attachment, error', [
     ({'path': 'docs'}, 'no longer available'),
     ({'path': 'note.txt', 'type': 'folder'}, 'no longer available'),
     ({'path': '../outside', 'type': 'folder'}, 'outside the workspace'),
+    ({'path': '../missing.txt', 'reference': True}, 'Invalid workspace reference'),
 ])
 def test_attachment_kind_and_workspace_boundary(tmp_path, attachment, error):
     from ms_agent.project import Workspace

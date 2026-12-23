@@ -124,7 +124,7 @@ function UserFileCard({
 function UserFileReference({ file, onOpenFile }: { file: ChatFileRef; onOpenFile?: OnOpenFile }) {
   const { t } = useT()
   const deleted = !useFileExists(file.path, file.exists !== false)
-  const title = deleted ? `${file.path} · ${t.home.fileDeleted}` : file.path
+  const title = deleted ? `${file.path} · ${t.home.fileUnavailable}` : file.path
   const tag = onOpenFile ? (
     <button type="button" className="msa-inline-reference" title={title} disabled={deleted}
       onClick={() => onOpenFile(file.path)}>

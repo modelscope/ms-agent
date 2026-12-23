@@ -9,6 +9,8 @@ import { SessionRightRail } from '~/components/session/SessionRightRail'
 import { RailDrawer } from '~/components/common/RailDrawer'
 import { StepDetailRail } from '~/components/messages/StepDetailRail'
 import type { AgentStep } from '~/components/messages/types'
+import { projectDraftKey } from '~/lib/composerDraft'
+import { pageTitle, sessionTitle } from '~/lib/pageTitle'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
 import { WorkspaceFilesProvider } from '~/lib/workspaceFiles'
@@ -94,12 +96,18 @@ export function ChatView({
   }, [draftConversation])
 
   const activeProject = project ?? (started?.conversation === draftConversation ? started.project : null)
+  const newDraftKey = project ? projectDraftKey(project.id) : 'new-chat'
   const activeSessionId = sessionId ?? draftConversation.sessionId
   const appData = useRouteLoaderData('layouts/app') as
     | Awaited<ReturnType<typeof appLoader>>
     | undefined
-  useMarkSessionRead(activeSessionId,
-    unread || !!appData?.sessions.find(session => session.id === activeSessionId)?.unread)
+  const activeSession = appData?.sessions.find(session => session.id === activeSessionId)
+  useMarkSessionRead(activeSessionId, unread || !!activeSession?.unread)
+  // replaceState preserves the stream, so route meta still describes a new chat.
+  useEffect(() => {
+    if (!sessionId && activeSessionId)
+      document.title = pageTitle(t, sessionTitle(t, activeSession), activeProject?.name)
+  }, [sessionId, activeSessionId, activeSession, activeProject?.name, t])
   const { items: agentSettings } = useAgentSettings()
   const modelSelection = useSessionModel(
     activeSessionId,
@@ -279,7 +287,7 @@ export function ChatView({
   const renderSender = (ctx: ChatComposerCtx) => (
     <div>
       <Composer
-        draftKey={activeSessionId ?? 'new-chat'}
+        draftKey={activeSessionId ?? newDraftKey}
         draftConversation={draftConversation}
         focusOnMount={!!location.state?.focusComposer}
         sessionId={activeSessionId}
@@ -313,6 +321,7 @@ export function ChatView({
       sessionId={sessionId}
       prepareModel={modelSelection.readySelection}
       projectId={projectId}
+      newDraftKey={newDraftKey}
       onProjectChange={setPickedProjectId}
       workspaceOpen={railOpen}
       autoSubmitInputs={initialInputs}

@@ -1496,47 +1496,63 @@ def failed_turn_storage(client, monkeypatch):
 
 
 @pytest.mark.parametrize('message, reason', [
+    (None, 'A user message is required'),
     ({'role': 'user', 'content': '  '}, 'The message is empty'),
     ({'role': 'user', 'content': 'read', 'files': [
         {'name': 'missing.txt', 'path': 'missing.txt'}]},
      'Attachment is no longer available: missing.txt'),
 ])
-def test_rejected_first_input_retains_real_session(client, monkeypatch, message, reason):
-    from app.backends.ms_agent.runtime import registry
-
-    monkeypatch.setattr(module.Conversation, 'prepare', _ORIGINAL_PREPARE)
-    get_runtime = AsyncMock(side_effect=AssertionError('Validation must precede runtime initialization'))
-    monkeypatch.setattr(registry, 'get', get_runtime)
-    body = {'input_id': 'rejected-first', 'message': message}
-    rejected = client.post('/api/chat/inputs', json=body)
-    assert rejected.status_code == 400
-    assert rejected.json() == {'code': 400, 'message': reason, 'data': None}
-    sessions = client.get('/api/sessions').json()['data']
-    assert len(sessions) == 1
-    sid = sessions[0]['id']
-    conversation = module.get(sid)
-    log = conversation.controller.log
-    assert module.find_session(sid) is not None and log.directory.exists()
-    assert conversation.controller.inputs == {} and conversation.controller._preparing == {}
-    assert log.get_all_messages() == [] and log.get_errors() == []
-    rows = list(log.records())
-    assert client.post('/api/chat/inputs', json=body).status_code == 400
-    assert module.get(sid) is conversation and log.records() == rows
+def test_invalid_first_input_does_not_create_a_session(client, message, reason):
+    for identity in ('first', 'retry'):
+        rejected = client.post('/api/chat/inputs', json={'input_id': identity, 'message': message})
+        assert rejected.status_code == 400
+        assert rejected.json() == {'code': 400, 'message': reason, 'data': None}
+    assert client.get('/api/sessions').json()['data'] == []
+    assert send(client, 'retry').status_code == 200
     assert len(client.get('/api/sessions').json()['data']) == 1
-    get_runtime.assert_not_awaited()
 
-    async def prepare(self, request):
-        return {'prompt': request['message']['content']}
-    monkeypatch.setattr(module.Conversation, 'prepare', prepare)
-    accepted = send(client, 'rejected-first')
+
+def test_upload_preflight_does_not_create_a_conversation(client):
+    from app.backends.ms_agent.common import resolve_project
+    from ms_agent.project import Workspace
+
+    project = resolve_project(None)
+    ws = Workspace(project.path)
+    ws.write_file('user_files/data.txt', 'data')
+    files = [{'name': 'data.txt', 'path': 'user_files/data.txt'}]
+    url = f'/api/chat/uploads/check?project_id={project.id}'
+    assert client.post(url, json=files).json()['data'] is True
+    ws.delete('user_files/data.txt')
+    assert client.post(url, json=files).json()['data'] is False
+    assert client.get('/api/sessions').json()['data'] == []
+
+
+def test_missing_references_are_paths_but_missing_uploads_block_submission(client):
+    files = [{'name': name, 'path': name, 'type': kind, 'reference': True}
+             for name, kind in [('gone.md', 'file'), ('img.png', 'image'), ('docs', 'folder')]]
+    message = {'role': 'user', 'content': [{'type': 'file', 'path': f['path']} for f in files],
+               'files': files}
+    upload = {'name': 'data.txt', 'path': 'user_files/data.txt'}
+    response = client.post('/api/chat/inputs', json={'message': {**message, 'files': [*files, upload]}})
+    assert response.status_code == 400 and 'data.txt' in response.json()['message']
+    assert client.get('/api/sessions').json()['data'] == []
+    accepted = client.post('/api/chat/inputs', json={'message': message})
     assert accepted.status_code == 200
-    receipt = accepted.json()['data']
-    assert receipt['session_id'] == sid
-    assert module.get(sid) is conversation
-    assert receipt['input']['revision'] == 1 and receipt['input']['dispatching']
-    assert len(receipt['pending']) == 1
-    assert send(client, 'rejected-first').json()['data'] == receipt
-    assert sum(bool(row.get('input')) for row in log.records()) == 1
+    assert accepted.json()['data']['input']['request']['message']['files'][0]['reference']
+
+
+def test_retry_of_an_accepted_first_input_survives_attachment_removal(client):
+    from app.backends.ms_agent.common import resolve_project
+    from ms_agent.project import Workspace
+
+    workspace = Workspace(resolve_project(None).path)
+    workspace.write_file('note.txt', 'test')
+    body = {'input_id': 'repeat', 'message': {'role': 'user', 'content': 'read',
+            'files': [{'name': 'note.txt', 'path': 'note.txt'}]}}
+    receipt = client.post('/api/chat/inputs', json=body)
+    assert receipt.status_code == 200
+    workspace.delete('note.txt')
+    assert client.post('/api/chat/inputs', json=body).json() == receipt.json()
 
 
 @pytest.mark.parametrize('has_history', [False, True])

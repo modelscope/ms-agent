@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from mimetypes import guess_type
 
+from app.backends.errors import BadRequest
 from app.backends.ms_agent.common import (
     _is_cheap_title,
     _is_default_name,
@@ -227,6 +228,19 @@ def _resolve_or_create(req: ChatRequest):
     from app.backends.ms_agent import session_models
 
     text, skills = _content_parts(req.message)
+    if req.message and not text and not skills and not req.message.files:
+        raise BadRequest('The message is empty')
+    # Check before creation to avoid an empty sidebar entry. Admitted retries
+    # must reach the controller even if their attachments have since changed.
+    if req.message and req.message.files:
+        from ms_agent.project import Workspace
+        manager = sm_for(project)
+        if not req.input_id or not manager.get(manager.session_id_for_request(req.input_id)):
+            try:
+                Workspace(project.path, create=False).validate_attachments(
+                    [file.model_dump() for file in req.message.files])
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
     first_text = text or (f'/{skills[0]}' if skills else
                           req.message.files[0].name if req.message and req.message.files else '')
     session = session_models.create(project, name=_title_from_text(first_text),
@@ -291,6 +305,52 @@ def _as_dict(args) -> dict:
         except (ValueError, TypeError):
             return {}
     return args if isinstance(args, dict) else {}
+
+
+def _apply_read_errors(meta: dict) -> None:
+    """Map read_file's per-path diagnostics to the existing tool error card.
+
+    Keep the original result and arguments intact for the session and model.
+    Plain text, incomplete results and image descriptors are not errors.
+    """
+    values = _as_dict(meta.get("result"))
+    paths = meta.get("paths") or [meta["path"]]
+    if not values or values.keys() != set(paths):
+        return
+
+    errors = {}
+    for path in paths:
+        text = values[path]
+        if not isinstance(text, str):
+            continue
+        if (text == f"Read file <{path}> failed: FileNotFound"
+                or text.startswith((f"Read file <{path}> failed, error: ",
+                                    f"Process file <{path}> failed, error: ",
+                                    f"Access denied: Reading file <{path}> outside output directory",
+                                    f"Error: File <{path}> is too large (",
+                                    f"Error: File <{path}> appears to be binary."))
+                or (("offset" in meta["arguments"] or "limit" in meta["arguments"])
+                    and re.fullmatch(r"Error: offset (?:-?\d+|None) exceeds file length \(\d+ lines\)", text))):
+            errors[path] = text
+    if not errors:
+        return
+
+    # Keep the actual invocation intact. Each error card shows only its own
+    # path and the options shared by this read, in request order.
+    if len(paths) > 1:
+        meta["read_failures"] = [
+            {"path": path, "status": "error", "error": error,
+             "arguments": {**meta["arguments"], "paths": [path]}}
+            for path, error in errors.items()
+        ]
+
+    readable = [p for p in paths if p not in errors]
+    if readable:
+        meta["paths"] = readable
+        meta["path"] = ", ".join(readable[:3])
+    else:
+        # Preserve the call-level outcome for single reads and session exports.
+        meta.update(status="error", error="\n".join(errors.values()))
 
 
 def _stringify(value) -> str:
@@ -768,6 +828,8 @@ class _TurnMapper:
             meta['skip_reason'] = payload.get('skip_reason')
         elif payload.get("error"):
             meta = {**meta, "status": "error", "error": str(payload.get("error"))}
+        elif meta["kind"] == "file_read":
+            _apply_read_errors(meta)
         return [ChatChunk(type="step", meta=meta)]
 
     def _note_plan_report(self, name: str, result) -> None:

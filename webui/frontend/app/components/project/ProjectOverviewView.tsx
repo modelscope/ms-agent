@@ -22,7 +22,8 @@ import { McpTabPanel } from '~/components/project/McpTabPanel'
 import { SkillTabPanel } from '~/components/project/SkillTabPanel'
 import { ProjectWidgetRail } from '~/components/project/ProjectWidgetRail'
 import { ApiError, api, describeFailure } from '~/lib/api'
-import { preserveComposerDraft, readComposerDraft, saveComposerDraft } from '~/lib/composerDraft'
+import { projectDraftKey, recoverFailedInput } from '~/lib/composerDraft'
+import { useAuth } from '~/lib/auth'
 import { prepareProjectChat } from '~/lib/projectChat'
 import { dispatchWorkspaceChanged } from '~/lib/events'
 import { useWorkspaceFiles } from '~/lib/resources'
@@ -78,7 +79,8 @@ export function ProjectOverviewView({
   const { router } = useContext(UNSAFE_DataRouterContext)!
   const [searchParams, setSearchParams] = useSearchParams()
   const { message } = App.useApp()
-  const draftKey = `project:${project.id}:new`
+  const { username } = useAuth()
+  const draftKey = projectDraftKey(project.id)
   const scope = useMemo(() => ({ navigating: false, inputs: [] as AgentInput[] }), [project.id])
   const onError = (error: unknown) => {
     message.error(error instanceof ApiError ? describeFailure(error, t.errors)
@@ -115,20 +117,31 @@ export function ProjectOverviewView({
     })
     if (scope.navigating) return
     scope.navigating = true
-    preserveComposerDraft(draftKey)
-    const draft = readComposerDraft(draftKey)
-    saveComposerDraft('new-chat', draft ?? { text: '', slots: [], skills: [], files: [] })
-    const release = prepareProjectChat(project, scope.inputs)
-    try { await navigate(`/projects/${project.id}/new`) }
-    finally {
-      if (router.state.navigation.state === 'idle') release()
-      else {
-        const stop = router.subscribe(state => {
-          if (state.navigation.state !== 'idle') return
-          stop()
-          release()
-        })
-      }
+    const inputs = scope.inputs
+    const release = prepareProjectChat(project, inputs)
+    const destination = `/projects/${project.id}/new`
+    const finish = () => {
+      release()
+      scope.navigating = false
+      scope.inputs = []
+      if (router.state.location.pathname === destination && !router.state.errors) return
+      for (const input of inputs) recoverFailedInput(draftKey, username, input)
+      message.error(t.home.draftRestored)
+    }
+    try { await navigate(destination) }
+    catch {
+      finish()
+      return
+    }
+    // A revalidation can supersede the first navigation but still commit
+    // the same destination. Only the settled location decides ownership.
+    if (router.state.navigation.state === 'idle') finish()
+    else {
+      const stop = router.subscribe(state => {
+        if (state.navigation.state !== 'idle') return
+        stop()
+        finish()
+      })
     }
   }
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import stat
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -27,6 +28,33 @@ class Workspace:
     @property
     def root(self) -> Path:
         return self._root
+
+    def validate_attachments(self, files: list[dict]) -> None:
+        """References name workspace paths. Uploads must also be present."""
+        for file in files:
+            raw = file['path']
+            reference = file.get('reference') is True
+            if reference and (not raw or Path(raw).is_absolute()
+                              or '..' in Path(raw).parts):
+                raise ValueError('Invalid workspace reference')
+            try:
+                path = self._resolve_safe(raw)
+            except PermissionError:
+                raise ValueError(
+                    f'Attachment is outside the workspace: {raw}') from None
+            try:
+                mode = path.stat().st_mode
+            except (FileNotFoundError, NotADirectoryError):
+                # A rename can happen even after admission. The agent can
+                # still act on the original path at delivery time.
+                if reference:
+                    continue
+                mode = 0
+            except OSError:
+                mode = 0
+            check = stat.S_ISDIR if file.get('type') == 'folder' else stat.S_ISREG
+            if not check(mode):
+                raise ValueError(f'Attachment is no longer available: {raw}')
 
     def list_dir(self, rel_path: str = '.') -> list[FileEntry]:
         target = self._resolve_safe(rel_path)

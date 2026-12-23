@@ -42,6 +42,15 @@ it('opens document-relative links inside the workspace and follows a moved docum
   }
 })
 
+it('resolves an api directory in documents but leaves API links in chat alone', () => {
+  ui.href = '/api/reference.md'
+  const doc = render({ file: { projectId: 'p', path: 'docs/index.md' } })
+  expect(doc.anchor.props.href).toBe('/api/projects/p/workspace/raw/api/reference.md')
+  doc.anchor.props.onClick!(doc.event as never)
+  expect(doc.onOpenFile).toHaveBeenCalledWith('api/reference.md')
+  expect(render({ workspace: true }).anchor.props.href).toBe(ui.href)
+})
+
 it('keeps chat references workspace-root relative', () => {
   ui.href = './docs/1.md'
   const test = render({ workspace: true })
