@@ -97,29 +97,30 @@ class SessionInputController:
             return
         # The process may have died AFTER a side effect but BEFORE its result
         # reached the log. Never label that outcome "not executed" or replay it.
-        results = {
-            row.get('tool_call_id')
-            for row in rows if row.get('role') == 'tool'
-        }
+        # A result only closes a preceding call. Later rounds can reuse its ID.
+        pending = {}
         for row in rows:
+            if row.get('role') == 'tool':
+                pending.pop(row.get('tool_call_id'), None)
+                continue
             for call in row.get('tool_calls') or []:
-                if call.get('id') not in results:
-                    self.log.append({
-                        'role':
-                        'tool',
-                        'tool_call_id':
-                        call['id'],
-                        'name':
-                        call.get('tool_name') or call.get('name') or '',
-                        'content':
-                        'Execution outcome is unknown because the session '
-                        'process stopped. Verify external state before retrying.',
-                        'is_error':
-                        True,
-                        'interrupted':
-                        True,
-                    })
-                    results.add(call['id'])
+                pending[call['id']] = call
+        for call_id, call in pending.items():
+            self.log.append({
+                'role':
+                'tool',
+                'tool_call_id':
+                call_id,
+                'name':
+                call.get('tool_name') or call.get('name') or '',
+                'content':
+                'Execution outcome is unknown because the session '
+                'process stopped. Verify external state before retrying.',
+                'is_error':
+                True,
+                'interrupted':
+                True,
+            })
         self.log.append({
             'role': 'assistant',
             'content': '[Interrupted: session process stopped]',
