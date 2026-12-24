@@ -1,7 +1,7 @@
 /**
  * Question state and streaming-merge regressions. Run `pnpm check:questions`.
  */
-import { createElement, type ComponentProps, type KeyboardEvent } from 'react'
+import { createElement, type ComponentProps, type KeyboardEvent, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import type { MsaTextArea } from '~/components/common/MsaTextArea'
@@ -48,7 +48,32 @@ const q = (
 const start = (questions: QuestionView[]): QuestionState =>
   createQuestionState(questions.length)
 
-const keyboardInput = vi.hoisted(() => ({ onKeyDown: undefined as ComponentProps<typeof MsaTextArea>['onKeyDown'] }))
+const keyboardInput = vi.hoisted(() => ({
+  onKeyDown: undefined as ComponentProps<typeof MsaTextArea>['onKeyDown'],
+  store: undefined as { state: QuestionState } | undefined,
+  options: [] as ReactElement<ComponentProps<'button'>>[]
+}))
+vi.mock('react', async original => {
+  const react = await original<typeof import('react')>()
+  return { ...react, useState: ((initial: unknown) => {
+    const result = react.useState(initial)
+    const store = keyboardInput.store
+    if (!store || result[0] !== store.state) return result
+    return [store.state, (next: QuestionState | ((prev: QuestionState) => QuestionState)) => {
+      store.state = typeof next === 'function' ? next(store.state) : next
+    }]
+  }) as typeof react.useState }
+})
+vi.mock('react/jsx-dev-runtime', async original => {
+  const runtime = await original<typeof import('react/jsx-dev-runtime')>()
+  return { ...runtime, jsxDEV: (...args: Parameters<typeof runtime.jsxDEV>) => {
+    const node = runtime.jsxDEV(...args)
+    const props = args[1] as ComponentProps<'button'>
+    if (args[0] === 'button' && (props.role === 'radio' || props.role === 'checkbox'))
+      keyboardInput.options.push(node as ReactElement<ComponentProps<'button'>>)
+    return node
+  } }
+})
 vi.mock('~/components/common/MsaTextArea', () => ({ MsaTextArea: (props: ComponentProps<typeof MsaTextArea>) => {
   keyboardInput.onKeyDown = props.onKeyDown
   return null
@@ -60,25 +85,32 @@ beforeAll(async () => {
   ;({ QuestionStepCard } = await import('~/components/messages/steps/QuestionStepCard'))
 })
 
-function renderQuestion(state: QuestionState) {
+function renderQuestion(state: QuestionState, questions = [q('q0', 'Format')]) {
+  const store = { state }
+  keyboardInput.store = store
+  keyboardInput.options = []
   const initial = vi.spyOn(questionState, 'createQuestionState').mockReturnValue(state)
   try {
-    renderToStaticMarkup(createElement(LangProvider, { children: createElement(QuestionStepCard, {
-      step: { kind: 'question', meta: { state: 'pending', request_id: 'req', session_id: 'session', questions: [q('q0', 'Format')] } }
+    const markup = renderToStaticMarkup(createElement(LangProvider, { children: createElement(QuestionStepCard, {
+      step: { kind: 'question', meta: { state: 'pending', request_id: 'req', session_id: 'session', questions } }
     }) }))
+    return { store, options: keyboardInput.options, markup }
   } finally { initial.mockRestore() }
 }
 
 describe('custom answer keyboard', () => {
-  it.each([['Enter', false, false], ['Shift+Enter', true, false], ['IME Enter', false, true]])(
-    '%s confirms only a plain Enter', (_key, shiftKey, isComposing) => {
+  it.each([
+    ['Enter', false, false, 13], ['Shift+Enter', true, false, 13],
+    ['IME Enter', false, true, 13], ['IME final Enter', false, false, 229]
+  ])(
+    '%s confirms only a plain Enter', (_key, shiftKey, isComposing, keyCode) => {
       const questions = [q('q0', 'Format')]
       renderQuestion(editCustom(start(questions), '第一行\n第二行', questions))
       const answer = vi.spyOn(api, 'answerQuestion').mockResolvedValue({ resolved: true })
-      const event = { key: 'Enter', shiftKey, nativeEvent: { isComposing }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
+      const event = { key: 'Enter', shiftKey, nativeEvent: { isComposing, keyCode }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
       expect(keyboardInput.onKeyDown).toBeTypeOf('function')
       keyboardInput.onKeyDown!(event)
-      if (shiftKey || isComposing) {
+      if (shiftKey || isComposing || keyCode === 229) {
         expect(event.preventDefault).not.toHaveBeenCalled()
         expect(answer).not.toHaveBeenCalled()
       } else {
@@ -90,6 +122,20 @@ describe('custom answer keyboard', () => {
       }
     }
   )
+
+  it('keeps the current question open when Enter finishes an IME candidate', () => {
+    const questions = [q('q0', 'Format'), q('q1', 'Language')]
+    const card = renderQuestion(editCustom(start(questions), '答案', questions), questions)
+    const answer = vi.spyOn(api, 'answerQuestion')
+    const event = { key: 'Enter', nativeEvent: { isComposing: false, keyCode: 229 }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
+    keyboardInput.onKeyDown!(event)
+    expect(event.preventDefault).not.toHaveBeenCalled()
+    expect(card.store.state.tab).toBe(0)
+    expect(card.store.state.picked[1]).toEqual([])
+    expect(answer).not.toHaveBeenCalled()
+    keyboardInput.onKeyDown!({ ...event, nativeEvent: { isComposing: false, keyCode: 13 } } as unknown as KeyboardEvent<HTMLTextAreaElement>)
+    expect(card.store.state.tab).toBe(1)
+  })
 
   it.each([false, true])('does not confirm an empty or submitting answer: %s', submitting => {
     const state = submitting ? editCustom(start([q('q0', 'Format')]), 'answer', [q('q0', 'Format')]) : start([q('q0', 'Format')])
@@ -103,6 +149,20 @@ describe('custom answer keyboard', () => {
 })
 
 describe('question state interactions', () => {
+  it.each([false, true])('ignores a double-click after advancing to a question with multi-select %s', multi => {
+    const questions = [q('q0', 'Format'), q('q1', 'Language', multi), q('q2', 'Name')]
+    const first = renderQuestion(start(questions), questions)
+    first.options[0]!.props.onClick!({ detail: 1 } as never)
+    const second = renderQuestion(first.store.state, questions)
+    expect(second.markup).toContain('Language?')
+    second.options[0]!.props.onClick!({ detail: 2 } as never)
+    expect(second.store.state.tab).toBe(1)
+    expect(second.store.state.picked).toEqual([['q0_o0'], [], []])
+    expect(toAnswers(second.store.state, questions)[1]?.option_ids).toEqual([])
+    second.options[0]!.props.onClick!({ detail: 1 } as never)
+    expect(second.store.state.picked[1]).toEqual(['q1_o0'])
+  })
+
   it('advances after a single choice without submitting the last answer', () => {
     const questions = [q('q0', 'Format'), q('q1', 'Language')]
     let step = select(start(questions), questions, 'q0_o0')

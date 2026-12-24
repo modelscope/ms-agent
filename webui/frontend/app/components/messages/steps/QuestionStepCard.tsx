@@ -101,8 +101,10 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
       answers: []
     })
 
-  const onSelect = (optionId: string) =>
+  const onSelect = (optionId: string, clickCount: number) => {
+    if (clickCount > 1) return
     setQs((prev) => select(prev, questions, optionId).state)
+  }
 
   const current = questions[qs.tab]
   const ready = allAnswered(qs, questions)
@@ -178,7 +180,7 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
                     role={current.multi_select ? 'checkbox' : 'radio'}
                     aria-checked={picked}
                     disabled={qs.submitting}
-                    onClick={() => onSelect(option.id)}
+                    onClick={(e) => onSelect(option.id, e.detail)}
                     className={`flex w-full items-start gap-3 rounded-lg border px-2 py-2 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-msa-text-brand1 ${
                       picked ? 'border-msa-text-brand1 bg-msa-fill-2' : 'border-transparent bg-transparent hover:bg-msa-fill-2'
                     }`}
@@ -205,7 +207,7 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
                     aria-label={t.chat.questionCustomOption}
                     aria-checked={customSelected}
                     disabled={qs.submitting}
-                    onClick={() => onSelect(CUSTOM_OPTION_ID)}
+                    onClick={(e) => onSelect(CUSTOM_OPTION_ID, e.detail)}
                     className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border border-msa-line-1 bg-transparent p-0 text-msa-text-3"
                   >
                     {customSelected ? <TaskDoneIcon className="h-5 w-5 text-msa-text-brand1" /> : <EditIcon className="h-5 w-5" />}
@@ -225,8 +227,8 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
                   }}
                   onChange={(e) => setQs((prev) => editCustom(prev, e.target.value, questions))}
                   onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.key !== 'Enter' ||
-                      e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return
+                    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 ||
+                      e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return
                     e.preventDefault()
                     if (!continueDisabled) continueAnswering()
                   }}
