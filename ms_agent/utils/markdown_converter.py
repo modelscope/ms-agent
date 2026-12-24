@@ -325,75 +325,6 @@ class MarkdownConverter:
                 doc.add_paragraph(table_text)
 
     @staticmethod
-    def _process_markdown_table_fallback(doc, table_lines):
-        """
-        Fallback method to process markdown table syntax directly
-        """
-        try:
-            # Parse table structure from markdown lines
-            table_data = []
-
-            for line in table_lines:
-                # Clean up the line and split by |
-                cells = [cell.strip() for cell in line.split('|')]
-
-                # Remove empty cells at start/end (from leading/trailing |)
-                while cells and not cells[0]:
-                    cells.pop(0)
-                while cells and not cells[-1]:
-                    cells.pop()
-
-                # Skip empty rows and separator lines
-                if not cells:
-                    continue
-
-                # Check if this is a separator line (contains only -, :, |, and spaces)
-                is_separator = all(
-                    re.match(r'^[-:\s|]*$', cell) and ('-' in cell or ':' in cell)
-                    for cell in cells if cell.strip()
-                )
-
-                if is_separator:
-                    continue
-
-                # This is a data row
-                if cells:
-                    table_data.append(cells)
-
-            if table_data:
-                # Create DOCX table
-                max_cols = max(len(row) for row in table_data)
-                num_rows = len(table_data)
-
-                if max_cols > 0 and num_rows > 0:
-                    table = doc.add_table(rows=num_rows, cols=max_cols)
-                    table.style = 'Table Grid'
-
-                    # Fill table data
-                    for row_idx, row_data in enumerate(table_data):
-                        table_row = table.rows[row_idx]
-
-                        for col_idx in range(max_cols):
-                            cell = table_row.cells[col_idx]
-                            cell_data = row_data[col_idx] if col_idx < len(row_data) else ''
-                            cell.text = cell_data
-
-                            # Make first row bold (header)
-                            if row_idx == 0:
-                                for paragraph in cell.paragraphs:
-                                    for run in paragraph.runs:
-                                        run.bold = True
-
-                    # Add spacing after table
-                    doc.add_paragraph()
-
-        except Exception as e:
-            logger.warning(f'Error processing markdown table fallback: {e}')
-            # Add table as text if processing fails
-            table_text = '\n'.join(table_lines)
-            doc.add_paragraph(table_text)
-
-    @staticmethod
     def _process_docx_image(doc, img_src, img_alt, resources_dir, markdown_folder):
         """
         Process image and add to DOCX document
@@ -745,6 +676,9 @@ class MarkdownConverter:
         """
         Convert Markdown files to DOCX
 
+        Use a header and a separator row for Markdown tables. Literal pipes
+        in paragraphs or code do not create extra tables.
+
         Args:
             markdown_path: Path to folder containing Markdown files and resources, or path to a single .md file
             docx_path: Path to output DOCX folder or file
@@ -906,31 +840,6 @@ class MarkdownConverter:
                         # Fallback: add as plain text
                         if element.get_text().strip():
                             doc.add_paragraph(element.get_text().strip())
-
-                # Additional fallback processing for missed elements
-                # Handle any remaining markdown table syntax that wasn't converted
-                if '|' in markdown_content:
-                    lines = markdown_content.split('\n')
-                    table_lines = []
-                    in_table = False
-
-                    for line in lines:
-                        line = line.strip()
-                        if '|' in line and line:
-                            if not in_table:
-                                in_table = True
-                                table_lines = []
-                            table_lines.append(line)
-                        else:
-                            if in_table and table_lines:
-                                # Process collected table
-                                MarkdownConverter._process_markdown_table_fallback(doc, table_lines)
-                                table_lines = []
-                                in_table = False
-
-                    # Process last table if exists
-                    if in_table and table_lines:
-                        MarkdownConverter._process_markdown_table_fallback(doc, table_lines)
 
                 # Handle any remaining markdown image syntax that wasn't converted
                 remaining_img_matches = re.findall(r'!\[([^\]]*)\]\(([^)]+)\)', markdown_content)
