@@ -1,7 +1,13 @@
 /**
  * Question state and streaming-merge regressions. Run `pnpm check:questions`.
  */
-import { describe, expect, it } from 'vitest'
+import { createElement, type ComponentProps, type KeyboardEvent } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import type { MsaTextArea } from '~/components/common/MsaTextArea'
+import * as questionState from '~/components/messages/questionState'
+import { api } from '~/lib/api'
+import { LangProvider } from '~/lib/i18n'
 import {
   CUSTOM_OPTION_ID,
   allAnswered,
@@ -42,23 +48,84 @@ const q = (
 const start = (questions: QuestionView[]): QuestionState =>
   createQuestionState(questions.length)
 
+const keyboardInput = vi.hoisted(() => ({ onKeyDown: undefined as ComponentProps<typeof MsaTextArea>['onKeyDown'] }))
+vi.mock('~/components/common/MsaTextArea', () => ({ MsaTextArea: (props: ComponentProps<typeof MsaTextArea>) => {
+  keyboardInput.onKeyDown = props.onKeyDown
+  return null
+} }))
+let QuestionStepCard: typeof import('~/components/messages/steps/QuestionStepCard')['QuestionStepCard']
+beforeAll(async () => {
+  for (const icon of ['custom-instruction', 'arrow-down', 'task-done', 'edit'])
+    vi.doMock(`~/assets/icons/${icon}.svg?react`, () => ({ default: () => null }))
+  ;({ QuestionStepCard } = await import('~/components/messages/steps/QuestionStepCard'))
+})
+
+function renderQuestion(state: QuestionState) {
+  const initial = vi.spyOn(questionState, 'createQuestionState').mockReturnValue(state)
+  try {
+    renderToStaticMarkup(createElement(LangProvider, { children: createElement(QuestionStepCard, {
+      step: { kind: 'question', meta: { state: 'pending', request_id: 'req', session_id: 'session', questions: [q('q0', 'Format')] } }
+    }) }))
+  } finally { initial.mockRestore() }
+}
+
+describe('custom answer keyboard', () => {
+  it.each([['Enter', false, false], ['Shift+Enter', true, false], ['IME Enter', false, true]])(
+    '%s confirms only a plain Enter', (_key, shiftKey, isComposing) => {
+      const questions = [q('q0', 'Format')]
+      renderQuestion(editCustom(start(questions), '第一行\n第二行', questions))
+      const answer = vi.spyOn(api, 'answerQuestion').mockResolvedValue({ resolved: true })
+      const event = { key: 'Enter', shiftKey, nativeEvent: { isComposing }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
+      expect(keyboardInput.onKeyDown).toBeTypeOf('function')
+      keyboardInput.onKeyDown!(event)
+      if (shiftKey || isComposing) {
+        expect(event.preventDefault).not.toHaveBeenCalled()
+        expect(answer).not.toHaveBeenCalled()
+      } else {
+        keyboardInput.onKeyDown!(event)
+        expect(event.preventDefault).toHaveBeenCalled()
+        expect(answer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          answers: [{ question_id: 'q0', option_ids: [CUSTOM_OPTION_ID], custom_text: '第一行\n第二行' }]
+        }), { silent: false })
+      }
+    }
+  )
+
+  it.each([false, true])('does not confirm an empty or submitting answer: %s', submitting => {
+    const state = submitting ? editCustom(start([q('q0', 'Format')]), 'answer', [q('q0', 'Format')]) : start([q('q0', 'Format')])
+    renderQuestion({ ...state, submitting })
+    const answer = vi.spyOn(api, 'answerQuestion')
+    const event = { key: 'Enter', nativeEvent: { isComposing: false }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
+    keyboardInput.onKeyDown!(event)
+    expect(event.preventDefault).toHaveBeenCalled()
+    expect(answer).not.toHaveBeenCalled()
+  })
+})
+
 describe('question state interactions', () => {
-  // Selection and navigation never submit implicitly.
-  it('selects an answer without navigating or submitting', () => {
-    const questions = [q('q0', 'Format')]
-    const step = select(start(questions), questions, 'q0_o0')
-
-    expect(step.state.tab === 0 && allAnswered(step.state, questions), 'selection stays on the current question').toBe(true)
-    expect(!('submit' in step), 'selection does not submit').toBe(true)
+  it('advances after a single choice without submitting the last answer', () => {
+    const questions = [q('q0', 'Format'), q('q1', 'Language')]
+    let step = select(start(questions), questions, 'q0_o0')
+    expect(step.state.tab).toBe(1)
+    expect(step.state.picked[0]).toEqual(['q0_o0'])
+    step = select(step.state, questions, 'q1_o0')
+    expect(step.state.tab).toBe(1)
+    expect(allAnswered(step.state, questions)).toBe(true)
+    expect(step).not.toHaveProperty('submit')
+    const replaced = select(setTab(step.state, 0), questions, 'q0_o1').state
+    expect(replaced.tab).toBe(1)
+    expect(replaced.picked).toEqual([['q0_o1'], ['q1_o0']])
   })
 
-  it('replaces the previous choice in a single-select question', () => {
-    const questions = [q('q0', 'Format')]
-    const step = select(start(questions), questions, 'q0_o0')
-    const replaced = select(step.state, questions, 'q0_o1').state
-
-    expect(replaced.picked[0]?.join() === 'q0_o1', 'single-select replaces the previous choice').toBe(true)
-  })
+  it.each<[string, boolean, string]>([['multiple', true, 'q0_o0'], ['custom', false, CUSTOM_OPTION_ID]])(
+    'keeps %s answers on the current question', (_kind, multi, optionId) => {
+      const questions = [q('q0', 'Format', multi), q('q1', 'Language')]
+      const state = select(start(questions), questions, optionId).state
+      expect(state.tab).toBe(0)
+      expect(state.picked[0]).toEqual([optionId])
+      expect(editCustom(state, 'My format', questions).tab).toBe(0)
+    }
+  )
 
   it('retains multiple choices and deselects an option when clicked again', () => {
     const questions = [q('q0', 'Features', true)]
@@ -74,11 +141,12 @@ describe('question state interactions', () => {
     const questions = [q('q0', 'Format')]
     let s = select(start(questions), questions, CUSTOM_OPTION_ID).state
     expect(!allAnswered(s, questions) && !isAnswered(s, 0), 'empty custom input is unanswered').toBe(true)
-    s = editCustom(s, '  Parquet  ', questions)
-    expect(s.custom[0] === '  Parquet  ', 'state retains the raw draft').toBe(true)
-    expect(allAnswered(s, questions), 'nonempty custom input is selected').toBe(true)
-    expect(toAnswers(s, questions)[0]?.custom_text === 'Parquet', 'submission trims surrounding whitespace').toBe(true)
-    expect(answerLabels(s, questions, 0)[0] === '  Parquet  ', 'display labels retain the raw draft').toBe(true)
+    s = editCustom(s, '  Parquet\n\n第二行  ', questions)
+    expect(s.custom[0]).toBe('  Parquet\n\n第二行  ')
+    expect(s.tab).toBe(0)
+    expect(allAnswered(s, questions)).toBe(true)
+    expect(toAnswers(s, questions)[0]?.custom_text).toBe('Parquet\n\n第二行')
+    expect(answerLabels(s, questions, 0)[0]).toBe('  Parquet\n\n第二行  ')
     s = editCustom(s, '   ', questions)
     expect(!isAnswered(s, 0) && !allAnswered(s, questions), 'clearing input deselects the custom answer').toBe(true)
   })

@@ -111,6 +111,8 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
   const inputId = `question-${String(step.meta.call_id ?? requestId)}-${qs.tab}`
   const moveQuestion = (offset: number) =>
     setQs((prev) => setTab(prev, prev.tab + offset))
+  const continueDisabled = qs.submitting ||
+    (!ready && (!isAnswered(qs, qs.tab) || qs.tab === questions.length - 1))
   const continueAnswering = () => {
     if (ready) void onSubmit()
     else moveQuestion(1)
@@ -216,12 +218,18 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
                   value={customValue}
                   disabled={qs.submitting}
                   placeholder={t.chat.questionCustomPlaceholder}
-                  autoSize={{ minRows: 1 }}
+                  autoSize={{ minRows: 2, maxRows: 6 }}
                   onFocus={() => {
                     if (customValue.trim() && !customSelected)
                       setQs((prev) => editCustom(prev, prev.custom[prev.tab] ?? '', questions))
                   }}
                   onChange={(e) => setQs((prev) => editCustom(prev, e.target.value, questions))}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.key !== 'Enter' ||
+                      e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return
+                    e.preventDefault()
+                    if (!continueDisabled) continueAnswering()
+                  }}
                 />
                 {customValue.trim() && (
                   <p role="status" className={`m-0 text-xs ${customSelected ? 'text-msa-text-brand1' : 'text-msa-text-3'}`}>
@@ -256,7 +264,7 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
             <MsaButton variant="ghost" disabled={qs.submitting} onClick={onSkip}>{t.chat.questionSkip}</MsaButton>
             <MsaButton
               variant="primary"
-              disabled={qs.submitting || (!ready && (!isAnswered(qs, qs.tab) || qs.tab === questions.length - 1))}
+              disabled={continueDisabled}
               onClick={continueAnswering}
             >
               {ready ? t.chat.questionSubmit : t.chat.questionContinue}
