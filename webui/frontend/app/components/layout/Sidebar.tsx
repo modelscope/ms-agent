@@ -682,6 +682,8 @@ function CollapsedProjectGroup({
   )
   const isProjectPage =
     location.pathname.replace(/\/+$/, '') === `/projects/${project.id}`
+  const isProjectSelected = isProjectPage ||
+    location.pathname.replace(/\/+$/, '') === `/projects/${project.id}/new`
   const [open, setOpen] = useState(isActiveProject)
   // Only while the group hides its rows — same rule as the expanded sidebar.
   const hasUnread = !open && sessions.some((s) => s.unread)
@@ -695,7 +697,7 @@ function CollapsedProjectGroup({
           had no way into a project's own page at all. */}
       <div
         className={`group flex cursor-pointer items-center gap-2 h-10 rounded-md px-2 transition-colors hover:bg-msa-fill-2 ${
-          isProjectPage ? 'bg-msa-fill-2' : ''
+          isProjectSelected ? 'bg-msa-fill-2' : ''
         }`}
         onClick={() => setOpen(!open)}
       >
@@ -814,19 +816,17 @@ function ProjectGroup({
   const visibleSessions = sessions
 
   const projectName = project.name
-  // EXACTLY this project's own detail page — not one of its sessions, not its
-  // "new chat" route. Only this pins the row's highlight and its two actions;
-  // `isActiveProject` (any descendant route) still colors the name and keeps the
-  // group expanded, which is the "you are inside this project" cue.
   const isProjectPage =
     location.pathname.replace(/\/+$/, '') === `/projects/${project.id}`
+  const isProjectSelected = isProjectPage ||
+    location.pathname.replace(/\/+$/, '') === `/projects/${project.id}/new`
 
   return (
     <div>
       {/* Project header row. `gap-2` after the 16px chevron puts the name on
           32px — the same line as SessionItem's `pl-8` title. */}
       <div
-        className={`group flex cursor-pointer items-center gap-2 h-10 rounded-lg px-2 transition-colors hover:bg-msa-fill-2 ${isProjectPage ? 'bg-msa-fill-2' : ''}`}
+        className={`group flex cursor-pointer items-center gap-2 h-10 rounded-lg px-2 transition-colors hover:bg-msa-fill-2 ${isProjectSelected ? 'bg-msa-fill-2' : ''}`}
         onClick={() => setOpen(!open)}
       >
         {/* Chevron */}
