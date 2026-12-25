@@ -457,8 +457,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ model_id: modelId })
     }, opts),
-  deleteSession: (id: string) =>
-    json<void>(`/api/sessions/${pid(id)}`, { method: 'DELETE' }),
+  deleteSession: (id: string, opts?: ApiCallOpts) =>
+    json<void>(`/api/sessions/${pid(id)}`, { method: 'DELETE' }, opts),
   updateSession: (id: string, body: { title?: string }) =>
     json<Session>(`/api/sessions/${pid(id)}`, {
       method: 'PATCH',

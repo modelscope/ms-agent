@@ -297,6 +297,16 @@
     "timeHoursAgo": "{n}小时前",
     "timeDaysAgo": "{n}天前",
     "enterChat": "进入对话",
+    "searchChats": "搜索对话标题或预览",
+    "searchChatsEmpty": "没有匹配的对话",
+    "selectChats": "批量操作",
+    "selectVisibleChats": "全选当前结果",
+    "selectedChats": "已选 {count} 项",
+    "deleteSelectedChats": "删除所选",
+    "deleteChatConfirm": "确定删除对话「{title}」吗？此操作无法撤销。",
+    "deleteChatsConfirm": "确定删除所选的 {count} 个对话吗？此操作无法撤销。",
+    "chatsDeleted": "已删除 {count} 个对话",
+    "chatsDeleteFailed": "{count} 个对话删除失败，已保留，可重试。",
     "detailsPanel": "指令与记忆"
   },
   "session": {
