@@ -155,6 +155,8 @@
     "authRejected": "已拒绝授权",
     "authTimedOut": "授权已超时",
     "authExecuting": "执行中",
+    "authWaiting": "等待确认",
+    "questionWaiting": "等待回答",
     "authCancelled": "授权请求已取消（对话已停止）。",
     "questionTitle": "问题",
     "questionAnswersTitle": "问题与回答",

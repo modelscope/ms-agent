@@ -73,6 +73,7 @@ def _with_status(schema: Session, log) -> Session:
     from ms_agent.session.input_controller import SessionInputController
 
     schema.running = registry.is_running(schema.id)
+    schema.waiting_status = registry.waiting_status(schema.id)
     conversation = conversations.conversations.get(schema.id)
     if conversation is not None:
         schema.pending_status = conversations.pending_status(conversation.state())

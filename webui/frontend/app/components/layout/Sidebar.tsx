@@ -927,8 +927,10 @@ function SessionItem({
   const navigate = useNavigate()
   const location = useLocation()
   const revalidator = useRevalidator()
-  const { running, pending, seeded } = usePresence()
+  const { running, pending, waiting, seeded } = usePresence()
   const pendingStatus = session.id in pending ? pending[session.id] : session.pending_status
+  const waitingStatus = session.id in waiting ? waiting[session.id] : !seeded ? session.waiting_status : null
+  const waitingLabel = waitingStatus === 'question' ? t.chat.questionWaiting : t.chat.authWaiting
   // Presence is the authority once it has answered; `session.running` is only a
   // loader snapshot, covering the frames before the first heartbeat lands so a
   // genuinely running row doesn't have to wait a round-trip for its spinner.
@@ -1080,7 +1082,13 @@ function SessionItem({
             stays pinned right. */}
         <span className="flex min-w-0 flex-1 items-center gap-2">
           <span className="min-w-0 truncate">{displayTitle}</span>
-          {isRunning ? (
+          {isRunning && waitingStatus ? (
+            <Tooltip title={waitingLabel}>
+              <span role="img" aria-label={waitingLabel} className="flex h-4 w-4 shrink-0 items-center justify-center text-msa-deco-yellow">
+                <WaitingIcon aria-hidden className="h-4 w-4" />
+              </span>
+            </Tooltip>
+          ) : isRunning ? (
             <span
               role="img"
               aria-label={t.chat.authExecuting}

@@ -186,6 +186,37 @@ export function useOnSessionInputsChanged(callback: (detail: SessionInputsStatus
   }, [callback])
 }
 
+export interface SessionWaitingStatus {
+  sessionId: string
+  status: 'permission' | 'question' | null
+}
+
+export function dispatchSessionWaitingChanged(detail: SessionWaitingStatus) {
+  if (typeof window !== 'undefined')
+    window.dispatchEvent(new CustomEvent('msa:session-waiting-changed', { detail }))
+}
+
+export function useOnSessionWaitingChanged(callback: (detail: SessionWaitingStatus) => void) {
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const handler = (event: Event) => callback((event as CustomEvent<SessionWaitingStatus>).detail)
+    window.addEventListener('msa:session-waiting-changed', handler)
+    return () => window.removeEventListener('msa:session-waiting-changed', handler)
+  }, [callback])
+}
+
+export function dispatchInteractionResolved() {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('msa:interaction-resolved'))
+}
+
+export function useOnInteractionResolved(callback: () => void) {
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    window.addEventListener('msa:interaction-resolved', callback)
+    return () => window.removeEventListener('msa:interaction-resolved', callback)
+  }, [callback])
+}
+
 // ─── Project settings changed ───────────────────────────────
 
 /** Dispatch after saving a project's editable settings (instructions, memory

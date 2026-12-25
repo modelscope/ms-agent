@@ -155,6 +155,8 @@
     "authRejected": "Authorization rejected",
     "authTimedOut": "Authorization timed out",
     "authExecuting": "Running",
+    "authWaiting": "Awaiting approval",
+    "questionWaiting": "Awaiting answer",
     "authCancelled": "Authorization request cancelled (turn stopped).",
     "questionTitle": "Questions",
     "questionAnswersTitle": "Questions & Answers",

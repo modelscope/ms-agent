@@ -2618,6 +2618,73 @@ def test_paused_queue_new_send_stays_held_until_resume_across_api_and_sse(client
     assert client.get(f'/api/chat/sessions/{sid}/inputs').json()['data']['pending'] == []
 
 
+@pytest.mark.parametrize('outcome', ['allow_once', 'deny', 'cancel', 'timeout'])
+def test_waiting_status_uses_live_requests_and_clears_after_the_last_decision(client, outcome):
+    from app.backends.ms_agent.runtime import registry
+    from ms_agent.interaction import WebQuestionHandler
+    from ms_agent.permission.handler import WebPermissionHandler
+    from ms_agent.ui.interaction import Question, QuestionOption
+
+    sid = send(client).json()['data']['session_id']
+    tasks = []
+    async def setup():
+        permission = WebPermissionHandler(Mock(), timeout=1 if outcome == 'timeout' else None)
+        question = WebQuestionHandler(Mock())
+        lock = asyncio.Lock()
+        await lock.acquire()
+        rt = SimpleNamespace(turn_lock=lock, run_task=asyncio.Future(),
+                             permission_handler=permission, question_handler=question)
+        registry._runtimes[sid] = rt
+        tasks.extend([asyncio.create_task(permission.ask('write_file', {'path': path}, ''))
+                      for path in ['first.txt', 'second.txt']])
+        tasks.append(asyncio.create_task(question.ask([
+            Question('q', 'Choice', 'Which?', [QuestionOption('one', 'One'), QuestionOption('two', 'Two')])
+        ])))
+        await asyncio.sleep(0)
+        return rt
+
+    rt = client.portal.call(setup)
+    def check(expected):
+        listed = next(item for item in client.get('/api/sessions').json()['data'] if item['id'] == sid)
+        assert listed['waiting_status'] == expected
+        assert client.get(f'/api/sessions/{sid}').json()['data']['waiting_status'] == expected
+        presence = client.post('/api/presence').json()['data']
+        assert sid in presence['running']
+        assert presence['waiting'][sid] == expected
+
+    try:
+        check('permission')
+        if outcome == 'timeout':
+            async def expire():
+                await asyncio.wait_for(asyncio.gather(*tasks[:2]), 2)
+            client.portal.call(expire)
+        elif outcome == 'cancel':
+            client.portal.call(rt.permission_handler.cancel_pending)
+        else:
+            first, second = sorted(rt.permission_handler.awaiting_request_ids())
+            assert client.post('/api/chat/permission', json={
+                'session_id': sid, 'request_id': first, 'action': outcome}).json()['data']['resolved']
+            check('permission')
+            assert client.post('/api/chat/permission', json={
+                'session_id': sid, 'request_id': second, 'action': outcome}).json()['data']['resolved']
+        check('question')
+        request = next(iter(rt.question_handler.awaiting_request_ids()))
+        assert client.post('/api/chat/question', json={
+            'session_id': sid, 'request_id': request, 'status': 'skipped', 'answers': []}).json()['data']['resolved']
+        check(None)
+        rt.turn_lock.release()
+        assert client.post('/api/presence').json()['data']['waiting'] == {}
+        assert client.get(f'/api/sessions/{sid}').json()['data']['waiting_status'] is None
+    finally:
+        async def cleanup():
+            rt.permission_handler.cancel_pending()
+            rt.question_handler.cancel_pending()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            rt.run_task.cancel()
+            registry._runtimes.pop(sid, None)
+        client.portal.call(cleanup)
+
+
 def _assert_session_pending_status(client, sid, expected, *, in_memory=True):
     listed = client.get('/api/sessions')
     detailed = client.get(f'/api/sessions/{sid}')

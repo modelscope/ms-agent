@@ -25,6 +25,8 @@ async def presence() -> dict:
     from app.backends.ms_agent import conversations
     from app.backends.ms_agent.runtime import registry
 
-    return {"running": registry.running_sessions(),
+    running = registry.running_sessions()
+    return {"running": running,
+            "waiting": {sid: registry.waiting_status(sid) for sid in running},
             "pending": {sid: conversations.pending_status(conversation.state())
                         for sid, conversation in conversations.conversations.items()}}
