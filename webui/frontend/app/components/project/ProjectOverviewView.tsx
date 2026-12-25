@@ -674,7 +674,7 @@ function RecentChats({
         </MsaButton>
       </div>
       {!visible.length && (
-        <EmptyState size="sm" description={t.projectDetail.searchChatsEmpty} />
+        <EmptyState size="lg" description={t.projectDetail.searchChatsEmpty} />
       )}
       {visible.map((s) => {
         const displayTitle = sessionTitle(t, s)
