@@ -46,4 +46,4 @@ env -u TRY_EXP_FRAMEWORKS ms-agent agent convert --from-framework ms-agent --tar
 
 示例结束后可以保留 `$DEMO` 查看源文件；确认它是本次临时目录后删除该目录即可，不要清理原始 Agent home。
 
-下一步：[Skills](skills.md)、[记忆](memory.md)、[CLI参考](../development/cli-reference.md)。实现：`agent_hub/`、`cli/agent.py`。
+下一步：[Skills](skills.md)、[记忆](memory.md)、[CLI参考](../development/cli-reference.md)。实现：由 poly-core 的 `poly_core.agenthub` 提供，`ms_agent/agent_hub/` 为转发门面；命令行入口在 `cli/agent.py`。
