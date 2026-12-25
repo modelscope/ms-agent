@@ -78,18 +78,14 @@ class WorkspacePolicyKernel:
     def _is_denied(self, path: Path) -> bool:
         if not self._deny_globs:
             return False
-        rel = None
-        try:
-            rel = path.relative_to(self._output)
-        except ValueError:
-            rel = path
-        rel_s = rel.as_posix()
-        for pat in self._deny_globs:
-            if fnmatch.fnmatch(rel_s, pat) or fnmatch.fnmatch(path.name, pat):
-                return True
-            if fnmatch.fnmatch(str(path), pat):
-                return True
-        return False
+        for root in self._roots:
+            try:
+                rel_s = path.relative_to(root).as_posix()
+                if matches_deny_glob(rel_s, self._deny_globs):
+                    return True
+            except ValueError:
+                continue
+        return matches_deny_glob(path.as_posix(), self._deny_globs)
 
     def path_is_allowed(self, path: Path) -> bool:
         path = path.expanduser().resolve()
@@ -159,13 +155,72 @@ def _shell_looks_mutating_or_network(command: str, *,
     return False
 
 
+def _match_segments(parts: Sequence[str], pat_parts: Sequence[str]) -> bool:
+    i = j = 0
+    star_i = star_j = -1
+    while i < len(parts):
+        if j < len(pat_parts) and pat_parts[j] == '**':
+            star_j = j
+            star_i = i
+            j += 1
+        elif j < len(pat_parts) and fnmatch.fnmatch(parts[i], pat_parts[j]):
+            i += 1
+            j += 1
+        elif star_j != -1:
+            j = star_j + 1
+            star_i += 1
+            i = star_i
+        else:
+            return False
+    while j < len(pat_parts) and pat_parts[j] == '**':
+        j += 1
+    return j == len(pat_parts)
+
+
+def matches_deny_glob(
+    rel_posix: str,
+    deny_globs: Iterable[str],
+    *,
+    for_dir_prune: bool = False,
+) -> bool:
+    """Match POSIX-normalized *rel_posix* against glob patterns supporting ``**``."""
+    rel = rel_posix.replace('\\', '/').strip('/')
+    if not rel:
+        return False
+    parts = rel.split('/')
+    name = parts[-1]
+    for raw_pat in deny_globs:
+        pat = raw_pat.replace('\\', '/').strip()
+        if not pat:
+            continue
+        is_subtree = pat.endswith('/**') or pat.endswith('/')
+        if is_subtree:
+            base = pat
+            while base.endswith('/**') or base.endswith('/'):
+                base = base[:-3] if base.endswith('/**') else base[:-1]
+            if not base:
+                return True
+            pat_parts = [p for p in base.strip('/').split('/') if p]
+            for k in range(1, len(parts) + 1):
+                if _match_segments(parts[:k], pat_parts):
+                    return True
+        elif not for_dir_prune:
+            pat_clean = pat.strip('/')
+            if '/' not in pat_clean and fnmatch.fnmatch(name, pat_clean):
+                return True
+            pat_parts = [p for p in pat_clean.split('/') if p]
+            if _match_segments(parts, pat_parts):
+                return True
+    return False
+
+
 def iter_files_under(
     root: Path,
     *,
     deny_globs: Iterable[str] = (),
     max_files: int = 100_000,
 ) -> Iterable[Path]:
-    """Yield files under *root* (depth-first), skipping directories matching deny globs."""
+    """Yield files under *root* (depth-first), skipping paths matching deny globs."""
     deny = tuple(deny_globs)
     count = 0
     root = root.resolve()
@@ -175,16 +230,9 @@ def iter_files_under(
             rel = dirpath.relative_to(root).as_posix()
         except ValueError:
             return True
-        for pat in deny:
-            if fnmatch.fnmatch(rel, pat) or fnmatch.fnmatch(rel + '/', pat):
-                return True
-            parts = rel.split('/')
-            for i in range(len(parts)):
-                sub = '/'.join(parts[:i + 1])
-                if fnmatch.fnmatch(sub, pat.rstrip('/')) or fnmatch.fnmatch(
-                        sub + '/', pat):
-                    return True
-        return False
+        if rel == '.':
+            return False
+        return matches_deny_glob(rel, deny, for_dir_prune=True)
 
     for dirpath, dirnames, filenames in os.walk(
             root, topdown=True, followlinks=False):
@@ -201,7 +249,15 @@ def iter_files_under(
             keep.append(d)
         dirnames[:] = keep
         for name in filenames:
+            fp = dp / name
+            if deny:
+                try:
+                    rel_fp = fp.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if matches_deny_glob(rel_fp, deny):
+                    continue
             count += 1
             if count > max_files:
                 return
-            yield dp / name
+            yield fp
