@@ -225,10 +225,12 @@ def get_content_fetcher(fetcher_type: str = 'jina_reader',
         )
         return JinaContentFetcher(config)
     if fetcher_type == 'tavily_extract':
-        from ms_agent.tools.search.tavily.fetcher import TavilyExtractFetcher
         from ms_agent.config.secrets import resolve_secret
+        from ms_agent.tools.search.tavily.fetcher import TavilyExtractFetcher
         return TavilyExtractFetcher(
-            api_key=resolve_secret(kwargs.get('tavily_api_key'), config=kwargs.get('secret_config')),
+            api_key=resolve_secret(
+                kwargs.get('tavily_api_key'),
+                config=kwargs.get('secret_config')),
             extract_depth=str(kwargs.get('tavily_extract_depth', 'advanced')),
             format=str(kwargs.get('tavily_extract_format', 'markdown')),
             timeout=float(kwargs.get('timeout', 45.0)),
@@ -291,6 +293,9 @@ def get_search_engine_class(engine_type: str) -> Type[SearchEngine]:
     elif engine_type == 'tavily':
         from ms_agent.tools.search.tavily import TavilySearch
         return TavilySearch
+    elif engine_type == 'webrouter':
+        from ms_agent.tools.search.webrouter import WebRouterSearch
+        return WebRouterSearch
     else:
         logger.warning(
             f"Unknown search engine '{engine_type}', falling back to arxiv")
@@ -338,6 +343,8 @@ def get_search_engine(engine_type: str,
             api_key=api_key or os.getenv('TAVILY_API_KEY'),
             request_timeout=float(kwargs.get('request_timeout', 120.0)),
         )
+    elif engine_type == 'webrouter':
+        return get_search_engine_class(engine_type)(tavily_api_key=api_key)
     else:
         logger.warning(
             f"Unknown search engine '{engine_type}', falling back to arxiv")
@@ -395,7 +402,7 @@ class WebSearchTool(ToolBase):
     SERVER_NAME = 'web_search'
 
     # Registry of supported search engines
-    SUPPORTED_ENGINES = ('exa', 'serpapi', 'arxiv', 'tavily')
+    SUPPORTED_ENGINES = ('exa', 'serpapi', 'arxiv', 'tavily', 'webrouter')
 
     # Process-wide (class-level) usage tracking for summarization calls.
     # This is intentionally separate from LLMAgent usage totals.
@@ -511,6 +518,8 @@ class WebSearchTool(ToolBase):
             'tavily': (getattr(tool_cfg, 'tavily_api_key', None)
                        or os.getenv('TAVILY_API_KEY'))
             if tool_cfg else os.getenv('TAVILY_API_KEY'),
+            'webrouter':
+            getattr(tool_cfg, 'webrouter_tavily_api_key', None),
         }
 
         # Tavily search defaults from optional `tavily:` sub-block in YAML
@@ -775,12 +784,12 @@ class WebSearchTool(ToolBase):
                 engine_cls = get_search_engine_class(engine_type)
                 self._engine_classes[engine_type] = engine_cls
 
-                api_key = resolve_secret(self._api_keys.get(engine_type), config=self.config)
+                api_key = resolve_secret(
+                    self._api_keys.get(engine_type), config=self.config)
 
                 # Create engine instance
                 if engine_type == 'exa':
-                    self._engines[engine_type] = engine_cls(
-                        api_key=api_key)
+                    self._engines[engine_type] = engine_cls(api_key=api_key)
                 elif engine_type == 'serpapi':
                     self._engines[engine_type] = engine_cls(
                         api_key=api_key,
@@ -791,12 +800,16 @@ class WebSearchTool(ToolBase):
                         api_key=api_key,
                         request_timeout=self._tavily_request_timeout,
                     )
+                elif engine_type == 'webrouter':
+                    self._engines[engine_type] = engine_cls(
+                        tavily_api_key=api_key)
                 else:  # arxiv
                     self._engines[engine_type] = engine_cls()
 
                 logger.info(f'Initialized search engine: {engine_type}')
             except Exception as e:
-                if isinstance(e, SecretError):
+                if isinstance(
+                        e, SecretError) or self._engine_types == ['webrouter']:
                     raise
                 logger.warning(
                     f'Failed to initialize {engine_type} engine: {e}')
@@ -843,10 +856,12 @@ class WebSearchTool(ToolBase):
 
         # Initialize content optimizer if summarization or reranking is enabled
         if self._enable_summarization or self._enable_rerank:
+            summarizer_key = resolve_secret(
+                self._summarizer_api_key, config=self.config)
             optimizer_config = ContentOptimizerConfig(
                 summarizer_model=self._summarizer_model,
                 summarizer_base_url=self._summarizer_base_url,
-                summarizer_api_key=(resolve_secret(self._summarizer_api_key, config=self.config)
+                summarizer_api_key=(summarizer_key
                                     or os.getenv('DASHSCOPE_API_KEY')
                                     or os.getenv('OPENAI_API_KEY')),
                 max_content_chars=self._max_content_chars,
@@ -1656,3 +1671,7 @@ class WebSearchTool(ToolBase):
     async def tavily_search(self, **kwargs) -> str:
         """Search using Tavily engine."""
         return await self._execute_search('tavily', kwargs)
+
+    async def webrouter_search(self, **kwargs) -> str:
+        """Search using WebRouter."""
+        return await self._execute_search('webrouter', kwargs)
