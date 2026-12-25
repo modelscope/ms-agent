@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from app.backends.errors import Conflict, NotFound
 from app.backends.ms_agent.common import find_session
-from app.backends.ms_agent.runtime import registry, _settings_fingerprint
+from app.backends.ms_agent.runtime import registry, _context_fingerprint, _settings_fingerprint
 
 if TYPE_CHECKING:
     from ms_agent.session.session_log import SessionLog
@@ -58,10 +58,16 @@ def status(session_id: str) -> dict:
     metadata = log.get_metadata()
     snapshot = metadata.get('context_snapshot')
     rows = log.get_visible_messages()
+    running = registry.is_running(session_id)
+    busy = is_busy(session_id)
     try:
         _, model = session_models.prepare(project, session)
         defaults = generation_defaults(*model.key)
         revision = defaults.catalog.revision if defaults.catalog else None
+        # Older snapshots used the full runtime fingerprint.
+        fingerprint = (_context_fingerprint if isinstance(snapshot, dict)
+                       and str(snapshot.get('signature')).startswith('context:')
+                       else _settings_fingerprint)
         if rows and snapshot is None and defaults.context_budget:
             # Older sessions have no request snapshot. Preserve the ability to
             # compact them without showing local counts as provider usage.
@@ -71,15 +77,24 @@ def status(session_id: str) -> dict:
             config = getattr(model, 'settings', {}).get('compaction') or {}
             snapshot['auto_compaction'] = config.get('enabled', True)
         elif (not rows or not isinstance(snapshot, dict)
-              or snapshot.get('signature') != _settings_fingerprint(project, model)
+              or snapshot.get('signature') != fingerprint(project, model)
               or snapshot.get('catalog_revision') != revision
-              or snapshot.get('window_start') != log.last_consolidated
               or not isinstance(snapshot.get('buckets'), dict)
-              or not {'tools', 'system', 'messages'} <= snapshot['buckets'].keys()
-              or snapshot.get('tail_seq') != rows[-1]['seq']):
+              or not {'tools', 'system', 'messages'} <= snapshot['buckets'].keys()):
             snapshot = None
         else:
-            snapshot = dict(snapshot, reported_usage=reported_usage(rows))
+            snapshot = dict(snapshot)
+            previous = snapshot.pop('last_reported', None)
+            current = (snapshot.get('tail_seq') == rows[-1]['seq']
+                       and snapshot.get('window_start') == log.last_consolidated)
+            usage = reported_usage(rows) if current else None
+            if (running or busy) and not usage and previous:
+                snapshot.update(reported_usage=previous['reported_usage'],
+                                estimated_breakdown=previous['estimated_breakdown'])
+            elif current:
+                snapshot['reported_usage'] = usage
+            else:
+                snapshot = None
     except Exception:
         logger.debug('Unable to calculate the current context budget', exc_info=True)
         snapshot = None
@@ -88,10 +103,12 @@ def status(session_id: str) -> dict:
         operation = operations[-1] if operations else operation
         if operation and operation.get('status') == 'running':
             operation = dict(operation, status='interrupted')
-    busy = is_busy(session_id)
-    threshold, reason = manual_compaction_policy(rows, snapshot)
+    if running or busy:
+        threshold, reason = None, 'busy'
+    else:
+        threshold, reason = manual_compaction_policy(rows, snapshot)
     return {'snapshot': snapshot, 'operation': operation,
-            'can_compact': not reason and not busy and not registry.is_running(session_id),
+            'can_compact': not reason,
             'manual_threshold': threshold, 'compact_reason': reason,
             'pending': metadata.get('pending_context'),
             'resuming': bool(getattr(rt, 'context_resuming', False)),

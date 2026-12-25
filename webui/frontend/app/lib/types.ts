@@ -567,13 +567,14 @@ export interface CatalogStatus {
 
 export interface ContextStatus {
   manual_threshold?: number | null
-  compact_reason?: 'below_threshold' | 'protected' | 'no_history' | 'unavailable' | null
+  compact_reason?: 'busy' | 'below_threshold' | 'protected' | 'no_history' | 'unavailable' | null
   pending?: { id: string; status: string } | null
   resuming?: boolean
   snapshot: {
     estimated: boolean
     reported_usage?: { input: number; output: number } | null
     estimated_breakdown?: Record<string, number> | null
+    estimated_limit?: boolean
     auto_compaction?: boolean
     input_tokens: number
     context_limit: number

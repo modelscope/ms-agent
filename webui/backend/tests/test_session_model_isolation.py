@@ -412,3 +412,36 @@ def test_metadata_update_and_delete_are_one_serialized_operation(state, monkeypa
         updating.result(timeout=5)
         removed.result(timeout=5)
     assert sidecar.get(section, key) is None
+
+
+async def test_context_meter_keeps_last_receipt_during_next_request(context_session, monkeypatch):
+    from app.schemas.chat import ChatRequest
+    from ms_agent.llm.cost import response_usage
+
+    sid = context_session
+    entered, release = Event(), Event()
+
+    def generate(self, messages, **kwargs):
+        if messages[-1].content == 'second':
+            entered.set()
+            assert release.wait(10)
+        usage = response_usage({'prompt_tokens': 700 if entered.is_set() else 500, 'completion_tokens': 10})
+        return iter([Message('assistant', 'ok', **usage)])
+
+    monkeypatch.setattr(LLMProvider, 'generate', generate)
+    for prompt in ('first', 'second'):
+        await conversations.submit(ChatRequest(
+            session_id=sid, input_id=prompt, message={'role': 'user', 'content': prompt}))
+        if prompt == 'second':
+            try:
+                assert await asyncio.to_thread(entered.wait, 8)
+                active = context.status(sid)
+                assert not active['can_compact']
+                assert active['snapshot']['reported_usage'] == {'input': 500, 'output': 10}
+            finally:
+                release.set()
+        await asyncio.wait_for(conversations.get(sid).worker, 15)
+    sidecar.merge('models', encode_model_id('second', 'M3'), {'context_limit': 24000})
+    assert context.status(sid)['snapshot']['reported_usage']['input'] == 700
+    sidecar.merge('models', encode_model_id('first', 'M1'), {'context_limit': 24000})
+    assert context.status(sid)['snapshot'] is None

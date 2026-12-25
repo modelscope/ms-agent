@@ -88,69 +88,77 @@ _ENDPOINTS = {
     ('https://api.minimax.io/v1', 'https://api.minimax.io/anthropic/v1'),
     'openrouter': ('https://openrouter.ai/api/v1', ),
 }
-# Reviewed ModelScope fallbacks, separate from the unmodified upstream snapshot.
+# Reviewed ModelScope capability references, separate from the unmodified upstream snapshot.
 # These are metadata references, never request-model or provider substitutions.
-_MODELSCOPE_MAPPING_REVISION = '2026-12-08'
+_MODELSCOPE_MAPPING_REVISION = '2026-12-25'
 _MODELSCOPE_ALIBABA_MODELS = {
     'MiniMax/MiniMax-M3': 'MiniMax/MiniMax-M3',
     'Qwen/Qwen3.5-122B-A10B': 'qwen3.5-122b-a10b',
     'Qwen/Qwen3.5-27B': 'qwen3.5-27b',
     'Qwen/Qwen3.5-35B-A3B': 'qwen3.5-35b-a3b',
     'Qwen/Qwen3.5-397B-A17B': 'qwen3.5-397b-a17b',
-    # Explicit temporary approximation; Flash Next is not an identity alias.
+    'Qwen/Qwen3.8-27B': 'qwen3.8-27b',
+    # Only a metadata reference. Both deployments have the same input caps.
     'Qwen/Qwen3.8-Flash-Next': 'qwen3.8-flash',
     'Qwen/Qwen4-35B-A3B': 'qwen4-35b-a3b',
+    'XingChen-AGI/Xing4.1-Preview': 'Xing/Xing4.1-Preview',
     'ZhipuAI/GLM-5.2': 'glm-5.2',
     'deepseek-ai/DeepSeek-V4-Flash-0731': 'deepseek-v4-flash-0731',
     'deepseek-ai/DeepSeek-V4-Pro': 'deepseek-v4-pro',
-    'deepseek-ai/DeepSeek-V4-Pro-0813': 'vanchin/deepseek-v4-pro-0813',
+    'deepseek-ai/DeepSeek-V4-Pro-0813': 'deepseek-v4-pro-0813',
     'deepseek-ai/DeepSeek-V4.1-Flash': 'deepseek-v4.1-flash',
     'deepseek-ai/DeepSeek-V4.1-Flash-1017': 'deepseek-v4.1-flash-1017',
+    'deepseek-ai/DeepSeek-V4.1-Flash-1214': 'deepseek-v4.1-flash-1214',
     'moonshotai/Kimi-K3.1-Pro': 'kimi-k3.1-pro',
     'stepfun-ai/Step-3.7-Flash': 'stepfun/step-3.7-flash',
 }
-_MODELSCOPE_DOCUMENTED_MODELS = {
-    'deepseek-ai/DeepSeek-V4.1-Flash-1017': {
-        'family': 'deepseek-flash',
-        'modalities': {'input': ['text', 'image'], 'output': ['text']},
+# Exact Beijing model IDs not available in all alibaba-cn snapshots. Only
+# capability fields are shared, never prices, route names or request options.
+_BAILIAN_DOCS = 'https://help.aliyun.com/zh/model-studio/'
+_DEEPSEEK_FLASH = {
+    'family': 'deepseek-flash',
+    'modalities': {'input': ['text', 'image'], 'output': ['text']},
+    'reasoning': True,
+    'reasoning_options': [
+        {'type': 'toggle'},
+        {'type': 'effort', 'values': ['low', 'high', 'max']},
+    ],
+    'tool_call': True,
+    'limit': {'context': 1000000, 'output': 393216},
+}
+_BAILIAN_DOCUMENTED_MODELS = {
+    'deepseek-v4.1-flash-1017': ('deepseek-v4-1-flash', _DEEPSEEK_FLASH),
+    'deepseek-v4.1-flash-1214': ('deepseek-v4-1-flash', _DEEPSEEK_FLASH),
+    'deepseek-v4-pro-0813': ('deepseek-v4-pro', {
+        **_DEEPSEEK_FLASH,
+        'family': 'deepseek-pro',
+        'modalities': {'input': ['text'], 'output': ['text']},
+    }),
+    'qwen3.8-27b': ('qwen3-8-27b', {
+        'family': 'qwen',
+        'modalities': {'input': ['text', 'image', 'video'], 'output': ['text']},
         'reasoning': True,
         'reasoning_options': [
             {'type': 'toggle'},
-            {'type': 'effort', 'values': ['low', 'high', 'max']},
+            {'type': 'effort', 'values': ['low', 'medium', 'xhigh']},
+            {'type': 'budget_tokens', 'max': 262144},
         ],
         'tool_call': True,
-        # Official 1M context; the API reference specifies 393,216 output
-        # tokens (384 * 1024), rather than the older catalog's 384,000.
-        'limit': {'context': 1000000, 'output': 393216},
-    },
+        'limit': {'context': 1000000, 'output': 131072},
+    }),
+    'Xing/Xing4.1-Preview': ('xing-4-1-preview-by-xing', {
+        'family': 'xing',
+        'modalities': {'input': ['text'], 'output': ['text']},
+        'reasoning': True,
+        'reasoning_options': [{'type': 'toggle'}],
+        'tool_call': True,
+        'limit': {'context': 1048576, 'input': 917504, 'output': 131072},
+    }),
 }
-_MODELSCOPE_DOCUMENTATION = (
-    'https://help.aliyun.com/zh/model-studio/deepseek-api',
-    'https://www.aliyun.com/notice/118742',
-)
 # Descriptors select capabilities, not provider-specific request field names.
 # Prices, deployment status and transport adapters remain provider-owned.
-_MODELSCOPE_FALLBACK_FIELDS = ('family', 'modalities', 'reasoning', 'tool_call',
+_MODELSCOPE_CAPABILITIES = ('family', 'modalities', 'reasoning', 'tool_call',
                               'reasoning_options', 'limit')
-# ModelScope's Qwen3.5 endpoint validates this effort vocabulary and honors
-# `none`; the Alibaba reference only describes a toggle and token budget.
-# Keep the override scoped to these reviewed IDs, not every Qwen model.
-_MODELSCOPE_QWEN35_EFFORT = frozenset({
-    'Qwen/Qwen3.5-122B-A10B', 'Qwen/Qwen3.5-27B',
-    'Qwen/Qwen3.5-35B-A3B', 'Qwen/Qwen3.5-397B-A17B',
-})
-# Published compatibility spellings are not additional UI levels. Preserve
-# their semantics instead of applying the generic downward effort clamp.
-_MODELSCOPE_EFFORT_ALIASES = {
-    'qwen3.8-flash': {'minimal': 'low', 'high': 'xhigh', 'max': 'xhigh'},
-    'qwen4-35b-a3b': {'minimal': 'low', 'medium': 'high', 'max': 'xhigh'},
-    'glm-5.2': {'minimal': 'high', 'low': 'high', 'medium': 'high', 'xhigh': 'max'},
-    'deepseek-v4-pro': {'minimal': 'high', 'low': 'high', 'medium': 'high', 'xhigh': 'max'},
-    'deepseek-v4-flash-0731': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
-    'vanchin/deepseek-v4-pro-0813': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
-    'deepseek-v4.1-flash': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
-    'deepseek-v4.1-flash-1017': {'minimal': 'low', 'medium': 'high', 'xhigh': 'high'},
-}
 _UNSET = object()
 _cache = _UNSET
 _lock = threading.Lock()
@@ -494,6 +502,10 @@ def _provider_record(provider_id, base_url):
     key = _resolve(provider_id, base_url, providers)
     if key is None:
         return None
+    # Both native records and reviewed fallbacks describe the official service.
+    if (key == 'modelscope' and base_url
+            and _endpoint(base_url) != _endpoint(_ENDPOINTS[key][0])):
+        return None
     return key, providers[key], manifest['revision']
 
 
@@ -513,10 +525,7 @@ def get_provider(provider_id: str, *, base_url: str = '') -> dict | None:
     return _annotate(provider, key, revision)
 
 
-def _modelscope_fallback(model_id, base_url, revision):
-    # An explicit private endpoint must not acquire official service defaults.
-    if base_url and _endpoint(base_url) != _endpoint(_ENDPOINTS['modelscope'][0]):
-        return None
+def _modelscope_reference(model_id):
     name = next((name for name in _MODELSCOPE_ALIBABA_MODELS
                  if name.casefold() == model_id.casefold()), None)
     if name is None:
@@ -528,37 +537,47 @@ def _modelscope_fallback(model_id, base_url, revision):
     raw = donor[1]['models'].get(source_id) if donor else None
     if raw is not None:
         model = {field: copy.deepcopy(raw[field])
-                 for field in _MODELSCOPE_FALLBACK_FIELDS if field in raw}
+                 for field in _MODELSCOPE_CAPABILITIES if field in raw}
         source = 'models.dev/alibaba-cn'
         mapping.update(model_id=source_id, sources=[SOURCE],
                        catalog_revision=donor[2],
                        approximate=name == 'Qwen/Qwen3.8-Flash-Next')
-    elif name in _MODELSCOPE_DOCUMENTED_MODELS:
-        model = copy.deepcopy(_MODELSCOPE_DOCUMENTED_MODELS[name])
+    elif source_id in _BAILIAN_DOCUMENTED_MODELS:
+        doc, fields = _BAILIAN_DOCUMENTED_MODELS[source_id]
+        model = copy.deepcopy(fields)
         source = 'Alibaba Model Studio'
-        mapping.update(model_id=source_id, sources=list(_MODELSCOPE_DOCUMENTATION))
+        mapping.update(model_id=source_id, sources=[_BAILIAN_DOCS + doc])
     else:
         return None
-    if name in _MODELSCOPE_QWEN35_EFFORT:
-        model['reasoning_options'] = [
-            {'type': 'effort', 'values': [
-                'none', 'minimal', 'low', 'medium', 'high', 'xhigh']},
-        ]
-        mapping['reasoning_source'] = 'ModelScope API Inference'
-    if source_id in _MODELSCOPE_EFFORT_ALIASES:
-        model['reasoning_effort_aliases'] = copy.deepcopy(
-            _MODELSCOPE_EFFORT_ALIASES[source_id])
     model.update(id=name, name=name.split('/', 1)[1],
                  catalog_source=source, catalog_mapping=mapping)
-    return _annotate(model, 'modelscope',
-                     f'{revision}+modelscope:{_MODELSCOPE_MAPPING_REVISION}')
+    return model
+
+
+# ModelScope's gateway reports binary limits for these deployments, even
+# when Beijing lists a rounded 1M/384K. Never change the donor itself.
+def _modelscope_limits(model):
+    source = model['catalog_mapping']['model_id']
+    limits = model.get('limit') or {}
+    if (source in ('qwen3.8-flash', 'qwen3.8-27b', 'qwen4-35b-a3b')
+            and limits.get('context') == 1000000):
+        limits.setdefault('input', 991808)
+        limits.setdefault('input_thinking', 983616)
+    if (source in ('glm-5.2', 'deepseek-v4.1-flash',
+                   'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214')
+            and limits.get('context') == 1000000 and 'input' not in limits):
+        limits['context'] = 1048576
+    if source.startswith('deepseek-v4') and limits.get('output') == 384000:
+        limits['output'] = 393216
+    if source == 'glm-5.2' and limits.get('output') == 128000:
+        limits['output'] = 131072
 
 
 def get_model(provider_id: str,
               model_id: str,
               *,
               base_url: str = '') -> dict | None:
-    """Prefer raw metadata; allow reviewed ModelScope fallbacks for missing IDs."""
+    """Resolve provider metadata with reviewed ModelScope service overrides."""
     if not isinstance(model_id, str) or not model_id:
         return None
     record = _provider_record(provider_id, base_url)
@@ -573,12 +592,21 @@ def get_model(provider_id: str,
             value for name, value in models.items()
             if name.casefold() == model_id.casefold()
         ]
-        if not matches and key == 'modelscope':
-            return _modelscope_fallback(model_id, base_url, revision)
-        if len(matches) != 1:
+        if len(matches) > 1:
             return None
-        model = matches[0]
-    return _annotate(model, key, revision)
+        model = matches[0] if matches else None
+    if key == 'modelscope':
+        reference = _modelscope_reference(model_id)
+        if reference:
+            # Temporary until ModelScope publishes equivalent capabilities.
+            # Retain its own pricing and identity, never Beijing credentials,
+            # transport or pricing. Missing controls must not survive a swap.
+            _modelscope_limits(reference)
+            native = {k: v for k, v in (model or {}).items()
+                      if k not in _MODELSCOPE_CAPABILITIES}
+            model = {**native, **reference}
+            revision = f'{revision}+modelscope:{_MODELSCOPE_MAPPING_REVISION}'
+    return _annotate(model, key, revision) if model else None
 
 
 def list_model_ids(provider_id: str, *, base_url: str = '') -> list[str]:
@@ -591,7 +619,7 @@ def list_model_ids(provider_id: str, *, base_url: str = '') -> list[str]:
         known = {name.casefold() for name in ids}
         for name in _MODELSCOPE_ALIBABA_MODELS:
             if (name.casefold() not in known
-                    and _modelscope_fallback(name, base_url, revision) is not None):
+                    and _modelscope_reference(name) is not None):
                 ids.append(name)
     return ids
 

@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+from ms_agent.llm.token_budget import estimate_request
 from .strategies.summary_compactor import SUMMARY_OVERHEAD
 from .strategies.tool_pruner import (_estimate_message_tokens,
-                                     _estimate_tokens, _estimate_total_tokens,
-                                     protected_indices)
+                                     _estimate_tokens, protected_indices)
 
 
 def reported_usage(rows):
@@ -53,9 +53,12 @@ def manual_compaction_policy(rows, snapshot):
                         snapshot.get('compression_threshold') or window)
     protected = protected_indices(rows)
     fixed = snapshot['buckets']['tools'] + snapshot['buckets']['system']
-    fixed += sum(
-        _estimate_message_tokens(rows[i]) for i in protected
-        if rows[i].get('role') != 'system')
+    protected_tokens = snapshot.get('protected_tokens')
+    if protected_tokens is None:
+        protected_tokens = sum(
+            _estimate_message_tokens(rows[i]) for i in protected
+            if rows[i].get('role') != 'system')
+    fixed += protected_tokens
     if fixed + SUMMARY_OVERHEAD >= limit:
         return threshold, 'protected'
     usage = snapshot.get('reported_usage')
@@ -73,7 +76,7 @@ def manual_compaction_policy(rows, snapshot):
     return threshold, None
 
 
-def _estimated_breakdown(rows, buckets, system_sections):
+def _estimated_breakdown(rows, buckets, system_sections, weight):
     """Apportion the reported input by local weights, never change the budget.
 
     A continued answer spans multiple requests. The merged message no longer
@@ -83,7 +86,7 @@ def _estimated_breakdown(rows, buckets, system_sections):
     if not usage or len(rows[-1]['usage_records']) != 1:
         return None
     weights = buckets.copy()
-    weights['messages'] -= _estimate_message_tokens(rows[-1])
+    weights['messages'] -= weight(rows[-1])
     # Some adapters trim the prompt before returning the response.
     head = rows[0].get('content')
     if (system_sections and rows[0].get('role') == 'system'
@@ -129,31 +132,36 @@ def context_snapshot(messages,
     if tools is not None:
         tool_tokens = _estimate_tokens(json.dumps(
             tools, ensure_ascii=False)) if tools else 0
+
+    def weight(row):
+        return _estimate_message_tokens(
+            row, single_digits=budget.get('single_digits', False))
+
     buckets = {
         'system':
-        sum(
-            _estimate_message_tokens(m) for m in rows
-            if m.get('role') == 'system'),
+        sum(weight(m) for m in rows if m.get('role') == 'system'),
         'tools':
         tool_tokens,
         'messages':
-        sum(
-            _estimate_message_tokens(m) for m in rows
-            if m.get('role') != 'system'),
+        sum(weight(m) for m in rows if m.get('role') != 'system'),
     }
     # Runtime flags aren't dataclass fields and must not disappear in to_dict.
     for source, row in zip(messages, rows):
         if getattr(source, '_usage_invalidated', False):
             row['_usage_invalidated'] = True
-    breakdown = _estimated_breakdown(rows, buckets, system_sections)
-    total = _estimate_total_tokens(rows, tool_tokens)
+    breakdown = _estimated_breakdown(rows, buckets, system_sections, weight)
+    total = estimate_request(
+        rows, dict(budget, tool_tokens=tool_tokens, injected_tokens=0))
     residual = total - sum(buckets.values())
-    if residual:
+    if residual > 0:
         buckets['unattributed'] = residual
     context = budget.get('context_limit', 0)
     return dict(
         estimated=True,
+        estimated_limit=budget.get('estimated_limit', False),
         input_tokens=total,
+        protected_tokens=sum(weight(rows[i]) for i in protected_indices(rows)
+                             if rows[i].get('role') != 'system'),
         buckets=buckets,
         estimated_breakdown=breakdown,
         context_limit=context,

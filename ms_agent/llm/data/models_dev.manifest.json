@@ -1,11 +1,11 @@
 {
   "format": 1,
   "source": "https://models.dev/api.json",
-  "revision": "sha256:6f604553e3a6c9c610771f441fc3553e4a0230c400d4c3fefb88672a75728877",
-  "sha256": "6f604553e3a6c9c610771f441fc3553e4a0230c400d4c3fefb88672a75728877",
-  "fetched_at": "2026-12-08T13:12:15.716314+00:00",
-  "provider_count": 329,
-  "model_count": 10013,
+  "revision": "sha256:044fd69d831b861e498ee38874c3c6a497c73ef08d8ed0052febabfaeeadda8b",
+  "sha256": "044fd69d831b861e498ee38874c3c6a497c73ef08d8ed0052febabfaeeadda8b",
+  "fetched_at": "2026-12-24T03:21:03.878783+00:00",
+  "provider_count": 330,
+  "model_count": 10776,
   "license": "MIT",
   "license_source": "https://github.com/anomalyco/models.dev/blob/dev/LICENSE",
   "license_sha256": "dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a"

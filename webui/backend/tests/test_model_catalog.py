@@ -41,12 +41,12 @@ def test_unknown_model_still_supports_manual_configuration(state):
     ModelSettingsManager(state).add_provider("private", protocol="openai", base_url="https://private.invalid/v1")
     model = models.create_model(ModelCreate(provider_id="private", name="private-deployment"))
     assert model.catalog is None
-    assert model.context_budget.context_limit == 128_000
+    assert model.context_budget.context_limit == 200_000
     assert not model.effective_supports_vision
     updated = models.update_model(model.id, ModelUpdate(supports_vision=True, context_limit=32_000))
     assert updated.effective_supports_vision and updated.context_budget.context_limit == 32_000
     restored = models.update_model(model.id, ModelUpdate(context_limit=None))
-    assert restored.context_budget.context_limit == 128_000
+    assert restored.context_budget.context_limit == 200_000
 
 
 def test_effort_patch_preserves_advanced_parameters_and_nested_defaults(state):

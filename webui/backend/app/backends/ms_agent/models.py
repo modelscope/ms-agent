@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from ms_agent.utils.file_lock import locked
+from ms_agent.utils.llm_utils import InvalidGenerationParameter
 
 import logging
 
@@ -57,8 +58,27 @@ def list_models(provider_id: str | None = None) -> list[Model]:
     return out
 
 
+def validate_effort(provider: str, model: str, effort, params: dict | None = None) -> None:
+    """Check explicit selections before writing settings."""
+    from app.backends.ms_agent.config import thinking_plan
+
+    extra = (params or {}).get("extra_body")
+    raw = isinstance(extra, dict) and "reasoning_effort" in extra
+    if effort in (None, "auto") and not raw:
+        return
+    try:
+        thinking_plan("", provider, effort, model=model,
+                      existing={"extra_body": extra} if raw else None)
+    except InvalidGenerationParameter as exc:
+        raise BadRequest("This thinking choice is not supported by the configured model.") from exc
+
+
 @locked(lambda *args, **kwargs: Path(home()) / "settings.json")
 def create_model(body: ModelCreate) -> Model:
+    advanced = dict(body.advanced_params)
+    if body.reasoning_effort is not None:
+        advanced["reasoning_effort"] = body.reasoning_effort
+    validate_effort(body.provider_id, body.name, advanced.get("reasoning_effort"), advanced)
     with settings_lock():
         msm = _msm()
         if body.provider_id not in msm.list_custom_providers() and body.provider_id not in _builtin_ids():
@@ -70,9 +90,6 @@ def create_model(body: ModelCreate) -> Model:
         side["purpose"] = body.purpose
     if body.display_name:
         side["display_name"] = body.display_name
-    advanced = dict(body.advanced_params)
-    if body.reasoning_effort is not None:
-        advanced["reasoning_effort"] = body.reasoning_effort
     if advanced:
         side["advanced_params"] = advanced
     if body.supports_vision is not None:
@@ -105,9 +122,16 @@ def update_model(model_id: str, body: ModelUpdate) -> Model:
         if body.advanced_params is not None:
             side["advanced_params"] = dict(body.advanced_params)
         if body.reasoning_effort is not None:
-            advanced = side.setdefault("advanced_params", dict(
-                (sidecar.get("models", model_id) or {}).get("advanced_params") or {}))
-            advanced["reasoning_effort"] = body.reasoning_effort
+            if "advanced_params" not in side:
+                from app.backends.ms_agent.config import restore_thinking_params
+
+                saved = sidecar.get("models", model_id) or {}
+                side["advanced_params"] = dict(saved.get("advanced_params") or {})
+                restore_thinking_params(provider_id, name, side["advanced_params"])
+            side["advanced_params"]["reasoning_effort"] = body.reasoning_effort
+        if "advanced_params" in side:
+            params = side["advanced_params"]
+            validate_effort(provider_id, name, params.get("reasoning_effort"), params)
         for key in ("supports_vision", "context_limit"):
             if key in body.model_fields_set:
                 side[key] = getattr(body, key)
@@ -142,7 +166,7 @@ def generation_defaults(provider_id: str, model: str = "", *,
 
     from app.backends.ms_agent.config import (
         _deep_merge, _read_settings, _webui_generation_params,
-        provider_base_url, thinking_plan,
+        provider_base_url, restore_thinking_params, thinking_plan,
     )
     from app.schemas.model import CatalogMetadata
 
@@ -153,6 +177,7 @@ def generation_defaults(provider_id: str, model: str = "", *,
     base_url = provider_base_url(provider_id)
     stored = _deep_merge(settings.get("generation_config") or {},
                          _webui_generation_params(provider_id, model))
+    restore_thinking_params(provider_id, model, stored)
     if reasoning_effort is not None:
         stored["reasoning_effort"] = reasoning_effort
     if llm.get("max_tokens") is not None:
@@ -203,7 +228,7 @@ def generation_defaults(provider_id: str, model: str = "", *,
                         isinstance(extra, dict) and set(THINKING_PARAM_KEYS) & set(extra))
     options = list(resolved["effort_options"])
     requested = resolved["requested"]
-    if "on" in options and requested not in ("auto", "off"):
+    if resolved["effective"] == "on":
         requested = "on"
     return GenerationDefaults(
         effort=requested, effort_options=options, effective=resolved["effective"],
