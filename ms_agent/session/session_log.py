@@ -189,7 +189,7 @@ class SessionLog:
         """Latest state per extraction batch; source seqs refer to original rows."""
         batches = {}
         for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
+                encoding='utf-8', errors='replace').split('\n'):
             try:
                 record = json.loads(line)
             except json.JSONDecodeError:
@@ -509,7 +509,7 @@ class SessionLog:
         path = self._dir / f'{self.session_key}.usage.jsonl'
         if path.exists():
             for line in path.read_text(
-                    encoding='utf-8', errors='replace').splitlines():
+                    encoding='utf-8', errors='replace').split('\n'):
                 try:
                     record = json.loads(line)
                 except (ValueError, TypeError):
@@ -538,7 +538,7 @@ class SessionLog:
         if not self._path.exists():
             return events
         for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
+                encoding='utf-8', errors='replace').split('\n'):
             line = line.strip()
             if not line:
                 continue
@@ -563,7 +563,7 @@ class SessionLog:
         if not self._path.exists():
             return errors
         for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
+                encoding='utf-8', errors='replace').split('\n'):
             line = line.strip()
             if not line:
                 continue
@@ -584,7 +584,7 @@ class SessionLog:
         if not self._path.exists():
             return perms
         for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
+                encoding='utf-8', errors='replace').split('\n'):
             line = line.strip()
             if not line:
                 continue
@@ -601,7 +601,7 @@ class SessionLog:
         questions: List[Dict[str, Any]] = []
         if not self._path.exists():
             return questions
-        for line in self._path.read_text(encoding='utf-8').splitlines():
+        for line in self._path.read_text(encoding='utf-8').split('\n'):
             line = line.strip()
             if not line:
                 continue
@@ -623,7 +623,7 @@ class SessionLog:
         if not self._path.exists():
             return out
         for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
+                encoding='utf-8', errors='replace').split('\n'):
             line = line.strip()
             if not line:
                 continue
@@ -645,7 +645,7 @@ class SessionLog:
         if not self._path.exists():
             return out
         for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
+                encoding='utf-8', errors='replace').split('\n'):
             line = line.strip()
             if not line:
                 continue
@@ -733,8 +733,9 @@ class SessionLog:
     def _load_all_to_set_seq(self) -> None:
         """Scan the file to find the highest seq number."""
         max_seq = -1
+        # A JSONL record may contain Unicode line separators in its strings.
         for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
+                encoding='utf-8', errors='replace').split('\n'):
             line = line.strip()
             if not line:
                 continue
