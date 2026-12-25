@@ -22,6 +22,8 @@ import type { Artifact, SessionPlan, SessionPlanTask, ReasoningEffort } from '~/
 import type { ArtifactRef, OnOpenStep, OnOpenFile } from '~/components/messages/types'
 import type { ThinkingFile, ThinkingState, ThinkingTask } from '~/components/common/Composer'
 
+const RECONNECT_NOTICE_DELAY_MS = 10_000
+
 export type { ArtifactRef }
 
 export interface ChatComposerCtx {
@@ -169,6 +171,19 @@ export function ChatPanel({
       && part.step.meta.operation_id === contextActivity.id
   )
   const loading = state.running || state.stopping || stopping || (!state.history.length && !!initialRunning && !sid)
+  // The first snapshot or begin event can itself be delayed by a disconnect.
+  const waitingForReply = loading || (!state.cursor && !!initialRunning)
+    || state.pending.some(input => input.dispatching && !input.held)
+  const reconnecting = chat.connectionError && waitingForReply
+  const [showReconnect, setShowReconnect] = useState(false)
+  useEffect(() => {
+    if (!reconnecting) {
+      setShowReconnect(false)
+      return
+    }
+    const timer = window.setTimeout(() => setShowReconnect(true), RECONNECT_NOTICE_DELAY_MS)
+    return () => clearTimeout(timer)
+  }, [sid, reconnecting])
   const [plan, setPlan] = useState<SessionPlan | null>(initialPlan ?? null)
   const [artifacts, setArtifacts] = useState<Artifact[]>(initialArtifacts ?? [])
   const refreshPlan = useCallback(() => {
@@ -339,7 +354,7 @@ export function ChatPanel({
       <div className={`px-4 ${isEmpty ? 'flex min-h-0 flex-1 flex-col justify-center sm:px-[24px]' : 'shrink-0 sm:px-9'}`}>
         <div className={senderColumnCls}>
           {isEmpty && renderWelcome?.(ctx)}
-          {chat.connectionError && <p role="status" className="mb-2 text-xs text-msa-text-3">
+          {reconnecting && showReconnect && <p role="status" className="mb-2 text-xs text-msa-text-3">
             {t.followUp.reconnecting}
           </p>}
           {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid ?? newDraftKey}

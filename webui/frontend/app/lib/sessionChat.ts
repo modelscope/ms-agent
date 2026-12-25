@@ -6,6 +6,8 @@ import { applyChunk, assertChatStream, historyToAgentMessages } from './agentPro
 import type { AgentChunk, AgentInput, AgentMessage, HistoryMessage, MessageSegment } from './agentProvider'
 import type { ChatMessageItem } from '~/components/messages/MessageList'
 
+const STREAM_RETRY_MS = 1500
+
 export interface PendingInput {
   input_id: string
   request: AgentInput
@@ -366,14 +368,22 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
             signal: abort.signal, headers: cursor ? { 'Last-Event-ID': cursor } : {}
           }))
           if (!isCurrent()) { await response.body?.cancel(); break }
-          setConnectionError(false)
           const reader = response.body!.getReader()
           const decoder = new TextDecoder()
           let buffer = ''
+          // An empty 200 followed by EOF is still a disconnect. A healthy
+          // subscription with an up-to-date cursor may have nothing to replay.
+          let stable: number | undefined = window.setTimeout(connected, STREAM_RETRY_MS)
+          function connected() {
+            clearTimeout(stable)
+            stable = undefined
+            if (isCurrent()) setConnectionError(false)
+          }
           try {
             while (!abort.signal.aborted) {
               const { value, done } = await reader.read()
               if (done) break
+              if (stable !== undefined) connected()
               buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
               let split: number
               while ((split = buffer.indexOf('\n\n')) >= 0) {
@@ -390,9 +400,11 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
                 }
               }
             }
-          } finally { reader.releaseLock() }
+          } finally {
+            clearTimeout(stable)
+            reader.releaseLock()
+          }
           flush()
-          if (isCurrent()) setConnectionError(true)
         } catch (error) {
           if (!isCurrent()) break
           flush()
@@ -401,10 +413,11 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
             reportFailure(describeFailure(error, errorsRef.current))
             break
           }
-          setConnectionError(true)
         }
-        if (!abort.signal.aborted) await new Promise<void>(resolve => {
-          const timer = setTimeout(done, 1500)
+        if (!isCurrent()) break
+        setConnectionError(true)
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(done, STREAM_RETRY_MS)
           function done() { clearTimeout(timer); abort.signal.removeEventListener('abort', done); resolve() }
           abort.signal.addEventListener('abort', done, { once: true })
         })
