@@ -31,3 +31,8 @@ try:
     from . import supermemory_adapter  # noqa: F401
 except ImportError:
     pass
+
+try:
+    from . import claude_mem_adapter  # noqa: F401
+except ImportError:
+    pass
