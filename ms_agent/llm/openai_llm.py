@@ -105,7 +105,7 @@ class OpenAI(LLM):
         self.client = openai.OpenAI(
             api_key=api_key,
             base_url=base_url,
-            timeout=httpx.Timeout(
+            timeout=openai.Timeout(
                 float(_read_timeout), connect=float(_connect_timeout)),
         )
         self.base_url = base_url or ''
