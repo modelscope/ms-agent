@@ -121,9 +121,13 @@ class ToolOutputPruner:
             if msg.get('role') != 'tool' or not msg.get('content'):
                 continue
             content = msg['content']
-            if not isinstance(content, str):
-                content = json.dumps(content, ensure_ascii=False)
-            tokens = _estimate_tokens(content)
+            if multimodal.has_image_blocks(content):
+                tokens = multimodal.estimate_content_tokens(
+                    content, _estimate_tokens)
+            else:
+                if not isinstance(content, str):
+                    content = json.dumps(content, ensure_ascii=False)
+                tokens = _estimate_tokens(content)
             total_tool_tokens += tokens
             if (idx not in protected and total_tool_tokens > protect
                     and tokens > _estimate_tokens(replacement)):
