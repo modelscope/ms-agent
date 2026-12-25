@@ -70,7 +70,8 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     const next = await api.getContext(sessionId, { silent: true, fresh })
     if (generation !== epoch.current || sequence !== request.current) return
     // Compaction's intermediate requests are not the finished conversation window.
-    setState(current => next.busy && current?.snapshot ? { ...next, snapshot: current.snapshot } : next)
+    setState(current => (loading || next.busy) && !next.snapshot?.reported_usage && current?.snapshot?.reported_usage
+      ? { ...next, snapshot: current.snapshot, can_compact: false } : next)
     // The conversation stream owns automatic attempts, including Stop. A
     // poll can lag the stream by two seconds or catch a routine budget check.
     const busy = !!next.busy && next.operation?.trigger !== 'auto'
@@ -86,7 +87,7 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
       complete.current?.()
     }
     observedBusy.current = busy
-  }, [sessionId, onBusy, labels, message])
+  }, [sessionId, onBusy, labels, message, loading])
   useEffect(() => {
     let active = true
     epoch.current += 1
@@ -159,7 +160,7 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
         </div>
         {snapshot && used != null && percent != null ? <>
           <div className="text-xs tabular-nums text-msa-text-2">
-            {labels.input.replace('{used}', tokens.format(used)).replace('{limit}', tokens.format(snapshot.context_limit))}
+            {labels.input.replace('{used}', tokens.format(used)).replace('{limit}', (snapshot.estimated_limit ? '~' : '') + tokens.format(snapshot.context_limit))}
           </div>
           <div aria-hidden="true" className="flex h-1.5 overflow-hidden rounded-full bg-msa-fill-3">
             {showParts ? parts.map(({ key, color, count }) => (

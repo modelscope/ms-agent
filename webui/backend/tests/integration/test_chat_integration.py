@@ -52,9 +52,11 @@ async def test_resume_does_not_reanswer():
     from app.backends.ms_agent.runtime import registry
 
     bootstrap()
-    sid, _ = await _turn(None, "Remember the word MANGO. Reply with just: OK")
+    # Test session history without prompting a tool call to save long-term memory.
+    sid, _ = await _turn(None, "For this conversation only, my code word is MANGO. "
+                               "Do not use tools or save it. Reply with just: OK")
     await registry.close_all()  # simulate a restart -> forces rebuild + resume
-    sid2, t2 = await _turn(sid, "What word did I ask you to remember? One word.")
+    sid2, t2 = await _turn(sid, "Recall the code word from our conversation. Just the word, no tools.")
     assert sid2 == sid
     assert "MANGO" in t2.upper(), "context not restored on resume"
     assert "OK" not in t2.upper().replace("MANGO", ""), f"resume re-answered previous turn: {t2!r}"

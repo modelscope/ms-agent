@@ -40,6 +40,7 @@ from ms_agent.prompting.model_switch import (capability_signature,
 from ms_agent.rag.base import RAG
 from ms_agent.rag.utils import rag_mapping
 from ms_agent.session import ContextAssembler, SessionLog
+from ms_agent.session.context_assembler import ContextBudgetExceeded
 from ms_agent.session.strategies import SummaryCompactor, ToolOutputPruner
 from ms_agent.skill.catalog import SkillCatalog
 from ms_agent.skill.prompt_injector import SkillPromptInjector
@@ -2302,8 +2303,9 @@ class LLMAgent(Agent):
                         if pp is not None:
                             config['prune_protect'] = pp
 
-        from ms_agent.llm.context_budget import resolve_context_budget
-        config.update(resolve_context_budget(self.config))
+        from ms_agent.llm.context_budget import runtime_budget
+        config.update(
+            runtime_budget(self.config, getattr(self, '_observed_context', None)))
         config['model'] = getattr(
             getattr(self.config, 'llm', None), 'model', '')
         config.setdefault('prune_protect',
@@ -2331,7 +2333,8 @@ class LLMAgent(Agent):
                               *,
                               force=False,
                               trigger='auto',
-                              injected_tokens=0):
+                              injected_tokens=0,
+                              overflow=False):
         """Shared automatic, button and slash path. The caller owns the session.
 
         Manual callers wait for the input boundary; this method never appends
@@ -2339,7 +2342,6 @@ class LLMAgent(Agent):
         """
         import uuid
 
-        from ms_agent.session.context_assembler import ContextBudgetExceeded
         if self.context_assembler is None or self.session_log is None:
             return {'status': 'unavailable'}
         assembler = self.context_assembler
@@ -2348,13 +2350,16 @@ class LLMAgent(Agent):
             getattr(self.config, 'session_log', None))
         tools = await self.tool_manager.get_tools()
         from ms_agent.session.strategies.tool_pruner import _estimate_tokens
+        from ms_agent.llm.token_budget import request_key
+        if config.get('context_identity'):
+            config['request_key'] = request_key(config['context_identity'], tools)
         config['tool_tokens'] = _estimate_tokens(
             json.dumps(tools, ensure_ascii=False)) if tools else 0
         # Strategies work on the durable window. Reserve space for additions
         # that only exist in the live request, without persisting them.
         config['injected_tokens'] = injected_tokens
         config.update(
-            force_compaction=force,
+            force_compaction=force or overflow,
             trigger=trigger,
             operation_id=uuid.uuid4().hex)
         assembler.config = config
@@ -2402,6 +2407,10 @@ class LLMAgent(Agent):
             status = 'completed' if events else ('failed' if any(
                 getattr(s, 'last_result', '') == 'failed'
                 for s in assembler.strategies) else 'not_needed')
+            if overflow and not events:
+                # A rejected window cannot continue unchanged. Record a single
+                # blocked operation even when there was nothing to summarize.
+                raise ContextBudgetExceeded('No smaller context available.')
             operation['status'] = status
             if events:
                 operation.update(
@@ -2466,21 +2475,19 @@ class LLMAgent(Agent):
         threshold. Reapply transient input only if a new window was committed.
         """
         from ms_agent.llm.token_budget import (estimate_message_tokens,
-                                               estimate_total_tokens)
+                                               estimate_request)
 
         assembler = self.context_assembler
         if not assembler or not assembler.strategies:
             return messages
         budget = assembler.config
         threshold = budget.get('compression_threshold')
-        tools = budget.get('tool_tokens', 0)
-        if threshold is None or estimate_total_tokens(messages,
-                                                      tools) < threshold:
+        if threshold is None or estimate_request(messages, budget) < threshold:
             return messages
         rows = self.session_log.get_visible_messages()
         # Steering is already in the journal but arrived after assembly.
         # It can change both the budget and which user input is protected.
-        if not steered and estimate_total_tokens(rows, tools) >= threshold:
+        if not steered and estimate_request(rows, budget) >= threshold:
             return messages
         extra = max(
             0,
@@ -2510,7 +2517,7 @@ class LLMAgent(Agent):
     async def _update_context_snapshot(self, messages):
         """Publish SDK estimates at request/response boundaries, never per token."""
         from ms_agent.llm.context_budget import resolve_model_metadata
-        from ms_agent.session.context_status import context_snapshot
+        from ms_agent.session.context_status import context_snapshot, reported_usage
         from ms_agent.ui.events import ContextUpdated
         if self.session_log is None or self.context_assembler is None:
             return None
@@ -2530,7 +2537,21 @@ class LLMAgent(Agent):
             window_start=self.session_log.last_consolidated,
             tail_seq=rows[-1]['seq'] if rows else -1)
         snapshot['auto_compaction'] = bool(self.context_assembler.strategies)
-        self.session_log.set_metadata_field('context_snapshot', snapshot)
+        # Request snapshots advance before a reply arrives. Carry one completed
+        # display sample across tool steps and reloads, never into admission.
+        sample = None
+        usage = reported_usage(rows)
+        if usage:
+            sample = dict(reported_usage=usage,
+                          estimated_breakdown=snapshot['estimated_breakdown'])
+        else:
+            prior = self.session_log.get_metadata().get('context_snapshot') or {}
+            if isinstance(prior, dict) and all(prior.get(k) == snapshot[k] for k in (
+                    'signature', 'catalog_revision', 'provider', 'model',
+                    'context_limit')):
+                sample = prior.get('last_reported')
+        self.session_log.set_metadata_field(
+            'context_snapshot', dict(snapshot, last_reported=sample))
         if self._event_sink is not None:
             self._event_sink.emit(ContextUpdated(snapshot=snapshot))
         return snapshot
@@ -2643,6 +2664,24 @@ class LLMAgent(Agent):
                 except Exception:  # teardown must not mask the original error
                     pass
 
+    @contextmanager
+    def _request_boundary(self):
+        """Only classify failures opening a request or getting its first chunk."""
+        from ms_agent.llm.context_budget import provider_overflow, runtime_budget
+        try:
+            yield
+        except Exception as error:
+            limit = provider_overflow(error)
+            if limit is None:
+                raise
+            if limit:
+                budget = runtime_budget(self.config)
+                if not budget['model_context_limit']:
+                    self._observed_context = (budget['context_identity'], limit)
+            raise ContextBudgetExceeded(
+                'The provider rejected the context length.',
+                provider_rejected=True) from error
+
     async def _generate_response(self, messages, tools):
         """Open a synchronous model request without blocking the event loop.
 
@@ -2650,18 +2689,15 @@ class LLMAgent(Agent):
         after its caller has gone, the worker closes that response instead of
         abandoning it. The lock covers only ownership transfer, never I/O.
         """
-        from ms_agent.llm.context_budget import (_output_token_parameter,
-                                                 resolve_context_budget)
+        from ms_agent.llm.context_budget import request_output, runtime_budget
+        from ms_agent.llm.token_budget import request_key
         from ms_agent.session.context_assembler import check_context_budget
 
-        budget = resolve_context_budget(self.config)
-        check_context_budget([self._msg_to_dict(m) for m in messages], budget,
-                             tools)
-        generation = getattr(self.config, 'generation_config', {}) or {}
-        output_kwargs = {}
-        output_key = _output_token_parameter(self.config)
-        if not generation.get(output_key):
-            output_kwargs[output_key] = budget['output_reserve']
+        budget = runtime_budget(self.config,
+                                getattr(self, '_observed_context', None))
+        budget['request_key'] = request_key(budget['context_identity'], tools)
+        used = check_context_budget(messages, budget, tools)
+        output_kwargs = request_output(self.config, budget, used)
         from ms_agent.llm.router import LLMProvider
         from ms_agent.utils.llm_utils import (raise_if_cancelled,
                                               request_cancellation)
@@ -2688,7 +2724,8 @@ class LLMAgent(Agent):
                 return result
 
         try:
-            return await run_in_llm_executor(generate)
+            with self._request_boundary():
+                return await run_in_llm_executor(generate)
         except asyncio.CancelledError:
             cancelled.set()
             with lock:
@@ -2817,7 +2854,11 @@ class LLMAgent(Agent):
 
                 try:
                     while True:
-                        _chunk = await run_in_llm_executor(_next_chunk)
+                        if is_first:
+                            with self._request_boundary():
+                                _chunk = await run_in_llm_executor(_next_chunk)
+                        else:
+                            _chunk = await run_in_llm_executor(_next_chunk)
                         if _chunk is _NO_MORE:
                             break
                         _response_message = _chunk
@@ -2923,6 +2964,13 @@ class LLMAgent(Agent):
                                 + json.dumps(record, ensure_ascii=False))
             # Response generated
             self.handle_new_response(messages, _response_message)
+            if (_response_message.usage_records
+                    and _response_message.usage_records[-1].get('usage_available')):
+                from ms_agent.llm.context_budget import context_identity
+                from ms_agent.llm.token_budget import prefix_digest, request_key
+                key = request_key(context_identity(self.config), tools)
+                record = _response_message.usage_records[-1]
+                record['context_digest'] = prefix_digest(messages, key)
             await self.on_tool_call(messages)
         else:
             # Set load_cache to `false` to avoid affect later operations
@@ -3792,9 +3840,29 @@ class LLMAgent(Agent):
                 pre_step_len = len(messages)
                 if not resume_waiting:
                     try:
-                        async for messages in self._step_with_usage(messages):
-                            messages = self._apply_pending_rollback(messages)
-                            yield messages
+                        for attempt in range(2):
+                            try:
+                                async for messages in self._step_with_usage(messages):
+                                    messages = self._apply_pending_rollback(messages)
+                                    yield messages
+                                break
+                            except ContextBudgetExceeded as rejected:
+                                # Never retry the same payload, replay tools, or
+                                # force compaction when the user disabled it.
+                                if (attempt or not rejected.provider_rejected
+                                        or not self.context_assembler
+                                        or not self.context_assembler.strategies):
+                                    raise
+                                result = await self.compact_context(overflow=True)
+                                messages = result['messages']
+                                if notifications:
+                                    messages.append(Message(
+                                        role='user', content='\n'.join(notifications)))
+                                if self._skill_runtime:
+                                    self._skill_runtime.maybe_refresh_system_prompt(messages)
+                                messages = await self.condense_memory(messages)
+                                pre_step_len = len(messages)
+                                await self.update_context_snapshot(messages)
                     except (asyncio.CancelledError, GeneratorExit):
                         # The turn was interrupted mid-round (task cancelled, or the
                         # consumer closed the generator). Round persistence below
@@ -3945,8 +4013,6 @@ class LLMAgent(Agent):
         except Exception as e:
             detail = exception_summary(e)
             logger.warning(detail)
-            from ms_agent.session.context_assembler import \
-                ContextBudgetExceeded
             if isinstance(
                     e, ContextBudgetExceeded) and self.session_log is not None:
                 pending = self.session_log.get_metadata().get(
