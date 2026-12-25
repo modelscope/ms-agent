@@ -19,6 +19,23 @@ from typing import Generator, List, Optional, Union
 from ms_agent.llm.utils import Message, Tool
 
 
+def unclaimed_tool_ids(messages: List[Message], start: int,
+                       call_ids: List[str]) -> List[str]:
+    """Reserve explicit IDs in this result batch before positional fallback."""
+    claimed = set()
+    for index in range(start, len(messages)):
+        row = messages[index]
+        if isinstance(row, dict):
+            role, call_id = row.get('role'), row.get('tool_call_id')
+        else:
+            role, call_id = row.role, row.tool_call_id
+        if role != 'tool':
+            break
+        if call_id:
+            claimed.add(call_id)
+    return [key for key in call_ids if key not in claimed]
+
+
 class Transport(ABC):
 
     @abstractmethod
