@@ -10,8 +10,8 @@ import {
 import type { ReactNode } from 'react'
 import { UNSAFE_DataRouterContext } from 'react-router'
 import { api } from '~/lib/api'
-import { useOnSessionDone, useOnSessionInputsChanged, useOnSessionStarted } from '~/lib/events'
-import type { SessionInputsStatus } from '~/lib/events'
+import { useOnInteractionResolved, useOnSessionDone, useOnSessionInputsChanged, useOnSessionStarted, useOnSessionWaitingChanged } from '~/lib/events'
+import type { SessionInputsStatus, SessionWaitingStatus } from '~/lib/events'
 import type { Session } from '~/lib/types'
 import { createInitializedRevalidator } from '~/lib/serverEvents'
 
@@ -41,6 +41,7 @@ interface PresenceValue {
   /** Ids of sessions with a turn currently in flight. */
   running: ReadonlySet<string>
   pending: Readonly<Record<string, Session['pending_status']>>
+  waiting: Readonly<Record<string, Session['waiting_status']>>
   /** False until the first heartbeat has answered. */
   seeded: boolean
 }
@@ -48,6 +49,7 @@ interface PresenceValue {
 const PresenceContext = createContext<PresenceValue>({
   running: new Set(),
   pending: {},
+  waiting: {},
   seeded: false
 })
 
@@ -59,6 +61,9 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   const [pending, setPending] = useState<Record<string, Session['pending_status']>>({})
   const pendingRef = useRef(pending)
   const pendingRevision = useRef(0)
+  const [waiting, setWaiting] = useState<Record<string, Session['waiting_status']>>({})
+  const waitingRef = useRef(waiting)
+  const waitingRevision = useRef(0)
   const { router } = useContext(UNSAFE_DataRouterContext)!
   // Sessions this tab just started, with the instant they were marked. Merged
   // into every heartbeat result.
@@ -87,6 +92,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
       try {
         const revision = pendingRevision.current
         const runningAtRequest = runningRevision.current
+        const waitingAtRequest = waitingRevision.current
         const res = await api.postPresence()
         if (!alive || request !== requestSequence) return
         // Set before the unchanged-set bail-out below, which an all-empty first
@@ -123,6 +129,16 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
           pendingRef.current = nextPending
           setPending(nextPending)
         }
+        const nextWaiting = res.waiting
+        const previousWaiting = waitingRef.current
+        if (waitingAtRequest === waitingRevision.current && (
+          Object.keys(nextWaiting).length !== Object.keys(previousWaiting).length
+          || Object.entries(nextWaiting).some(([sid, status]) =>
+            !(sid in previousWaiting) || previousWaiting[sid] !== status)
+        )) {
+          waitingRef.current = nextWaiting
+          setWaiting(nextWaiting)
+        }
         if (changed || pendingChanged) refresh.revalidate()
       } catch {
         // Offline/unreachable backend: keep beating; the next success resyncs.
@@ -148,6 +164,19 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
     }
   }, [router])
 
+  const handleWaitingChanged = useCallback(({ sessionId, status }: SessionWaitingStatus) => {
+    waitingRevision.current += 1
+    if (sessionId in waitingRef.current && waitingRef.current[sessionId] === status) return
+    const next = { ...waitingRef.current, [sessionId]: status }
+    waitingRef.current = next
+    setWaiting(next)
+  }, [])
+  useOnSessionWaitingChanged(handleWaitingChanged)
+  useOnInteractionResolved(useCallback(() => {
+    waitingRevision.current += 1
+    beatRef.current()
+  }, []))
+
   // A turn was sent from this tab: mark it running now and poll immediately.
   const handleStarted = useCallback((sid: string) => {
     if (!sid) return
@@ -166,6 +195,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   // for the next heartbeat.
   const handleDone = useCallback((sid: string) => {
     runningRevision.current += 1
+    handleWaitingChanged({ sessionId: sid, status: null })
     optimisticRef.current.delete(sid)
     setRunning((prev) => {
       if (!prev.has(sid)) return prev
@@ -178,7 +208,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
       next.delete(sid)
       prevRef.current = next
     }
-  }, [])
+  }, [handleWaitingChanged])
   useOnSessionDone(handleDone)
 
   const handleInputsChanged = useCallback(({ sessionId, status }: SessionInputsStatus) => {
@@ -190,7 +220,7 @@ export function PresenceProvider({ children }: { children: ReactNode }) {
   }, [])
   useOnSessionInputsChanged(handleInputsChanged)
 
-  const value = useMemo(() => ({ running, pending, seeded }), [running, pending, seeded])
+  const value = useMemo(() => ({ running, pending, waiting, seeded }), [running, pending, waiting, seeded])
   return (
     <PresenceContext.Provider value={value}>
       {children}

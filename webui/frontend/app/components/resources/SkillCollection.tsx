@@ -10,6 +10,7 @@ import {
 import { useEffect, useState } from 'react'
 import { CardSkeletonGrid } from '~/components/common/CardSkeletonGrid'
 import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
+import { MsaButton } from '~/components/common/MsaButton'
 import { api, notifyApiChange } from '~/lib/api'
 import { useSkills, useSkillSettings } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
@@ -84,7 +85,7 @@ export function SkillUpdateMenu({ scope }: { scope: Scope }) {
         ]
       }}
     >
-      <Button type="text" loading={checking}>{s.update}</Button>
+      <MsaButton variant="tonal" className="rounded-[12px] text-[13px]" loading={checking}>{s.update}</MsaButton>
     </Dropdown>
   )
 }

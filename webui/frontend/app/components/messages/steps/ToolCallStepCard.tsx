@@ -11,7 +11,7 @@ import { deniedNote } from '../authOutcome'
 import type { AgentStep } from '~/lib/agentProvider'
 import { MessageErrorContext, type OnOpenStep } from '../types'
 import { InlineCode, stepTitleLine } from '../InlineCode'
-import { StepInProgressRow, stepHasInProgressRow } from './StepCardShell'
+import { StepInProgressRow, StepWaitingBadge, stepHasInProgressRow } from './StepCardShell'
 import InvokeIcon from '~/assets/icons/invoke.svg?react'
 import ArrowDownIcon from '~/assets/icons/arrow-down.svg?react'
 import SpinnerIcon from '~/assets/icons/generating.svg?react'
@@ -125,9 +125,10 @@ export function ToolCallStepCard({
   // the ask doesn't reflow the card the way a footer row would. This is also the
   // in-progress state for the kinds StepCard routes through this card (browser,
   // file grep/glob, memory, skill_load).
-  const executing =
+  const waiting = state === 'pending' && !!requestId && !!sessionId
+  const executing = state !== 'pending' && state !== 'rejected' && state !== 'cancelled' && (
     meta.status === 'running' ||
-    (state === 'approved' && !!requestId && !result)
+    (state === 'approved' && !!requestId && !result))
 
   // A kind with its own in-progress ROW (a web search, a file operation) is only
   // using this accordion for its ASK (details + decision buttons). The moment
@@ -173,6 +174,7 @@ export function ToolCallStepCard({
             </>
           )}
         </Typography.Text>
+        {waiting && <StepWaitingBadge />}
         {executing && (
           <span className="shrink-0 text-xs text-msa-text-3">
             {t.chat.authExecuting}

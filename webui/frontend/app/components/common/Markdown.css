@@ -8,8 +8,21 @@
   margin: var(--margin-block);
 }
 
+.msa-md-body blockquote {
+  --cite-bg: color-mix(in srgb, var(--msa-text-2) 8%, var(--msa-bg-1));
+  --cite-hover-bg: var(--cite-bg);
+  border-left: 3px solid var(--msa-line-input);
+  border-radius: 0 4px 4px 0;
+  padding: 8px 12px;
+  transition: none;
+}
+
+.msa-md-body blockquote> :last-child {
+  margin-bottom: 0;
+}
+
 /* A desktop chat column can still be narrower than FileCard's 300px floor. */
-.msa-md-body .msa-md-file-card > div > div {
+.msa-md-body .msa-md-file-card>div>div {
   min-width: 0;
 }
 

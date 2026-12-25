@@ -100,13 +100,16 @@ export function CompactionStatus({ meta }: { meta: Record<string, unknown> }) {
         </Tooltip>
       ) : (
         <>
-          <ResultIcon>
-            {cancelled
-              ? <InterruptedIcon aria-hidden="true" className="size-5" />
-              : <CompactIcon aria-hidden="true" className="size-4" />}
-          </ResultIcon>
-          {title}
-          {!cancelled && <span aria-hidden="true" className="ml-1 h-px flex-1 bg-msa-line-1" />}
+          {!cancelled && <span aria-hidden="true" className="mr-1.5 h-px min-w-4 flex-1 bg-msa-line-1" />}
+          <span className="flex min-w-0 items-center gap-1.5">
+            <ResultIcon>
+              {cancelled
+                ? <InterruptedIcon aria-hidden="true" className="size-5" />
+                : <CompactIcon aria-hidden="true" className="size-4" />}
+            </ResultIcon>
+            <span className={cancelled ? undefined : 'text-center'}>{title}</span>
+          </span>
+          {!cancelled && <span aria-hidden="true" className="ml-1.5 h-px min-w-4 flex-1 bg-msa-line-1" />}
         </>
       )}
     </div>
