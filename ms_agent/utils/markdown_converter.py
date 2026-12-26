@@ -1173,7 +1173,7 @@ class MarkdownConverter:
                     max_lines_per_slide = max(
                         5, max_lines_per_slide)  # Minimum 5 lines per slide
 
-                    # Group content into pages with advanced sparse page filtering
+                    # Group content into pages
                     content_pages = []
                     current_page = []
                     current_line_count = 0
@@ -1272,7 +1272,7 @@ class MarkdownConverter:
                     if current_page:
                         content_pages.append(current_page)
 
-                    # Advanced post-processing: aggressive sparse page filtering and merging
+                    # Merge sparse pages where possible without dropping content
                     filtered_pages = []
                     i = 0
                     while i < len(content_pages):
@@ -1313,15 +1313,7 @@ class MarkdownConverter:
                             # Don't merge with special content pages
                             if (len(next_page) == 1
                                     and next_page[0][0] in ['table', 'image']):
-                                # Can't merge with special content, check if current page is acceptable
-                                if len(current_page
-                                       ) >= 2 or page_text_length >= 50:
-                                    filtered_pages.append(current_page)
-                                else:
-                                    logger.info(
-                                        f'Filtering out sparse page with '
-                                        f'{len(current_page)} items, {page_text_length} chars'
-                                    )
+                                filtered_pages.append(current_page)
                                 i += 1
                                 continue
 
@@ -1353,17 +1345,6 @@ class MarkdownConverter:
                                 i += 2  # Skip next page as it's been merged
                                 continue
 
-                        # If page is still too sparse and can't be merged, filter it out
-                        if is_sparse and (len(current_page) < 2
-                                          or page_text_length < 50):
-                            logger.info(
-                                f'Filtering out sparse page with '
-                                f'{len(current_page)} items, {page_text_length} chars'
-                            )
-                            i += 1
-                            continue
-
-                        # Page is acceptable, keep it
                         filtered_pages.append(current_page)
                         i += 1
 
