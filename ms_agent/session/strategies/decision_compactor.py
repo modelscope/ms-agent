@@ -9,11 +9,16 @@ from ms_agent.config.decision import DEFAULTS
 from ms_agent.decision.batch import DecisionBatchRunner
 from ms_agent.decision.evidence import call_parts, digest, evidence, text
 from ms_agent.decision.types import DecisionError, DecisionRequest
+from ms_agent.decision.excerpts import original_page, repetitive_excerpt
 from ms_agent.llm import token_budget
 from ms_agent.llm.multimodal import has_image_blocks
 from ms_agent.session.context_assembler import ContextBudgetExceeded
 from ms_agent.session.session_log import source_seq
 from .tool_pruner import begin_compaction, invalidate_usage
+
+
+_SUMMARY_OVERHEAD = 100
+_MIN_SUMMARY = 128
 
 
 def count_tokens(messages, extra=0):
@@ -49,6 +54,50 @@ def valid_protocol(messages):
                 return False
             pending.update(calls)
     return not pending
+
+
+def protect_reads(chunks, protected, originals, before, usable, extra):
+    """Pin page reads until the hard limit leaves no room for a summary.
+
+    Never evict an ordinary page just because a preview was requested.
+    Treat a broken reference or a different tool's output as non-recoverable.
+    """
+    reads = {}
+    for i, group in enumerate(chunks):
+        if i in protected:
+            continue
+        calls = {c.get('id'): call_parts(c)
+                 for row in group for c in row.get('tool_calls') or []}
+        for row in group:
+            if row.get('role') != 'tool':
+                continue
+            name, args = calls.get(row.get('tool_call_id'), ('', {}))
+            if ('context_read' in str(name)
+                    or 'context_read' in str(row.get('name', ''))):
+                reads.setdefault(i, []).append((row, name, args))
+    pinned = protected | set(reads)
+    if before < usable or not reads or not originals:
+        return pinned, {}
+    fixed = [deepcopy(r) for i, group in enumerate(chunks) if i in pinned
+             for r in group]
+    invalidate_usage(fixed)
+    if count_tokens(fixed, extra) + _SUMMARY_OVERHEAD + _MIN_SUMMARY <= usable:
+        return pinned, {}
+
+    pages = {}
+    for i, entries in reads.items():
+        available = {}
+        for row, name, args in entries:
+            if name != 'context---context_read' or type(row.get('seq')) is not int:
+                break
+            page = original_page(row, args, originals)
+            if page is None:
+                break
+            available[row['seq']] = page
+        else:
+            pinned.remove(i)
+            pages.update(available)
+    return pinned, pages
 
 
 class DecisionContextCompactor:
@@ -112,6 +161,10 @@ class DecisionContextCompactor:
                 r.get('tool_calls') for r in group)
         ]
         recent = set(call_groups[-options['protect_recent_groups']:])
+        originals = {
+            m.get('seq'): m for m in (self.log.records() if self.log else [])
+            if m.get('_source') != 'compaction' and m.get('role') == 'tool'
+        }
         # User constraints and incomplete/signed provider exchanges are never selected.
         protected = {
             i
@@ -123,17 +176,19 @@ class DecisionContextCompactor:
                 or r.get('attachments') or r.get('hook_attachments')
                 or has_image_blocks(r.get('content'))
                 or r.get('reasoning_signature')
-                or 'context_read' in str(r.get('name', ''))
                 for r in group) or not valid_protocol(group)
         }
+        protected, pages = protect_reads(
+            chunks, protected, originals, before, usable, extra)
         candidate = None
         if self.client is not None and options[
                 'enabled'] and snapshot.covered and not force:
             try:
                 candidate = await asyncio.wait_for(
                     self._select(visible, chunks, protected, snapshot, target,
-                                 extra), options['decision_timeout_seconds'])
-            except (DecisionError, TimeoutError) as exc:
+                                 extra, originals, pages),
+                    options['decision_timeout_seconds'])
+            except (DecisionError, asyncio.TimeoutError, TimeoutError) as exc:
                 self.emit({
                     'phase': 'context',
                     'action': 'degraded',
@@ -149,7 +204,7 @@ class DecisionContextCompactor:
             if snapshot.covered and snapshot.objective:
                 summary_config['summary_focus'] = snapshot.objective[:3000]
             candidate, summary_calls = await self._summary(
-                chunks, protected, summary_config, target, usable, extra)
+                chunks, protected, summary_config, target, usable, extra, pages)
         if candidate:
             invalidate_usage(candidate)
         after = count_tokens(candidate, extra) if candidate else before
@@ -174,12 +229,8 @@ class DecisionContextCompactor:
         }
 
     async def _select(self, visible, chunks, protected, snapshot, target,
-                      extra):
+                      extra, originals, pages):
         entries, previews = [], {}
-        originals = {
-            m.get('seq'): m for m in (self.log.records() if self.log else [])
-            if m.get('_source') != 'compaction' and m.get('role') == 'tool'
-        }
         for i, group in enumerate(chunks):
             if i in protected:
                 continue
@@ -207,6 +258,13 @@ class DecisionContextCompactor:
                     f'[Tool output preview; original: {ref}]\n{content[:160]}\n'
                     f'Only if a needed detail is missing, use context---context_read(ref="{ref}", offset=0, limit=2000).'
                 )
+                page = pages.get(row.get('seq'))
+                if page:
+                    preview = (
+                        f'[Partial page. Original: {page.location}]\n'
+                        f'{page.text[:100]} … {page.text[-100:]}\n'
+                        'To restore this page, call context---context_read '
+                        'with the exact ref, offset and limit above.')
                 entries.append((key, row, calls[call_id]))
                 previews[key] = preview
         if not entries:
@@ -287,6 +345,7 @@ class DecisionContextCompactor:
         if failed:
             self.emit({'phase': 'context', 'action': 'degraded',
                        'reason': failed[0]['reason'], 'count': len(failed)})
+        richer = {}
         for batch, result in zip(batches, results):
             if result['status'] != 'processed':
                 # Incomplete judgments leave the original untouched.
@@ -298,34 +357,55 @@ class DecisionContextCompactor:
                     replacement['content'] = previews[key]
                     replacement['decision_preview'] = True
                     replacement['origin_seq'] = source_seq(row)
+                    if row.get('seq') not in pages:
+                        ref = f"ctx:{source_seq(row)}:{row['tool_call_id']}"
+                        excerpt = repetitive_excerpt(row['content'], ref)
+                        if excerpt is not None:
+                            richer[row['seq']] = excerpt
+        if richer:
+            # Spend only spare capacity on additional lines. If they would
+            # displace a full result, keep the original compact previews.
+            expanded = [dict(row, content=richer[row['seq']])
+                        if row.get('seq') in richer else row for row in candidate]
+            if count_tokens(expanded, extra) <= target:
+                return expanded
         return candidate if count_tokens(candidate, extra) <= target else None
 
-    async def _summary(self, chunks, protected, config, target, usable, extra):
+    async def _summary(self, chunks, protected, config, target, usable, extra,
+                       pages=None):
         from .summary_compactor import SummaryCompactor
         from ms_agent.session.context_assembler import ContextAssembler
         from types import SimpleNamespace
 
         keep = [deepcopy(row) for i, group in enumerate(chunks)
                 if i in protected for row in group]
-        material = [deepcopy(row) for i, group in enumerate(chunks)
-                    if i not in protected for row in group]
+        pages = pages or {}
+        material = []
+        for i, group in enumerate(chunks):
+            if i in protected:
+                continue
+            for row in group:
+                item = deepcopy(row)
+                page = pages.get(row.get('seq'))
+                if page:
+                    item['content'] = page.text + f'\nOriginal: {page.location}'
+                elif row.get('role') == 'tool':
+                    seq = source_seq(row)
+                    item['content'] = (text(row.get('content'))
+                                       + f"\nOriginal: ctx:{seq}:{row.get('tool_call_id')}")
+                material.append(item)
         # Usage measured the entire old window, not this protected subset.
         invalidate_usage(keep)
-        fixed = count_tokens(keep, extra) + 100
-        if not material or self.llm is None or usable - fixed < 128:
+        fixed = count_tokens(keep, extra) + _SUMMARY_OVERHEAD
+        if not material or self.llm is None or usable - fixed < _MIN_SUMMARY:
             return None, 0
-        for row in material:
-            if row.get('role') == 'tool':
-                seq = source_seq(row)
-                row['content'] = (text(row.get('content'))
-                                  + f"\nOriginal: ctx:{seq}:{row.get('tool_call_id')}")
         engine = SummaryCompactor(self.llm)
         cfg = {
             **config,
             'input_limit': usable,
-            'summary_target_tokens': max(128, target - fixed),
+            'summary_target_tokens': max(_MIN_SUMMARY, target - fixed),
             'summary_max_tokens': min(
-                config.get('summary_max_tokens', 2048), max(128, usable // 4)),
+                config.get('summary_max_tokens', 2048), max(_MIN_SUMMARY, usable // 4)),
             'summary_max_calls': min(
                 config.get('summary_max_calls', 32),
                 self.options['summary_max_chunks'])

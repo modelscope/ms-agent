@@ -152,6 +152,10 @@ The budget covers visible messages, tool definitions, reasoning fields and estim
 - Keep outputs without valid decisions intact. If the resulting window is still too large, summarize the original material with the current task objective as a separate data field. The default budget allows up to four summary calls.
 - Commit one transaction only when the candidate reduces context, preserves valid tool exchanges and still matches its source revision. If protected input cannot fit the hard limit, stop explicitly instead of repeatedly compressing the same snapshot or discarding required evidence.
 
+When the budget permits, previews of repetitive numeric logs keep lines outside the dominant pattern, samples from both ends and character offsets. For example, a correction between hundreds of heartbeat records can stay visible. Read the original to verify an individual measurement, compute counts or check completeness.
+
+Recovered pages normally stay visible. Only when the window reaches its hard limit and protected content leaves no space for even a minimum summary can an older page be reconsidered, after checking the original tool, call ID, range and text against the journal. Invalid references, unresolved errors and the latest two tool groups remain protected. Recovered pages point directly to the original source.
+
 Larger candidate sets are split by tool result to limit repeated billing of unrelated evidence. Each compaction defaults to at most 12 requests with up to five in flight under one five-second deadline. An existing `context.max_decision_requests` limit remains effective.
 
 Manual compression uses the same operation as the WebUI context button and `/compact`, preserving decision-mode evidence protection. Memory extraction failures are recorded for retry and do not block a valid context commit; cancellation retains the old window. Steering extends the current task without resetting its review budget.
