@@ -292,6 +292,7 @@ class LLMAgent(Agent):
         # without putting its credentials in session data or global settings.
         self._decision_client_factory = kwargs.get('decision_client_factory')
         self._decision_supervisor = None
+        self._hint_tools = set()
         self.context_operation: Optional[Dict[str, Any]] = None
         self.max_chat_round: int = 0
         self.load_cache = kwargs.get('load_cache', False)
@@ -2277,6 +2278,8 @@ class LLMAgent(Agent):
         from ms_agent.config.decision import DecisionSettings, profile
         from ms_agent.project.paths import global_home
         from ms_agent.tools.context_read import ContextReadTool
+        self._hint_tools = set()
+        self._semantic_guidance = ''
         if self.session_log is None:
             if getattr(
                     getattr(self.config, 'execution', None), 'mode',
@@ -2330,9 +2333,11 @@ class LLMAgent(Agent):
                 await self.tool_manager.index_extra_tool(semantic)
                 from ms_agent.tools.semantic import semantic_guidance
                 schemas = await semantic.get_tools()
-                self._semantic_guidance = semantic_guidance({
-                    t['tool_name'].split('---')[-1] for group in schemas.values()
-                    for t in group}, cfg['retrieval'])
+                names = {t['tool_name'].split('---')[-1]
+                         for group in schemas.values() for t in group}
+                self._semantic_guidance = semantic_guidance(names, cfg['retrieval'])
+                if cfg['retrieval'].get('task_hint'):
+                    self._hint_tools = names
         self._decision_supervisor = DecisionSupervisor(
             self._decision_client,
             cfg['supervision'],
@@ -2352,6 +2357,30 @@ class LLMAgent(Agent):
                     log=self.session_log,
                     emit=self._emit_decision)
             ]
+
+    async def _attach_semantic_hint(self, messages):
+        """Attach once, before persisting an accepted user turn, never on steer."""
+        tools = getattr(self, '_hint_tools', None)
+        if (not tools or not messages or self.runtime.should_stop
+                or getattr(self, '_rollback_messages', None) is not None):
+            return
+        last = messages[-1]
+        if (last.role != 'user' or not isinstance(last.content, str)
+                or getattr(last, 'delivery', None) == 'steer'
+                or getattr(last, '_decision_feedback', False)
+                or getattr(last, '_context_summary', False)
+                or '[Available tools]' in last.content):
+            return
+        from ms_agent.decision.hints import suggest_tool
+        original = last.content
+        query = workspace_files.REMINDER_BLOCK_RE.sub('', original).strip()
+        hint = await suggest_tool(query, tools, self._decision_client,
+                                  self._record_semantic_usage)
+        if (hint and messages and messages[-1] is last and last.content == original
+                and not self.runtime.should_stop
+                and getattr(self, '_rollback_messages', None) is None):
+            last.content += ('\n\n<system-reminder>[Available tools] ' + hint
+                             + '</system-reminder>')
 
     def _record_semantic_usage(self, payload):
         # Decision requests need their own identity, not the active generation
@@ -4021,6 +4050,7 @@ class LLMAgent(Agent):
                     apply_hook_result_to_messages(
                         messages, submit, hook_event='UserPromptSubmit')
 
+                await self._attach_semantic_hint(messages)
                 await self.do_rag(messages)
                 commit_skills = self._attach_skill_update_notice(messages)
                 # Durable recall attach BEFORE seeding: the block becomes part
@@ -4235,6 +4265,7 @@ class LLMAgent(Agent):
                     commit_surface = self._attach_prompt_update_notice(
                         messages)
                     commit_model = self._attach_model_switch_notice(messages)
+                    await self._attach_semantic_hint(messages)
                     await self._attach_memory_recall(messages)
                 self.runtime.round += 1
 

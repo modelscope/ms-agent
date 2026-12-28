@@ -157,14 +157,22 @@ async def history_evidence(tool, items, coverage, instruction, topics, labels):
               'counts': counts, 'source': coverage, 'usage': stats,
               'topics': topics, 'groups': groups, 'possible_overrides': overrides,
               'relationship_candidates': links, 'results': ordered.copy(),
-              'next_step': 'Resolve each topic from the chronological original evidence. Cite both '
-                           'replaced and replacing USER instructions; ASSISTANT reports are unverified '
+              'next_step': 'Resolve each topic separately from the chronological USER originals. '
+                           'For current requirements, cite the latest applicable instruction for '
+                           'each field only. A change to one field or scope does not replace others. '
+                           'Cite both sides only when asked for a change history. ASSISTANT reports are unverified '
                            'without independent evidence. Relationship judgments are tentative and '
                            'must not suppress the original pair, including when judged unrelated. '
                            'If an important excerpt is truncated or omitted, read that source range '
                            'or its JSON receipt. Do not search the same records again merely to '
                            'recover evidence already returned.'}
     result.update(tool.artifacts.store_json({**result, 'results': rows}, namespace='semantic'))
+    # Prefer the original instructions over a long list of tentative links.
+    # Every link remains available in the artifact, even when scored unrelated.
+    if len(json.dumps(result, ensure_ascii=False)) > 16000:
+        result['relationship_candidates'] = links[:4]
+        result['possible_overrides'] = overrides[:4]
+        result['details_in_artifact'] = True
     while len(json.dumps(result, ensure_ascii=False)) > 16000 and result['results']:
         index = min(range(len(result['results'])), key=lambda i: priority[result['results'][i]['id']])
         result['results'].pop(index)

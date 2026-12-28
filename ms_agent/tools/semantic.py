@@ -37,6 +37,15 @@ def semantic_guidance(names, options=None):
         parts.append('To resume a transcript, use select_materials with format=history and '
                      'topics mapping each independent constraint question. Read its chronological '
                      'evidence and possible overrides; do not treat assistant claims as verification.')
+    if options and options.get('task_hint'):
+        if 'select_materials' in names:
+            parts.append('For example: semantic---select_materials(source="items.jsonl", '
+                         'instruction="select unresolved cases", format="jsonl").')
+        if 'semantic_find' in names:
+            parts.append('For example: semantic---semantic_find(path="src", '
+                         'query="where caching is bypassed").')
+        parts.append('Use paths from the request and complete tool names. '
+                     'No directory exploration is needed for a named collection.')
     return '\n'.join(parts) if names else ''
 
 

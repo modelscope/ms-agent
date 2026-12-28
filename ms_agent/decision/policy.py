@@ -6,7 +6,7 @@ RETRIEVAL_DEFAULTS = {
     'reject_threshold': 0.10,
     # Promote each independently only after fixed-model end-to-end comparisons.
     'selection_delivery': 'legacy', 'search_strategy': 'legacy',
-    'history_strategy': 'legacy',
+    'history_strategy': 'legacy', 'task_hint': False,
 }
 
 ROUTING_DEFAULTS = {

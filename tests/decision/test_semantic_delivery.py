@@ -155,3 +155,32 @@ def test_history_budget_keeps_later_corrections_and_reports_partial_coverage(tmp
         assert result['coverage'] == 'partial'
         assert result['counts']['unprocessed'] == 20
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('extension', ['jsonl', 'ndjson'])
+def test_original_ids_are_complete_beyond_the_preview(tmp_path, extension):
+    path = 'items.' + extension
+    rows = [{'id': f'A:{i:02d}', 'note': 'relevant'} for i in range(8)]
+    (tmp_path / path).write_text('\n'.join(json.dumps(r) for r in rows))
+    tool = SemanticTools(cfg(tmp_path), Judge(), options={'selection_delivery': 'compact'})
+    result = asyncio.run(tool.select_materials(path, 'Relevant?'))
+    assert result['ready']
+    assert len(result['results']) == 3
+    expected = [row['id'] for row in rows]
+    assert result['record_groups']['matched'] == expected
+    assert result['groups']['matched'] == [path + ':' + key for key in expected]
+    receipt = json.loads((tmp_path / result['artifact_path']).read_text())
+    assert receipt['record_groups'] == result['record_groups']
+    assert len(receipt['results']) == 8
+
+
+@pytest.mark.parametrize('extra', [
+    {'id': 'x', 'note': 'UNAVAILABLE'}, {'id': 123},
+    {'id': ' '}, {'note': 'No original identifier'}, {'id': 'dup'}
+])
+def test_no_unqualified_delivery_when_source_is_incomplete_or_ambiguous(tmp_path, extra):
+    rows = [{'id': 'dup', 'note': 'relevant'}, extra]
+    (tmp_path / 'items.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+    tool = SemanticTools(cfg(tmp_path), Judge(), options={'selection_delivery': 'compact'})
+    result = asyncio.run(tool.select_materials('items.jsonl', 'Relevant?'))
+    assert 'record_groups' not in result

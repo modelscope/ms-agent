@@ -132,8 +132,9 @@ class MaterialReader:
             kind = format
             # "history" describes the content, not necessarily Markdown.
             # A JSONL transcript must retain its per-turn IDs and boundaries.
-            if kind == 'auto' or (kind == 'history' and path.suffix == '.jsonl'):
-                kind = 'jsonl' if path.suffix == '.jsonl' else 'text'
+            json_lines = path.suffix in ('.jsonl', '.ndjson')
+            if kind == 'auto' or (kind == 'history' and json_lines):
+                kind = 'jsonl' if json_lines else 'text'
             try:
                 parts = list(split_material(text, kind, window_chars))
                 source_lines = text.splitlines() if kind == 'jsonl' else []
