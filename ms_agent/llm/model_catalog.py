@@ -116,15 +116,29 @@ _MODELSCOPE_ALIBABA_MODELS = {
 # capability fields are shared, never prices, route names or request options.
 _BAILIAN_DOCS = 'https://help.aliyun.com/zh/model-studio/'
 _DEEPSEEK_FLASH = {
-    'family': 'deepseek-flash',
-    'modalities': {'input': ['text', 'image'], 'output': ['text']},
-    'reasoning': True,
+    'family':
+    'deepseek-flash',
+    'modalities': {
+        'input': ['text', 'image'],
+        'output': ['text']
+    },
+    'reasoning':
+    True,
     'reasoning_options': [
-        {'type': 'toggle'},
-        {'type': 'effort', 'values': ['low', 'high', 'max']},
+        {
+            'type': 'toggle'
+        },
+        {
+            'type': 'effort',
+            'values': ['low', 'high', 'max']
+        },
     ],
-    'tool_call': True,
-    'limit': {'context': 1000000, 'output': 393216},
+    'tool_call':
+    True,
+    'limit': {
+        'context': 1000000,
+        'output': 393216
+    },
 }
 _BAILIAN_DOCUMENTED_MODELS = {
     'deepseek-v4.1-flash-1017': ('deepseek-v4-1-flash', _DEEPSEEK_FLASH),
@@ -132,33 +146,62 @@ _BAILIAN_DOCUMENTED_MODELS = {
     'deepseek-v4-pro-0813': ('deepseek-v4-pro', {
         **_DEEPSEEK_FLASH,
         'family': 'deepseek-pro',
-        'modalities': {'input': ['text'], 'output': ['text']},
+        'modalities': {
+            'input': ['text'],
+            'output': ['text']
+        },
     }),
     'qwen3.8-27b': ('qwen3-8-27b', {
-        'family': 'qwen',
-        'modalities': {'input': ['text', 'image', 'video'], 'output': ['text']},
-        'reasoning': True,
+        'family':
+        'qwen',
+        'modalities': {
+            'input': ['text', 'image', 'video'],
+            'output': ['text']
+        },
+        'reasoning':
+        True,
         'reasoning_options': [
-            {'type': 'toggle'},
-            {'type': 'effort', 'values': ['low', 'medium', 'xhigh']},
-            {'type': 'budget_tokens', 'max': 262144},
+            {
+                'type': 'toggle'
+            },
+            {
+                'type': 'effort',
+                'values': ['low', 'medium', 'xhigh']
+            },
+            {
+                'type': 'budget_tokens',
+                'max': 262144
+            },
         ],
-        'tool_call': True,
-        'limit': {'context': 1000000, 'output': 131072},
+        'tool_call':
+        True,
+        'limit': {
+            'context': 1000000,
+            'output': 131072
+        },
     }),
     'Xing/Xing4.1-Preview': ('xing-4-1-preview-by-xing', {
         'family': 'xing',
-        'modalities': {'input': ['text'], 'output': ['text']},
+        'modalities': {
+            'input': ['text'],
+            'output': ['text']
+        },
         'reasoning': True,
-        'reasoning_options': [{'type': 'toggle'}],
+        'reasoning_options': [{
+            'type': 'toggle'
+        }],
         'tool_call': True,
-        'limit': {'context': 1048576, 'input': 917504, 'output': 131072},
+        'limit': {
+            'context': 1048576,
+            'input': 917504,
+            'output': 131072
+        },
     }),
 }
 # Descriptors select capabilities, not provider-specific request field names.
 # Prices, deployment status and transport adapters remain provider-owned.
 _MODELSCOPE_CAPABILITIES = ('family', 'modalities', 'reasoning', 'tool_call',
-                              'reasoning_options', 'limit')
+                            'reasoning_options', 'limit')
 _UNSET = object()
 _cache = _UNSET
 _lock = threading.Lock()
@@ -537,18 +580,24 @@ def _modelscope_reference(model_id):
                  if name.casefold() == model_id.casefold()), None)
     if name is None:
         return None
-    mapping = {'revision': _MODELSCOPE_MAPPING_REVISION,
-               'provider_id': 'alibaba-cn'}
+    mapping = {
+        'revision': _MODELSCOPE_MAPPING_REVISION,
+        'provider_id': 'alibaba-cn'
+    }
     donor = _provider_record('alibaba-cn', '')
     source_id = _MODELSCOPE_ALIBABA_MODELS[name]
     raw = donor[1]['models'].get(source_id) if donor else None
     if raw is not None:
-        model = {field: copy.deepcopy(raw[field])
-                 for field in _MODELSCOPE_CAPABILITIES if field in raw}
+        model = {
+            field: copy.deepcopy(raw[field])
+            for field in _MODELSCOPE_CAPABILITIES if field in raw
+        }
         source = 'models.dev/alibaba-cn'
-        mapping.update(model_id=source_id, sources=[SOURCE],
-                       catalog_revision=donor[2],
-                       approximate=name == 'Qwen/Qwen3.8-Flash-Next')
+        mapping.update(
+            model_id=source_id,
+            sources=[SOURCE],
+            catalog_revision=donor[2],
+            approximate=name == 'Qwen/Qwen3.8-Flash-Next')
     elif source_id in _BAILIAN_DOCUMENTED_MODELS:
         doc, fields = _BAILIAN_DOCUMENTED_MODELS[source_id]
         model = copy.deepcopy(fields)
@@ -556,8 +605,11 @@ def _modelscope_reference(model_id):
         mapping.update(model_id=source_id, sources=[_BAILIAN_DOCS + doc])
     else:
         return None
-    model.update(id=name, name=name.split('/', 1)[1],
-                 catalog_source=source, catalog_mapping=mapping)
+    model.update(
+        id=name,
+        name=name.split('/', 1)[1],
+        catalog_source=source,
+        catalog_mapping=mapping)
     return model
 
 
@@ -609,8 +661,11 @@ def get_model(provider_id: str,
             # Retain its own pricing and identity, never Beijing credentials,
             # transport or pricing. Missing controls must not survive a swap.
             _modelscope_limits(reference)
-            native = {k: v for k, v in (model or {}).items()
-                      if k not in _MODELSCOPE_CAPABILITIES}
+            native = {
+                k: v
+                for k, v in (model or {}).items()
+                if k not in _MODELSCOPE_CAPABILITIES
+            }
             model = {**native, **reference}
             revision = f'{revision}+modelscope:{_MODELSCOPE_MAPPING_REVISION}'
     return _annotate(model, key, revision) if model else None
@@ -662,14 +717,17 @@ def compatible_providers() -> list[dict]:
         if not (provider and provider.get('npm') == '@ai-sdk/openai-compatible'
                 and provider.get('api') == api
                 and provider.get('env') == [env] and set(provider) <=
-            {'id', 'name', 'api', 'env', 'npm', 'doc', 'models'}
+                {'id', 'name', 'api', 'env', 'npm', 'doc', 'models'}
                 and provider['models']):
             continue
         # TTS/ASR adapters do not change the provider's chat transport. Keep
         # their raw catalog records, but assess registration using chat models.
-        chat_models = [model for model in provider['models'].values()
-                       if _is_chat_candidate(model)]
-        if not chat_models or any(model.get('provider') for model in chat_models):
+        chat_models = [
+            model for model in provider['models'].values()
+            if _is_chat_candidate(model)
+        ]
+        if not chat_models or any(
+                model.get('provider') for model in chat_models):
             continue
         result.append({
             field: copy.deepcopy(provider[field])
