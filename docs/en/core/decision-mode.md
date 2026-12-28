@@ -135,8 +135,10 @@ The budget covers visible messages, tool definitions, reasoning fields and estim
 - Preserve system instructions, user requirements, the latest two complete tool groups, unresolved explicit failures, images and signed messages.
 - Evaluate the complete contents of other tool outputs. Replace an output with a short preview and source reference only when its full-content retention score is at most 0.05.
 - If that candidate meets the target budget, commit it without summarization.
-- Otherwise discard the selection candidate and summarize the pre-selection context with the same main model. Invalid answers, timeouts and unavailable services take this path too. Summarization reuses the shared bounded summary engine, with at most four model calls by default and a reasoning setting supported by the provider.
+- Keep outputs without valid decisions intact. If the resulting window is still too large, summarize the original material with the current task objective as a separate data field. The default budget allows up to four summary calls.
 - Commit one transaction only when the candidate reduces context, preserves valid tool exchanges and still matches its source revision. If protected input cannot fit the hard limit, stop explicitly instead of repeatedly compressing the same snapshot or discarding required evidence.
+
+Larger candidate sets are split by tool result to limit repeated billing of unrelated evidence. Each compaction defaults to at most 12 requests with up to five in flight under one five-second deadline. An existing `context.max_decision_requests` limit remains effective.
 
 Manual compression uses the same operation as the WebUI context button and `/compact`, preserving decision-mode evidence protection. Memory extraction failures are recorded for retry and do not block a valid context commit; cancellation retains the old window. Steering extends the current task without resetting its review budget.
 
@@ -144,7 +146,7 @@ Original logs remain intact. `context---context_read` reads up to 8,000 characte
 
 ## Execution review
 
-Code first detects repeated actions, identical outputs or consecutive failures; a semantic check then decides whether to request reflection. Finish checks apply to tasks with tool execution and look for completion claims contradicted by an explicit failure or unmet requirement. Ordinary conversations without tools are not forced to continue.
+Check for stalled work after two independent rounds with identical failures or three rounds of repeated actions, identical results or successive errors. Parallel calls are not consecutive retries. At delivery, check the reported outcome, completion claim and freshness of verification separately. Reference the chronological source records. Include bounded excerpts only for missing observations. Conversations without tool results skip review.
 
 A user task allows at most six process checks, two finish checks, two process reflections shared with rule-based checks, and one finish correction. Process reflections have a cooldown of three tool groups. Feedback references actual evidence through a fixed template and does not adopt instructions from tool output. User input, honestly reported blockers, cancellation, permission refusals and hard execution limits must remain effective.
 

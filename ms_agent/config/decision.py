@@ -15,7 +15,7 @@ DEFAULTS = {
         'target_ratio': 0.65,
         'keep_probability_max': 0.05,
         'protect_recent_groups': 2,
-        'max_decision_requests': 2,
+        'max_decision_requests': 12,
         'decision_timeout_seconds': 5,
         'summary_max_chunks': 4
     },

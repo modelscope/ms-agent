@@ -2363,8 +2363,10 @@ class LLMAgent(Agent):
             normalized = normalize_usage({
                 'prompt_tokens': usage.get('input_tokens'),
                 'completion_tokens': usage.get('output_tokens', 0)})
-            entry = {'record_id': uuid4().hex, 'model': payload.get('model', ''),
-                     'protocol': getattr(self, '_decision_profile', {}).get('protocol', 'systemone'),
+            cfg = getattr(self, '_decision_profile', None) or {}
+            entry = {'record_id': uuid4().hex,
+                     'model': payload.get('model') or cfg.get('model', ''),
+                     'protocol': cfg.get('protocol', 'systemone'),
                      'usage': normalized,
                      'raw_usage': usage, 'usage_available': 'input_tokens' in usage,
                      'usage_status': 'complete' if 'input_tokens' in usage else 'unknown',
@@ -2407,6 +2409,10 @@ class LLMAgent(Agent):
 
     def _emit_decision(self, payload):
         from ms_agent.ui.events import DecisionActivity
+        # Retrieval and routing already report usage directly to the journal.
+        if (payload.get('phase') in ('finish', 'process', 'context')
+                and 'usage' in payload):
+            self._record_semantic_usage(payload)
         if self._event_sink is not None:
             self._event_sink.emit(
                 DecisionActivity(
