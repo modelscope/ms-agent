@@ -284,10 +284,18 @@ it('keeps a rename draft after failure and trims the successful retry', async ()
   expect(ui.revalidate).toHaveBeenCalledOnce()
 })
 
+it('unlocks recent chats when a refresh removes the row awaiting confirmation', () => {
+  chatMenu().find((item: { key: string }) => item.key === 'delete').onClick()
+  recent([chats[1]])
+  expect(recent([chats[1]]).find(e => e.type === Input)!.props.disabled).toBe(false)
+})
+
 it('does not submit selections whose sessions disappeared during an external refresh', () => {
   selectChats()
   recent().find(e => e.type === Checkbox && e.props['aria-label'] === 'Alpha')!.props.onChange()
+  batch().props.onOpenChange(true)
   const refreshed = recent([chats[1]])
+  expect(batch().props.open).toBe(false)
   expect(refreshed.find(e => e.props.role === 'status')!.props.children).toBe('0 selected')
   expect(refreshed.find(e => e.type === Button && e.props.children === en.projectDetail.deleteSelectedChats)!.props.disabled).toBe(true)
 })
