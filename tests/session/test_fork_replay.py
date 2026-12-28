@@ -85,6 +85,20 @@ def test_multiple_compactions_fork_historical_view(sessions, legacy):
     assert log._path.read_bytes().startswith(original)
 
 
+def test_fork_after_legacy_compaction_keeps_saved_window(sessions):
+    source = sessions.create('Original')
+    log = sessions.get_session_log(source)
+    turn(log)
+    log.record_compaction({'strategy': 'summary'})
+    start = log.append({'role': 'user', 'content': 'summary', '_source': 'compaction'})
+    log.append({'role': 'assistant', 'content': 'answer', '_source': 'compaction'})
+    log.last_consolidated = start
+
+    point, = fork_points(log.records())
+    child = sessions.fork(source.id, after_seq=point.after_seq)
+    assert context(sessions.get_session_log(child)) == ['summary', 'answer']
+
+
 def test_fork_numbering_retry_and_source_deletion(sessions):
     source = sessions.create('Topic')
     log = sessions.get_session_log(source)

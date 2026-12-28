@@ -179,6 +179,10 @@ def fork_points(records: list[dict],
             if legacy_compaction:
                 context_start = seq
                 legacy_compaction = False
+            # Legacy windows follow the event as separate rows. Include
+            # them in the fork prefix without counting them as new turns.
+            if not row.get('_compaction_id'):
+                end = seq
             continue
         if kind == 'compaction_commit':
             if row.get('transaction_id') in accepted:
