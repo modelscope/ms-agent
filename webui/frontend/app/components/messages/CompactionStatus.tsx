@@ -80,8 +80,11 @@ export function CompactionStatus({ meta }: { meta: Record<string, unknown> }) {
   const reason = meta.reason === 'fixed_context' || meta.reason === 'disabled' || meta.reason === 'summary_overflow'
     ? meta.reason : blocked ? 'window_exceeded' : 'summary_failed'
   const detail = blocked && meta.trigger === 'manual' ? context.reason.manual_blocked : context.reason[reason]
+  const lines = meta.source_lines
+  const summary = typeof lines === 'number' && Number.isSafeInteger(lines) && lines > 0
+    ? decisionMode.summaryWithSources.replace('{count}', String(lines)) : decisionMode.goalSummary
   const strategy = meta.strategy === 'decision_selection' ? decisionMode.selectedEvidence
-    : meta.strategy === 'llm_summary' ? decisionMode.goalSummary : undefined
+    : meta.strategy === 'llm_summary' ? summary : undefined
   const title = cancelled ? context.status.cancelled
     : meta.memory_status === 'failed' ? context.memoryFailed : (strategy ?? context.status.completed)
   const estimate = strategy && !cancelled && typeof meta.before_tokens === 'number' && typeof meta.after_tokens === 'number'

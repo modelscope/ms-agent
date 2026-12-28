@@ -6,10 +6,15 @@ import type { SessionModeSelection } from '~/lib/sessionMode'
 
 vi.mock('~/lib/i18n', () => ({ useT: () => ({ t: en }) }))
 vi.mock('~/lib/download', () => ({ saveBlob: vi.fn() }))
+vi.mock('~/assets/icons/task.svg?react', () => ({ default: () => null }))
+vi.mock('~/assets/icons/context-interrupted.svg?react', () => ({ default: () => null }))
+vi.mock('~/assets/icons/context-compact.svg?react', () => ({ default: () => null }))
+vi.mock('~/components/messages/TurnProcess', () => ({ TurnProcess: () => null }))
 vi.mock('~/assets/icons/search.svg?react', () => ({ default: () => null }))
 vi.mock('~/components/messages/steps/ToolCallStepCard', () => ({ ToolCallStepCard: () => null }))
 
 import { ExecutionModeSelector } from '~/components/common/ExecutionModeSelector'
+import { CompactionStatus } from '~/components/messages/CompactionStatus'
 import { deliveryGroups, SemanticStepCard } from '~/components/messages/steps/SemanticStepCard'
 
 const ready = {
@@ -50,4 +55,12 @@ it('locks existing chats and keeps manual selection on a fresh chat', () => {
   expect(render(false)).not.toMatch(/<button[^>]*disabled=""/)
   expect(render(true)).toMatch(/<button[^>]*disabled=""/)
   expect(render(true)).toContain(en.decisionMode.locked)
+})
+
+it('distinguishes summaries with original lines from plain summaries', () => {
+  const render = (lines?: number) => renderToStaticMarkup(
+    <CompactionStatus meta={{ strategy: 'llm_summary', source_lines: lines }} />)
+  expect(render(3)).toContain(en.decisionMode.summaryWithSources.replace('{count}', '3'))
+  expect(render()).toContain(en.decisionMode.goalSummary)
+  expect(render(-1)).toContain(en.decisionMode.goalSummary)
 })

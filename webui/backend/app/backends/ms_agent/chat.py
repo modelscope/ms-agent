@@ -572,6 +572,9 @@ def _context_compaction_meta(payload: dict) -> dict | None:
     meta: dict = {"kind": "context_compaction"}
     if payload.get("strategy") in ("decision_selection", "llm_summary"):
         meta["strategy"] = payload["strategy"]
+    lines = payload.get("source_lines")
+    if meta.get("strategy") == "llm_summary" and type(lines) is int and lines > 0:
+        meta["source_lines"] = lines
     before = payload.get("before_tokens", payload.get("tokens_before"))
     after = payload.get("after_tokens", payload.get("tokens_after"))
     if type(before) is int and before > 0 and type(after) is int and after >= 0:

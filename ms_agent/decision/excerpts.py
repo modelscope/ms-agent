@@ -59,6 +59,15 @@ def original_page(row, args, originals):
     return Page(ref, offset, page)
 
 
+def _numeric_series(lines):
+    """Find one dominant row shape, ignoring only changes to ASCII digits."""
+    shapes = [tuple(re.split(r'[0-9]+', line.rstrip('\r\n'))) for line in lines]
+    pattern, n = Counter(shapes).most_common(1)[0]
+    if n < max(12, len(lines) * .7) or len(pattern) < 4:
+        return None
+    return pattern, shapes, n
+
+
 def repetitive_excerpt(content, ref):
     """Preserve lines outside a dominant numeric template in a short preview.
 
@@ -70,10 +79,10 @@ def repetitive_excerpt(content, ref):
     lines = content.splitlines(keepends=True)
     if not 12 <= len(lines) <= 2400:
         return None
-    shapes = [tuple(re.split(r'[0-9]+', line.rstrip('\r\n'))) for line in lines]
-    pattern, n = Counter(shapes).most_common(1)[0]
-    if n < max(12, len(lines) * .7) or len(pattern) < 4:
+    series = _numeric_series(lines)
+    if not series:
         return None
+    pattern, shapes, n = series
     # The model needs to know which evidence it can rely on. Put every
     # exception before the two samples and preserve the actual line numbers
     # and character offsets. Never label changing digits as identical data.
@@ -98,3 +107,45 @@ def repetitive_excerpt(content, ref):
             'numbers matter.]')
     out = '\n'.join([header, *exceptions, note, *samples])
     return out if len(out) <= min(len(content) * .45, 1250) else None
+
+
+# Literal identifiers, not terms inferred from the answer or from a summary.
+# Bounded alternatives avoid expensive matching on a long, untrusted line.
+_IDENTIFIER = re.compile(
+    r'(?<![A-Za-z0-9_])(?:[A-Za-z]{1,48}[-_=:]?[0-9]{1,20}|[0-9]{3,20}'
+    r'|[A-Za-z]{1,48}(?:[._-][A-Za-z]{1,48}){1,5})(?![A-Za-z0-9_])')
+
+
+def source_lines(content, objective):
+    """Return a few verbatim (character offset, line) pairs or abstain.
+
+    A unique literal match or a change in the regular row shape can make a
+    good pointer. Neither proves that the source, or the answer, is complete.
+    """
+    if len(content) > 62000 or not objective or len(objective) > 3000:
+        return []
+    lines = content.splitlines(keepends=True)
+    if not 1 <= len(lines) <= 2400:
+        return []
+    query = re.sub(r'ctx:[0-9]+:[A-Za-z0-9_-]+', '', objective)
+    terms = set(_IDENTIFIER.findall(query))
+    if len(terms) > 48:
+        return []
+    matches = [terms.intersection(_IDENTIFIER.findall(line)) for line in lines]
+    counts = Counter(term for row in matches for term in row)
+    selected = {i for i, row in enumerate(matches)
+                if any(counts[key] == 1 for key in row)}
+    series = _numeric_series(lines) if len(content) >= 1400 else None
+    if series:
+        pattern, shapes, _ = series
+        selected.update(i for i, shape in enumerate(shapes) if shape != pattern)
+    if not 1 <= len(selected) <= 3:
+        return []
+    found, offset = [], 0
+    for index, line in enumerate(lines):
+        if index in selected:
+            if len(line) > 280:
+                return []
+            found.append((offset, line.rstrip('\r\n')))
+        offset += len(line)
+    return found

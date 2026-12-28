@@ -874,6 +874,7 @@
     "configure": "Configure decision model",
     "selectedEvidence": "Filtered tool results, originals available",
     "goalSummary": "Summarized for the current task",
+    "summaryWithSources": "Task summary · Original lines retained ({count})",
     "estimate": "~{before} → {after} tokens",
     "verifyOutcome": "The report may conflict with a tool result. Checking the evidence.",
     "verifyStale": "A later change may require a new check.",

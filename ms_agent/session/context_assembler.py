@@ -434,7 +434,8 @@ class ContextAssembler:
             'budget': budget,
             'usage_records': usage_records,
         }
-        for key in ('summary_calls', 'count_method', 'source_fingerprint'):
+        for key in ('summary_calls', 'count_method', 'source_fingerprint',
+                    'source_lines'):
             if key in meta:
                 event[key] = meta[key]
         if meta.get('summary'):

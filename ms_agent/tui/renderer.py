@@ -418,6 +418,8 @@ class RichEventSink:
         detail = ''
         if ev.before_tokens and ev.after_tokens:
             detail = f' {ev.before_tokens}→{ev.after_tokens} tok'
+        if ev.strategy == 'llm_summary' and ev.source_lines > 0:
+            detail += f' · original lines retained ({ev.source_lines})'
         self._print(
             f'[{self.theme.notice_info}]· context compacted{detail} ·[/]')
 

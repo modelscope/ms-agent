@@ -874,6 +874,7 @@
     "configure": "配置决策模型",
     "selectedEvidence": "已筛选工具结果，原文可回读",
     "goalSummary": "已按任务目标生成摘要",
+    "summaryWithSources": "已按任务生成摘要，附 {count} 行工具原文",
     "estimate": "约 {before} → {after} tokens",
     "verifyOutcome": "报告与工具结果可能不一致，正在回查",
     "verifyStale": "验证后又有改动，正在核对是否需要重测",

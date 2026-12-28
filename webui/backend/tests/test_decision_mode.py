@@ -204,13 +204,14 @@ def test_live_and_replayed_compaction_explain_only_recognized_decision_paths(str
     from app.backends.ms_agent.chat import _TurnMapper, _context_compaction_meta
     live = _TurnMapper().map({
         "type": "context_compacted", "before_tokens": 14000,
-        "after_tokens": 6000, "strategy": strategy,
+        "after_tokens": 6000, "strategy": strategy, "source_lines": 3,
     })[0].meta
     logged = _context_compaction_meta({
         "_type": "compaction_event", "tokens_before": 14000,
-        "tokens_after": 6000, "strategy": strategy,
+        "tokens_after": 6000, "strategy": strategy, "source_lines": 3,
     })
     assert logged == live
+    assert live.get("source_lines") == (3 if strategy == "llm_summary" else None)
     assert live.get("strategy") == (strategy if strategy in ("decision_selection", "llm_summary") else None)
 
 

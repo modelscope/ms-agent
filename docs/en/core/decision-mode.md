@@ -154,6 +154,8 @@ The budget covers visible messages, tool definitions, reasoning fields and estim
 
 When the budget permits, previews of repetitive numeric logs list every line outside the dominant pattern first, followed by its first and last samples. They include line numbers and character offsets. The folded rows match the samples except for digits. For example, a correction between hundreds of heartbeat records can stay visible. Read the original to verify an individual measurement, compute counts or check completeness.
 
+If the input has reached its hard limit and the full selection still will not fit, a summary can include a few original lines from selected tools. This requires complete screening. MS-Agent looks for unique identifiers from the request or exceptions in repeated numeric rows, then checks the remaining budget. Each line keeps its original tool role, source address and character offset. These excerpts can be incomplete. No extra model request is made to extract them, but they add input tokens. Manual compaction and failed screening skip this step.
+
 Recovered pages normally stay visible. Only when the window reaches its hard limit and protected content leaves no space for even a minimum summary can an older page be reconsidered, after checking the original tool, call ID, range and text against the journal. Invalid references, unresolved errors and the latest two tool groups remain protected. Recovered pages point directly to the original source.
 
 Larger candidate sets are split by tool result to limit repeated billing of unrelated evidence. Each compaction defaults to at most 12 requests with up to five in flight under one five-second deadline. An existing `context.max_decision_requests` limit remains effective.

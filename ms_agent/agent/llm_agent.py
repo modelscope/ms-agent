@@ -2713,6 +2713,7 @@ class LLMAgent(Agent):
                     self._event_sink.emit(
                         ContextCompacted(
                             strategy=events[-1].get('strategy', ''),
+                            source_lines=events[-1].get('source_lines', 0),
                             before_tokens=operation['before_tokens'],
                             after_tokens=operation['after_tokens'],
                             operation_id=operation['id'],

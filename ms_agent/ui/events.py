@@ -281,6 +281,7 @@ class ContextCompacted(AgentEvent):
     trigger: str = 'auto'
     memory_status: str = 'skipped'
     strategy: str = ''
+    source_lines: int = 0
 
 
 @dataclass(frozen=True)
