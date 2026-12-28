@@ -1,4 +1,16 @@
 {
+  "slash": {
+    "commands": "命令",
+    "skills": "技能",
+    "branch": "从最新回复创建分支",
+    "context": "查看上下文用量",
+    "compact": "压缩当前对话的上下文",
+    "new": "在当前项目新建对话",
+    "needsSession": "请先打开一个已有的对话",
+    "noReply": "最新回复暂时无法分支",
+    "standalone": "请单独输入命令，不要附带正文、技能或文件",
+    "run": "执行命令"
+  },
   "followUp": {
     "title": "对话行为",
     "queue": "排队",

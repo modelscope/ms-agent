@@ -11,6 +11,19 @@ The WebUI brings conversations, tool activity, and project files into one worksp
 
 Saved messages remain accessible after refresh; unsent input and editor drafts are not durable records. If a request fails, retain the task, fix model settings, and retry rather than deleting the project first.
 
+## Use slash commands in a conversation
+
+Type `/` in an empty composer in an existing chat. Use the arrow keys to highlight a command, press Enter to complete it, then press Enter to run it. If you type the full command, press Enter once. Esc closes the menu.
+
+| Command | Action |
+| --- | --- |
+| `/branch` or `/fork` | Branch from the latest reply while the chat is idle. If that reply was interrupted, use the branch button below an earlier reply |
+| `/context` | View context usage, even while a task is running |
+| `/compact` or `/compress` | Compress context using the same availability checks and progress display as the button in the context panel |
+| `/new` | Open a new chat in the current project while the original task continues |
+
+Enter each command on its own. These commands do not send chat messages. Within a sentence, type a space followed by `/` to insert a skill. If a skill shares a command name, select its tag from the Skills group.
+
 ## Understand execution
 
 Text, reasoning, and tool calls are distinct display items. A tool whose arguments are still being generated has not executed. Approval requests must be resolved before execution continues. During processing, inspect the current stage rather than equating silence with inactivity. Completed activity may collapse under “Processed”; expand it, the tool group, and an individual call to inspect arguments and results. You can also preview images returned by MCP tools here. The model receives those images only if its capabilities and settings allow image input. See [Multimodal input](../core/multimodal.md).

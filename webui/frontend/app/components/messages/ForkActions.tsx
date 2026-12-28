@@ -10,13 +10,7 @@ import type { ForkOrigin } from '~/lib/types'
 import { IconButton } from '../common/IconButton'
 import { MessageErrorContext } from './types'
 
-export function ForkReplyButton({
-  sessionId,
-  afterSeq
-}: {
-  sessionId: string
-  afterSeq: number
-}) {
+export function useForkReply(sessionId?: string | null, afterSeq?: number) {
   const { t } = useT()
   const onError = useContext(MessageErrorContext)
   const { message } = App.useApp()
@@ -34,7 +28,8 @@ export function ForkReplyButton({
   const pending = pendingScope === scope
   const request = useRef<{ scope: typeof scope; id: string } | null>(null)
   const inFlight = useRef<typeof scope | null>(null)
-  const fork = async () => {
+  const fork = async (beforeNavigate?: () => void) => {
+    if (!sessionId || afterSeq == null) return
     const isCurrent = () => currentScope.current === scope
     if (!isCurrent() || inFlight.current === scope) return
     if (!preserveComposerDraft(sessionId)) {
@@ -57,6 +52,7 @@ export function ForkReplyButton({
       if (!isCurrent()) return
       revalidator.revalidate()
       if (!isCurrent()) return
+      beforeNavigate?.()
       navigate(
         `/projects/${encodeURIComponent(child.project_id!)}/sessions/${encodeURIComponent(child.id)}`,
         { state: { focusComposer: true } }
@@ -72,6 +68,18 @@ export function ForkReplyButton({
       }
     }
   }
+  return { pending, fork }
+}
+
+export function ForkReplyButton({
+  sessionId,
+  afterSeq
+}: {
+  sessionId: string
+  afterSeq: number
+}) {
+  const { t } = useT()
+  const { pending, fork } = useForkReply(sessionId, afterSeq)
   return (
     <Tooltip title={t.chat.forkReply}>
       <IconButton

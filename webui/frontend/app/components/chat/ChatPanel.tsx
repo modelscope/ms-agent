@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useBackgroundRevalidate } from '~/lib/serverEvents'
 import { Composer } from '~/components/common/Composer'
 import type { ContextActivity } from '~/components/common/ContextMeter'
-import { isTurnInterrupted } from '~/components/messages/turnSplit'
+import { isTurnInterrupted, latestForkPoint } from '~/components/messages/turnSplit'
 import { CompactionDock } from '~/components/messages/CompactionStatus'
 import { ApiError, api, describeFailure } from '~/lib/api'
 import { dispatchUrlChange, dispatchSessionDone, dispatchSessionStarted, dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
@@ -46,6 +46,7 @@ export interface ChatComposerCtx {
   /** Live thinking state derived from the latest assistant message. */
   thinking: ThinkingState | null
   pendingInputs: PendingInput[]
+  forkAfterSeq?: number
   onInputPromoted: (item: PendingInput) => void
   turnId: string | null
   /** Jump the message list to the latest message (e.g. when the user types). */
@@ -206,6 +207,7 @@ export function ChatPanel({
   const latest = [...state.active].reverse().find(item => item.message.role === 'assistant')?.message
   const planTurn = latest ?? (!state.running
     ? [...state.history].reverse().find(item => item.message.role === 'assistant')?.message : undefined)
+  const forkAfterSeq = waitingForReply ? undefined : latestForkPoint(items)
   const tasks = [...(planTurn?.parts ?? [])].reverse().find(part => part.kind === 'tasks')
   const thinking: ThinkingState | null = tasks || plan?.tasks.length || artifacts.length
     ? {
@@ -326,7 +328,7 @@ export function ChatPanel({
     ? 'motion-safe:transition-[width] motion-safe:duration-[var(--chat-column-duration)]' : ''
   const ctx: ChatComposerCtx = {
     refreshMessages: chat.refresh, onContextActivityChange: setContextActivity,
-    submit: handleSubmit, onError, loading, isEmpty,
+    submit: handleSubmit, onError, loading, isEmpty, forkAfterSeq,
     abort: () => { void stop() }, setProjectOverride: onProjectChange ?? (() => {}), thinking,
     pendingInputs: chat.pendingInputs, onInputPromoted: chat.onInputPromoted, turnId: state.turn_id,
     scrollToBottom: () => listRef.current?.scrollToBottom()
@@ -359,7 +361,7 @@ export function ChatPanel({
           </p>}
           {renderSender ? renderSender(ctx) : <Composer sessionId={sid} draftKey={sid ?? newDraftKey}
             onContextActivityChange={setContextActivity} onContextComplete={chat.refresh}
-            onSubmit={handleSubmit} onError={onError} loading={loading} onCancel={() => void stop()}
+            onSubmit={handleSubmit} onError={onError} loading={loading} forkAfterSeq={forkAfterSeq} onCancel={() => void stop()}
             thinking={thinking} pendingInputs={chat.pendingInputs} onInputPromoted={chat.onInputPromoted} turnId={state.turn_id} />}
         </div>
       </div>
