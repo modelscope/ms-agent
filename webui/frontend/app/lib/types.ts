@@ -563,6 +563,13 @@ export interface CatalogStatus {
   pending: CatalogVersion | null
   policy: 'auto' | 'local' | 'bundled'
   result?: string
+  error_code?: string
+  last_check?: {
+    result?: string
+    error_code?: string
+    error_type?: string
+    checked_at?: number
+  }
   updating: boolean
 }
 

@@ -147,11 +147,17 @@ still be added manually. Access depends on your provider account and endpoint.
 
 | Installation | Default update behavior |
 | --- | --- |
-| Source checkout, including `pip install -e .` | Check at WebUI startup; reuse a successful check for 24 hours and retry a failed check after 15 minutes |
+| Source checkout, including `pip install -e .` | Check at startup. Check again on a subsequent startup after 24 hours on success or 15 minutes on failure |
 | Wheel or image | Use bundled data or a newer compatible local cache |
-| Either installation | Choose **Settings → Models → Update catalog** to download data, then restart the service to apply it |
+| Either installation | Choose **Settings → Models → Update now** to download data, then restart the service to apply it |
 
-Update requests have an 8-second timeout. Downloads go to
+There is no background timer. Startup downloads time out after 8 seconds.
+Manual updates bypass the check interval and allow 30 seconds for the download.
+The WebUI process honors `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`
+and `SSL_CERT_DIR`. TLS certificate verification stays enabled.
+If an update fails, check the reason shown in Settings before retrying.
+
+Downloads go to
 `$MS_AGENT_HOME/cache/models.dev/v1`; failed updates leave the current local data
 available. Settings shows the active catalog and any version awaiting a restart.
 On restart, the SDK selects the newer compatible bundle or cache.

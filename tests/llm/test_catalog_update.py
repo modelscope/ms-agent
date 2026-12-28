@@ -117,3 +117,26 @@ def test_publish_failure_and_policy_keep_local_fallback(isolated, monkeypatch):
     monkeypatch.setenv('MS_AGENT_MODEL_CATALOG', 'bundled')
     assert asyncio.run(service.update(force=True))['result'] == 'disabled'
     downloader.assert_not_called()
+
+
+def test_failures_are_actionable_and_never_expose_exception_text(isolated, monkeypatch):
+    import httpx
+    import ssl
+
+    certificate = httpx.ConnectError('private proxy URL and credentials')
+    certificate.__cause__ = ssl.SSLCertVerificationError('untrusted issuer')
+    denied = httpx.Response(403, request=httpx.Request('GET', catalog.SOURCE))
+    for error, code in [(certificate, 'certificate'),
+                        (httpx.HTTPStatusError('private URL', request=denied.request,
+                                               response=denied), 'http'),
+                        (httpx.ReadTimeout('private URL'), 'timeout'),
+                        (httpx.ConnectError('private proxy'), 'network'),
+                        (ValueError('invalid snapshot'), 'invalid_data'),
+                        (PermissionError('private home path'), 'storage')]:
+        monkeypatch.setattr(service, 'download', AsyncMock(side_effect=error))
+        result = asyncio.run(service.update(force=True))
+        assert result == {'result': 'failed', 'error_code': code,
+                          'error_type': type(error).__name__}
+        assert service.status()['last_check']['error_code'] == code
+        assert 'private' not in json.dumps(service.status())
+        assert catalog.catalog_info()['available']

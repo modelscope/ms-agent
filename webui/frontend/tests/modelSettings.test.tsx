@@ -61,6 +61,35 @@ function render() {
 }
 beforeEach(() => { ui.slots = []; vi.stubGlobal('window', new EventTarget()); ui.settings.items.default_model_id = 'a' })
 
+it('shows the saved catalog failure and replaces it with the latest request outcome', async () => {
+  const { CatalogSettings } = await vi.importActual<typeof import('~/components/models/CatalogSettings')>(
+    '~/components/models/CatalogSettings')
+  const status = { active: { revision: 'current', fetched_at: null }, pending: null,
+    policy: 'local' as const, updating: false, last_check: { result: 'failed', error_type: 'TimeoutError' } }
+  vi.spyOn(api, 'getCatalogStatus').mockResolvedValue(status)
+  vi.spyOn(api, 'updateCatalog')
+    .mockResolvedValueOnce({ ...status, result: 'failed', error_code: 'certificate' })
+    .mockRejectedValueOnce(new Error('private URL'))
+    .mockResolvedValueOnce({ ...status, result: 'updated', last_check: { result: 'updated' } })
+  const display = () => {
+    ui.cursor = 0
+    const children = CatalogSettings()!.props.children as ReactElement<{
+      role?: string; children?: string; onClick?: () => Promise<void>
+    }>[]
+    return { message: children.find(node => node.props.role === 'status')!.props.children,
+      update: children.find(node => node.props.onClick)!.props.onClick! }
+  }
+  ui.cursor = 0
+  ui.effects = []
+  CatalogSettings()
+  ui.effects[0]()
+  await vi.waitFor(() => expect(display().message).toBe(en.settings.catalogFailedTimeout))
+  for (const expected of [en.settings.catalogFailedCertificate, en.settings.catalogFailed, en.settings.catalogCurrent]) {
+    await display().update()
+    expect(display().message).toBe(expected)
+  }
+})
+
 it.each(['cancel', 'save'] as const)('returns from model editing without changing the pending or active selection on %s', outcome => {
   const onSelectModel = vi.fn()
   const renderPicker = () => {

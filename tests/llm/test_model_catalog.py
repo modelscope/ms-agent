@@ -260,53 +260,87 @@ def test_replace_failure_rolls_back(updater, small, tmp_path, monkeypatch):
     assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir()}
 
 
-@pytest.mark.parametrize('kind', ['gzip', 'oversized', 'redirect', 'timeout'])
+@pytest.mark.parametrize('kind', ['gzip', 'oversized', 'redirect', 'timeout',
+                                  'wire_oversized', 'encoding', 'truncated'])
 def test_shared_download_is_bounded(updater, small, monkeypatch, kind):
-    import asyncio
-    import aiohttp
-    from types import SimpleNamespace
+    import httpx
 
     raw = encoded(small)
     payload = gzip.compress(raw if kind != 'oversized' else b'x' * 20000)
-    if kind == 'oversized':
+    if kind in ('oversized', 'wire_oversized'):
         monkeypatch.setattr(updater.catalog, 'MAX_SNAPSHOT_BYTES', 1000)
+    if kind == 'wire_oversized':
+        payload = b'x' * 2000
+    if kind == 'truncated':
+        payload = payload[:-8]
+    closed = []
 
-    class Response:
-        status = 302 if kind == 'redirect' else 200
-        url = updater.catalog.SOURCE
-        headers = {'Content-Encoding': 'gzip'}
-        async def __aenter__(self):
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
             if kind == 'timeout':
-                raise asyncio.TimeoutError()
-            return self
-        async def __aexit__(self, *args):
-            pass
-        async def iter_chunked(self, size):
+                raise httpx.ReadTimeout('download timed out')
             yield payload
-        @property
-        def content(self):
-            return self
 
-    class Client:
-        def __init__(self, **kwargs):
-            assert kwargs['timeout'].total == 60
-            assert kwargs['auto_decompress'] is False
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *args):
-            pass
-        def get(self, url, **kwargs):
-            assert url == updater.catalog.SOURCE
-            assert kwargs['allow_redirects'] is False
-            assert kwargs['headers']['Accept-Encoding'] == 'gzip'
-            return Response()
+        async def aclose(self):
+            closed.append(True)
 
-    monkeypatch.setattr(aiohttp, 'ClientSession', Client)
+    def respond(request):
+        assert str(request.url) == updater.catalog.SOURCE
+        assert request.headers['Accept-Encoding'] == 'gzip'
+        return httpx.Response(
+            302 if kind == 'redirect' else 200,
+            headers={'Content-Encoding': 'br' if kind == 'encoding' else 'gzip',
+                     'Location': 'https://unexpected.invalid/'},
+            stream=Body())
+
+    client = httpx.AsyncClient
+    def create(**kwargs):
+        assert kwargs['timeout'] == 60
+        assert kwargs['follow_redirects'] is False
+        assert kwargs['trust_env'] is True
+        return client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, 'AsyncClient', create)
     if kind == 'gzip':
         assert updater.download() == raw
     else:
-        with pytest.raises((ValueError, asyncio.TimeoutError, TimeoutError)):
+        with pytest.raises((ValueError, httpx.HTTPError, TimeoutError)):
             updater.download()
+    assert closed == [True]
+
+
+def test_download_does_not_print_private_proxy_details(updater, monkeypatch, capsys):
+    import httpx
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(updater.catalog, 'download',
+                        AsyncMock(side_effect=httpx.ProxyError('private proxy address')))
+    assert updater.main([]) == 1
+    message = capsys.readouterr().err
+    assert 'ProxyError' in message and 'private proxy' not in message
+
+
+def test_download_total_deadline_closes_trickling_stream(catalog, monkeypatch):
+    import asyncio
+    import httpx
+
+    closed = []
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                yield b' '
+                await asyncio.sleep(0.005)
+
+        async def aclose(self):
+            closed.append(True)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=Body())),
+        **kwargs))
+    with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+        asyncio.run(catalog.download(timeout=0.05))
+    assert closed == [True]
 
 
 def test_strict_provider_admission(catalog):
