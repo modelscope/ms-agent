@@ -54,6 +54,9 @@ class DagWorkflow(Workflow):
                 if indegree[child] == 0:
                     q.append(child)
 
+        if any(degree > 0 for degree in indegree.values()):
+            raise ValueError('DagWorkflow contains a cycle')
+
         # Build parent map for fast lookup
         self.parents: Dict[str, List[str]] = defaultdict(list)
         for parent, children in self.graph.items():
