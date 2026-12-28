@@ -117,3 +117,71 @@ def test_concurrent_lists_share_one_read_per_changed_journal(manager, monkeypatc
     logs[0].append({"role": "user", "content": "changed"})
     assert sorted(row.preview for row in sessions.list_sessions()) == ["changed", "hello"]
     assert len(reads) == 3
+
+
+def test_large_list_keeps_recent_history_and_reads_one_metadata_snapshot(manager, monkeypatch):
+    from app.backends.ms_agent.mapping import encode_model_id
+
+    # Use a small limit to exercise overflow without thousands of files.
+    monkeypatch.setattr(sessions, "_RECENT_HISTORY", 2)
+    model_id = encode_model_id("legacy", "m1")
+    for i in range(3):
+        session = manager.create(name=f"fixture-{i}")
+        manager.get_session_log(session).append({"role": "user", "content": f"message-{i}"})
+        sidecar.put("sessions", session.id, {"model_id": model_id, "unread": True})
+
+    reads = []
+    original = Path.open
+
+    def counted(path, mode="r", *args, **kwargs):
+        if "r" in mode and (path.suffix == ".jsonl" or path.name == "webui_meta.json"):
+            reads.append(path.name)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    rows = sessions.list_sessions()
+    assert len(rows) == 3 and all(row.model_id == model_id and row.unread for row in rows)
+    assert reads.count("webui_meta.json") == 1
+    sidecar.merge("sessions", rows[0].id, {"unread": False})
+    reads.clear()
+    again = sessions.list_sessions()
+    assert not again[0].unread and again[1:] == rows[1:]
+    assert sorted(reads) == [f"session_{rows[-1].id}.jsonl", "webui_meta.json"]
+
+
+def test_startup_only_migrates_incomplete_models_and_rechecks_the_session(manager, monkeypatch):
+    from app.backends.ms_agent import session_models
+    from app.backends.ms_agent.mapping import encode_model_id
+
+    ready = manager.create(model_provider="current", model="m1",
+                           reasoning_efforts={"current": {"m1": "auto"}})
+    missing = manager.create()
+    old = manager.create()
+    incomplete = manager.create(model_provider="current", model="m2")
+    deleted = manager.create()
+    changed = manager.create()
+    for item in (old, deleted, changed):
+        sidecar.put("sessions", item.id, {"model_id": encode_model_id("legacy", "v1")})
+    metadata = sidecar.section("sessions")
+    original = manager.list
+    snapshot = original()
+    manager.delete(deleted.id)
+    manager.update(changed.id, model_provider="other", model="new",
+                   reasoning_efforts={"other": {"new": "auto"}})
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "list", lambda: snapshot)
+        session_models.migrate_project_sessions(manager, metadata)
+    assert manager.get(ready.id) == ready
+    assert manager.get(missing.id) == missing
+    assert manager.get(deleted.id) is None
+    assert manager.get(changed.id).model_provider == "other"
+    migrated = manager.get(old.id)
+    assert (migrated.model_provider, migrated.model) == ("legacy", "v1")
+    assert migrated.updated_at == old.updated_at
+    assert manager.get(incomplete.id).reasoning_efforts == {"current": {"m2": "auto"}}
+    # A second boot can skip the now-complete rows without opening the shared file.
+    def unexpected():
+        pytest.fail("complete rows must not reload shared metadata")
+
+    monkeypatch.setattr(sidecar, "_load", unexpected)
+    session_models.migrate_project_sessions(manager, metadata)

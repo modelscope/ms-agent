@@ -8,7 +8,7 @@ from app.core.settings import settings
 from ms_agent.project import ProjectManager
 
 
-@pytest.mark.parametrize('broken', ['{', 'invalid-record'])
+@pytest.mark.parametrize('broken', ['{', 'invalid-record', '{"sessions": null}'])
 def test_broken_webui_metadata_does_not_block_startup_or_get_overwritten(tmp_path, monkeypatch, broken):
     import json
     from app.main import create_app

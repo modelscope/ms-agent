@@ -20,12 +20,14 @@ class ModelSnapshot:
     metadata: dict
 
 
-def selection(session, data: dict | None = None) -> tuple[str, str] | None:
+def selection(session, data: dict | None = None, *,
+              legacy: dict | None = None) -> tuple[str, str] | None:
     provider = getattr(session, "model_provider", None)
     model = getattr(session, "model", None)
     if provider and model:
         return provider, model
-    legacy = sidecar.get("sessions", session.id, {}) or {}
+    if legacy is None:
+        legacy = sidecar.get("sessions", session.id, {}) or {}
     if legacy.get("model_id"):
         try:
             return decode_model_id(legacy["model_id"])
@@ -103,6 +105,41 @@ def create(project, *, name: str = "", model_id: str | None = None, reasoning_ef
                               reasoning_efforts=efforts, request_id=request_id)
 
 
+def _migrate_current(manager, current, metadata, data=None):
+    legacy = metadata.get("sessions", {}).get(current.id) or {}
+    key = selection(current, data, legacy=legacy)
+    if not key:
+        return current
+    if data is None:
+        data = model_link._load()
+    efforts = _remember_effort(current, key, data, metadata)
+    if (current.model_provider, current.model) == key and efforts == current.reasoning_efforts:
+        return current
+    return manager.update(current.id, model_provider=key[0], model=key[1],
+                          reasoning_efforts=efforts, preserve_updated_at=True)
+
+
+def migrate_project_sessions(manager, legacy: dict) -> None:
+    """Skip complete sessions. Recheck migration candidates under the normal write locks."""
+    candidates = []
+    for session in manager.list():
+        provider, model = session.model_provider, session.model
+        if provider and model and model in (session.reasoning_efforts or {}).get(provider, {}):
+            continue
+        if model or (legacy.get(session.id) or {}).get("model_id"):
+            candidates.append(session.id)
+
+    # Avoid both a full metadata parse per row and a long lock across the project.
+    for start in range(0, len(candidates), 64):
+        with manager.transaction_lock(), settings_lock(), sidecar.transaction_lock():
+            metadata = sidecar._load()
+            data = model_link._load()
+            for sid in candidates[start:start + 64]:
+                current = manager.get(sid)
+                if current is not None:
+                    _migrate_current(manager, current, metadata, data)
+
+
 def migrate(project, session):
     """Bind a known legacy identity; never invent an unrecorded historical model."""
     manager = sm_for(project)
@@ -110,14 +147,7 @@ def migrate(project, session):
         current = manager.get(session.id)
         if current is None:
             raise NotFound("Conversation not found.")
-        key = selection(current)
-        if key:
-            efforts = _remember_effort(current, key, model_link._load(), sidecar._load())
-            if current.model_provider == key[0] and current.model == key[1] and efforts == current.reasoning_efforts:
-                return current
-            return manager.update(current.id, model_provider=key[0], model=key[1],
-                                  reasoning_efforts=efforts, preserve_updated_at=True)
-        return current
+        return _migrate_current(manager, current, sidecar._load())
 
 
 def change(project, session_id: str, model_id: str):

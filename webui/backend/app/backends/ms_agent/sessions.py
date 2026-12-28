@@ -54,7 +54,13 @@ def list_sessions(project_id: str | None = None) -> list[Session]:
         sm = sm_for(proj)
         pairs.extend((sm, session) for session in sm.list())
     pairs.sort(key=lambda p: p[1].updated_at, reverse=True)
-    return [_session_summary(sm, s, backfill_title=True) for sm, s in pairs]
+    metadata = sidecar.section("sessions") if pairs else {}
+    # Don't let a scan larger than the cache evict the most recent sessions.
+    return [
+        _session_summary(sm, session, backfill_title=True,
+                         meta=metadata.get(session.id) or {}, cache=index < _RECENT_HISTORY)
+        for index, (sm, session) in enumerate(pairs)
+    ]
 
 
 @dataclass(frozen=True)
@@ -67,10 +73,15 @@ class _HistorySummary:
 # Concurrent sidebar requests should share a cold read. Limit both locks and
 # cache entries, and retain only the short display fields, never entire logs.
 _history_locks = [Lock() for _ in range(32)]
+_RECENT_HISTORY = 8192
 
 
-@lru_cache(maxsize=1024)
-def _read_history(path: Path, fingerprint: tuple[int, ...]) -> _HistorySummary:
+@lru_cache(maxsize=_RECENT_HISTORY + 1024)  # room for changed and individually opened logs
+def _cached_history(path: Path, fingerprint: tuple[int, ...]) -> _HistorySummary:
+    return _read_history(path)
+
+
+def _read_history(path: Path) -> _HistorySummary:
     from ms_agent.session.input_controller import SessionInputController
     from ms_agent.session.replay import context_messages, read_records
 
@@ -96,24 +107,27 @@ def _read_history(path: Path, fingerprint: tuple[int, ...]) -> _HistorySummary:
     return _HistorySummary(_title_from_text(_message_text(first)), preview, pending)
 
 
-def _history_summary(path: Path) -> _HistorySummary:
+def _history_summary(path: Path, *, cache: bool) -> _HistorySummary:
     # Also notice appends and atomic replacements made by the CLI or TUI.
     with _history_locks[hash(path) % len(_history_locks)]:
         try:
+            if not cache:
+                return _read_history(path)
             stat = path.stat()
-            return _read_history(path, (stat.st_dev, stat.st_ino, stat.st_size,
-                                        stat.st_mtime_ns, stat.st_ctime_ns))
+            return _cached_history(path, (stat.st_dev, stat.st_ino, stat.st_size,
+                                          stat.st_mtime_ns, stat.st_ctime_ns))
         except OSError:
             # New, concurrently deleted or unreadable log. Keep the sidecar.
             return _HistorySummary()
 
 
-def _session_summary(sm, session, *, backfill_title: bool = False) -> Session:
+def _session_summary(sm, session, *, backfill_title: bool = False,
+                     meta: dict | None = None, cache: bool = True) -> Session:
     from app.backends.ms_agent import conversations
     from app.backends.ms_agent.runtime import registry
 
-    schema = session_to_schema(session)
-    history = _history_summary(sm.sessions_dir / session.id / f"{session.session_key}.jsonl")
+    schema = session_to_schema(session, meta=meta)
+    history = _history_summary(sm.sessions_dir / session.id / f"{session.session_key}.jsonl", cache=cache)
     if backfill_title and _is_default_name(schema.title) and history.title:
         schema.title = history.title
     if history.preview:

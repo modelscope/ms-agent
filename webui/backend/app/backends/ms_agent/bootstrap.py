@@ -36,13 +36,13 @@ def bootstrap() -> None:
     apply_home_env()
     _export_env()
     manager = pm()
-    metadata_ready = True
+    legacy = None
     with file_lock(Path(home()) / "projects"):
         manager.initialize()
         try:
             sidecar.reconcile_project_drops(manager)
-        except (OSError, ValueError):
-            metadata_ready = False
+            legacy = sidecar.section("sessions")
+        except (OSError, ValueError, TypeError):
             import logging
             logging.getLogger(__name__).warning(
                 "Project recovery deferred. Check permissions or restore webui_meta.json "
@@ -50,11 +50,10 @@ def bootstrap() -> None:
     for project in manager.list():
         sessions = manager.session_manager(project, auto_initialize=False)
         sessions.initialize()
-        if not metadata_ready:
+        if legacy is None:
             continue  # Model migration also reads webui_meta.json.
-        from app.backends.ms_agent.session_models import migrate
-        for session in sessions.list():
-            migrate(project, session)
+        from app.backends.ms_agent.session_models import migrate_project_sessions
+        migrate_project_sessions(sessions, legacy)
     from ms_agent.config.secrets import SecretError, migrate_home
     try:
         migrate_home(home())
@@ -69,7 +68,7 @@ def bootstrap() -> None:
     _ensure_prompt_files(home())
     _seed_tools_settings(home())
     _seed_llm_settings(home())
-    if metadata_ready:
+    if legacy is not None:
         _migrate_provider_brand_names(home())
     # Normalize the model link so the chat dropdown lists the active model and
     # default_model is a full "provider/model" (see model_link).
