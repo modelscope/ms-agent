@@ -37,7 +37,7 @@ There are several ways you can contribute to MS-Agent:
 
 * Fix outstanding issues with the existing code, found them at [here](https://github.com/modelscope/MS-Agent/issues).
 * Submit issues related to bugs or desired new features [here](https://github.com/modelscope/MS-Agent/issues/new/choose)
-* Implement new tools, please refer the doc [here](https://github.com/modelscope/MS-Agent/tree/master/docs/contributing/tool_contribution_guide.md)
+* Implement new tools, please refer the doc [here](https://github.com/modelscope/ms-agent/blob/main/docs/en/development/contributing.md)
 * Contribute to the examples or to the documentation, [here](https://github.com/modelscope/MS-Agent/tree/master/examples)
 
 > All contributions are equally valuable to the community.
