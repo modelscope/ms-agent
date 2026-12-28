@@ -495,6 +495,14 @@ function RecentChats({
   const selectedSessions = available.filter((s) => selected.has(s.id))
   const allSelected =
     visible.length > 0 && visible.every((s) => selected.has(s.id))
+
+  // A refresh can unmount the confirming row without firing onOpenChange.
+  // Bulk selections span searches, but a single confirmation needs its row.
+  if (!busy && deleteTargets.length > 0) {
+    const rows = selecting ? available : visible
+    const ids = new Set(rows.map((s) => s.id))
+    if (deleteTargets.some((s) => !ids.has(s.id))) setDeleteTargets([])
+  }
   const locked = busy || deleteTargets.length > 0
   const toggle = (id: string) =>
     setSelected((previous) => {
