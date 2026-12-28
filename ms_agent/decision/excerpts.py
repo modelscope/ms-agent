@@ -115,6 +115,9 @@ _IDENTIFIER = re.compile(
     r'(?<![A-Za-z0-9_])(?:[A-Za-z]{1,48}[-_=:]?[0-9]{1,20}|[0-9]{3,20}'
     r'|[A-Za-z]{1,48}(?:[._-][A-Za-z]{1,48}){1,5})(?![A-Za-z0-9_])')
 
+# In "id=123, 456" the second value may appear as "id=456" in the tool.
+_FIELD_NUMBER = re.compile(r'(?<=[=:])[0-9]{3,20}(?![A-Za-z0-9_])')
+
 
 def source_lines(content, objective):
     """Return a few verbatim (character offset, line) pairs or abstain.
@@ -131,7 +134,10 @@ def source_lines(content, objective):
     terms = set(_IDENTIFIER.findall(query))
     if len(terms) > 48:
         return []
-    matches = [terms.intersection(_IDENTIFIER.findall(line)) for line in lines]
+    matches = [
+        terms.intersection(_IDENTIFIER.findall(line) + _FIELD_NUMBER.findall(line))
+        for line in lines
+    ]
     counts = Counter(term for row in matches for term in row)
     selected = {i for i, row in enumerate(matches)
                 if any(counts[key] == 1 for key in row)}

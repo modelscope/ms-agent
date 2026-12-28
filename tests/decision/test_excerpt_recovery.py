@@ -5,7 +5,7 @@ import json
 import pytest
 from omegaconf import OmegaConf
 
-from ms_agent.decision.excerpts import original_page, repetitive_excerpt
+from ms_agent.decision.excerpts import original_page, repetitive_excerpt, source_lines
 from ms_agent.session.context_assembler import ContextAssembler
 from ms_agent.session.session_log import SessionLog
 from ms_agent.session.strategies.decision_compactor import (
@@ -19,6 +19,16 @@ def telemetry():
             for i in range(80)]
     rows.insert(46, '作业审批已经撤回。Owner changed to Bea.\r\n')
     return ''.join(rows)
+
+
+def test_identifier_list_finds_each_original_row_and_skips_ambiguous_numbers():
+    body = ('渠道一 id=358 units=7\r\n渠道二 id=462 units=9\n'
+            '渠道三 id=790 units=6\n渠道四 id=4620 units=8')
+    rows = source_lines(body, 'Give units for id=358, 462, 790.')
+    assert [line for _, line in rows] == body.splitlines()[:3]
+    assert all(body.startswith(line, offset) for offset, line in rows)
+    assert not source_lines(body + '\n渠道五 id=462', 'Look up 462.')
+    assert not source_lines(body, 'Read ctx:462:tool_1.')
 
 
 def test_repetitive_preview_keeps_exceptions_and_character_offsets():
