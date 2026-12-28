@@ -74,10 +74,10 @@ class TokenizerUtil:
             contents: List of input text strings.
 
         Returns:
-            List of token counts corresponding to each input text, or an integer if a single string is provided.
+            One count for a string, or a list of counts for a list of texts.
         """
         if isinstance(contents, str):
-            contents = [contents]
+            return len(self.encode(contents))
 
         counts = []
         for content in contents:
@@ -86,6 +86,4 @@ class TokenizerUtil:
             else:
                 counts.append(len(self.tokenizer.encode(content.strip())))
 
-        if len(contents) == 1:
-            return counts[0]
         return counts
