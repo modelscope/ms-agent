@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import httpx
 import inspect
 import json
+import openai
 from copy import deepcopy
 from dataclasses import replace
 from omegaconf import DictConfig, OmegaConf
@@ -18,6 +18,7 @@ from ms_agent.llm.io import (OwnedResponse, create_owned_response,
                              create_owned_stream, interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
                                    create_with_thinking_fallback)
+from ms_agent.llm.transport.http_client import httpx_for_sdk
 from ms_agent.llm.utils import Message, Tool, ToolCall, normalize_finish_reason
 from ms_agent.llm.vision import create_with_vision_fallback
 from ms_agent.llm.vision import delivery_reason as vision_delivery_reason
@@ -26,6 +27,7 @@ from ms_agent.utils import (MAX_CONTINUE_RUNS, assert_package_exist,
 from ms_agent.utils.constants import get_service_config
 
 logger = get_logger()
+httpx = httpx_for_sdk(openai)
 
 
 class _DashScopeResponsesTransport(httpx.HTTPTransport):
@@ -77,7 +79,6 @@ class OpenAI(LLM):
     ):
         super().__init__(config)
         assert_package_exist('openai')
-        import openai
         self.model: str = config.llm.model
         self.provider_id = config.llm.get('service') or ''
         limit = getattr(config.llm, 'max_continue_runs', None)

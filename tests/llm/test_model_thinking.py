@@ -4,7 +4,6 @@ import copy
 import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from omegaconf import OmegaConf
 
@@ -182,11 +181,13 @@ def _engine(protocol, legacy, provider='provider', model='m', fail_first=False):
     """Real vendor SDK serialization against an in-process HTTP mock only."""
     import anthropic
     import openai
+    from ms_agent.llm.transport.http_client import httpx_for_sdk
     from ms_agent.llm.anthropic_llm import Anthropic
     from ms_agent.llm.openai_llm import OpenAI
     from ms_agent.llm.transport.anthropic_messages import AnthropicMessagesTransport
     from ms_agent.llm.transport.openai_compat import OpenAICompatTransport
 
+    httpx = httpx_for_sdk(anthropic if protocol == 'anthropic' else openai)
     calls = []
 
     def send(request):

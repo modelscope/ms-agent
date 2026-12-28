@@ -9,7 +9,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-import httpx
 import openai
 import pytest
 from omegaconf import OmegaConf
@@ -18,8 +17,18 @@ from ms_agent.agent.llm_agent import LLMAgent
 from ms_agent.llm import io
 from ms_agent.llm.openai_llm import OpenAI as LegacyOpenAI
 from ms_agent.llm.router import LLMProvider
+from ms_agent.llm.transport.http_client import httpx_for_sdk
 from ms_agent.llm.transport.openai_compat import OpenAICompatTransport
 from ms_agent.llm.utils import Message
+
+
+def sdk_httpx(protocol):
+    sdk = pytest.importorskip('anthropic') if protocol == 'anthropic' else openai
+    return httpx_for_sdk(sdk)
+
+
+# Responses and protocol-independent cases exercise the OpenAI stack.
+httpx = sdk_httpx('openai')
 
 
 def test_owned_response_defers_close_until_the_reader_exits():
@@ -206,11 +215,12 @@ def test_dashscope_anthropic_client_accepts_the_custom_transport():
     try:
         assert llm._is_dashscope
         assert not llm.client.is_closed()
+        assert llm.client.timeout.connect == 60
     finally:
         llm.client.close()
 
 
-class ResponseBody(httpx.SyncByteStream):
+class ResponseBody:
 
     def __init__(self, stream, *, wait_for_body=False, protocol='openai',
                  error_on_close=False):
@@ -229,7 +239,7 @@ class ResponseBody(httpx.SyncByteStream):
         self.entered.set()
         assert self.release.wait(10), 'test did not release response body'
         if self.error_on_close and self.closed.is_set():
-            raise httpx.ReadError('response interrupted')
+            raise sdk_httpx(self.protocol).ReadError('response interrupted')
         if self.protocol == 'responses':
             response = {
                 'id': 'probe', 'object': 'response', 'created_at': 0,
@@ -306,6 +316,13 @@ class ResponseBody(httpx.SyncByteStream):
         self.release.set()
 
 
+def response_body(stream, *, protocol='openai', **kwargs):
+    class Body(ResponseBody, sdk_httpx(protocol).SyncByteStream):
+        pass
+
+    return Body(stream, protocol=protocol, **kwargs)
+
+
 def make_agent(handler=None, *, stream=True, legacy=False, protocol='openai',
                base_url='http://model.test/v1', http_client=None,
                provider_facade=False, responses=False):
@@ -326,6 +343,7 @@ def make_agent(handler=None, *, stream=True, legacy=False, protocol='openai',
     llm = (cls(config, **credentials) if legacy else cls(
         model='probe', generation_config={'stream': stream}, **credentials))
     llm.client.close()
+    httpx = sdk_httpx(protocol)
     llm.client = type(llm.client)(
         **credentials, max_retries=0, timeout=2,
         http_client=http_client or httpx.Client(
@@ -392,7 +410,8 @@ async def running(agent, *releases):
 @asynccontextmanager
 async def mock_request(protocol, *, stream=True, legacy=False,
                        wait_for='headers', error=None, provider_facade=False):
-    body = ResponseBody(stream, wait_for_body=True, protocol=protocol)
+    httpx = sdk_httpx(protocol)
+    body = response_body(stream, wait_for_body=True, protocol=protocol)
     request = SimpleNamespace(body=body, headers_entered=threading.Event(),
                               release_headers=threading.Event(), threads=[])
     if wait_for == 'body':
@@ -539,7 +558,7 @@ async def test_cancel_does_not_close_iterator_until_next_has_unwound(protocol):
 @pytest.mark.parametrize('protocol', ['openai', 'anthropic'])
 @run_async
 async def test_request_timeout_propagates_without_blocking_event_loop(protocol):
-    async with mock_request(protocol, error=httpx.ReadTimeout) as r:
+    async with mock_request(protocol, error=sdk_httpx(protocol).ReadTimeout) as r:
         await reached(r.headers_entered)
         assert r.threads[0] != threading.get_ident()
         r.release_headers.set()
@@ -600,6 +619,8 @@ async def test_cancel_stalled_tcp_read_releases_model_worker(
             self.wfile.flush()
             release.wait(5)
 
+    httpx = sdk_httpx(protocol)
+
     class MarkRead(httpx.SyncByteStream):
 
         def __init__(self, inner):
@@ -644,7 +665,7 @@ async def test_cancel_stalled_tcp_read_releases_model_worker(
 async def test_cancel_lazy_responses_headers_closes_late_stream_without_reading(
         monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    body = ResponseBody(True, wait_for_body=True, protocol='responses')
+    body = response_body(True, wait_for_body=True, protocol='responses')
 
     def handle(request):
         entered.set()
@@ -672,7 +693,7 @@ async def test_cancel_lazy_responses_headers_closes_late_stream_without_reading(
 
 @run_async
 async def test_lazy_responses_stream_normal_completion_preserves_output():
-    body = ResponseBody(True, protocol='responses')
+    body = response_body(True, protocol='responses')
     agent = make_agent(
         lambda request: httpx.Response(
             200, stream=body, headers={'Content-Type': 'text/event-stream'}),
@@ -695,9 +716,10 @@ NONSTREAM_ENGINES = [
 async def test_cancel_nonstream_read_does_not_retry_or_poison_next_request(
         monkeypatch, protocol, legacy, responses):
     body_protocol = 'responses' if responses else protocol
-    first = ResponseBody(False, wait_for_body=True, protocol=body_protocol,
-                         error_on_close=True)
-    second = ResponseBody(False, protocol=body_protocol)
+    httpx = sdk_httpx(protocol)
+    first = response_body(False, wait_for_body=True, protocol=body_protocol,
+                          error_on_close=True)
+    second = response_body(False, protocol=body_protocol)
     requests = []
 
     def handle(request):
@@ -744,7 +766,8 @@ async def test_cancel_during_retry_backoff_releases_worker(monkeypatch, protocol
 
     waiting = threading.Event()
     requests = []
-    body = ResponseBody(False, protocol='responses' if responses else protocol)
+    httpx = sdk_httpx(protocol)
+    body = response_body(False, protocol='responses' if responses else protocol)
 
     def wait(delay, cancelled, owner=None):
         assert cancelled is not None
@@ -787,7 +810,8 @@ async def test_cancel_during_retry_backoff_releases_worker(monkeypatch, protocol
 async def test_transient_retry_preserves_request_cancellation_scope(
         monkeypatch, protocol, legacy, responses):
     requests, events, delays = [], [], []
-    body = ResponseBody(False, protocol='responses' if responses else protocol)
+    httpx = sdk_httpx(protocol)
+    body = response_body(False, protocol='responses' if responses else protocol)
 
     def wait(delay, cancelled, owner=None):
         assert cancelled is not None and not cancelled.is_set()
@@ -923,7 +947,8 @@ def test_cancelled_late_response_does_not_overwrite_a_replacement():
 async def test_cancel_before_generate_starts_never_sends_request(
         monkeypatch, protocol, legacy, responses):
     entered, release = threading.Event(), threading.Event()
-    body = ResponseBody(False, protocol='responses' if responses else protocol)
+    httpx = sdk_httpx(protocol)
+    body = response_body(False, protocol='responses' if responses else protocol)
     requests = []
 
     def handle(request):
@@ -994,7 +1019,7 @@ def test_owned_request_preserves_custom_create_resource():
 def test_interrupt_preserves_shared_or_released_connection(http_version, closed):
     network = Mock()
     response = httpx.Response(
-        200, stream=ResponseBody(True),
+        200, stream=response_body(True),
         extensions={'http_version': http_version.encode(), 'network_stream': network})
     if closed:
         response.close()

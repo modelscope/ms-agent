@@ -200,7 +200,9 @@ def test_dependency_key_accepts_reordered_version_bounds():
 
 
 @pytest.mark.parametrize('filename,name,supported,unsupported', [
-    ('framework.txt', 'mcp', '1.28.1', '2.0.0'),
+    ('framework.txt', 'mcp', '1.12.4', '1.12.3'),
+    ('framework.txt', 'mcp', '1.28.1', '3.0.0'),
+    ('framework.txt', 'mcp', '2.0.0', '3.0.0'),
     ('webui.txt', 'anthropic', '0.117.0', '1.0.0'),
 ])
 def test_requirements_preserve_supported_transport_apis(filename, name, supported, unsupported):
