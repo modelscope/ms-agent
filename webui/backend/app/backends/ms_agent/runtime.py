@@ -681,6 +681,16 @@ class RuntimeRegistry:
             return True
         return self.is_generating(session_id)
 
+    def waiting_status(self, session_id: str) -> str | None:
+        rt = self._runtimes.get(session_id)
+        if rt is None or not self.is_running(session_id):
+            return None
+        for name, status in [('permission_handler', 'permission'), ('question_handler', 'question')]:
+            handler = getattr(rt, name, None)
+            if handler is not None and handler.awaiting_request_ids():
+                return status
+        return None
+
     def running_sessions(self) -> list[str]:
         ids = [sid for sid in list(self._runtimes) if self.is_running(sid)]
         # A starting session usually has no runtime mapped yet (that is the

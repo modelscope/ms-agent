@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, describeFailure } from './api'
 import { useT } from './i18n'
-import { dispatchSessionInputsChanged } from './events'
+import { dispatchSessionInputsChanged, dispatchSessionWaitingChanged } from './events'
+import type { SessionWaitingStatus } from './events'
 import { applyChunk, assertChatStream, historyToAgentMessages } from './agentProvider'
 import type { AgentChunk, AgentInput, AgentMessage, HistoryMessage, MessageSegment } from './agentProvider'
 import type { ChatMessageItem } from '~/components/messages/MessageList'
@@ -80,6 +81,21 @@ export function conversationPendingInputs(state: ChatState, sending: readonly Ag
 export function conversationPendingStatus(inputs: readonly PendingInput[]): 'queued' | 'paused' | null {
   if (inputs.some(item => item.held)) return 'paused'
   return inputs.some(item => !item.dispatching && item.submitted_at === undefined) ? 'queued' : null
+}
+
+export function conversationWaitingStatus(state: ChatState): SessionWaitingStatus['status'] {
+  if (!state.running || state.stopping) return null
+  let question = false
+  for (const item of state.active) {
+    for (const part of item.message.parts ?? []) {
+      if (part.kind !== 'step') continue
+      const { kind, meta } = part.step
+      if (meta.state !== 'pending' || !meta.request_id || !meta.session_id) continue
+      if (kind !== 'question') return 'permission'
+      question = true
+    }
+  }
+  return question ? 'question' : null
 }
 
 export function conversationMessages(state: ChatState, sending: readonly AgentInput[] = [], failures: ChatMessageItem[] = []): ChatMessageItem[] {
@@ -340,6 +356,13 @@ export function useSessionChat(sessionId: string | null, seed: AgentMessage[] = 
     if (sid && synchronizedSession.current === sid)
       dispatchSessionInputsChanged({ sessionId: sid, status: conversationPendingStatus(state.pending) })
   }, [sid, state.pending])
+
+  const waitingStatus = conversationWaitingStatus(state)
+  const waitingSession = synchronizedSession.current === sid ? sid : null
+  useEffect(() => {
+    if (waitingSession)
+      dispatchSessionWaitingChanged({ sessionId: waitingSession, status: waitingStatus })
+  }, [waitingSession, waitingStatus])
 
   useEffect(() => {
     if (!sid) return

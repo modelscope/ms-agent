@@ -44,6 +44,7 @@ export interface Session {
   /** True while the session has a turn in flight (live or background). */
   running?: boolean
   pending_status?: 'queued' | 'paused' | null
+  waiting_status?: 'permission' | 'question' | null
   /** A turn finished with nobody watching, and the session has not been opened
    * since. Once the spinner goes away nothing else says the answer is ready, so
    * this drives the sidebar's unread dot; cleared by `markSessionRead`. */

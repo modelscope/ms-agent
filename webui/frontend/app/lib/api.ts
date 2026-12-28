@@ -1,4 +1,5 @@
 import { SERVER_API_BASE } from './env'
+import { dispatchInteractionResolved } from './events'
 import type { AgentInput, ChatFileRef } from './agentProvider'
 import type { InputReceipt, ConversationState } from './sessionChat'
 import { redirectIfSignedOut, type AuthStatus } from './auth'
@@ -456,8 +457,8 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ model_id: modelId })
     }, opts),
-  deleteSession: (id: string) =>
-    json<void>(`/api/sessions/${pid(id)}`, { method: 'DELETE' }),
+  deleteSession: (id: string, opts?: ApiCallOpts) =>
+    json<void>(`/api/sessions/${pid(id)}`, { method: 'DELETE' }, opts),
   updateSession: (id: string, body: { title?: string }) =>
     json<Session>(`/api/sessions/${pid(id)}`, {
       method: 'PATCH',
@@ -955,7 +956,7 @@ export const api = {
     json<{ resolved: boolean }>('/api/chat/permission', {
       method: 'POST',
       body: JSON.stringify(body)
-    }, opts),
+    }, opts).then(result => { dispatchInteractionResolved(); return result }),
 
   // Answer (or skip) a question the model asked. `resolved: false` means the ask
   // is already closed — it expired, the turn was stopped, or another viewer
@@ -974,7 +975,7 @@ export const api = {
     json<{ resolved: boolean }>('/api/chat/question', {
       method: 'POST',
       body: JSON.stringify(body)
-    }, opts),
+    }, opts).then(result => { dispatchInteractionResolved(); return result }),
 
   // Explicitly stop a session's in-flight turn (the composer Stop button).
   // Distinct from merely closing the SSE (navigating away), which keeps the turn
@@ -1013,7 +1014,7 @@ export const api = {
   // background turns alive across refresh/navigation and returns the sessions
   // with a turn in flight (drives the sidebar running spinners).
   postPresence: () =>
-    json<{ running: string[]; pending: Record<string, Session['pending_status']> }>('/api/presence', { method: 'POST' })
+    json<{ running: string[]; pending: Record<string, Session['pending_status']>; waiting: Record<string, Session['waiting_status']> }>('/api/presence', { method: 'POST' })
 }
 
 /** Status a loader failure reaches the error page as.

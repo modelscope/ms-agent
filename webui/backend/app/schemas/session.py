@@ -15,6 +15,7 @@ class Session(BaseModel):
     # background after its viewer navigated away) — drives the sidebar spinner.
     running: bool = False
     pending_status: Literal['queued', 'paused'] | None = None
+    waiting_status: Literal['permission', 'question'] | None = None
     # A turn finished with nobody watching this session, and it has not been
     # opened since — drives the sidebar's unread dot, which is the only hint
     # a background answer is waiting once the spinner goes away. Set on the

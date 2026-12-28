@@ -4,6 +4,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { ProviderTags } from '~/components/models/ProviderTags'
 import { ProviderLogo } from '~/components/models/ProviderLogo'
+import { ModelEditModal } from '~/components/models/ModelEditModal'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, GenerationDefaults, Model, Provider, ReasoningEffort } from '~/lib/types'
 import { api } from '~/lib/api'
@@ -16,6 +17,8 @@ import { ScrollArea } from './ScrollArea'
 import './ModelSelector.css'
 import JumpIcon from '~/assets/icons/jump.svg?react'
 import BackIcon from '~/assets/icons/back.svg?react'
+import EditIcon from '~/assets/icons/edit.svg?react'
+import { IconButton } from './IconButton'
 
 interface ModelSelectorProps {
   /** null while the lists are still loading — the panel then shows a
@@ -163,6 +166,11 @@ export function ModelSelector({
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null)
   const [activeProviderId, setActiveProviderId] = useState<string | null>(null)
   const [drilled, setDrilled] = useState(true)
+  const [editingModel, setEditingModel] = useState<Model | null>(null)
+  const closeModelEdit = () => {
+    setEditingModel(null)
+    setPickerOpen(true)
+  }
 
   const defaultModel = useMemo(
     () => models?.find((m) => m.id === settings?.default_model_id) ?? null,
@@ -364,32 +372,47 @@ export function ModelSelector({
                           {idx > 0 && (
                             <div className="msel-divider mx-[10px] my-[1px] h-px bg-msa-line-1 transition-opacity" />
                           )}
-                          <button
-                            type="button"
-                            title={m.display_name || m.name}
-                            disabled={disabled}
-                            aria-pressed={selected}
-                            onClick={() => setSelectedModelId(m.id)}
-                            className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-[10px] py-[13px] text-left text-sm font-medium transition-colors ${
-                              selected
-                                ? 'msel-selected bg-msa-fill-4 text-msa-text-brand1'
-                                : 'bg-msa-fill-0 text-msa-text-1 hover:bg-msa-fill-4'
-                            }`}
-                          >
-                            <span className="flex min-w-0 flex-1 flex-col">
-                              <span className="truncate">
-                                {m.display_name || m.name}
-                              </span>
-                              {m.display_name && (
-                                <span className="truncate text-xs font-normal text-msa-text-3">
-                                  {m.name}
+                          <div className={`msel-row flex w-full items-center rounded-[8px] pr-[10px] text-sm font-medium transition-colors ${
+                            selected
+                              ? 'msel-selected bg-msa-fill-4 text-msa-text-brand1'
+                              : 'bg-msa-fill-0 text-msa-text-1 hover:bg-msa-fill-4'
+                          }`}>
+                            <button
+                              type="button"
+                              title={m.display_name || m.name}
+                              disabled={disabled}
+                              aria-pressed={selected}
+                              onClick={() => setSelectedModelId(m.id)}
+                              className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 bg-transparent px-[10px] py-[13px] text-left [font:inherit] text-inherit"
+                            >
+                              <span className="flex min-w-0 flex-1 flex-col">
+                                <span className="truncate">
+                                  {m.display_name || m.name}
                                 </span>
+                                {m.display_name && (
+                                  <span className="truncate text-xs font-normal text-msa-text-3">
+                                    {m.name}
+                                  </span>
+                                )}
+                              </span>
+                              {selected && (
+                                <CheckOutlined className="shrink-0 h-[15px] w-[15px] text-msa-text-brand1" />
                               )}
-                            </span>
-                            {selected && (
-                              <CheckOutlined className="shrink-0 h-[15px] w-[15px] text-msa-text-brand1" />
-                            )}
-                          </button>
+                            </button>
+                            <Tooltip title={t.modelsAdmin.editModel}>
+                              <IconButton
+                                size="sm"
+                                disabled={disabled}
+                                aria-label={`${t.modelsAdmin.editModel}: ${m.display_name || m.name}`}
+                                icon={<EditIcon className="h-4 w-4" />}
+                                className="shrink-0 text-msa-text-3 hover:!text-msa-text-brand1"
+                                onClick={() => {
+                                  setEditingModel(m)
+                                  setPickerOpen(false)
+                                }}
+                              />
+                            </Tooltip>
+                          </div>
                         </Fragment>
                       )
                     })}
@@ -404,6 +427,14 @@ export function ModelSelector({
           </div>
         </div>
       </Modal>
+      <ModelEditModal
+        open={!!editingModel}
+        model={editingModel}
+        defaultProvider={providers?.find(p => p.id === editingModel?.provider_id) ?? null}
+        providers={providers ?? []}
+        onClose={closeModelEdit}
+        onSaved={closeModelEdit}
+      />
     </>
   )
 }

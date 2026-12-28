@@ -9,6 +9,7 @@ import { deniedNote } from '../authOutcome'
 import { InlineCode, stepTitleLine } from '../InlineCode'
 import type { AgentStep } from '~/lib/agentProvider'
 import { MessageErrorContext, type OnOpenStep } from '../types'
+import { StepWaitingBadge } from './StepCardShell'
 import TerminalIcon from '~/assets/icons/terminal.svg?react'
 import ArrowDownIcon from '~/assets/icons/arrow-down.svg?react'
 import SpinnerIcon from '~/assets/icons/generating.svg?react'
@@ -101,8 +102,9 @@ export function TerminalStepCard({
   // - approved here (or re-attached as approved) with the ask still on the card.
   // Rendered in the HEADER (spinner in place of the terminal glyph), so
   // resolving the ask doesn't reflow the card the way a footer row would.
-  const executing =
-    step.meta.status === 'running' || (state === 'approved' && !!requestId)
+  const waiting = state === 'pending' && !!requestId && !!sessionId
+  const executing = state !== 'pending' && state !== 'rejected' && state !== 'cancelled' && (
+    step.meta.status === 'running' || (state === 'approved' && !!requestId))
 
   // Outcome badges live in the HEADER next to the title (same slot as
   // "executing"), so a collapsed card still states how the command ended and
@@ -192,6 +194,7 @@ export function TerminalStepCard({
           <span>{t.chat.stepTerminal}</span>
           {!!headline && <InlineCode>{headline}</InlineCode>}
         </Typography.Text>
+        {waiting && <StepWaitingBadge />}
         {executing && (
           <span className="shrink-0 text-xs text-msa-text-3">
             {t.chat.authExecuting}

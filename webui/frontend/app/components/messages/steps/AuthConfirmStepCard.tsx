@@ -8,6 +8,7 @@ import { deniedNote } from '../authOutcome'
 import type { AgentStep } from '~/lib/agentProvider'
 import { MessageErrorContext } from '../types'
 import { InlineCode, stepTitleLine } from '../InlineCode'
+import { StepWaitingBadge } from './StepCardShell'
 import InvokeIcon from '~/assets/icons/invoke.svg?react'
 import ArrowDownIcon from '~/assets/icons/arrow-down.svg?react'
 import SpinnerIcon from '~/assets/icons/generating.svg?react'
@@ -53,6 +54,7 @@ export function AuthConfirmStepCard({
   // Approved and still waiting for the tool's result step to replace this card:
   // the header's spinner (in place of the authorize glyph) carries that state, so
   // resolving the ask doesn't reflow the card the way a footer row would.
+  const waiting = state === 'pending' && !!requestId && !!sessionId
   const executing = state === 'approved' && !!requestId
 
   // Parse "tool_name {args_json}" from desc
@@ -134,6 +136,7 @@ export function AuthConfirmStepCard({
           </span>{' '}
           <InlineCode>{toolName}</InlineCode>
         </Typography.Text>
+        {waiting && <StepWaitingBadge />}
         {executing && (
           <span className="shrink-0 text-xs text-msa-text-3">
             {t.chat.authExecuting}
