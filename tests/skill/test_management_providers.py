@@ -40,9 +40,9 @@ def test_github_branch_with_slashes_and_fixed_archive(tmp_path):
         async with httpx.AsyncClient(
                 transport=httpx.MockTransport(respond)) as client:
             provider = SkillSourceProvider(client)
-            source = await provider.resolve(
-                'https://github.com/example/skills/tree/feature/new/skills/sample'
-            )
+            url = 'https://github.com/example/skills/tree/feature/new/skills/sample'
+            source = await provider.resolve(url)
+            assert source.url == url
             assert source.ref == 'feature/new' and source.subdir == 'skills/sample'
             root = await provider.materialize(source, tmp_path / 'download')
             assert (root / 'asset.bin').read_bytes() == b'\x00\xff'
@@ -143,9 +143,12 @@ def test_redirect_cannot_bypass_credential_boundary(tmp_path, monkeypatch,
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('host', [
+    'modelscope.cn', 'www.modelscope.cn', 'modelscope.ai', 'www.modelscope.ai'
+])
 @pytest.mark.parametrize('registry_id', ['owner/sample', '@owner/sample'])
 def test_modelscope_native_and_mirrored_ids_are_preserved(
-        tmp_path, registry_id):
+        tmp_path, registry_id, host):
     seen = []
     revision = 'a' * 40
 
@@ -168,13 +171,15 @@ def test_modelscope_native_and_mirrored_ids_are_preserved(
         async with httpx.AsyncClient(
                 transport=httpx.MockTransport(respond)) as client:
             provider = SkillSourceProvider(client)
-            source = await provider.resolve('https://modelscope.cn/skills/'
-                                            + registry_id)
+            url = f'https://{host}/skills/{registry_id}/files'
+            source = await provider.resolve(url)
+            assert source.url == source.to_dict()['url'] == url
             assert source.registry_id == registry_id
             root = await provider.materialize(source, tmp_path / 'v1')
             assert (root / 'SKILL.md').is_file()
             revision = 'b' * 40
             latest = await provider.latest(source)
+            assert latest.url == url
             assert latest.revision == revision and latest.registry_id == registry_id
             await provider.materialize(latest, tmp_path / 'v2')
             assert all(

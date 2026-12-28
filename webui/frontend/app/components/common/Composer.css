@@ -21,10 +21,12 @@
     pointer-events: none;
     transition: opacity 0.3s ease;
     animation: gradient-spin 3s linear infinite;
+    animation-play-state: paused;
 }
 
 .composer-card:focus-within::before {
     opacity: 1;
+    animation-play-state: running;
 }
 
 @property --gradient-angle {
@@ -59,6 +61,39 @@
         #1c1c2e;
 }
 
+.composer-thinking-wrapper[data-interrupted='true'] {
+    background: var(--msa-fill-2);
+}
+
+.composer-thinking-summary,
+.composer-thinking-details {
+    display: grid;
+    transition: grid-template-rows 240ms cubic-bezier(0.2, 0, 0, 1),
+        opacity 240ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.composer-thinking-summary,
+.composer-thinking-details[data-expanded='true'] {
+    grid-template-rows: 1fr;
+    opacity: 1;
+}
+
+.composer-thinking-details,
+.composer-thinking-summary[data-expanded='true'] {
+    grid-template-rows: 0fr;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.composer-thinking-details[data-expanded='true'] {
+    pointer-events: auto;
+}
+
+.composer-thinking-control:focus-visible {
+    outline-offset: -2px;
+}
+
+
 /* ================================================================
  * Live-turn ambient motion: six blurred color blobs drifting inside the
  * thinking wrapper while a turn streams (Figma motion spec, 8s loop).
@@ -85,6 +120,17 @@
     animation-duration: 8s;
     animation-timing-function: ease-in-out;
     animation-iteration-count: infinite;
+    animation-play-state: paused;
+}
+
+.composer-motion-layer[data-live='true'] span {
+    animation-play-state: running;
+}
+
+@starting-style {
+    .composer-motion-layer[data-live='true'] {
+        opacity: 0;
+    }
 }
 
 /* Palette mirrors the static gradient (cyan + violet family). */
@@ -258,6 +304,16 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+    .composer-card::before {
+        animation: none;
+        transition: none;
+    }
+
+    .composer-thinking-summary,
+    .composer-thinking-details {
+        transition-duration: 1ms;
+    }
+
     .composer-motion-layer span {
         animation: none;
     }

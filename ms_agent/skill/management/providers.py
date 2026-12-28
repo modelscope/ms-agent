@@ -118,7 +118,8 @@ class SkillSourceProvider:
             except SkillManagementError as exc:
                 if exc.code != 'RATE_LIMITED':
                     raise
-                return await self._resolve_git_fallback(repo, parts)
+                return replace(
+                    await self._resolve_git_fallback(repo, parts), url=value)
             ref = metadata['default_branch']
             kind = 'branch'
             subdir = ''
@@ -160,20 +161,24 @@ class SkillSourceProvider:
                 relative_path(subdir)
             commit = await self._github_revision(repo, ref)
             return ManagedSource('github', repo, ref, commit, kind, subdir,
-                                 f'https://github.com/{repo}')
+                                 value)
         if url.hostname in ('modelscope.cn', 'www.modelscope.cn',
                             'modelscope.ai', 'www.modelscope.ai'):
             if len(parts) == 3 and parts[0] == 'collections':
                 try:
-                    return await asyncio.wait_for(
-                        self._collection('/'.join(parts[1:])), timeout=30)
+                    return replace(
+                        await asyncio.wait_for(
+                            self._collection('/'.join(parts[1:])), timeout=30),
+                        url=value)
                 except asyncio.TimeoutError as exc:
                     raise SkillManagementError(
                         'SOURCE_UNAVAILABLE',
                         'The collection listing timed out.') from exc
             if len(parts) >= 3 and parts[0] == 'skills':
-                return await self._modelscope(
-                    '/'.join(parts[1:3]), discover=True)
+                return replace(
+                    await
+                    self._modelscope('/'.join(parts[1:3]), discover=True),
+                    url=value)
         raise SkillManagementError('UNSUPPORTED_SOURCE',
                                    'Use a GitHub or ModelScope Skill link.')
 

@@ -90,6 +90,10 @@ class SessionManager:
     def sessions_dir(self) -> Path:
         return self._sessions_dir
 
+    def session_id_for_request(self, request_id: str) -> str:
+        return uuid.uuid5(uuid.NAMESPACE_URL,
+                          f'ms-agent:{self._project.id}:{request_id}').hex[:24]
+
     @locked(lambda self, *args, **kwargs: self._projects_root)
     def create(self,
                name: str = '',
@@ -98,10 +102,8 @@ class SessionManager:
                reasoning_efforts: dict | None = None,
                request_id: str | None = None) -> Session:
         self.initialize()
-        session_id = (
-            uuid.uuid5(uuid.NAMESPACE_URL,
-                       f'ms-agent:{self._project.id}:{request_id}').hex[:24]
-            if request_id else uuid.uuid4().hex[:12])
+        session_id = (self.session_id_for_request(request_id)
+                      if request_id else uuid.uuid4().hex[:12])
         if request_id:
             existing = self.get(session_id)
             if existing is not None:

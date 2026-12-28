@@ -15,22 +15,10 @@ from .schema import SkillSchema, SkillSchemaParser
 def _managed_reads(function):
     @wraps(function)
     def guarded(self, skills):
-        from ms_agent.project.paths import global_home
-        from ms_agent.skill.management.usage import skill_read
+        from ms_agent.skill.management.usage import (managed_skill_trees,
+                                                     skill_read)
         values = [skills] if isinstance(skills, str) else skills or []
-        trees = set()
-        for value in values:
-            if not isinstance(value, str):
-                continue
-            path = Path(value).expanduser().resolve()
-            for candidate in (path, *path.parents):
-                if candidate.name == 'skills' and (
-                        candidate.parent.name in ('.ms_agent', '.ms-agent')
-                        or candidate.parent == global_home().resolve()
-                        or (candidate.parent / 'skill-installs.json').exists()):
-                    trees.add(candidate)
-                    break
-        with skill_read(trees):
+        with skill_read(managed_skill_trees(values)):
             return function(self, skills)
     return guarded
 

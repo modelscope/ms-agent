@@ -6,10 +6,10 @@ Start the service using the [WebUI guide](../user-guide/webui.md) and use an iso
 
 | Done | Action | Expected result |
 | --- | --- | --- |
-| ☐ | Install from GitHub and ModelScope Skill URLs into global and project scopes | Inspectable candidates, sources, and commits; correct destination; scan confirmation when required |
+| ☐ | Install from GitHub and ModelScope Skill URLs into global and project scopes | Inspectable candidates, sources, and commits; correct destination; no scan confirmation step |
 | ☐ | Select multiple skills from a [public collection](https://modelscope.cn/collections/Gaodekaifangpingtai/gaodekaifangpingtai-skill), then update one member when an update is available | Individual errors; independent updates and restore; membership changes do not add/remove local files |
 | ☐ | Repeat installation, or select all conflicting candidates and then choose one | Installed items cannot be selected again; conflicting names do not overwrite each other |
-| ☐ | Import locally, then link a source | Identical content adds provenance; different content requires confirmed backup/replacement |
+| ☐ | Import locally, then link a source | Different names are rejected; matching names with identical content add provenance, while different content requires confirmed backup/replacement |
 
 ## Updates, restore, and execution boundaries
 

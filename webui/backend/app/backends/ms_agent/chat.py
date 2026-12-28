@@ -15,9 +15,11 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from mimetypes import guess_type
 
+from app.backends.errors import BadRequest
 from app.backends.ms_agent.common import (
     _is_cheap_title,
     _is_default_name,
+    _title_from_text,
     autoname_session,
     find_session,
     home,
@@ -29,6 +31,7 @@ from app.backends.ms_agent.runtime import (
     DRIVER_DONE,
     DRIVER_ERROR,
     TURN_END,
+    RuntimeRetired,
     registry,
 )
 from app.schemas.chat import ChatChunk, ChatRequest
@@ -36,10 +39,18 @@ from app.schemas.chat import ChatChunk, ChatRequest
 logger = logging.getLogger("app.ms_agent.chat")
 
 
+def _inline_path(path: str) -> str:
+    # Use a longer code span for filenames containing backticks.
+    if "`" in path:
+        fence = "`" * (1 + max(map(len, re.findall(r"`+", path))))
+        return f"{fence} {path} {fence}"
+    return f"`{path}`"
+
+
 def _content_parts(msg) -> tuple[str, list[str]]:
     """Extract ``(plain_text, skill_ids)`` from a message whose ``content`` is
     either a plain string or a configuration-style segment array
-    (``[{type: text|skill, ...}]``). Legacy ``msg.skills`` ids are merged in
+    (``[{type: text|skill|file, ...}]``). Legacy ``msg.skills`` ids are merged in
     for wire compatibility."""
     if msg is None:
         return "", []
@@ -47,9 +58,26 @@ def _content_parts(msg) -> tuple[str, list[str]]:
     if isinstance(content, str):
         text, ids = content.strip(), []
     else:
-        text = " ".join(
-            s.text for s in content if s.type == "text" and s.text
-        ).strip()
+        if any(s.type == "file" for s in content):
+            # Inline clients keep text verbatim, including spaces around tags.
+            # A skill expands separately and still separates adjacent words.
+            parts = []
+            previous_file = False
+            for segment in content:
+                if segment.type == "text" and not segment.text:
+                    continue
+                if segment.type == "file":
+                    if previous_file:
+                        parts.append(" ")
+                    parts.append(_inline_path(segment.path))
+                else:
+                    parts.append(segment.text if segment.type == "text" else " ")
+                previous_file = segment.type == "file"
+            text = "".join(parts).strip()
+        else:
+            text = " ".join(
+                s.text for s in content if s.type == "text" and s.text
+            ).strip()
         # Candidates for the SDK's find_skill (slug / frontmatter name): the
         # display name the composer sent resolves there; the WebUI asset id
         # (``src::…``) is kept as a fallback candidate.
@@ -137,7 +165,7 @@ def _compose_turn(msg) -> tuple[str, list[dict]]:
         # one off again. Per-image notes therefore go on their own trailing
         # line, which the parser ignores.
         lines.append(f"- {f.path}")
-        media_type = _image_media_type(f.path)
+        media_type = None if f.type == 'folder' else _image_media_type(f.path)
         if media_type:
             attachments.append({
                 "type": "image",
@@ -199,8 +227,24 @@ def _resolve_or_create(req: ChatRequest):
         project = resolve_project(None)  # unknown id -> default project
     from app.backends.ms_agent import session_models
 
-    session = session_models.create(project, model_id=req.model_id,
-                                    reasoning_effort=req.reasoning_effort,
+    text, skills = _content_parts(req.message)
+    if req.message and not text and not skills and not req.message.files:
+        raise BadRequest('The message is empty')
+    # Check before creation to avoid an empty sidebar entry. Admitted retries
+    # must reach the controller even if their attachments have since changed.
+    if req.message and req.message.files:
+        from ms_agent.project import Workspace
+        manager = sm_for(project)
+        if not req.input_id or not manager.get(manager.session_id_for_request(req.input_id)):
+            try:
+                Workspace(project.path, create=False).validate_attachments(
+                    [file.model_dump() for file in req.message.files])
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
+    first_text = text or (f'/{skills[0]}' if skills else
+                          req.message.files[0].name if req.message and req.message.files else '')
+    session = session_models.create(project, name=_title_from_text(first_text),
+                                    model_id=req.model_id, reasoning_effort=req.reasoning_effort,
                                     request_id=req.input_id)
     return project, session
 
@@ -261,6 +305,52 @@ def _as_dict(args) -> dict:
         except (ValueError, TypeError):
             return {}
     return args if isinstance(args, dict) else {}
+
+
+def _apply_read_errors(meta: dict) -> None:
+    """Map read_file's per-path diagnostics to the existing tool error card.
+
+    Keep the original result and arguments intact for the session and model.
+    Plain text, incomplete results and image descriptors are not errors.
+    """
+    values = _as_dict(meta.get("result"))
+    paths = meta.get("paths") or [meta["path"]]
+    if not values or values.keys() != set(paths):
+        return
+
+    errors = {}
+    for path in paths:
+        text = values[path]
+        if not isinstance(text, str):
+            continue
+        if (text == f"Read file <{path}> failed: FileNotFound"
+                or text.startswith((f"Read file <{path}> failed, error: ",
+                                    f"Process file <{path}> failed, error: ",
+                                    f"Access denied: Reading file <{path}> outside output directory",
+                                    f"Error: File <{path}> is too large (",
+                                    f"Error: File <{path}> appears to be binary."))
+                or (("offset" in meta["arguments"] or "limit" in meta["arguments"])
+                    and re.fullmatch(r"Error: offset (?:-?\d+|None) exceeds file length \(\d+ lines\)", text))):
+            errors[path] = text
+    if not errors:
+        return
+
+    # Keep the actual invocation intact. Each error card shows only its own
+    # path and the options shared by this read, in request order.
+    if len(paths) > 1:
+        meta["read_failures"] = [
+            {"path": path, "status": "error", "error": error,
+             "arguments": {**meta["arguments"], "paths": [path]}}
+            for path, error in errors.items()
+        ]
+
+    readable = [p for p in paths if p not in errors]
+    if readable:
+        meta["paths"] = readable
+        meta["path"] = ", ".join(readable[:3])
+    else:
+        # Preserve the call-level outcome for single reads and session exports.
+        meta.update(status="error", error="\n".join(errors.values()))
 
 
 def _stringify(value) -> str:
@@ -454,13 +544,21 @@ def _inline_auth_meta(meta: dict, tool: str, args: dict) -> dict:
 
 
 def _context_compaction_meta(payload: dict) -> dict | None:
-    """Display-only completion, shared by live events and SessionLog replay.
+    """Display-only progress and outcomes for live events and SessionLog replay.
 
     Logs use tokens_before/tokens_after; UI events use before_tokens/after_tokens.
     Older successful records have no status, and older UI events default both
     counts to zero. Never turn a retained/failed attempt into a success notice
     or present those default counts as measured usage.
     """
+    if payload.get("type") == "context_compaction_status" or payload.get("_type") == "context_operation":
+        status = payload.get("status")
+        if status not in ("running", "not_needed", "blocked", "failed", "cancelled"):
+            return None
+        return {"kind": "context_compaction", "status": status,
+                "operation_id": payload.get("operation_id") or payload.get("id"),
+                "started_at_ms": payload.get("started_at_ms", 0),
+                "trigger": payload.get("trigger", "auto"), "reason": payload.get("reason", "")}
     if payload.get("status") not in (None, "", "completed", "success"):
         return None
     if payload.get("error") or payload.get("is_error") or payload.get("success") is False:
@@ -663,7 +761,7 @@ class _TurnMapper:
             return self._question_step(payload)
         if t == "question_resolved":
             return self._question_resolved_step(payload)
-        if t == "context_compacted":
+        if t in ("context_compacted", "context_compaction_status"):
             # Informational only: no tool group, thought seal or turn boundary.
             meta = _context_compaction_meta(payload)
             return [ChatChunk(type="step", meta=meta)] if meta is not None else []
@@ -730,6 +828,8 @@ class _TurnMapper:
             meta['skip_reason'] = payload.get('skip_reason')
         elif payload.get("error"):
             meta = {**meta, "status": "error", "error": str(payload.get("error"))}
+        elif meta["kind"] == "file_read":
+            _apply_read_errors(meta)
         return [ChatChunk(type="step", meta=meta)]
 
     def _note_plan_report(self, name: str, result) -> None:
@@ -816,19 +916,7 @@ class _TurnMapper:
         return [ChatChunk(type="step", meta=_inline_auth_meta(meta, tool, args))]
 
     def _permission_resolved_step(self, payload: dict) -> list[ChatChunk]:
-        """A refusal decided WITHOUT this client acting: the ask timed out, or
-        another viewer denied it. Emitted by the runtime's permission handler (the
-        SDK announces nothing when it times out), so the card flips to "rejected"
-        at the moment the decision is made instead of waiting for the gated call's
-        errored result.
-
-        Deliberately carries no ``request_id``: the decision is final, so the card
-        must render its rejected state rather than live buttons. Shares the ask's
-        ``call_id`` and ``group`` so the frontend replaces that card in place.
-
-        ``reason`` (``"timeout"``) distinguishes the two: an expired ask says so,
-        since "rejected" on its own reads as a decision somebody took.
-        """
+        """Update the original approval card before the tool result arrives."""
         tool = str(payload.get("tool_name") or "")
         call_id = str(payload.get("call_id") or "")
         args = _as_dict(payload.get("tool_args"))
@@ -848,6 +936,8 @@ class _TurnMapper:
             "group": group,
             "source": _tool_source(tool),
         }
+        if meta["state"] == "approved":
+            meta["request_id"] = str(payload.get("request_id") or "")
         reason = str(payload.get("reason") or "")
         if reason:
             meta["reason"] = reason
@@ -968,7 +1058,8 @@ class _TurnMapper:
 
 
 def _seal_errored_turn(rt, session_id: str, prompt: str,
-                       message: str = '') -> None:
+                       message: str = '', *, controller=None, attachments=None,
+                       turn_identity=None) -> None:
     """Make a failed turn survive a reload.
 
     A turn can raise before the SDK has written anything — credential
@@ -982,7 +1073,7 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
     close the round with an ``errored`` assistant row. ``errored`` rather than
     ``interrupted`` because UIs badge the latter as a user-initiated Stop.
     """
-    log = getattr(getattr(rt, "agent", None), "session_log", None)
+    log = controller.log if controller is not None else getattr(getattr(rt, "agent", None), "session_log", None)
     # A live agent persists its own turns: it consumed the prompt (writing the
     # user row) and its exception handler seals the round. When it exists, a
     # closed tail means "already sealed by the SDK" — re-appending the prompt
@@ -1003,6 +1094,29 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
             logger.debug("seal errored turn: no session log", exc_info=True)
             return
     try:
+        identity = {}
+        segment = {}
+        if controller is not None:
+            snapshot = turn_identity if turn_identity is not None else {
+                'input_id': controller.active_input, 'turn_id': controller.active_turn,
+                'segment_id': controller.segment_id,
+            }
+            identity = {key: snapshot.get(key) for key in ('input_id', 'turn_id')
+                        if snapshot.get(key) is not None}
+            if not identity.get('turn_id'):
+                return  # Never infer a completed task from an unrelated user row.
+            if snapshot.get('segment_id') is not None:
+                segment = {'segment_id': snapshot['segment_id'],
+                           'message_id': snapshot['segment_id']}
+        current_turn = (controller is not None
+                        and controller.active_turn == identity['turn_id'])
+        if (current_turn and controller.active_input == identity.get('input_id')
+                and controller.active_input
+                and controller.inputs[controller.active_input]['state'] == 'pending'):
+            if controller.inputs[controller.active_input]['prepared'].get('command'):
+                controller.deliver_command(controller.active_input)
+            else:
+                controller.append_message({'role': 'user', 'content': prompt, 'attachments': attachments})
         msgs = log.get_all_messages()
         # Only a pre-agent failure can leave the turn entirely unpersisted; for
         # it, a closed tail (assistant, or an empty log) proves the prompt never
@@ -1012,29 +1126,48 @@ def _seal_errored_turn(rt, session_id: str, prompt: str,
                                              == "assistant"):
             log.append({"role": "user", "content": prompt})
             msgs = log.get_all_messages()
-        if msgs and msgs[-1].get("role") in ("user", "tool"):
-            log.append({
+        turn_msgs = ([m for m in msgs if m.get('turn_id') == identity['turn_id']]
+                     if controller is not None else msgs)
+        if turn_msgs and turn_msgs[-1].get("role") in ("user", "tool"):
+            # A completed turn must not inherit cleared or newer controller IDs.
+            append = controller.append_message if current_turn else log.append
+            append({
                 "role": "assistant",
                 "content": _INTERRUPTED_PLACEHOLDER,
                 "content_placeholder": True,
                 "errored": True,
+                **identity,
+                **segment,
             })
-        # The SDK records the error itself, but only from run_loop's handler —
-        # a failure during agent construction never gets there, so replay would
-        # show the message and an empty bubble with no reason. Record it here
-        # when this turn has none, keyed on "no error after the last user row"
-        # so a normal in-loop failure is not duplicated.
         if message and hasattr(log, "get_errors"):
-            last_user = max(
-                (m.get("seq", -1)
-                 for m in log.get_all_messages() if m.get("role") == "user"),
-                default=-1)
-            if not any(
-                    e.get("seq", -1) > last_user for e in log.get_errors()):
+            if controller is not None:
+                starts = [r for r in log.records()
+                          if r.get('_type') == 'input_event'
+                          and r.get('task', {}).get('state') == 'started']
+                turn_start = next((r['seq'] for r in reversed(starts)
+                                   if r['task']['turn_id'] == identity['turn_id']), None)
+                next_start = next((r['seq'] for r in starts
+                                   if turn_start is not None and r['seq'] > turn_start), float('inf'))
+                recorded = any(
+                    (identity.get('input_id') is not None
+                     and e.get('input_id') == identity['input_id'])
+                    or e.get('turn_id') == identity['turn_id']
+                    # Untagged SDK errors still belong to their execution after task completion.
+                    or (not e.get('input_id') and not e.get('turn_id')
+                        and turn_start is not None
+                        and turn_start < e.get('seq', -1) < next_start)
+                    for e in log.get_errors())
+            else:
+                last_user = max(
+                    (m.get("seq", -1) for m in log.get_all_messages()
+                     if m.get("role") == "user"), default=-1)
+                recorded = any(e.get('seq', -1) > last_user for e in log.get_errors())
+            if not recorded:
                 log.record_error({
                     "message": message,
                     "error_type": message.split(":", 1)[0],
                     "recoverable": False,
+                    **identity,
                 })
     except Exception:
         logger.debug("seal errored turn skipped", exc_info=True)
@@ -1094,6 +1227,7 @@ async def _drain_abandoned_turn(rt, pos: int, session_id: str) -> None:
     POST /api/chat/interrupt. A *next* message to THIS session correctly waits
     on the turn lock.
     """
+    turn = rt.sink._events
     try:
         while True:
             payload, pos = await rt.sink.next_event(pos)
@@ -1120,7 +1254,8 @@ async def _drain_abandoned_turn(rt, pos: int, session_id: str) -> None:
         # revalidate, so the dot would never appear at all. `is_running` also
         # tracks the driver task, which can finish a beat before this coroutine
         # is scheduled, so the window is real; this keeps it to one write.
-        if session_id and rt.watchers <= 0:
+        if (session_id and rt.watchers <= 0
+                and getattr(rt, 'explicit_stop_turn', None) is not turn):
             sidecar.merge("sessions", session_id, {"unread": True})
         # No live viewer will write the loop_end marker for this turn, so do it
         # here: duration from the shared runtime turn origin, changed files
@@ -1246,8 +1381,10 @@ async def _acquire_live_runtime(project, session):
         rt = await registry.get(project, session)
         try:
             await asyncio.wait_for(rt.turn_lock.acquire(), timeout=_LOCK_ACQUIRE_TIMEOUT)
+        except RuntimeRetired:
+            continue
         except asyncio.TimeoutError:
-            await registry.close(session.id)  # drop the wedged runtime; rebuild next loop
+            await registry.close(session.id, expected_runtime=rt)
             continue
         # Re-validate AFTER the wait: this request may have queued behind a turn
         # that was still running when a config change (or a memory rebuild)
@@ -1255,20 +1392,16 @@ async def _acquire_live_runtime(project, session):
         # so a request that got here before the turn ended would otherwise run
         # on the stale agent — with the old config, or with a memory instance
         # that has since been retired.
-        # "Replaced" means ANOTHER object took this session's slot. An absent
-        # mapping is not that (a runtime handed out by something other than the
-        # registry, e.g. in tests) and must not spin this loop forever.
         mapped = registry.peek_exact(session.id)
-        replaced = mapped is not None and mapped is not rt
+        replaced = mapped is not rt
         flagged = bool(getattr(rt, "needs_rebuild", False))
         if not rt.run_task.done() and not flagged and not replaced:
             return rt
-        if flagged and not replaced:
-            # Retire it while we still hold the turn lock: releasing first would
-            # let another queued request take the lock and keep the stale
-            # runtime alive (registry.get refuses to rebuild a busy one).
-            await registry.close(session.id)
-        rt.turn_lock.release()
+        try:
+            if not replaced:
+                await registry.close(session.id, expected_runtime=rt)
+        finally:
+            rt.turn_lock.release()
 
 
 def _catalog_for(rt):
@@ -1431,10 +1564,7 @@ def _expand_skill_request(rt, prompt: str,
 
 
 async def _apply_title(project, session_id: str, text: str) -> dict | None:
-    """Generate an agent title + topic category for a session's first message and
-    persist them (session name + ``category`` sidecar). Returns the applied
-    ``{title, category}`` for the ``done`` frame, or None when generation failed
-    (the cheap first-line title from ``autoname_session`` then stands)."""
+    """Persist a best-effort title without overwriting a concurrent rename."""
     manager = sm_for(project)
     before = await asyncio.to_thread(manager.get, session_id)
     if before is None or not (_is_default_name(before.name) or _is_cheap_title(before.name, text)):
@@ -1489,16 +1619,16 @@ async def _start_turn(project, session, user_msg, prompt: str,
     started = False
     from ms_agent.config.skills_manager import SkillsConfigManager
     from ms_agent.skill.management.io import complete_io
-    from ms_agent.skill.management.usage import SkillUseLease
+    from ms_agent.skill.management.usage import (
+        SkillUseLease, close_skill_lease)
     from app.backends.ms_agent.common import home
 
     manager = SkillsConfigManager(home())
-    lease = SkillUseLease([manager.global_skills_tree(),
-                           manager.project_skills_tree(project.path)])
+    lease = SkillUseLease(manager=manager, project_path=project.path)
     try:
         await complete_io(lease.__enter__)
     except BaseException:
-        lease.close()
+        close_skill_lease(lease)
         raise
     # Declare the turn running from HERE rather than from the enqueue. Acquiring
     # the runtime below takes seconds on a cold session and only ends by taking
@@ -1533,7 +1663,7 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # model reads it and acts); a display-only marker keeps the user's
         # ORIGINAL text for history replay. The "message" branch below stays
         # as a fallback for other CommandResult kinds.
-        skill_ids = _content_parts(user_msg)[1]
+        typed_text, skill_ids = _content_parts(user_msg)
         if skill_ids or "/" in prompt:
             expanded = _expand_skill_request(rt, prompt, skill_ids)
             if expanded is not None:
@@ -1547,6 +1677,9 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # display marker through SessionInputController.
         if marker is None:
             marker = {"original_text": user_typed, "skill_ids": []}
+        file_references = [f.path for f in user_msg.files if f.reference]
+        if file_references:
+            marker['file_references'] = file_references
 
         if isinstance(getattr(user_msg, "content", None), list):
             # Persist the configuration-style segments AS SENT (skill id +
@@ -1556,19 +1689,16 @@ async def _start_turn(project, session, user_msg, prompt: str,
         rt.sink.new_turn()  # this turn owns the event buffer from here
         await rt.enqueue(prompt, marker=marker if prepared is None else None,
                          attachments=attachments)
-        # The turn's user message, for viewers that join before the SDK appends
-        # it to the session log (see SessionRuntime.turn_user). The pre-expansion
-        # text, and the composer's segments when there were any — i.e. exactly
-        # what history will show once the row lands, so a viewer that renders
-        # this one and then re-reads history sees no change.
+        # The persisted marker includes paths for history reconstruction.
+        # Live viewers need the same clean text as the reconstructed bubble.
         rt.turn_user = {
-            "content": (marker or {}).get("original_text") or user_typed,
-            "segments": (marker or {}).get("segments") or None,
+            "content": typed_text if user_msg.files else marker["original_text"],
+            "segments": marker.get("segments"),
         }
         # Turn wall-clock origin on the runtime, so whoever observes the turn's
         # end (the live stream OR the background drain) records the same
         # loop_end duration regardless of when the client left.
-        rt.turn_started_at = time.monotonic()
+        rt.turn_started_at = prepared['started_at'] if prepared is not None else time.monotonic()
         # Wall-clock twin of the origin, for comparisons against file mtimes
         # (e.g. "was plan.json written during THIS turn" in sessions.read_plan).
         rt.turn_started_wall = time.time()
@@ -1580,7 +1710,7 @@ async def _start_turn(project, session, user_msg, prompt: str,
         # leaves nothing behind, which is what readers should see.
         registry.clear_starting(session.id)
         if not started or not hasattr(getattr(rt, "turn_lock", None), "skill_lease"):
-            lease.close()
+            close_skill_lease(lease)
         # The lock is handed to whoever will see the turn end (the live stream's
         # finally, or the drain). Released here only when no turn was started:
         # an intro-only reply, or a failure anywhere above.
@@ -1667,6 +1797,10 @@ async def stream(req: ChatRequest) -> AsyncIterator[dict]:
 
 
 async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
+    controller = prepared.get('_input_controller') if prepared is not None else None
+    # Memory ingestion can fail after finish() clears the active execution identity.
+    turn_identity = ({'input_id': controller.active_input, 'turn_id': controller.active_turn,
+                      'segment_id': controller.segment_id} if controller is not None else None)
     from fastapi import HTTPException
     from ms_agent.config.secrets import SecretError
     try:
@@ -1701,8 +1835,7 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
     # cheap title / titler don't fall back to the expanded wrapper text.
     first_text = (
         typed_text
-        or prompt
-        or (f"/{picked_skill_ids[0]}" if picked_skill_ids else "")
+        or (f"/{picked_skill_ids[0]}" if picked_skill_ids else user_msg.files[0].name)
     )
     # "Needs a real title" covers both the SDK default name AND a cheap
     # first-message slice (the project-page path pre-seeds title=text[:60] at
@@ -1727,6 +1860,38 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
         meta={"session_id": session_id, "project_id": project.id},
     ))
 
+    async def failed_start(message):
+        try:
+            _seal_errored_turn(None, session_id, prompt, message=message,
+                               controller=controller, attachments=attachments,
+                               turn_identity=turn_identity)
+            duration_ms = int((time.monotonic() - prepared.get('started_at', time.monotonic())) * 1000) if prepared is not None else 0
+            if controller is not None:
+                controller.log.record_loop_end({'duration_ms': duration_ms, 'changed_files': []})
+                if not controller.inputs[controller.active_input].get('command_delivered'):
+                    yield _delta(ChatChunk(type='input', meta={
+                        'input_id': controller.active_input, 'turn_id': controller.active_turn,
+                        'segment_id': controller.segment_id, 'message': user_msg.model_dump(mode='json')}))
+            yield _delta(ChatChunk(type='error', meta={'message': message, 'recoverable': False}))
+            title_meta = {}
+            if title_task is not None:
+                try:
+                    title_meta = await title_task or {}
+                except Exception:
+                    logger.debug('title generation failed', exc_info=True)
+            yield _delta(ChatChunk(type='done', meta={
+                'session_id': session_id, 'project_id': project.id,
+                'duration_ms': duration_ms, **title_meta}))
+        finally:
+            if title_task is not None and not title_task.done():
+                title_task.cancel()
+                await asyncio.gather(title_task, return_exceptions=True)
+
+    if prepared is not None and prepared.get('initialization_error'):
+        async for frame in failed_start(prepared['initialization_error']):
+            yield frame
+        return
+
     # Getting this turn onto the queue is shielded from the client's
     # connection — see `_start_turn`. "Leaving a conversation lets its turn
     # finish" is the contract `_drain_abandoned_turn` documents, but it used to
@@ -1740,13 +1905,10 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
         # an explicit Stop/shutdown and must cancel startup as well.
         rt, enqueued, intro, sent = await (
             prep if prepared is not None else asyncio.shield(prep))
-    except (SecretError, HTTPException) as exc:
-        if title_task is not None:
-            title_task.cancel()
-            await asyncio.gather(title_task, return_exceptions=True)
-        message = exc.detail if isinstance(exc, HTTPException) else str(exc)
-        yield _delta(ChatChunk(type="error", meta={"message": message, "recoverable": True}))
-        yield _delta(ChatChunk(type="done", meta={"session_id": session_id, "project_id": project.id}))
+    except Exception as exc:
+        message = exc.detail if isinstance(exc, HTTPException) else f'{type(exc).__name__}: {exc}'
+        async for frame in failed_start(message):
+            yield frame
         return
     except asyncio.CancelledError:
         # This stream dies here; the enqueue behind the shield does not. Hand
@@ -1893,12 +2055,14 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                 _persist_loop_end()  # durable loop boundary (before the done frame)
                 from ms_agent.session.replay import fork_points
                 log = getattr(getattr(rt, "agent", None), "session_log", None)
-                positions = fork_points(log.records()) if log is not None else []
-                latest = next((r for r in reversed(log.records()) if r.get("role")
-                               and r.get("_source") != "compaction"), {}) if log is not None else {}
+                records = log.records() if log is not None else []
+                positions = fork_points(records)
+                latest = next((r for r in reversed(records) if r.get("role")
+                               and r.get("_source") != "compaction"), {})
                 positions = [p for p in positions if p.assistant_seq == latest.get("seq")]
                 fork_meta = ({"fork_after_seq": positions[-1].after_seq,
                               "log_seq": positions[-1].assistant_seq} if positions else {})
+                completed = True
                 done = ChatChunk(
                     type="done",
                     meta={
@@ -1910,7 +2074,6 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                         **(await _title_meta()),
                     },
                 )
-                completed = True
                 yield {"data": done.model_dump_json()}
                 return
             if t == DRIVER_ERROR:
@@ -1938,7 +2101,8 @@ async def run_turn(req: ChatRequest, prepared=None) -> AsyncIterator[dict]:
                 # (the SDK seals too, but only once the round loop was reached).
                 _seal_errored_turn(
                     rt, session_id, sent,
-                    message=payload.get("message", ""))
+                    message=payload.get("message", ""), controller=controller,
+                    attachments=attachments, turn_identity=turn_identity)
                 _persist_loop_end()
                 done = ChatChunk(
                     type="done",

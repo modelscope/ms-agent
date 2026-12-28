@@ -6,6 +6,17 @@ import type { AgentStep } from '~/lib/agentProvider'
 import { InlineCode, stepTitleLine } from '../InlineCode'
 import JumpIcon from '~/assets/icons/jump.svg?react'
 import SearchIcon from '~/assets/icons/search.svg?react'
+import WaitingIcon from '~/assets/icons/task-waiting.svg?react'
+
+export function StepWaitingBadge() {
+  const { t } = useT()
+  return (
+    <span role="status" className="flex shrink-0 items-center gap-1 rounded-md bg-msa-fill-warning px-1.5 py-0.5 text-xs text-msa-deco-yellow">
+      <WaitingIcon aria-hidden className="h-3.5 w-3.5" />
+      {t.chat.authWaiting}
+    </span>
+  )
+}
 
 /**
  * Shared shell for single-line step cards: leading icon + title + trailing

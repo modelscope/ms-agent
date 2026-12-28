@@ -49,7 +49,7 @@ Join the community and share feedback: [Discord](https://discord.gg/qmTFPY9byM) 
 
 | Discord | WeChat |
 | :---: | :---: |
-| <img src="https://raw.githubusercontent.com/modelscope/ms-agent/release/1.7/asset/discord_qr.jpg" width="200" alt="Discord community QR code"> | <img src="https://raw.githubusercontent.com/modelscope/ms-agent/release/1.7/asset/ms-agent.jpg" width="200" alt="WeChat community QR code"> |
+| <img src="https://raw.githubusercontent.com/modelscope/ms-agent/release/1.7/asset/discord_qr.jpg" width="200" alt="Discord community QR code"> | <img src="https://raw.githubusercontent.com/modelscope/ms-agent/main/asset/ms-agent.jpg" width="200" alt="WeChat community QR code"> |
 
 </details>
 

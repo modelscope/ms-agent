@@ -125,7 +125,7 @@ class PlanItem:
     id: str
     runtime_skill_id: str
     name: str
-    source: ManagedSource
+    source: Optional[ManagedSource]
     candidate_digest: str
     local_digest: Optional[str]
     installation_id: Optional[str] = None
@@ -135,7 +135,7 @@ class PlanItem:
     previous_version: Optional[str] = None
     changes: list[FileChange] = field(default_factory=list)
     conflict: Optional[str] = None
-    safety: Optional[dict] = None
+    safety: Optional[dict] = None  # Read compatibility for older saved plans.
 
 
 @dataclass

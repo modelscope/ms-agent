@@ -20,7 +20,11 @@ _spec.loader.exec_module(catalog)
 
 
 def download():
-    return asyncio.run(catalog.download(timeout=60))
+    try:
+        return asyncio.run(catalog.download(timeout=60))
+    except Exception as exc:
+        # Network exceptions can include a proxy URL or a private CA path.
+        raise ValueError(f'Download failed ({type(exc).__name__})') from None
 
 
 def update(raw, fetched_at, output_dir):

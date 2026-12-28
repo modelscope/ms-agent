@@ -1,10 +1,14 @@
+import { CheckSquareOutlined } from '@ant-design/icons'
 import type { ReasoningEffort } from '~/lib/types'
 import './ProjectOverviewView.css'
 import {
   App,
   Button,
+  Checkbox,
   Drawer,
   Dropdown,
+  Input,
+  Modal,
   Popconfirm,
   Skeleton,
   Space,
@@ -14,19 +18,45 @@ import {
   Typography
 } from 'antd'
 import type { MenuProps } from 'antd'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
-import { useNavigate, useRevalidator, useSearchParams } from 'react-router'
+import {
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
+import {
+  Link,
+  UNSAFE_DataRouterContext,
+  useNavigate,
+  useRevalidator,
+  useSearchParams
+} from 'react-router'
 import { Composer } from '~/components/common/Composer'
 import { IconButton } from '~/components/common/IconButton'
+import { MsaButton } from '~/components/common/MsaButton'
 import { McpTabPanel } from '~/components/project/McpTabPanel'
 import { SkillTabPanel } from '~/components/project/SkillTabPanel'
 import { ProjectWidgetRail } from '~/components/project/ProjectWidgetRail'
-import { api } from '~/lib/api'
-import { dispatchWorkspaceChanged, useOnWorkspaceChanged } from '~/lib/events'
+import { ApiError, api, describeFailure } from '~/lib/api'
+import { projectDraftKey, recoverFailedInput } from '~/lib/composerDraft'
+import { useAuth } from '~/lib/auth'
+import { prepareProjectChat } from '~/lib/projectChat'
+import { dispatchWorkspaceChanged } from '~/lib/events'
+import { useWorkspaceFiles } from '~/lib/resources'
 import { useSpin } from '~/lib/useSpin'
-import type { ChatFileRef, MessageSegment } from '~/lib/agentProvider'
+import type {
+  AgentInput,
+  ChatFileRef,
+  MessageSegment
+} from '~/lib/agentProvider'
 import {
   DownloadEmptyError,
+  DownloadUnauthorizedError,
+  downloadSessionExport,
+  type SessionExportDetail,
+  type SessionExportFormat,
   downloadErrorText,
   downloadWorkspaceAll,
   downloadWorkspacePath,
@@ -37,8 +67,11 @@ import { SessionRightRail } from '~/components/session/SessionRightRail'
 import { RailDrawer } from '~/components/common/RailDrawer'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { useT } from '~/lib/i18n'
+import { sessionTitle } from '~/lib/pageTitle'
 import type { Project, Session, WorkspaceFile } from '~/lib/types'
 import EditIcon from '~/assets/icons/edit.svg?react'
+import MoreIcon from '~/assets/icons/more.svg?react'
+import ExpandIcon from '~/assets/icons/expand.svg?react'
 import DetailsIcon from '~/assets/icons/custom-instruction.svg?react'
 import RecentChatsIcon from '~/assets/icons/recent-chats.svg?react'
 import WorkspaceIcon from '~/assets/icons/workspace.svg?react'
@@ -54,7 +87,6 @@ import GlobeIcon from '~/assets/icons/globe.svg?react'
 import CreativeIcon from '~/assets/icons/creative.svg?react'
 import TerminalIcon from '~/assets/icons/terminal.svg?react'
 import FolderIcon from '~/assets/icons/folder.svg?react'
-import DownloadIcon from '~/assets/icons/download.svg?react'
 import CaretDownIcon from '~/assets/icons/chevron-down.svg?react'
 import RefreshIcon from '~/assets/icons/refresh.svg?react'
 
@@ -71,8 +103,24 @@ export function ProjectOverviewView({
 }: Props) {
   const { t } = useT()
   const navigate = useNavigate()
-  const revalidator = useRevalidator()
+  const { router } = useContext(UNSAFE_DataRouterContext)!
   const [searchParams, setSearchParams] = useSearchParams()
+  const { message } = App.useApp()
+  const { username } = useAuth()
+  const draftKey = projectDraftKey(project.id)
+  const scope = useMemo(
+    () => ({ navigating: false, inputs: [] as AgentInput[] }),
+    [project.id]
+  )
+  const onError = (error: unknown) => {
+    message.error(
+      error instanceof ApiError
+        ? describeFailure(error, t.errors)
+        : error instanceof Error && error.message
+          ? error.message
+          : t.errors.requestFailed
+    )
+  }
   const VALID_TABS = ['recent', 'workspace', 'mcps', 'skills'] as const
   const tabFromUrl = searchParams.get('tab') ?? 'recent'
   const activeTab = VALID_TABS.includes(tabFromUrl as any)
@@ -95,28 +143,53 @@ export function ProjectOverviewView({
     files?: ChatFileRef[],
     segments?: MessageSegment[],
     modelId?: string,
-    reasoningEffort?: ReasoningEffort
+    reasoningEffort?: ReasoningEffort,
+    delivery?: 'queue' | 'steer'
   ) => {
-    const session = await api.createSession({
-      title: text.slice(0, 60) || 'New chat',
+    scope.inputs.push({
       project_id: project.id,
-      preview: text,
       model_id: modelId,
-      reasoning_effort: reasoningEffort
+      reasoning_effort: reasoningEffort,
+      delivery,
+      message: {
+        role: 'user',
+        content: segments?.length ? segments : text,
+        files
+      }
     })
-    // Refresh the sidebar's session list BEFORE leaving: the app layout no
-    // longer revalidates on a route change (see its `shouldRevalidate`), so
-    // without this the session just created would be missing from the list
-    // until the next explicit refresh. Awaited so the navigation below cannot
-    // interrupt it.
-    await revalidator.revalidate()
-    // Carry the composer's FULL submission across the navigation. `segments` is
-    // the ordered text+skill-pill layout: dropping it here downgraded a
-    // "/skill …" first message to plain text, so the skill never ran for a
-    // conversation started from this page (it worked from inside a session).
-    navigate(`/projects/${project.id}/sessions/${session.id}`, {
-      state: { prefill: text, prefillFiles: files, prefillSegments: segments }
-    })
+    if (scope.navigating) return
+    scope.navigating = true
+    const inputs = scope.inputs
+    const release = prepareProjectChat(project, inputs)
+    const destination = `/projects/${project.id}/new`
+    const finish = () => {
+      release()
+      scope.navigating = false
+      scope.inputs = []
+      if (
+        router.state.location.pathname === destination &&
+        !router.state.errors
+      )
+        return
+      for (const input of inputs) recoverFailedInput(draftKey, username, input)
+      message.error(t.home.draftRestored)
+    }
+    try {
+      await navigate(destination)
+    } catch {
+      finish()
+      return
+    }
+    // A revalidation can supersede the first navigation but still commit
+    // the same destination. Only the settled location decides ownership.
+    if (router.state.navigation.state === 'idle') finish()
+    else {
+      const stop = router.subscribe((state) => {
+        if (state.navigation.state !== 'idle') return
+        stop()
+        finish()
+      })
+    }
   }
 
   // Right widget rail is side-by-side on >=lg; on smaller screens it collapses
@@ -220,7 +293,9 @@ export function ProjectOverviewView({
           {/* Composer */}
           <Composer
             project={project}
+            draftKey={draftKey}
             onSubmit={handleSubmit}
+            onError={onError}
             autoSize={{
               minRows: 2,
               maxRows: 6
@@ -252,7 +327,11 @@ export function ProjectOverviewView({
                   </span>
                 ),
                 children: (
-                  <RecentChats projectId={project.id} sessions={sessions} />
+                  <RecentChats
+                    key={project.id}
+                    projectId={project.id}
+                    sessions={sessions}
+                  />
                 )
               },
               {
@@ -270,6 +349,7 @@ export function ProjectOverviewView({
                 children: (
                   <WorkspacePanel
                     project={project}
+                    active={activeTab === 'workspace'}
                     onOpenFile={openWorkspaceFile}
                     onNewEntry={startWorkspaceEntry}
                   />
@@ -394,8 +474,116 @@ function RecentChats({
 }) {
   const { t } = useT()
   const navigate = useNavigate()
+  const revalidator = useRevalidator()
+  const { message } = App.useApp()
+  const [query, setQuery] = useState('')
+  const [selecting, setSelecting] = useState(false)
+  const [selected, setSelected] = useState<Set<string>>(() => new Set())
+  const [removed, setRemoved] = useState<Set<string>>(() => new Set())
+  const [deleteTargets, setDeleteTargets] = useState<Session[]>([])
+  const [renaming, setRenaming] = useState<Session | null>(null)
+  const [title, setTitle] = useState('')
+  const [busy, setBusy] = useState(false)
+  const busyRef = useRef(false)
+  const available = sessions.filter((s) => !removed.has(s.id))
+  const search = query.trim().toLocaleLowerCase()
+  const visible = available.filter((s) =>
+    `${sessionTitle(t, s)}\n${s.preview ?? ''}`
+      .toLocaleLowerCase()
+      .includes(search)
+  )
+  const selectedSessions = available.filter((s) => selected.has(s.id))
+  const allSelected =
+    visible.length > 0 && visible.every((s) => selected.has(s.id))
 
-  if (sessions.length === 0) {
+  // A refresh can unmount the confirming row without firing onOpenChange.
+  // Bulk selections span searches, but a single confirmation needs its row.
+  if (!busy && deleteTargets.length > 0) {
+    const rows = selecting ? available : visible
+    const ids = new Set(rows.map((s) => s.id))
+    if (deleteTargets.some((s) => !ids.has(s.id))) setDeleteTargets([])
+  }
+  const locked = busy || deleteTargets.length > 0
+  const toggle = (id: string) =>
+    setSelected((previous) => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+
+  const deleteChats = async (targets: Session[]) => {
+    if (busyRef.current) return
+    busyRef.current = true
+    setBusy(true)
+    const deleted: string[] = []
+    for (const session of targets) {
+      try {
+        await api.deleteSession(session.id, { silent: true })
+        deleted.push(session.id)
+      } catch {}
+    }
+    setRemoved((previous) => new Set([...previous, ...deleted]))
+    setSelected(
+      (previous) => new Set([...previous].filter((id) => !deleted.includes(id)))
+    )
+    if (deleted.length === targets.length) setSelecting(false)
+    setDeleteTargets([])
+    setBusy(false)
+    busyRef.current = false
+    if (deleted.length)
+      message.success(
+        t.projectDetail.chatsDeleted.replace('{count}', String(deleted.length))
+      )
+    if (deleted.length < targets.length) {
+      message.error(
+        t.projectDetail.chatsDeleteFailed.replace(
+          '{count}',
+          String(targets.length - deleted.length)
+        )
+      )
+    }
+    void revalidator.revalidate()
+  }
+
+  const renameChat = async () => {
+    const value = title.trim()
+    if (!renaming || !value || busyRef.current) return
+    if (value === sessionTitle(t, renaming)) {
+      setRenaming(null)
+      return
+    }
+    busyRef.current = true
+    setBusy(true)
+    try {
+      await api.updateSession(renaming.id, { title: value })
+      setRenaming(null)
+      void revalidator.revalidate()
+    } catch {
+    } finally {
+      busyRef.current = false
+      setBusy(false)
+    }
+  }
+
+  const exportChat = async (
+    session: Session,
+    format: SessionExportFormat,
+    detail: SessionExportDetail
+  ) => {
+    try {
+      await downloadSessionExport(session, format, detail)
+      message.success(t.sidebar.exportSuccess)
+    } catch (error) {
+      message.error(
+        error instanceof DownloadUnauthorizedError
+          ? t.workspace.downloadUnauthorized
+          : t.sidebar.exportFailed
+      )
+    }
+  }
+
+  if (available.length === 0) {
     return (
       <EmptyState
         size="lg"
@@ -413,37 +601,267 @@ function RecentChats({
 
   return (
     <div className="space-y-3">
-      {sessions.map((s) => (
-        <div
-          key={s.id}
-          className="group/chat flex cursor-pointer items-center gap-4 rounded-xl bg-msa-fill-2 px-4 py-3.5 transition-colors hover:bg-msa-fill-4"
-          onClick={() => navigate(`/projects/${projectId}/sessions/${s.id}`)}
+      <div className="sticky top-0 z-10 flex flex-wrap items-center gap-2 bg-msa-fill-0 py-1">
+        <Input
+          aria-label={t.projectDetail.searchChats}
+          placeholder={t.projectDetail.searchChats}
+          allowClear
+          value={query}
+          disabled={locked}
+          onChange={(e) => setQuery(e.target.value)}
+          className="min-w-0 flex-1 basis-48 sm:max-w-80"
+        />
+        {selecting && (
+          <>
+            <Checkbox
+              checked={allSelected}
+              indeterminate={
+                !allSelected && visible.some((s) => selected.has(s.id))
+              }
+              disabled={locked || !visible.length}
+              onChange={() =>
+                setSelected((previous) => {
+                  const next = new Set(previous)
+                  for (const s of visible) {
+                    if (allSelected) next.delete(s.id)
+                    else next.add(s.id)
+                  }
+                  return next
+                })
+              }
+            >
+              {t.projectDetail.selectVisibleChats}
+            </Checkbox>
+            <span role="status" className="text-xs text-msa-text-3">
+              {t.projectDetail.selectedChats.replace(
+                '{count}',
+                String(selectedSessions.length)
+              )}
+            </span>
+            <Popconfirm
+              open={deleteTargets.length > 0}
+              onOpenChange={(open) =>
+                setDeleteTargets(open ? selectedSessions : [])
+              }
+              title={t.projectDetail.deleteChatsConfirm.replace(
+                '{count}',
+                String(deleteTargets.length)
+              )}
+              onConfirm={() => deleteChats(deleteTargets)}
+              okText={t.sidebar.confirmOk}
+              cancelText={t.sidebar.confirmCancel}
+              okButtonProps={{ danger: true }}
+              cancelButtonProps={{ autoFocus: true }}
+            >
+              <Button
+                size="small"
+                danger
+                disabled={busy || !selectedSessions.length}
+                loading={busy}
+              >
+                {t.projectDetail.deleteSelectedChats}
+              </Button>
+            </Popconfirm>
+          </>
+        )}
+        <MsaButton
+          variant="outlined"
+          className="ml-auto shrink-0 rounded-lg text-[13px]"
+          icon={
+            selecting ? undefined : (
+              <CheckSquareOutlined aria-hidden="true" className="text-[15px]" />
+            )
+          }
+          disabled={locked}
+          onClick={() => {
+            setSelecting(!selecting)
+            setSelected(new Set())
+          }}
         >
-          {/* Topic-category icon */}
-          <span className="shrink-0 flex items-center justify-center">
-            {categoryIcon(s.category)}
-          </span>
-          {/* Title + preview */}
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-medium text-msa-text-1">
-              {s.title}
-            </div>
-            {s.preview && (
-              <div className="mt-0.5 truncate text-xs text-msa-text-3">
-                {s.preview}
-              </div>
+          {selecting ? t.workspace.cancel : t.projectDetail.selectChats}
+        </MsaButton>
+      </div>
+      {!visible.length && (
+        <EmptyState size="lg" description={t.projectDetail.searchChatsEmpty} />
+      )}
+      {visible.map((s) => {
+        const displayTitle = sessionTitle(t, s)
+        const content = (
+          <>
+            <span className="flex shrink-0 items-center justify-center">
+              {categoryIcon(s.category)}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-sm font-medium text-msa-text-1">
+                {displayTitle}
+              </span>
+              {s.preview && (
+                <span className="mt-0.5 block truncate text-xs text-msa-text-3">
+                  {s.preview}
+                </span>
+              )}
+            </span>
+            <span
+              className={`shrink-0 text-xs text-msa-text-3 ${selecting ? '' : 'group-hover/chat:hidden group-focus-within/chat:hidden'}`}
+            >
+              {getRelativeTime(s.updated_at, t)}
+            </span>
+            {!selecting && (
+              <span className="hidden shrink-0 items-center gap-1 text-xs font-medium text-msa-text-brand1 group-hover/chat:inline-flex group-focus-within/chat:inline-flex">
+                <span className="hidden sm:inline">
+                  {t.projectDetail.enterChat}
+                </span>
+                <JumpIcon className="h-5 w-5" />
+              </span>
+            )}
+          </>
+        )
+        const rowClass =
+          'flex min-w-0 flex-1 items-center gap-4 rounded-lg text-left focus-visible:outline focus-visible:outline-2 focus-visible:outline-msa-text-brand1'
+        return (
+          <div
+            key={s.id}
+            className={`group/chat flex items-center gap-3 rounded-xl px-4 py-3.5 transition-colors hover:bg-msa-fill-4 ${selecting && selected.has(s.id) ? 'bg-msa-fill-4' : 'bg-msa-fill-2'}`}
+          >
+            {selecting ? (
+              <>
+                <Checkbox
+                  aria-label={displayTitle}
+                  checked={selected.has(s.id)}
+                  disabled={locked}
+                  onChange={() => toggle(s.id)}
+                />
+                <button
+                  type="button"
+                  aria-pressed={selected.has(s.id)}
+                  disabled={locked}
+                  className={`${rowClass} cursor-pointer border-0 bg-transparent p-0`}
+                  onClick={() => toggle(s.id)}
+                >
+                  {content}
+                </button>
+              </>
+            ) : (
+              <>
+                <Link
+                  to={`/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(s.id)}`}
+                  className={rowClass}
+                >
+                  {content}
+                </Link>
+                <Popconfirm
+                  trigger={[]}
+                  open={deleteTargets[0]?.id === s.id}
+                  onOpenChange={(open) => {
+                    if (!open) setDeleteTargets([])
+                  }}
+                  title={t.projectDetail.deleteChatConfirm.replace(
+                    '{title}',
+                    () => displayTitle
+                  )}
+                  onConfirm={() => deleteChats(deleteTargets)}
+                  okText={t.sidebar.confirmOk}
+                  cancelText={t.sidebar.confirmCancel}
+                  okButtonProps={{ danger: true }}
+                  cancelButtonProps={{ autoFocus: true }}
+                >
+                  <Dropdown
+                    trigger={['hover']}
+                    placement="bottomRight"
+                    disabled={locked}
+                    menu={{
+                      items: [
+                        {
+                          key: 'rename',
+                          label: t.sidebar.renameSession,
+                          onClick: () => {
+                            setRenaming(s)
+                            setTitle(displayTitle)
+                          }
+                        },
+                        {
+                          key: 'export',
+                          label: t.sidebar.exportSession,
+                          children: (['markdown', 'html'] as const).map(
+                            (format) => ({
+                              key: `export-${format}`,
+                              label:
+                                format === 'markdown'
+                                  ? t.sidebar.exportMarkdown
+                                  : t.sidebar.exportHtml,
+                              children: [
+                                {
+                                  key: `${format}-full`,
+                                  label: t.sidebar.exportFull,
+                                  onClick: () =>
+                                    void exportChat(s, format, 'full')
+                                },
+                                {
+                                  key: `${format}-compact`,
+                                  label: t.sidebar.exportCompact,
+                                  onClick: () =>
+                                    void exportChat(s, format, 'compact')
+                                },
+                                {
+                                  key: `${format}-user-only`,
+                                  label: t.sidebar.exportConversationOnly,
+                                  onClick: () =>
+                                    void exportChat(s, format, 'user-only')
+                                }
+                              ]
+                            })
+                          )
+                        },
+                        {
+                          key: 'delete',
+                          label: t.sidebar.deleteSession,
+                          danger: true,
+                          onClick: () => setDeleteTargets([s])
+                        }
+                      ],
+                      expandIcon: (
+                        <ExpandIcon className="h-3.5 w-3.5 rotate-90 text-msa-text-3" />
+                      )
+                    }}
+                  >
+                    <IconButton
+                      size="xs"
+                      aria-label={`${t.resources.more} · ${displayTitle}`}
+                      disabled={busy}
+                      icon={<MoreIcon className="h-3.5 w-3.5" />}
+                      className="shrink-0 sm:opacity-0 sm:group-hover/chat:opacity-100 sm:group-focus-within/chat:opacity-100"
+                    />
+                  </Dropdown>
+                </Popconfirm>
+              </>
             )}
           </div>
-          {/* Relative time / Enter chat */}
-          <span className="shrink-0 text-xs text-msa-text-3 group-hover/chat:hidden">
-            {getRelativeTime(s.updated_at, t)}
-          </span>
-          <span className="hidden shrink-0 items-center gap-1 text-xs font-medium text-msa-text-brand1 group-hover/chat:inline-flex">
-            {t.projectDetail.enterChat}
-            <JumpIcon className="h-5 w-5" />
-          </span>
-        </div>
-      ))}
+        )
+      })}
+      <Modal
+        open={!!renaming}
+        title={t.sidebar.renameSession}
+        okText={t.workspace.save}
+        cancelText={t.workspace.cancel}
+        confirmLoading={busy}
+        okButtonProps={{ disabled: !title.trim() }}
+        cancelButtonProps={{ disabled: busy }}
+        closable={!busy}
+        mask={{ closable: !busy }}
+        keyboard={!busy}
+        onOk={renameChat}
+        onCancel={() => setRenaming(null)}
+        destroyOnHidden
+      >
+        <Input
+          aria-label={t.sidebar.renameSession}
+          autoFocus
+          value={title}
+          disabled={busy}
+          onChange={(e) => setTitle(e.target.value)}
+          onPressEnter={() => void renameChat()}
+        />
+      </Modal>
     </div>
   )
 }
@@ -452,10 +870,12 @@ function RecentChats({
 
 function WorkspacePanel({
   project,
+  active,
   onOpenFile,
   onNewEntry
 }: {
   project: Project
+  active: boolean
   /** Preview a file in the workspace rail drawer. */
   onOpenFile: (path: string) => void
   /** Create an entry in `dir` — opens the same rail, which names it inline. */
@@ -465,7 +885,11 @@ function WorkspacePanel({
   const [addMenuOpen, setAddMenuOpen] = useState(false)
   const { t } = useT()
   const { message } = App.useApp()
-  const [files, setFiles] = useState<WorkspaceFile[] | null>(null)
+  const { items, failed, refresh } = useWorkspaceFiles(project.id)
+  useEffect(() => {
+    if (active) void refresh().catch(() => {})
+  }, [active, refresh])
+  const files = items ?? (failed ? [] : null)
   const [refreshing, spin] = useSpin()
   const [currentPath, setCurrentPath] = useState('')
   const [downloadingAll, setDownloadingAll] = useState(false)
@@ -479,19 +903,6 @@ function WorkspacePanel({
       folderInputRef.current.setAttribute('directory', '')
     }
   }, [])
-
-  const loadFiles = () =>
-    api
-      .listWorkspaceFiles(project.id)
-      .then(setFiles)
-      .catch(() => setFiles([]))
-
-  useEffect(() => {
-    loadFiles()
-  }, [project.id])
-
-  // Re-fetch when another component uploads/creates files in this workspace.
-  useOnWorkspaceChanged(loadFiles)
 
   const handleUpload = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return
@@ -508,9 +919,8 @@ function WorkspacePanel({
         .catch(() => {})
     )
     await Promise.all(uploads)
-    // Broadcast: refreshes this table (own listener), the workspace rail and
-    // any chat file cards.
-    dispatchWorkspaceChanged()
+    // SSE provides the authoritative shared-list refresh after management CRUD.
+    dispatchWorkspaceChanged(undefined, project.id, false)
   }
 
   // Zip the whole workspace and download it as `<project>.zip`.
@@ -720,18 +1130,18 @@ function WorkspacePanel({
               {t.workspace.lastEdited}
               {lastEdited && formatDate(lastEdited)}
             </span>
-            <Space size={12}>
+            <Space size={12} align="center">
               <Tooltip title={t.workspace.refresh}>
-                <Button
-                  size="small"
-                  type="text"
+                <IconButton
+                  size="md"
+                  aria-label={t.workspace.refresh}
                   icon={
                     <RefreshIcon
-                      className={`h-5 w-5 ${refreshing ? 'animate-spin' : ''}`}
+                      className={`block h-5 w-5 ${refreshing ? 'animate-spin' : ''}`}
                     />
                   }
                   disabled={refreshing}
-                  onClick={() => spin(loadFiles)}
+                  onClick={() => spin(() => refresh().catch(() => {}))}
                 />
               </Tooltip>
               <Dropdown
@@ -748,14 +1158,14 @@ function WorkspacePanel({
                   />
                 </Button>
               </Dropdown>
-              <Button
+              <MsaButton
+                variant="outlined"
                 loading={downloadingAll}
-                className="shadow-none rounded-[4px]"
                 disabled={!files || files.length === 0}
                 onClick={handleDownloadAll}
               >
                 {t.workspace.downloadAll}
-              </Button>
+              </MsaButton>
             </Space>
           </div>
 
@@ -872,7 +1282,16 @@ function WorkspacePanel({
                         {t.workspace.download}
                       </button>
                       <Popconfirm
-                        title={`${t.workspace.deleteConfirm}${record.kind === 'folder' ? t.workspace.folderLabel : t.workspace.fileLabel} ${record.path.slice(currentPath.length)}?`}
+                        title={t.workspace.deleteConfirm
+                          .replace(
+                            '{type}',
+                            record.kind === 'folder'
+                              ? t.workspace.folderLabel
+                              : t.workspace.fileLabel
+                          )
+                          .replace('{name}', () =>
+                            record.path.slice(currentPath.length)
+                          )}
                         onConfirm={async () => {
                           if (record.kind === 'folder') {
                             // Delete all files under this folder
@@ -893,7 +1312,7 @@ function WorkspacePanel({
                           await api
                             .deleteWorkspaceFile(project.id, record.path)
                             .catch(() => {})
-                          dispatchWorkspaceChanged()
+                          dispatchWorkspaceChanged(undefined, project.id, false)
                         }}
                         okText={t.workspace.delete}
                         cancelText={t.workspace.cancel}
@@ -917,18 +1336,18 @@ function WorkspacePanel({
           {/* Info bar */}
           <div className="flex shrink-0 items-center justify-between px-5 py-3.5 bg-msa-fill-2 border-b border-msa-line-1">
             <span className="text-sm text-msa-text-3" />
-            <Space size={12}>
+            <Space size={12} align="center">
               <Tooltip title={t.workspace.refresh}>
-                <Button
-                  size="small"
-                  type="text"
+                <IconButton
+                  size="md"
+                  aria-label={t.workspace.refresh}
                   icon={
                     <RefreshIcon
-                      className={`h-5 w-5 ${refreshing ? 'animate-spin' : ''}`}
+                      className={`block h-5 w-5 ${refreshing ? 'animate-spin' : ''}`}
                     />
                   }
                   disabled={refreshing}
-                  onClick={() => spin(loadFiles)}
+                  onClick={() => spin(() => refresh().catch(() => {}))}
                 />
               </Tooltip>
               <Dropdown

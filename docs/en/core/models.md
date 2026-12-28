@@ -4,7 +4,7 @@ A model ID selects the model, a provider defines the connection, and a protocol 
 
 ## Registered providers
 
-These entries come from the current `ProviderRegistry`. Use model IDs actually served by your endpoint.
+These entries come from `ProviderRegistry` with the bundled catalog. Use model IDs actually served by your endpoint.
 
 | service | Key environment variables | Default endpoint |
 | --- | --- | --- |
@@ -56,6 +56,10 @@ In the Provider router, `llm.protocol` can select `openai` or `anthropic`; the w
 - Generation parameters depend on the protocol/service. Unknown parameters may be filtered; do not copy another provider's entire parameter set.
 - Caching, reasoning budgets, continuation, and rate limiting differ. Anthropic protocol support does not imply that every caching control is implemented.
 - For 401/403, check keys/access; for 404, URL/model ID; for 400, parameters, tools, and content types; for timeouts, connectivity and budgets.
+
+The Beijing `dashscope` endpoint maps to `alibaba-cn` in models.dev. For reviewed models on the official ModelScope endpoint, MS-Agent prefers Beijing catalog entries for context limits, reasoning, modalities and tools. Verified gateway limits take precedence. Documented fallbacks apply only to ModelScope. Unmapped models keep their native records. Requests and pricing retain ModelScope IDs, URLs, credentials and prices. When input limits depend on thinking mode, `auto` uses the service default for budgeting.
+
+For ModelScope and Beijing Model Studio models with known thinking options, the WebUI lists only supported settings. The SDK raises `ValueError` before sending an unsupported `reasoning_effort`. Qwen3.5-27B offers `auto`, `off` and `on`. Qwen3.8-27B offers `auto`, `off`, `low`, `medium` and `xhigh`. When restoring a conversation or loading model defaults, the WebUI uses `auto` for retired options and preserves supported choices.
 
 ## Usage and cost
 

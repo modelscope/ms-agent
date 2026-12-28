@@ -1,4 +1,5 @@
 """Exercise optional authentication through the real app, routes and storage."""
+import logging
 import time
 from unittest.mock import patch
 
@@ -24,6 +25,14 @@ def client(monkeypatch):
 
 def login(client, **kwargs):
     return client.post("/api/auth/login", json={"username": "admin", "password": PASSWORD}, **kwargs)
+
+
+def test_access_log_omits_query_but_keeps_route_and_status(client, caplog):
+    logger = logging.getLogger("uvicorn.access")
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        logger.info('%s - "%s %s HTTP/%s" %d', "client", "GET",
+                    "/api/sessions?project_id=private&agent_token=fixture", "1.1", 401)
+    assert caplog.messages[-1] == 'client - "GET /api/sessions HTTP/1.1" 401'
 
 
 def test_disabled_by_default_preserves_existing_api(monkeypatch):

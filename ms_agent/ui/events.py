@@ -283,6 +283,17 @@ class ContextCompacted(AgentEvent):
 
 
 @dataclass(frozen=True)
+class ContextCompactionStatus(AgentEvent):
+    """A live attempt. Successful commits retain the ContextCompacted event."""
+    EVENT_TYPE: ClassVar[str] = 'context_compaction_status'
+    operation_id: str = ''
+    trigger: str = 'auto'
+    status: str = 'running'
+    reason: str = ''
+    started_at_ms: int = 0
+
+
+@dataclass(frozen=True)
 class ContextUpdated(AgentEvent):
     """Current input estimate and limits; no token calculation in interfaces."""
     EVENT_TYPE: ClassVar[str] = 'context_updated'

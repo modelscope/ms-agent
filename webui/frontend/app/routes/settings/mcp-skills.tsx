@@ -1,12 +1,16 @@
 import { Dropdown, Tabs } from 'antd'
 import { useState } from 'react'
-import { useSearchParams } from 'react-router'
+import { useSearchParams, type ShouldRevalidateFunctionArgs } from 'react-router'
+import { api, orThrow } from '~/lib/api'
+import type { Scope } from '~/lib/types'
+import { loadResourceSnapshot } from '~/lib/resources'
 import './mcp-skills.css'
 import McpIcon from '~/assets/icons/mcp.svg?react'
 import SkillIcon from '~/assets/icons/skill.svg?react'
 import { MsaButton } from '~/components/common/MsaButton'
 import { McpsPanel } from '~/components/resources/McpsPanel'
 import { SkillsPanel } from '~/components/resources/SkillsPanel'
+import { SkillUpdateMenu } from '~/components/resources/SkillCollection'
 import { useT } from '~/lib/i18n'
 import { metaDict, pageTitle } from '~/lib/pageTitle'
 import type { Route } from './+types/mcp-skills'
@@ -18,6 +22,36 @@ type SkillImportSource = 'local' | 'link' | null
 export function meta({ matches }: Route.MetaArgs) {
   const t = metaDict(matches)
   return [{ title: pageTitle(t, t.settings.navMcpSkills, t.settings.title) }]
+}
+
+export async function loader({ request }: Route.LoaderArgs) {
+  const search = new URL(request.url).searchParams
+  const scope: Scope = search.get('tab') === 'skills'
+    ? 'global' : (search.get('scope') ?? 'global') as Scope
+  return search.get('tab') === 'skills'
+    ? { scope, skills: await orThrow(api.listSkills(scope)) }
+    : { scope, mcps: await orThrow(api.listMcps(scope)) }
+}
+
+export function clientLoader({ request, serverLoader }: Route.ClientLoaderArgs) {
+  const search = new URL(request.url).searchParams
+  return loadResourceSnapshot(serverLoader, [{
+    kind: search.get('tab') === 'skills' ? 'skills' : 'mcps',
+    scope: search.get('tab') === 'skills'
+      ? 'global' : (search.get('scope') ?? 'global') as Scope
+  }])
+}
+
+export function shouldRevalidate({
+  currentUrl,
+  nextUrl,
+  formMethod,
+  defaultShouldRevalidate
+}: ShouldRevalidateFunctionArgs) {
+  if ((!formMethod || formMethod === 'GET')
+    && currentUrl.pathname === nextUrl.pathname
+    && currentUrl.search !== nextUrl.search) return false
+  return defaultShouldRevalidate
 }
 
 export default function SettingsMcpSkills() {
@@ -61,32 +95,35 @@ export default function SettingsMcpSkills() {
         </MsaButton>
       </>
     ) : (
-      <Dropdown
-        trigger={['click']}
-        menu={{
-          items: [
-            {
-              key: 'link',
-              label: t.skillManagement.fromLink,
-              onClick: () => setSkillImporting('link')
-            },
-            {
-              key: 'local',
-              label: t.skillManagement.fromLocal,
-              onClick: () => setSkillImporting('local')
-            }
-          ]
-        }}
-      >
-        <MsaButton
-          variant="primary"
-          key="add-skill"
-          className="rounded-[12px] text-[13px]"
-          icon={<AddIcon className="h-5 w-5" />}
+      <>
+        <SkillUpdateMenu scope="global" />
+        <Dropdown
+          trigger={['hover', 'click']}
+          menu={{
+            items: [
+              {
+                key: 'link',
+                label: t.skillManagement.fromLink,
+                onClick: () => setSkillImporting('link')
+              },
+              {
+                key: 'local',
+                label: t.skillManagement.fromLocal,
+                onClick: () => setSkillImporting('local')
+              }
+            ]
+          }}
         >
-          {t.resources.addSkill}
-        </MsaButton>
-      </Dropdown>
+          <MsaButton
+            variant="primary"
+            key="add-skill"
+            className="rounded-[12px] text-[13px]"
+            icon={<AddIcon className="h-5 w-5" />}
+          >
+            {t.resources.addSkill}
+          </MsaButton>
+        </Dropdown>
+      </>
     )
 
   // Desktop / wide enough: the action buttons sit on the tab bar's extra slot

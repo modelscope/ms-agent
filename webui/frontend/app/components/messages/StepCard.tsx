@@ -3,6 +3,7 @@ import { FileTypeIcon } from '~/components/common/FileCard'
 import { useT } from '~/lib/i18n'
 import { useFileExists } from '~/lib/workspaceFiles'
 import { InlineCode, stepTitleLine } from './InlineCode'
+import { CompactionStatus } from './CompactionStatus'
 import { CollapsibleRows } from './CollapsibleRows'
 import { faviconOf, parseWebSearchResults } from './searchResults'
 import { deniedNote } from './authOutcome'
@@ -19,6 +20,7 @@ import SearchIcon from '~/assets/icons/search.svg?react'
 import MemoryIcon from '~/assets/icons/memory.svg?react'
 import JumpIcon from '~/assets/icons/jump.svg?react'
 import GlobeIcon from '~/assets/icons/globe.svg?react'
+import InvokeIcon from '~/assets/icons/invoke.svg?react'
 
 /** File step card ("modified: x" / "read: x") with LIVE existence: a webui
  * rename/delete flips it to the disabled "deleted" card immediately (via the
@@ -40,14 +42,14 @@ function FileStepCard({
   if (!exists) {
     return (
       <StepCardShell icon={icon} disabled note={t.home.fileDeleted}>
-        <span className="align-middle">{label}：</span>
+        <span className="align-middle">{label}{t.common.colon}</span>
         <InlineCode>{path}</InlineCode>
       </StepCardShell>
     )
   }
   return (
     <StepCardShell icon={icon} onClick={onOpen}>
-      <span className="align-middle">{label}：</span>
+      <span className="align-middle">{label}{t.common.colon}</span>
       <InlineCode>{path}</InlineCode>
     </StepCardShell>
   )
@@ -80,7 +82,7 @@ function MultiFileRow({
           exists ? '!text-msa-text-1' : '!text-msa-text-3'
         }`}
       >
-        <span className="align-middle">{label}：</span>
+        <span className="align-middle">{label}{t.common.colon}</span>
         <InlineCode>{path}</InlineCode>
       </Typography.Text>
     </>
@@ -166,35 +168,22 @@ export function StepCard({
   const running = meta.status === 'running'
 
   if (meta.status === 'skipped') {
-    return <button type="button" onClick={open}
-      className="flex min-h-9 items-center gap-2 text-left text-xs text-msa-text-3">
-      <span>{String(meta.tool ?? step.kind)}</span>
-      <span>· {t.followUp.skipped}</span>
-    </button>
+    return (
+      <StepCardShell
+        icon={<InvokeIcon className="h-5 w-5" />}
+        onClick={open}
+        nonInteractive={!onOpenStep}
+        note={t.followUp.skipped}
+        noteTone="muted"
+      >
+        <InlineCode>{String(meta.tool ?? step.kind)}</InlineCode>
+      </StepCardShell>
+    )
   }
 
   switch (step.kind) {
-    case 'context_compaction': {
-      const before = meta.before_tokens
-      const after = meta.after_tokens
-      const hasUsage =
-        typeof before === 'number' && Number.isSafeInteger(before) && before > 0 &&
-        typeof after === 'number' && Number.isSafeInteger(after) && after >= 0
-      return (
-        <div className="text-xs leading-5 text-msa-text-3">
-          {t.chat.contextCompacted}
-          {meta.trigger === 'manual' || meta.trigger === 'slash' ? ` · ${t.context.manual}` : meta.trigger === 'auto' ? ` · ${t.context.automatic}` : ''}
-          {hasUsage ? (
-            <span className="ml-2 tabular-nums">
-              {t.chat.contextCompactedTokens
-                .replace('{before}', String(before))
-                .replace('{after}', String(after))}
-            </span>
-          ) : null}
-          {meta.memory_status === 'failed' && <div>{t.context.memoryFailed}</div>}
-        </div>
-      )
-    }
+    case 'context_compaction':
+      return <CompactionStatus meta={meta} />
     case 'terminal':
       return (
         <TerminalStepCard step={step} onOpenStep={onOpenStep} isLast={isLast} />
@@ -214,7 +203,7 @@ export function StepCard({
       // Always rendered, in every state. Unlike an approved authorization there
       // is no neighbouring tool card that repeats the information: the ask tool
       // renders none, and the answers went only to the model.
-      return <QuestionStepCard key={String(meta.call_id ?? meta.request_id ?? '')} step={step} isLast={isLast} />
+      return <QuestionStepCard key={String(meta.call_id ?? meta.request_id ?? '')} step={step} />
     case 'tool_call':
       return (
         <ToolCallStepCard step={step} onOpenStep={onOpenStep} isLast={isLast} />

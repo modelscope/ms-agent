@@ -22,9 +22,9 @@ META = {'limit': {'context': 100000, 'input': 90000, 'output': 64000},
 
 def test_budget_default_and_explicit_limits():
     assert resolve_context_budget({}, metadata={}) == {
-        'context_limit': 128000, 'model_context_limit': None,
-        'input_limit': 119808, 'output_reserve': 8192,
-        'compression_threshold': 108800, 'compression_ratio': 0.85}
+        'context_limit': 200000, 'model_context_limit': None,
+        'input_limit': 191808, 'output_reserve': 8192,
+        'compression_threshold': 170000, 'compression_ratio': 0.85}
     budget = resolve_context_budget({}, metadata=META)
     assert budget['output_reserve'] == 8192  # NOT the catalog's 64k max output
     assert budget['input_limit'] == 90000
@@ -38,7 +38,8 @@ def test_budget_default_and_explicit_limits():
     assert budget['output_reserve'] == 24000
 
 
-@pytest.mark.parametrize('reserve,expected', [(0, 90000), (1000, 90000), (30000, 70000)])
+@pytest.mark.parametrize('reserve,expected', [
+    (0, 90000), (1000, 90000), (30000, 70000), (100000, 85000)])
 def test_explicit_legacy_reserve_never_crosses_hard_cap(reserve, expected):
     budget = resolve_context_budget({'session_log': {'reserved_buffer': reserve}}, metadata=META)
     assert budget['compression_threshold'] == expected
@@ -153,8 +154,8 @@ def test_actual_catalog_tier_does_not_raise_price_before_its_threshold():
     from ms_agent.llm.model_catalog import get_model
 
     model = get_model('openai', 'gpt-5.6-sol')
-    assert estimate_cost(model, {'prompt_tokens': 250000})['price']['input'] == 4
-    assert estimate_cost(model, {'prompt_tokens': 272001})['price']['input'] == 8
+    assert estimate_cost(model, {'prompt_tokens': 250000})['price']['input'] == 5
+    assert estimate_cost(model, {'prompt_tokens': 272001})['price']['input'] == 10
 
 
 def test_continued_records_price_individually_and_never_leak_wire():
@@ -392,3 +393,42 @@ def test_interrupted_stream_keeps_observed_usage_in_journal(tmp_path):
     assert records[0]['usage_status'] == 'partial'
     assert records[0]['usage']['prompt_tokens'] == 30
     assert records[0]['cost']['total'] is None
+
+
+def test_dynamic_output_respects_room_and_native_overrides():
+    from ms_agent.llm.context_budget import request_output, runtime_budget
+
+    metadata = {'limit': {'context': 1_000_000, 'output': 393_216}}
+    with patch('ms_agent.llm.context_budget.resolve_model_metadata', return_value=metadata):
+        budget = runtime_budget({})
+        assert request_output({}, budget, 11_000) == {'max_tokens': 393_216}
+        assert request_output({}, budget, 980_000) == {'max_tokens': 10_000}
+        cfg = {'generation_config': {'extra_body': {'max_completion_tokens': 123}}}
+        assert request_output(cfg, runtime_budget(cfg), 1000) == {}
+
+
+def test_missing_output_limit_respects_window_and_server_defaults():
+    from ms_agent.llm.context_budget import request_output, runtime_budget
+
+    cfg = {'llm': {'service': 'custom', 'model': 'unlisted', 'base_url': 'https://one.invalid'}}
+    assert request_output(cfg, runtime_budget(cfg), 1000) == {}
+    cfg['llm']['context_limit'] = 100000
+    budget = runtime_budget(cfg)
+    assert budget['output_reserve'] == 8192
+    assert request_output(cfg, budget, 1000) == {'max_tokens': 32000}
+    assert request_output(cfg, budget, 89000) == {'max_tokens': 10000}
+
+
+def test_unknown_window_uses_only_explicit_provider_limit_for_same_deployment():
+    from ms_agent.llm.context_budget import provider_overflow, runtime_budget
+
+    error = ValueError("This model's maximum context length is 32,768 tokens.")
+    error.status_code = 400
+    limit = provider_overflow(error)
+    assert limit == 32768
+    assert provider_overflow(ValueError('Error code: 400 - max_tokens must be <= 1024')) is None
+    cfg = {'llm': {'service': 'custom', 'model': 'unlisted', 'base_url': 'https://one.invalid'}}
+    observation = runtime_budget(cfg)['context_identity'], limit
+    assert runtime_budget(cfg, observation)['context_limit'] == 32768
+    cfg['llm']['base_url'] = 'https://two.invalid'
+    assert runtime_budget(cfg, observation)['estimated_limit']

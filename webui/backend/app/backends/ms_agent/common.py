@@ -93,31 +93,30 @@ def _title_from_text(text: str) -> str:
     return text.strip().splitlines()[0][:40] if text and text.strip() else ""
 
 
-def _first_user_line(project, session) -> str:
-    """Cheap: first line of the first user message in the session log."""
+def _first_user_title(lines) -> str:
+    """Read the original title even in legacy logs without sequence numbers."""
     import json
 
+    for line in lines:
+        try:
+            msg = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(msg, dict) and msg.get("role") == "user" and msg.get("content"):
+            return _title_from_text(_message_text(msg["content"]))
+    return ""
+
+
+def _first_user_line(project, session) -> str:
     from ms_agent.project.paths import global_projects_root
 
     path = (global_projects_root() / project.id / "sessions" / session.id
             / f"{session.session_key}.jsonl")
-    if not path.exists():
-        return ""
     try:
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if msg.get("role") == "user" and msg.get("content"):
-                    # flatten, not str(): a block list would become a Python
-                    # repr and that repr is what gets PERSISTED as the session
-                    # name, visible in the sidebar forever.
-                    return _title_from_text(_message_text(msg["content"]))
+        with path.open("rb") as stream:
+            return _first_user_title(stream)
     except OSError:
         return ""
-    return ""
 
 
 def autoname_session(project, session, text: str | None = None):

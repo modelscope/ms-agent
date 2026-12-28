@@ -1,4 +1,3 @@
-import json
 import pytest
 from ms_agent.config.skills_manager import SkillsConfigManager
 
@@ -70,6 +69,21 @@ class TestSkillsConfigManager:
         global_data = mgr.load_global()
         assert global_data == {}
 
+    def test_skill_reads_respect_project_layout(self, mgr, tmp_path):
+        from ms_agent.skill.management.usage import SkillUseLease, skill_scope_read
+
+        project = tmp_path / 'project'
+        legacy = project / '.ms-agent'
+        with skill_scope_read(mgr, str(project)):
+            assert not legacy.exists()
+        with SkillUseLease(manager=mgr, project_path=str(project)) as lease:
+            assert project / '.ms_agent/skills' in lease.trees
+            assert not legacy.exists()
+
+        (legacy / 'skills').mkdir(parents=True)
+        with SkillUseLease(manager=mgr, project_path=str(project)) as lease:
+            assert legacy / 'skills' in lease.trees
+
     def test_project_scope_requires_path(self, mgr):
         with pytest.raises(ValueError, match='project_path'):
             mgr.set_skill_enabled('x', False, scope='project')
@@ -138,6 +152,59 @@ class TestSkillsConfigManager:
     def test_remove_imported_rejects_non_managed(self, mgr):
         with pytest.raises(FileNotFoundError, match='not a managed skill'):
             mgr.remove_imported('ghost')
+
+    @pytest.mark.parametrize('layout', ['global', 'project', 'legacy'])
+    @pytest.mark.parametrize('operation', ['import', 'remove'])
+    @pytest.mark.parametrize('alias_kind', ['state', 'readers'])
+    def test_mutations_preserve_lease_after_bookkeeping_retarget(
+            self, mgr, tmp_path, layout, operation, alias_kind):
+        import os
+        from ms_agent.skill.management import SkillManagementError, SkillUseLease
+
+        project = tmp_path / 'project'
+        project.mkdir()
+        scope = 'global' if layout == 'global' else 'project'
+        options = {'scope': scope, 'project_path': str(project)}
+        if layout == 'legacy':
+            (project / '.ms-agent/skills').mkdir(parents=True)
+        source = tmp_path / 'pack/demo'
+        source.mkdir(parents=True)
+        (source / 'SKILL.md').write_text('original')
+        mgr.import_from_path(str(source), **options)
+        tree = (mgr.global_skills_tree() if scope == 'global' else
+                mgr.project_skills_tree(str(project)))
+        target = tree / 'demo/SKILL.md'
+        state = tree.parent / 'skill-state'
+        alias = state if alias_kind == 'state' else state / 'readers'
+        first = tmp_path / 'first-state'
+        second = tmp_path / 'second-state'
+        if alias.exists():
+            alias.rename(first)
+        else:
+            first.mkdir()
+        second.mkdir()
+        alias.symlink_to(first, target_is_directory=True)
+        with SkillUseLease([tree]) as lease:
+            path, fd = lease.files[0]
+            alias.unlink()
+            alias.symlink_to(second, target_is_directory=True)
+            (source / 'SKILL.md').write_text('replacement')
+            with pytest.raises(SkillManagementError) as error:
+                if operation == 'import':
+                    mgr.import_from_path(str(source), **options)
+                else:
+                    mgr.remove_imported('demo', **options)
+            assert error.value.code == 'SKILL_BUSY'
+            assert target.read_text() == 'original'
+            assert path.read_bytes() == b'1'
+            assert os.fstat(fd).st_ino == path.stat().st_ino
+        assert not path.exists()
+        if operation == 'import':
+            mgr.import_from_path(str(source), **options)
+            assert target.read_text() == 'replacement'
+        else:
+            mgr.remove_imported('demo', **options)
+            assert not target.exists()
 
     def test_import_from_path_missing_raises(self, mgr, tmp_path):
         with pytest.raises(FileNotFoundError):

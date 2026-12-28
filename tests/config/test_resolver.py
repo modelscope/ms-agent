@@ -50,6 +50,7 @@ class TestConfigResolver:
 
     def test_global_settings_applied(self, global_dir, tmp_path):
         settings = {
+            'compaction': {'summary_max_tokens': 256},
             'llm': {
                 'provider': 'openai',
                 'model': 'gpt-4.1',
@@ -62,6 +63,7 @@ class TestConfigResolver:
         config = resolver.resolve()
         assert config.llm.service == 'openai'
         assert config.llm.model == 'gpt-4.1'
+        assert config.compaction.summary_max_tokens == 256
 
     def test_agent_config_overrides_global(self, global_dir, tmp_path):
         settings = {'llm': {'provider': 'openai', 'model': 'gpt-4'}}

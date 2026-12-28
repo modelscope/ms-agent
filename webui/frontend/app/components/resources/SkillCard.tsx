@@ -10,6 +10,9 @@ interface SkillCardProps {
   skill: Skill
   onToggle: (v: boolean) => void
   onView?: () => void
+  onUpdate?: () => void
+  onLink?: () => void
+  onRestore?: () => void
   onRemove?: () => void
 }
 
@@ -17,6 +20,9 @@ export function SkillCard({
   skill,
   onToggle,
   onView,
+  onUpdate,
+  onLink,
+  onRestore,
   onRemove
 }: SkillCardProps) {
   const { t } = useT()
@@ -35,6 +41,12 @@ export function SkillCard({
     items: [
       ...(onView
         ? [{ key: 'view', label: t.skillDetail.title, onClick: onView }]
+        : []),
+      ...(onLink && skill.capabilities?.can_link
+        ? [{ key: 'link', label: t.skillManagement.linkSource, onClick: onLink }]
+        : []),
+      ...(onRestore && skill.capabilities?.can_restore
+        ? [{ key: 'restore', label: t.skillManagement.restore, onClick: onRestore }]
         : []),
       ...(onRemove
         ? [
@@ -66,11 +78,17 @@ export function SkillCard({
         }
       }}
     >
-      <div className="flex items-center justify-between gap-2">
-        <span className="truncate text-sm font-medium text-msa-text-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-0 flex-1 truncate text-sm font-medium text-msa-text-1">
           {skill.name}
         </span>
-        <span onClick={(e) => e.stopPropagation()}>
+        <span className="flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2" onClick={(e) => e.stopPropagation()}>
+          <SkillStatusTags skill={skill} showAvailable={!onUpdate} />
+          {skill.update?.remote_status === 'available' && onUpdate && (
+            <Button type="link" size="small" onClick={onUpdate}>
+              {t.skillManagement.update}
+            </Button>
+          )}
           <MsaSwitch
             checked={skill.enabled}
             onChange={onToggle}
@@ -100,7 +118,7 @@ export function SkillCard({
             okText={t.resources.remove}
             okButtonProps={{ danger: true }}
           >
-            <Dropdown menu={menu} trigger={['click']} placement="bottomRight">
+            <Dropdown menu={menu} trigger={['hover', 'click']} placement="bottomRight">
               <Button
                 aria-label={t.resources.more}
                 size="small"
@@ -112,25 +130,33 @@ export function SkillCard({
           </Popconfirm>
         </span>
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className="text-msa-text-3">
-          {skill.installation?.source.provider === 'github'
-            ? 'GitHub'
-            : skill.installation?.source.provider === 'modelscope'
-              ? 'ModelScope'
-              : ''}
-        </span>
-        <span className="text-msa-text-2">
-          {skill.update?.remote_status === 'available'
-            ? t.skillManagement.available
-            : skill.update?.remote_status === 'failed'
-              ? t.skillManagement.checkFailed
-              : ''}
-          {skill.update?.local_status === 'modified'
-            ? `${skill.update?.remote_status === 'available' ? ' · ' : ''}${t.skillManagement.modified}`
-            : ''}
-        </span>
-      </div>
     </div>
   )
+}
+
+export function SkillStatusTags({ skill, showAvailable = true }: { skill: Skill; showAvailable?: boolean }) {
+  const { t } = useT()
+  const statuses = [
+    skill.update?.remote_status === 'available' && showAvailable && {
+      label: t.skillManagement.available,
+      background: 'bg-msa-fill-2',
+      dot: 'bg-msa-deco-green2'
+    },
+    skill.update?.remote_status === 'failed' && {
+      label: t.skillManagement.checkFailed,
+      background: 'bg-msa-fill-2',
+      dot: 'bg-msa-deco-red'
+    },
+    skill.update?.local_status === 'modified' && {
+      label: t.skillManagement.modified,
+      background: 'bg-msa-fill-warning/60',
+      dot: 'bg-msa-deco-yellow'
+    }
+  ]
+  return <>{statuses.map(status => status && (
+    <span key={status.label} className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 text-xs font-normal text-msa-text-3/90 ${status.background}`}>
+      <span aria-hidden="true" className={`size-1.5 shrink-0 rounded-full opacity-70 ${status.dot}`} />
+      {status.label}
+    </span>
+  ))}</>
 }

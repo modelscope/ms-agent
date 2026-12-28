@@ -22,6 +22,7 @@ import {
   type SessionExportFormat
 } from '~/lib/download'
 import { useT } from '~/lib/i18n'
+import { sessionTitle } from '~/lib/pageTitle'
 import { usePresence } from '~/lib/presenceContext'
 import { useUrlPath } from '~/lib/useUrlPath'
 import type { Project, Session, Skill } from '~/lib/types'
@@ -36,6 +37,8 @@ import NewProjectIcon from '~/assets/icons/new-project.svg?react'
 import MoreIcon from '~/assets/icons/more.svg?react'
 import ExpandIcon from '~/assets/icons/expand.svg?react'
 import GithubIcon from '~/assets/icons/github.svg?react'
+import WaitingIcon from '~/assets/icons/task-waiting.svg?react'
+import PausedIcon from '~/assets/icons/task-paused.svg?react'
 
 const REPO_URL = 'https://github.com/modelscope/ms-agent'
 
@@ -462,6 +465,7 @@ function ProjectRowActions({
 
   const handleDeleteProject = () => {
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.sidebar.deleteProject,
       content: t.sidebar.confirmDeleteProject,
       okText: t.sidebar.confirmOk,
@@ -678,6 +682,8 @@ function CollapsedProjectGroup({
   )
   const isProjectPage =
     location.pathname.replace(/\/+$/, '') === `/projects/${project.id}`
+  const isProjectSelected = isProjectPage ||
+    location.pathname.replace(/\/+$/, '') === `/projects/${project.id}/new`
   const [open, setOpen] = useState(isActiveProject)
   // Only while the group hides its rows — same rule as the expanded sidebar.
   const hasUnread = !open && sessions.some((s) => s.unread)
@@ -691,7 +697,7 @@ function CollapsedProjectGroup({
           had no way into a project's own page at all. */}
       <div
         className={`group flex cursor-pointer items-center gap-2 h-10 rounded-md px-2 transition-colors hover:bg-msa-fill-2 ${
-          isProjectPage ? 'bg-msa-fill-2' : ''
+          isProjectSelected ? 'bg-msa-fill-2' : ''
         }`}
         onClick={() => setOpen(!open)}
       >
@@ -810,19 +816,17 @@ function ProjectGroup({
   const visibleSessions = sessions
 
   const projectName = project.name
-  // EXACTLY this project's own detail page — not one of its sessions, not its
-  // "new chat" route. Only this pins the row's highlight and its two actions;
-  // `isActiveProject` (any descendant route) still colors the name and keeps the
-  // group expanded, which is the "you are inside this project" cue.
   const isProjectPage =
     location.pathname.replace(/\/+$/, '') === `/projects/${project.id}`
+  const isProjectSelected = isProjectPage ||
+    location.pathname.replace(/\/+$/, '') === `/projects/${project.id}/new`
 
   return (
     <div>
       {/* Project header row. `gap-2` after the 16px chevron puts the name on
           32px — the same line as SessionItem's `pl-8` title. */}
       <div
-        className={`group flex cursor-pointer items-center gap-2 h-10 rounded-lg px-2 transition-colors hover:bg-msa-fill-2 ${isProjectPage ? 'bg-msa-fill-2' : ''}`}
+        className={`group flex cursor-pointer items-center gap-2 h-10 rounded-lg px-2 transition-colors hover:bg-msa-fill-2 ${isProjectSelected ? 'bg-msa-fill-2' : ''}`}
         onClick={() => setOpen(!open)}
       >
         {/* Chevron */}
@@ -923,7 +927,10 @@ function SessionItem({
   const navigate = useNavigate()
   const location = useLocation()
   const revalidator = useRevalidator()
-  const { running, seeded } = usePresence()
+  const { running, pending, waiting, seeded } = usePresence()
+  const pendingStatus = session.id in pending ? pending[session.id] : session.pending_status
+  const waitingStatus = session.id in waiting ? waiting[session.id] : !seeded ? session.waiting_status : null
+  const waitingLabel = waitingStatus === 'question' ? t.chat.questionWaiting : t.chat.authWaiting
   // Presence is the authority once it has answered; `session.running` is only a
   // loader snapshot, covering the frames before the first heartbeat lands so a
   // genuinely running row doesn't have to wait a round-trip for its spinner.
@@ -933,10 +940,11 @@ function SessionItem({
   const isRunning = running.has(session.id) || (!seeded && !!session.running)
   const [renameOpen, setRenameOpen] = useState(false)
   const [renameValue, setRenameValue] = useState('')
+  const displayTitle = sessionTitle(t, session)
 
   const handleRename = async () => {
     const title = renameValue.trim()
-    if (!title || title === session.title) {
+    if (!title || title === displayTitle) {
       setRenameOpen(false)
       return
     }
@@ -951,6 +959,7 @@ function SessionItem({
 
   const handleDeleteSession = () => {
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.sidebar.deleteSession,
       content: t.sidebar.confirmDeleteSession,
       okText: t.sidebar.confirmOk,
@@ -1012,7 +1021,7 @@ function SessionItem({
         key: 'rename',
         label: t.sidebar.renameSession,
         onClick: () => {
-          setRenameValue(session.title)
+          setRenameValue(displayTitle)
           setRenameOpen(true)
         }
       },
@@ -1063,7 +1072,7 @@ function SessionItem({
             ? 'bg-msa-fill-2 font-medium text-msa-text-1'
             : 'text-msa-text-2 hover:bg-msa-fill-2'
         }`}
-        title={session.title}
+        title={displayTitle}
       >
         {/* Title and indicator travel together, trailing the text the way the
             project row's count badge does. `flex-1` belongs to this wrapper and
@@ -1072,8 +1081,14 @@ function SessionItem({
             refers to. The wrapper still absorbs the same slack, so the more-menu
             stays pinned right. */}
         <span className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="min-w-0 truncate">{session.title}</span>
-          {isRunning ? (
+          <span className="min-w-0 truncate">{displayTitle}</span>
+          {isRunning && waitingStatus ? (
+            <Tooltip title={waitingLabel}>
+              <span role="img" aria-label={waitingLabel} className="flex h-4 w-4 shrink-0 items-center justify-center text-msa-deco-yellow">
+                <WaitingIcon aria-hidden className="h-4 w-4" />
+              </span>
+            </Tooltip>
+          ) : isRunning ? (
             <span
               role="img"
               aria-label={t.chat.authExecuting}
@@ -1092,6 +1107,19 @@ function SessionItem({
           ) : session.unread ? (
             <UnreadDot spinnerSlot label={t.sidebar.unreadSession} />
           ) : null}
+          {pendingStatus && (
+            <Tooltip title={pendingStatus === 'paused' ? t.followUp.paused : t.followUp.pendingTitle}>
+              <span
+                role="img"
+                aria-label={pendingStatus === 'paused' ? t.followUp.paused : t.followUp.pendingTitle}
+                className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center ${
+                  pendingStatus === 'paused' ? 'text-msa-deco-yellow' : 'text-msa-text-brand1'
+                }`}
+              >
+                {pendingStatus === 'paused' ? <PausedIcon className="h-4 w-4" /> : <WaitingIcon className="h-4 w-4" />}
+              </span>
+            </Tooltip>
+          )}
         </span>
         {/* More menu — hover-triggered, hence no tooltip (it would sit on top of
             the menu); the label lives on `aria-label` instead. The wrapper keeps

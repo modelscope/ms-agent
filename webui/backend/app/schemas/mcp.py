@@ -45,6 +45,7 @@ class McpReplace(BaseModel):
 
     scope: str
     servers: list[McpCreate] = Field(default_factory=list)
+    expected_servers: list[McpCreate] | None = None
 
 
 class McpUpdate(BaseModel):

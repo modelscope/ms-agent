@@ -31,14 +31,22 @@ if hasattr(os, 'register_at_fork'):
 
 
 @contextmanager
-def file_lock(resource: str | Path, timeout: float = 10):
-    """Lock a stable sidecar, not the inode replaced by an atomic write.
-
-    Callers locking multiple resources must use a consistent order. Lock files
-    stay in place on release; deleting them would split cooperating writers.
-    """
+def file_lock(resource: str | Path, timeout: float = 10, *,
+              directory: bool = False):
+    """Lock stable roots by identity or replaceable resources by pathname."""
     path = Path(resource).expanduser().resolve()
-    key = os.path.normcase(str(path))
+    if directory:
+        if not path.is_dir():
+            raise NotADirectoryError(f'Not a directory: {path}')
+        info = path.stat()
+        key = f'directory:{info.st_dev}:{info.st_ino}'
+        # POSIX can lock the directory itself, even on a read-only mount.
+        # Windows byte-range locking requires a separate writable file.
+        lock_dir = (Path.home() / '.cache' / 'ms-agent' / 'workspace-locks'
+                    if os.name == 'nt' else None)
+    else:
+        key = os.path.normcase(str(path))
+        lock_dir = path.parent / '.locks'
     with _guard:
         lock = _locks.setdefault(key, threading.RLock())
     deadline = time.monotonic() + timeout
@@ -51,13 +59,19 @@ def file_lock(resource: str | Path, timeout: float = 10):
         if key in held:
             yield
             return
-        lock_dir = path.parent / '.locks'
-        lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_path = lock_dir / (hashlib.sha256(key.encode()).hexdigest() + '.lock')
+        if lock_dir is None:
+            lock_path = path
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        else:
+            lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock_path = lock_dir / (hashlib.sha256(key.encode()).hexdigest() + '.lock')
+            flags = os.O_RDWR | os.O_CREAT
         with _guard:
-            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            fd = os.open(lock_path, flags, 0o600)
             _open_fds.add(fd)
         try:
+            if lock_dir is None and not os.path.samestat(info, os.fstat(fd)):
+                raise NotADirectoryError(f'Directory changed: {path}')
             if os.name == 'nt':
                 import msvcrt
                 if os.fstat(fd).st_size == 0:

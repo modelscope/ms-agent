@@ -32,6 +32,15 @@ def _cfg_get(config: DictConfig, field: str) -> Optional[str]:
     return value or None
 
 
+def normalize_openai_base_url(base_url: Optional[str]) -> str:
+    """The OpenAI client appends its own endpoint for chat and embeddings."""
+    url = (base_url or '').strip()
+    for suffix in ('/chat/completions/', '/chat/completions'):
+        if url.endswith(suffix):
+            return url[:-len(suffix)]
+    return url
+
+
 def is_missing_api_key_error(exc: BaseException) -> bool:
     """True when provider routing failed because no key is configured."""
     return isinstance(exc, ValueError) and 'No API key found' in str(exc)

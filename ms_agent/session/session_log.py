@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ms_agent.utils.atomic_file import atomic_write_json
+from ms_agent.utils.file_lock import file_lock
 
 
 class SessionLog:
@@ -57,7 +58,6 @@ class SessionLog:
         self._path = self._dir / f'{self.session_key}.jsonl'
         self._meta_path = self._dir / f'{self.session_key}.meta.json'
 
-        self._metadata: Optional[Dict[str, Any]] = None
         self._messages: Optional[List[Dict[str, Any]]] = None
         self._committed_boundary: int = 0
         self._seq: int = 0
@@ -160,15 +160,21 @@ class SessionLog:
 
     def get_context_operations(self) -> List[Dict[str, Any]]:
         operations = {}
-        for line in self._path.read_text(
-                encoding='utf-8', errors='replace').splitlines():
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(record,
-                          dict) and record.get('_type') == 'context_operation':
+        for record in self.records():
+            if record.get('_type') == 'context_operation' and record.get('id'):
                 operations[record['id']] = record
+            elif self._committed_window(record) and record.get('operation_id'):
+                # A crash after the window commit but before the terminal
+                # operation record must not invite a second compaction.
+                identity = record['operation_id']
+                operations[identity] = dict(
+                    id=identity,
+                    trigger=record.get('trigger', 'auto'),
+                    status='completed',
+                    before_tokens=record.get('tokens_before'),
+                    after_tokens=record.get('tokens_after'),
+                    memory_status=record.get('memory',
+                                             {}).get('status', 'skipped'))
         return list(operations.values())
 
     def record_memory_flush(self, event: Dict[str, Any]) -> None:
@@ -235,10 +241,12 @@ class SessionLog:
                 or not isinstance(window, list) or not window):
             return []
         start = record.get('window_start')
-        if not isinstance(start, int):
+        if (type(start) is not int or type(record.get('seq')) is not int
+                or start != record['seq'] + 1):
             return []
-        if any(not isinstance(m, dict) or m.get('seq') != start
-               + i or m.get('_source') != 'compaction' or not m.get('role')
+        if any(not isinstance(m, dict) or type(m.get('seq')) is not int
+               or m['seq'] != start + i or m.get('_source') != 'compaction'
+               or not isinstance(m.get('role'), str) or not m['role']
                for i, m in enumerate(window)):
             return []
         return window
@@ -405,6 +413,36 @@ class SessionLog:
         self._messages = msgs
         return msgs
 
+    def pause_context(self, identity: str) -> None:
+        """Bind a retry to real conversation rows, independent of view copies."""
+        tail = max((m.get('_origin_seq', m['seq'])
+                    for m in self.get_visible_messages()
+                    if not m.get('context_summary')),
+                   default=-1)
+        self.set_metadata_field('pending_context', {
+            'id': identity,
+            'status': 'paused',
+            'tail_seq': tail
+        })
+
+    def recover_pending_context(self) -> None:
+        """A stopped retry is safe to offer again only before new output.
+
+        Do not replay partial replies, tool calls or newer input. The owner
+        invokes this at restart or after a cancelled/failed driver exits.
+        """
+        pending = self._read_meta().get('pending_context')
+        if not pending or pending.get('status') != 'resuming':
+            return
+        advanced = any(
+            m.get('_origin_seq', m['seq']) > pending['tail_seq'] and
+            not m.get('context_summary') and not m.get('content_placeholder')
+            for m in self.get_all_messages())
+        self.set_metadata_field(
+            'pending_context', None if advanced else {
+                **pending, 'status': 'paused'
+            })
+
     def resume_pending_context(self) -> None:
         pending = self.get_metadata().get('pending_context')
         if not pending or pending.get('status') != 'paused':
@@ -412,13 +450,15 @@ class SessionLog:
         rows = self.get_all_messages()
         tail = pending['tail_seq']
         if any(
-                m.get('role') == 'user'
+                m.get('role') == 'user' and not m.get('context_summary')
                 and m.get('_origin_seq', m['seq']) > tail for m in rows):
             raise ValueError(
                 'The paused request was superseded by a newer message')
         seals = [
             m.get('_origin_seq', m['seq']) for m in rows
-            if m.get('errored') and m.get('_origin_seq', m['seq']) > tail
+            if (m.get('errored') or
+                (m.get('interrupted') and m.get('content_placeholder')))
+            and m.get('_origin_seq', m['seq']) > tail
         ]
         self._append_line({
             '_type': 'context_resume',
@@ -451,7 +491,6 @@ class SessionLog:
 
     def record_usage(self, record: Dict[str, Any]) -> None:
         """An independent append-only journal: a failed window commit cannot lose usage."""
-        from ms_agent.utils.file_lock import file_lock
         path = self._dir / f'{self.session_key}.usage.jsonl'
         payload = {
             **record, 'recorded_at': datetime.now(timezone.utc).isoformat()
@@ -648,7 +687,6 @@ class SessionLog:
 
     def invalidate_cache(self) -> None:
         """Force re-read from disk on next access."""
-        self._metadata = None
         self._messages = None
         self._records = None
         self._committed_boundary = 0
@@ -702,7 +740,10 @@ class SessionLog:
                 continue
             try:
                 record = json.loads(line)
-                s = record.get('seq', -1)
+                if not isinstance(record, dict) or type(
+                        record.get('seq')) is not int:
+                    continue
+                s = record['seq']
                 window = self._committed_window(record)
                 if window:
                     s = max(s, window[-1]['seq'])
@@ -712,47 +753,58 @@ class SessionLog:
                 continue
         self._seq = max_seq + 1
 
+    def _load_sidecar(self) -> Optional[Dict[str, Any]]:
+        try:
+            meta = json.loads(self._meta_path.read_text(encoding='utf-8'))
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        pending = meta.get('pending_context')
+        if pending is not None and (
+                not isinstance(pending, dict) or not pending.get('id')
+                or pending.get('status') not in ('resuming', 'paused')
+                or type(pending.get('tail_seq')) is not int):
+            # Never replay a request that cannot be bound to a real log tail.
+            meta['pending_context'] = None
+        return meta
+
     def _read_meta(self) -> Dict[str, Any]:
-        """Load mutable metadata from the sidecar (cached).
+        """Read current metadata, including changes made by other handles.
 
         Falls back to migrating a legacy in-log metadata header the first time
         a pre-sidecar session is opened.
         """
-        if self._metadata is not None:
-            return self._metadata
-
-        # 1. Preferred: the sidecar file.
-        if self._meta_path.exists():
-            try:
-                self._metadata = json.loads(
-                    self._meta_path.read_text(encoding='utf-8'))
-                return self._metadata
-            except (json.JSONDecodeError, OSError):
-                pass
-
-        # 2. Migration: read a legacy header from the main log, persist sidecar.
-        legacy = self._read_legacy_header()
-        if legacy is not None:
+        meta = self._load_sidecar()
+        if meta is not None:
+            return meta
+        with file_lock(self._meta_path):
+            meta = self._load_sidecar()
+            if meta is not None:
+                return meta
+            if self._meta_path.exists():
+                # Preserve a malformed sidecar for recovery before rebuilding
+                # defaults. The committed context still lives in the JSONL.
+                from uuid import uuid4
+                self._meta_path.rename(
+                    self._meta_path.with_suffix(f'.corrupt-{uuid4().hex}'))
+            legacy = self._read_legacy_header() or {}
             meta = self._default_meta(legacy.get('created_at', ''))
             for key in ('last_consolidated', 'round', 'title', 'status'):
                 if key in legacy:
                     meta[key] = legacy[key]
             self._write_meta(meta)
-            return self._metadata  # set by _write_meta
-
-        # 3. Brand new / unreadable: defaults.
-        self._metadata = self._default_meta('')
-        return self._metadata
+            return meta
 
     def _update_meta(self, key: str, value: Any) -> None:
-        meta = dict(self._read_meta())
-        meta[key] = value
-        self._write_meta(meta)
+        with file_lock(self._meta_path):
+            meta = self._read_meta()
+            meta[key] = value
+            self._write_meta(meta)
 
     def _write_meta(self, meta: Dict[str, Any]) -> None:
         """Atomically persist the sidecar (write temp + os.replace)."""
         atomic_write_json(self._meta_path, meta, fsync=True)
-        self._metadata = meta
 
     def _read_legacy_header(self) -> Optional[Dict[str, Any]]:
         """Return the first-line metadata record of the main log, if any."""
@@ -763,7 +815,8 @@ class SessionLog:
         if first_line:
             try:
                 record = json.loads(first_line)
-                if record.get('_type') == 'metadata':
+                if isinstance(record,
+                              dict) and record.get('_type') == 'metadata':
                     return record
             except json.JSONDecodeError:
                 pass

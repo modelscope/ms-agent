@@ -453,6 +453,8 @@ class ConfigResolver:
                     agent_llm['model'] = default_model
         if 'output_dir' in settings:
             agent_fields['output_dir'] = settings['output_dir']
+        if isinstance(settings.get('compaction'), dict):
+            agent_fields['compaction'] = settings['compaction']
         if 'personalization' in settings:
             p = settings['personalization']
             p_fields: Dict[str, Any] = {}

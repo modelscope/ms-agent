@@ -27,7 +27,20 @@ def transaction_lock():
 
 
 def _load() -> dict:
-    return read_json(_path())
+    data = read_json(_path())
+    # Never rewrite a malformed recovery record, even during unrelated
+    # startup migrations. Memory can be a legacy list or a settings object.
+    for name in ("projects", "memory", "pending_project_deletes"):
+        if not isinstance(data.get(name, {}), dict):
+            raise ValueError(f"Invalid {name} section in webui_meta.json")
+    for pid, saved in data.get("pending_project_deletes", {}).items():
+        if (not isinstance(saved, dict) or not isinstance(saved.get("created_at"), str)
+                or not saved["created_at"] or not isinstance(saved.get("projects", {}), dict)
+                or not isinstance(saved.get("memory", {}), (dict, list))
+                or not isinstance(data.get("projects", {}).get(pid, {}), dict)
+                or not isinstance(data.get("memory", {}).get(pid, {}), (dict, list))):
+            raise ValueError("Invalid project deletion record in webui_meta.json")
+    return data
 
 
 def _save(data: dict) -> None:
@@ -68,4 +81,51 @@ def drop(section: str, key: str) -> None:
         data = _load()
         if section in data and key in data[section]:
             del data[section][key]
+            _save(data)
+
+
+def stage_project_drop(project) -> bool:
+    """Remove both sections atomically, keeping undo data until the SDK commits."""
+    with transaction_lock():
+        data = _load()
+        removed = {name: data[name].pop(project.id) for name in ("projects", "memory")
+                   if project.id in data.get(name, {})}
+        if not removed:
+            return False
+        data.setdefault("pending_project_deletes", {})[project.id] = {
+            "created_at": project.created_at, **removed,
+        }
+        _save(data)
+        return True
+
+
+def reconcile_project_drops(manager) -> None:
+    """Run after SDK recovery, or after exiting a deletion transaction."""
+    with file_lock(manager.base_dir / manager.PROJECTS_DIR), transaction_lock():
+        data = _load()
+        pending = data.get("pending_project_deletes", {})
+        if not pending:
+            return
+        changed = False
+        for pid, saved in list(pending.items()):
+            if Path(pid).name != pid or pid in ("", "..") or manager.has_pending_delete(pid):
+                continue  # Keep the undo record if storage could not be restored.
+            project = manager.get(pid)
+            # Reopening a mounted folder may reuse its ID.
+            if project and saved["created_at"] == project.created_at:
+                # Another worker may already have saved a partial update after
+                # a crash. Keep its changes and restore all untouched fields.
+                for name in ("projects", "memory"):
+                    if name not in saved:
+                        continue
+                    rows = data.setdefault(name, {})
+                    if isinstance(saved[name], dict) and isinstance(rows.get(pid), dict):
+                        rows[pid] = {**saved[name], **rows[pid]}
+                    else:
+                        rows.setdefault(pid, saved[name])
+            del pending[pid]
+            changed = True
+        if not pending:
+            del data["pending_project_deletes"]
+        if changed:
             _save(data)

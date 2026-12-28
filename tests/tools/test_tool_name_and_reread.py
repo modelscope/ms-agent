@@ -74,6 +74,28 @@ def test_unknown_name_reports_candidates_not_a_traceback():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('override, expected', [(None, True), (False, False)])
+async def test_read_image_respects_catalog_and_explicit_switch(
+        tmp_path, monkeypatch, override, expected):
+    from ms_agent.llm import model_catalog
+    from ms_agent.tools.filesystem_tool import FileSystemTool
+
+    config = _fs_config(tmp_path)
+    config.llm = dict(service='gateway', model='example',
+                      gateway_base_url='https://example.test/v1',
+                      supports_vision=override)
+    monkeypatch.setattr(model_catalog, 'get_model', lambda provider, model, *, base_url:
+                        {'modalities': {'input': ['image']}}
+                        if base_url == config.llm.gateway_base_url else None)
+    (tmp_path / 'photo.jpg').write_bytes(b'image')
+    result = await FileSystemTool(config).read_file(path='photo.jpg')
+    if expected:
+        assert result['attachments'][0]['path'] == 'photo.jpg'
+        result = result['result']
+    assert json.loads(result)['photo.jpg']['shown_as_image'] is expected
+
+
+@pytest.mark.asyncio
 async def test_reading_the_same_file_twice_returns_content_both_times(tmp_path):
     """A second read must never come back empty-handed: after a context
     truncation the first read is gone, and withholding content on the grounds

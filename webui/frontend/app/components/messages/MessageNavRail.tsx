@@ -29,7 +29,7 @@ const LABEL_WIDTH = 208
 function labelOf(message: AgentMessage): string {
   const raw = message.segments?.length
     ? message.segments
-        .map((s) => (s.type === 'skill' ? `/${s.name || s.id}` : s.text))
+        .map((s) => s.type === 'text' ? s.text : s.type === 'file' ? `@${s.path}` : `/${s.name || s.id}`)
         // Space at every segment boundary: the bubble spaces its pills apart
         // with margin, which a flat string has no equivalent for — joining on
         // '' ran the pill straight into the prompt after it (`/docker-expert`

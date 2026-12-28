@@ -249,7 +249,10 @@ app.use(express.static(PUBLIC_DIR, { maxAge: '1h', fallthrough: true }))
 // request too (react-router-serve's own morgan, nginx's `access_log`). Placed
 // after the static handlers, as in react-router-serve: a file that gets served
 // never reaches it, so the log stays about navigations and API calls.
-app.use(morgan('tiny'))
+// Hosted launches can carry credentials in the query. Keep the URL intact
+// for routing and use only the pathname in access logs, even on disconnect.
+morgan.token('pathname', (req) => req.path)
+app.use(morgan(':method :pathname :status :res[content-length] - :response-time ms'))
 
 app.all(
   '/{*splat}',

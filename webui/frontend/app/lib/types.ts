@@ -43,6 +43,8 @@ export interface Session {
   preview?: string
   /** True while the session has a turn in flight (live or background). */
   running?: boolean
+  pending_status?: 'queued' | 'paused' | null
+  waiting_status?: 'permission' | 'question' | null
   /** A turn finished with nobody watching, and the session has not been opened
    * since. Once the spinner goes away nothing else says the answer is ready, so
    * this drives the sidebar's unread dot; cleared by `markSessionRead`. */
@@ -95,8 +97,9 @@ export interface SessionMessage {
     name: string
     path: string
     url?: string
-    type?: 'file' | 'image' | 'audio' | 'video'
+    type?: 'file' | 'folder' | 'image' | 'audio' | 'video'
     size?: number
+    reference?: boolean
     exists?: boolean
     // Images only: what the model actually received when this turn was
     // answered. Same union as ChatFileRef so history and live turns are one
@@ -106,10 +109,11 @@ export interface SessionMessage {
   // Configuration-style content echo (user rows only): same segment shape the
   // composer sends, rebuilt by the backend so skill pills re-render on replay.
   segments?: {
-    type: 'text' | 'skill'
+    type: 'text' | 'skill' | 'file'
     text?: string
     id?: string
     name?: string
+    path?: string
   }[]
 }
 
@@ -184,6 +188,7 @@ export interface Skill {
   created_at: string
   origin: 'managed' | 'legacy-path' | 'standard' | 'external' | 'content'
   removable: boolean
+  backup_at?: string | null
   installation?: {
     id: string
     source: SkillSource
@@ -258,7 +263,7 @@ export interface SkillPlanItem {
   id: string
   name: string
   runtime_skill_id: string
-  source: SkillSource
+  source: SkillSource | null
   local_status: 'clean' | 'modified' | 'unknown' | 'missing'
   version_label?: string | null
   previous_version?: string | null
@@ -270,15 +275,6 @@ export interface SkillPlanItem {
     new_size: number
     binary: boolean
   }[]
-  safety?: {
-    risk_level: string
-    findings: {
-      category: string
-      severity: string
-      description: string
-      evidence: string
-    }[]
-  } | null
 }
 
 export interface SkillPlan {
@@ -394,6 +390,7 @@ export interface WorkspaceFile {
   preview?: string | null
   // Full text content, only present on single-file GET (null for binary/folders).
   content?: string | null
+  version?: string | null
   // Best-effort MIME type (from the extension). Used to pick the preview:
   // text -> Monaco, image/video/audio -> media element, else -> unsupported.
   content_type?: string | null
@@ -447,7 +444,7 @@ export type ReasoningEffort =
   | 'auto' | 'off' | 'on' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export interface CatalogMetadata {
-  source: 'models.dev'
+  source: string
   revision: string
   provider_id: string
   context_limit: number | null
@@ -549,8 +546,8 @@ export interface SearchSettings {
 }
 
 export interface SearchSettingsUpdate {
-  enabled: boolean
-  provider: string
+  enabled?: boolean
+  provider?: string
   /** Omit to keep the stored key, '' to clear it, text to replace it. */
   api_key?: string
 }
@@ -566,14 +563,27 @@ export interface CatalogStatus {
   pending: CatalogVersion | null
   policy: 'auto' | 'local' | 'bundled'
   result?: string
+  error_code?: string
+  last_check?: {
+    result?: string
+    error_code?: string
+    error_type?: string
+    checked_at?: number
+  }
   updating: boolean
 }
 
 export interface ContextStatus {
+  manual_threshold?: number | null
+  compact_reason?: 'busy' | 'below_threshold' | 'protected' | 'no_history' | 'unavailable' | null
   pending?: { id: string; status: string } | null
   resuming?: boolean
   snapshot: {
     estimated: boolean
+    reported_usage?: { input: number; output: number } | null
+    estimated_breakdown?: Record<string, number> | null
+    estimated_limit?: boolean
+    auto_compaction?: boolean
     input_tokens: number
     context_limit: number
     input_limit: number | null
@@ -583,7 +593,7 @@ export interface ContextStatus {
     buckets: Record<string, number>
     measured_at: string
   } | null
-  operation: { id?: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'interrupted' | 'not_needed'; trigger?: string; memory_status?: string } | null
+  operation: { id?: string; status: 'running' | 'completed' | 'failed' | 'cancelled' | 'blocked' | 'interrupted' | 'not_needed'; trigger?: string; memory_status?: string; error_type?: string } | null
   can_compact: boolean
   busy?: boolean
 }

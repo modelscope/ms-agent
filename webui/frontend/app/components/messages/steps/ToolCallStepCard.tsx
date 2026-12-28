@@ -1,5 +1,5 @@
 import { Typography } from 'antd'
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useState } from 'react'
 import { ArtifactStepCard } from './ArtifactStepCard'
 import type { ReactNode } from 'react'
 import { MsaButton } from '~/components/common/MsaButton'
@@ -9,9 +9,9 @@ import { useT } from '~/lib/i18n'
 import { useCollapseTransition } from '../useCollapseTransition'
 import { deniedNote } from '../authOutcome'
 import type { AgentStep } from '~/lib/agentProvider'
-import type { OnOpenStep } from '../types'
+import { MessageErrorContext, type OnOpenStep } from '../types'
 import { InlineCode, stepTitleLine } from '../InlineCode'
-import { StepInProgressRow, stepHasInProgressRow } from './StepCardShell'
+import { StepInProgressRow, StepWaitingBadge, stepHasInProgressRow } from './StepCardShell'
 import InvokeIcon from '~/assets/icons/invoke.svg?react'
 import ArrowDownIcon from '~/assets/icons/arrow-down.svg?react'
 import SpinnerIcon from '~/assets/icons/generating.svg?react'
@@ -40,6 +40,7 @@ export function ToolCallStepCard({
   title?: ReactNode
 }) {
   const { t } = useT()
+  const onError = useContext(MessageErrorContext)
   const projectId = useWorkspaceProjectId()
   const meta = step.meta
   const name = String(meta.tool ?? meta.name ?? '')
@@ -55,7 +56,7 @@ export function ToolCallStepCard({
 
   const metaState = (meta.state as ToolState | undefined) ?? null
   const [localState, setLocalState] = useState<ToolState | null>(null)
-  const state = localState ?? metaState
+  const state = metaState && metaState !== 'pending' ? metaState : localState ?? metaState
   const [busy, setBusy] = useState(false)
   const [expanded, setExpanded] = useState(
     (isLast ?? false) || metaState === 'pending'
@@ -90,14 +91,17 @@ export function ToolCallStepCard({
     }
     setBusy(true)
     try {
-      const { resolved } = await api.resolvePermission({
-        session_id: sessionId,
-        request_id: requestId,
-        action
-      })
-      setState(resolved ? next : 'rejected')
-    } catch {
-      // Global error toast handles it.
+      const { resolved } = await api.resolvePermission(
+        {
+          session_id: sessionId,
+          request_id: requestId,
+          action
+        },
+        { silent: !!onError }
+      )
+      if (resolved) setState(next)
+    } catch (error) {
+      onError?.(error)
     } finally {
       setBusy(false)
     }
@@ -121,9 +125,10 @@ export function ToolCallStepCard({
   // the ask doesn't reflow the card the way a footer row would. This is also the
   // in-progress state for the kinds StepCard routes through this card (browser,
   // file grep/glob, memory, skill_load).
-  const executing =
+  const waiting = state === 'pending' && !!requestId && !!sessionId
+  const executing = state !== 'pending' && state !== 'rejected' && state !== 'cancelled' && (
     meta.status === 'running' ||
-    (state === 'approved' && !!requestId && !result)
+    (state === 'approved' && !!requestId && !result))
 
   // A kind with its own in-progress ROW (a web search, a file operation) is only
   // using this accordion for its ASK (details + decision buttons). The moment
@@ -169,6 +174,7 @@ export function ToolCallStepCard({
             </>
           )}
         </Typography.Text>
+        {waiting && <StepWaitingBadge />}
         {executing && (
           <span className="shrink-0 text-xs text-msa-text-3">
             {t.chat.authExecuting}

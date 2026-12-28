@@ -26,6 +26,7 @@ from typing import Any, Dict, Generator, Iterable, List, Optional, Union
 from ms_agent.llm import multimodal
 from ms_agent.llm.cost import (merge_usage, normalize_usage, response_usage,
                                set_response_usage, update_openai_usage)
+from ms_agent.llm.credentials import normalize_openai_base_url
 from ms_agent.llm.io import (OwnedResponse, create_owned_response,
                              interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
@@ -95,7 +96,7 @@ class OpenAICompatTransport(Transport):
         self._last_deliveries: List[multimodal.ImageDelivery] = []
 
         self.model = model
-        self.base_url = self._normalize_base_url(base_url)
+        self.base_url = normalize_openai_base_url(base_url)
         self.client = openai.OpenAI(api_key=api_key, base_url=self.base_url)
         self.args: Dict = dict(generation_config or {})
         self.max_continue_runs = (
@@ -127,20 +128,6 @@ class OpenAICompatTransport(Transport):
         self._prefix_cache_roles = set(
             self.args.get('prefix_cache_roles', ['system']))
         self._prefix_cache_provider = self._detect_cache_provider()
-
-    @staticmethod
-    def _normalize_base_url(base_url: Optional[str]) -> str:
-        """Tolerate a base_url that mistakenly includes the endpoint path.
-
-        The OpenAI SDK appends ``/chat/completions`` itself, so a configured
-        base_url ending in that path would double it. Strip the suffix.
-        """
-        url = (base_url or '').strip()
-        for suffix in ('/chat/completions/', '/chat/completions'):
-            if url.endswith(suffix):
-                url = url[:-len(suffix)]
-                break
-        return url
 
     # ------------------------------------------------------------------ #
     # prefix cache

@@ -261,13 +261,20 @@ def resolve_supports_vision(config: Any,
             value = get(llm, name)
             if value is not None:
                 return _as_bool(value)
-    provider_id = get(llm, 'service') or get(spec, 'name', '')
-    model = model or get(llm, 'model', '')
-    try:
-        from ms_agent.llm.model_catalog import get_model
-        meta = get_model(provider_id, model, base_url=str(base_url or ''))
-    except (ImportError, OSError, ValueError):
-        return False
+    if spec is None and not model and not base_url:
+        # Tools and capability notices only have the agent configuration.
+        # Resolve the same endpoint (including provider-specific overrides)
+        # that the router passes explicitly at the transport boundary.
+        from .context_budget import resolve_model_metadata
+        meta = resolve_model_metadata(config)
+    else:
+        provider_id = get(llm, 'service') or get(spec, 'name', '')
+        model = model or get(llm, 'model', '')
+        try:
+            from ms_agent.llm.model_catalog import get_model
+            meta = get_model(provider_id, model, base_url=str(base_url or ''))
+        except (ImportError, OSError, ValueError):
+            return False
     inputs = ((meta or {}).get('modalities') or {}).get('input') or []
     return isinstance(inputs, list) and 'image' in inputs
 

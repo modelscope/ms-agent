@@ -1,6 +1,13 @@
 /**
  * Question state and streaming-merge regressions. Run `pnpm check:questions`.
  */
+import { createElement, type ComponentProps, type KeyboardEvent, type ReactElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import type { MsaTextArea } from '~/components/common/MsaTextArea'
+import * as questionState from '~/components/messages/questionState'
+import { api } from '~/lib/api'
+import { LangProvider } from '~/lib/i18n'
 import {
   CUSTOM_OPTION_ID,
   allAnswered,
@@ -20,16 +27,6 @@ import {
   type AgentChunk,
   type AgentMessage
 } from '~/lib/agentProvider'
-
-let failed = 0
-function check(name: string, ok: boolean, why = '') {
-  if (ok) {
-    console.log(`  ✓ ${name}`)
-    return
-  }
-  failed += 1
-  console.error(`  ✗ ${name}${why ? `: ${why}` : ''}`)
-}
 
 const q = (
   id: string,
@@ -51,95 +48,234 @@ const q = (
 const start = (questions: QuestionView[]): QuestionState =>
   createQuestionState(questions.length)
 
-// Selection and navigation never submit implicitly.
-{
-  const questions = [q('q0', 'Format')]
-  const step = select(start(questions), questions, 'q0_o0')
-  check('selection stays on the current question', step.state.tab === 0 && allAnswered(step.state, questions))
-  check('selection does not submit', !('submit' in step))
-  const replaced = select(step.state, questions, 'q0_o1').state
-  check('single-select replaces the previous choice', replaced.picked[0]?.join() === 'q0_o1')
-}
-{
-  const questions = [q('q0', 'Features', true)]
-  let s = select(start(questions), questions, 'q0_o0').state
-  s = select(s, questions, 'q0_o1').state
-  check('multi-select retains all choices', s.picked[0]?.length === 2)
-  s = select(s, questions, 'q0_o0').state
-  check('clicking again deselects an option', s.picked[0]?.join() === 'q0_o1')
+const keyboardInput = vi.hoisted(() => ({
+  onKeyDown: undefined as ComponentProps<typeof MsaTextArea>['onKeyDown'],
+  store: undefined as { state: QuestionState } | undefined,
+  options: [] as ReactElement<ComponentProps<'button'>>[]
+}))
+vi.mock('react', async original => {
+  const react = await original<typeof import('react')>()
+  return { ...react, useState: ((initial: unknown) => {
+    const result = react.useState(initial)
+    const store = keyboardInput.store
+    if (!store || result[0] !== store.state) return result
+    return [store.state, (next: QuestionState | ((prev: QuestionState) => QuestionState)) => {
+      store.state = typeof next === 'function' ? next(store.state) : next
+    }]
+  }) as typeof react.useState }
+})
+vi.mock('react/jsx-dev-runtime', async original => {
+  const runtime = await original<typeof import('react/jsx-dev-runtime')>()
+  return { ...runtime, jsxDEV: (...args: Parameters<typeof runtime.jsxDEV>) => {
+    const node = runtime.jsxDEV(...args)
+    const props = args[1] as ComponentProps<'button'>
+    if (args[0] === 'button' && (props.role === 'radio' || props.role === 'checkbox'))
+      keyboardInput.options.push(node as ReactElement<ComponentProps<'button'>>)
+    return node
+  } }
+})
+vi.mock('~/components/common/MsaTextArea', () => ({ MsaTextArea: (props: ComponentProps<typeof MsaTextArea>) => {
+  keyboardInput.onKeyDown = props.onKeyDown
+  return null
+} }))
+let QuestionStepCard: typeof import('~/components/messages/steps/QuestionStepCard')['QuestionStepCard']
+beforeAll(async () => {
+  for (const icon of ['custom-instruction', 'arrow-down', 'task-done', 'edit'])
+    vi.doMock(`~/assets/icons/${icon}.svg?react`, () => ({ default: () => null }))
+  ;({ QuestionStepCard } = await import('~/components/messages/steps/QuestionStepCard'))
+})
+
+function renderQuestion(state: QuestionState, questions = [q('q0', 'Format')]) {
+  const store = { state }
+  keyboardInput.store = store
+  keyboardInput.options = []
+  const initial = vi.spyOn(questionState, 'createQuestionState').mockReturnValue(state)
+  try {
+    const markup = renderToStaticMarkup(createElement(LangProvider, { children: createElement(QuestionStepCard, {
+      step: { kind: 'question', meta: { state: 'pending', request_id: 'req', session_id: 'session', questions } }
+    }) }))
+    return { store, options: keyboardInput.options, markup }
+  } finally { initial.mockRestore() }
 }
 
-// Custom input stays local until the final submission.
-{
-  const questions = [q('q0', 'Format')]
-  let s = select(start(questions), questions, CUSTOM_OPTION_ID).state
-  check('empty custom input is unanswered', !allAnswered(s, questions) && !isAnswered(s, 0))
-  s = editCustom(s, '  Parquet  ', questions)
-  check('state retains the raw draft', s.custom[0] === '  Parquet  ')
-  check('nonempty custom input is selected', allAnswered(s, questions))
-  check('submission trims surrounding whitespace', toAnswers(s, questions)[0]?.custom_text === 'Parquet')
-  check('display labels retain the raw draft', answerLabels(s, questions, 0)[0] === '  Parquet  ')
-  s = editCustom(s, '   ', questions)
-  check('clearing input deselects the custom answer', !isAnswered(s, 0) && !allAnswered(s, questions))
-}
-{
-  const questions = [q('q0', 'Format'), q('q1', 'Language'), q('q2', 'Charts', true), q('q3', 'Name')]
-  let s = start(questions)
-  for (let i = 0; i < questions.length; i++) {
-    s = setTab(s, i)
-    s = editCustom(s, `第${i + 1}题草稿\n第二行`, questions)
-  }
-  for (let round = 0; round < 5; round++) {
-    for (let i = questions.length - 1; i >= 0; i--) {
-      s = setTab(s, i)
-      check(`round ${round + 1}: question ${i + 1} draft survives`, s.custom[i] === `第${i + 1}题草稿\n第二行`)
-      check(`round ${round + 1}: question ${i + 1} selection survives`, s.picked[i]?.includes(CUSTOM_OPTION_ID) === true)
+describe('custom answer keyboard', () => {
+  it.each([
+    ['Enter', false, false, 13], ['Shift+Enter', true, false, 13],
+    ['IME Enter', false, true, 13], ['IME final Enter', false, false, 229]
+  ])(
+    '%s confirms only a plain Enter', (_key, shiftKey, isComposing, keyCode) => {
+      const questions = [q('q0', 'Format')]
+      renderQuestion(editCustom(start(questions), '第一行\n第二行', questions))
+      const answer = vi.spyOn(api, 'answerQuestion').mockResolvedValue({ resolved: true })
+      const event = { key: 'Enter', shiftKey, nativeEvent: { isComposing, keyCode }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
+      expect(keyboardInput.onKeyDown).toBeTypeOf('function')
+      keyboardInput.onKeyDown!(event)
+      if (shiftKey || isComposing || keyCode === 229) {
+        expect(event.preventDefault).not.toHaveBeenCalled()
+        expect(answer).not.toHaveBeenCalled()
+      } else {
+        keyboardInput.onKeyDown!(event)
+        expect(event.preventDefault).toHaveBeenCalled()
+        expect(answer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          answers: [{ question_id: 'q0', option_ids: [CUSTOM_OPTION_ID], custom_text: '第一行\n第二行' }]
+        }), { silent: false })
+      }
     }
-  }
-  check('all four questions must be answered', allAnswered(s, questions))
-  const payload = toAnswers(s, questions)
-  check('answers match their question IDs', payload.every((a, i) => a.question_id === questions[i]?.id && a.custom_text.startsWith(`第${i + 1}题`)))
-  s = setTab(s, 1)
-  s = select(s, questions, 'q1_o1').state
-  check('fixed choices preserve custom drafts', s.custom[1] === '第2题草稿\n第二行')
-  check('unselected drafts are not submitted', toAnswers(s, questions)[1]?.custom_text === '')
-  s = setTab(setTab(s, 3), 1)
-  check('navigation preserves unselected drafts', s.custom[1]?.startsWith('第2题') === true)
-  s = select(s, questions, CUSTOM_OPTION_ID).state
-  check('retained drafts can be reselected', toAnswers(s, questions)[1]?.custom_text.startsWith('第2题') === true)
-  s = editCustom(s, '', questions)
-  check('an unanswered question blocks submission', !allAnswered(s, questions))
-  check('navigation respects the lower bound', setTab(s, -1) === s)
-  check('navigation respects the upper bound', setTab(s, 4) === s)
-  const busy = { ...s, submitting: true }
-  check('submission blocks navigation', setTab(busy, 0) === busy)
-  check('submission blocks editing', editCustom(busy, '新值', questions) === busy)
-}
-{
-  const questions = [q('q0', 'Features', true)]
-  let s = select(start(questions), questions, 'q0_o0').state
-  s = select(s, questions, 'q0_o1').state
-  s = editCustom(s, '额外要求', questions)
-  check('multi-select accepts custom input alongside options', s.picked[0]?.length === 3)
-  s = select(s, questions, CUSTOM_OPTION_ID).state
-  check('deselecting custom input preserves its draft', s.custom[0] === '额外要求' && toAnswers(s, questions)[0]?.custom_text === '')
-  s = select(s, questions, CUSTOM_OPTION_ID).state
-  check('reselecting custom input restores its draft', toAnswers(s, questions)[0]?.custom_text === '额外要求')
-  s = editCustom(s, '', questions)
-  check('clearing custom input preserves fixed choices', s.picked[0]?.length === 2 && allAnswered(s, questions))
-}
-{
-  const questions = [q('q0', 'Format', false, false)]
-  const s = start(questions)
-  check('disabled custom input cannot change state', editCustom(s, 'text', questions) === s)
-  check('disabled custom options cannot be selected', select(s, questions, CUSTOM_OPTION_ID).state === s)
-  check('unknown options cannot be selected', select(s, questions, 'unknown').state === s)
-  check('empty question sets cannot be submitted', !allAnswered(createQuestionState(0), []))
-  const grown = syncQuestionState(s, 2)
-  check('new questions start unanswered', grown.custom[1] === '' && grown.picked[1]?.length === 0)
-}
+  )
 
-// ── the streaming merge ────────────────────────────────────────────────────
+  it('keeps the current question open when Enter finishes an IME candidate', () => {
+    const questions = [q('q0', 'Format'), q('q1', 'Language')]
+    const card = renderQuestion(editCustom(start(questions), '答案', questions), questions)
+    const answer = vi.spyOn(api, 'answerQuestion')
+    const event = { key: 'Enter', nativeEvent: { isComposing: false, keyCode: 229 }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
+    keyboardInput.onKeyDown!(event)
+    expect(event.preventDefault).not.toHaveBeenCalled()
+    expect(card.store.state.tab).toBe(0)
+    expect(card.store.state.picked[1]).toEqual([])
+    expect(answer).not.toHaveBeenCalled()
+    keyboardInput.onKeyDown!({ ...event, nativeEvent: { isComposing: false, keyCode: 13 } } as unknown as KeyboardEvent<HTMLTextAreaElement>)
+    expect(card.store.state.tab).toBe(1)
+  })
+
+  it.each([false, true])('does not confirm an empty or submitting answer: %s', submitting => {
+    const state = submitting ? editCustom(start([q('q0', 'Format')]), 'answer', [q('q0', 'Format')]) : start([q('q0', 'Format')])
+    renderQuestion({ ...state, submitting })
+    const answer = vi.spyOn(api, 'answerQuestion')
+    const event = { key: 'Enter', nativeEvent: { isComposing: false }, preventDefault: vi.fn() } as unknown as KeyboardEvent<HTMLTextAreaElement>
+    keyboardInput.onKeyDown!(event)
+    expect(event.preventDefault).toHaveBeenCalled()
+    expect(answer).not.toHaveBeenCalled()
+  })
+})
+
+describe('question state interactions', () => {
+  it.each([false, true])('ignores a double-click after advancing to a question with multi-select %s', multi => {
+    const questions = [q('q0', 'Format'), q('q1', 'Language', multi), q('q2', 'Name')]
+    const first = renderQuestion(start(questions), questions)
+    first.options[0]!.props.onClick!({ detail: 1 } as never)
+    const second = renderQuestion(first.store.state, questions)
+    expect(second.markup).toContain('Language?')
+    second.options[0]!.props.onClick!({ detail: 2 } as never)
+    expect(second.store.state.tab).toBe(1)
+    expect(second.store.state.picked).toEqual([['q0_o0'], [], []])
+    expect(toAnswers(second.store.state, questions)[1]?.option_ids).toEqual([])
+    second.options[0]!.props.onClick!({ detail: 1 } as never)
+    expect(second.store.state.picked[1]).toEqual(['q1_o0'])
+  })
+
+  it('advances after a single choice without submitting the last answer', () => {
+    const questions = [q('q0', 'Format'), q('q1', 'Language')]
+    let step = select(start(questions), questions, 'q0_o0')
+    expect(step.state.tab).toBe(1)
+    expect(step.state.picked[0]).toEqual(['q0_o0'])
+    step = select(step.state, questions, 'q1_o0')
+    expect(step.state.tab).toBe(1)
+    expect(allAnswered(step.state, questions)).toBe(true)
+    expect(step).not.toHaveProperty('submit')
+    const replaced = select(setTab(step.state, 0), questions, 'q0_o1').state
+    expect(replaced.tab).toBe(1)
+    expect(replaced.picked).toEqual([['q0_o1'], ['q1_o0']])
+  })
+
+  it.each<[string, boolean, string]>([['multiple', true, 'q0_o0'], ['custom', false, CUSTOM_OPTION_ID]])(
+    'keeps %s answers on the current question', (_kind, multi, optionId) => {
+      const questions = [q('q0', 'Format', multi), q('q1', 'Language')]
+      const state = select(start(questions), questions, optionId).state
+      expect(state.tab).toBe(0)
+      expect(state.picked[0]).toEqual([optionId])
+      expect(editCustom(state, 'My format', questions).tab).toBe(0)
+    }
+  )
+
+  it('retains multiple choices and deselects an option when clicked again', () => {
+    const questions = [q('q0', 'Features', true)]
+    let s = select(start(questions), questions, 'q0_o0').state
+    s = select(s, questions, 'q0_o1').state
+    expect(s.picked[0]?.length === 2, 'multi-select retains all choices').toBe(true)
+    s = select(s, questions, 'q0_o0').state
+    expect(s.picked[0]?.join() === 'q0_o1', 'clicking again deselects an option').toBe(true)
+  })
+
+  // Custom input stays local until the final submission.
+  it('retains raw custom drafts while trimming only the submitted answer', () => {
+    const questions = [q('q0', 'Format')]
+    let s = select(start(questions), questions, CUSTOM_OPTION_ID).state
+    expect(!allAnswered(s, questions) && !isAnswered(s, 0), 'empty custom input is unanswered').toBe(true)
+    s = editCustom(s, '  Parquet\n\n第二行  ', questions)
+    expect(s.custom[0]).toBe('  Parquet\n\n第二行  ')
+    expect(s.tab).toBe(0)
+    expect(allAnswered(s, questions)).toBe(true)
+    expect(toAnswers(s, questions)[0]?.custom_text).toBe('Parquet\n\n第二行')
+    expect(answerLabels(s, questions, 0)[0]).toBe('  Parquet\n\n第二行  ')
+    s = editCustom(s, '   ', questions)
+    expect(!isAnswered(s, 0) && !allAnswered(s, questions), 'clearing input deselects the custom answer').toBe(true)
+  })
+
+  it('preserves four question drafts across repeated navigation and enforces submission guards', () => {
+    const questions = [q('q0', 'Format'), q('q1', 'Language'), q('q2', 'Charts', true), q('q3', 'Name')]
+    let s = start(questions)
+    for (let i = 0; i < questions.length; i++) {
+      s = setTab(s, i)
+      s = editCustom(s, `第${i + 1}题草稿\n第二行`, questions)
+    }
+    for (let round = 0; round < 5; round++) {
+      for (let i = questions.length - 1; i >= 0; i--) {
+        s = setTab(s, i)
+        expect(s.custom[i] === `第${i + 1}题草稿\n第二行`, `round ${round + 1}: question ${i + 1} draft survives`).toBe(true)
+        expect(s.picked[i]?.includes(CUSTOM_OPTION_ID) === true, `round ${round + 1}: question ${i + 1} selection survives`).toBe(true)
+      }
+    }
+    expect(allAnswered(s, questions), 'all four questions must be answered').toBe(true)
+    const payload = toAnswers(s, questions)
+    expect(
+      payload.every((a, i) => a.question_id === questions[i]?.id && a.custom_text.startsWith(`第${i + 1}题`)),
+      'answers match their question IDs'
+    ).toBe(true)
+    s = setTab(s, 1)
+    s = select(s, questions, 'q1_o1').state
+    expect(s.custom[1] === '第2题草稿\n第二行', 'fixed choices preserve custom drafts').toBe(true)
+    expect(toAnswers(s, questions)[1]?.custom_text === '', 'unselected drafts are not submitted').toBe(true)
+    s = setTab(setTab(s, 3), 1)
+    expect(s.custom[1]?.startsWith('第2题') === true, 'navigation preserves unselected drafts').toBe(true)
+    s = select(s, questions, CUSTOM_OPTION_ID).state
+    expect(toAnswers(s, questions)[1]?.custom_text.startsWith('第2题') === true, 'retained drafts can be reselected').toBe(true)
+    s = editCustom(s, '', questions)
+    expect(!allAnswered(s, questions), 'an unanswered question blocks submission').toBe(true)
+    expect(setTab(s, -1) === s, 'navigation respects the lower bound').toBe(true)
+    expect(setTab(s, 4) === s, 'navigation respects the upper bound').toBe(true)
+    const busy = { ...s, submitting: true }
+    expect(setTab(busy, 0) === busy, 'submission blocks navigation').toBe(true)
+    expect(editCustom(busy, '新值', questions) === busy, 'submission blocks editing').toBe(true)
+  })
+
+  it('combines fixed and custom choices without discarding custom drafts', () => {
+    const questions = [q('q0', 'Features', true)]
+    let s = select(start(questions), questions, 'q0_o0').state
+    s = select(s, questions, 'q0_o1').state
+    s = editCustom(s, '额外要求', questions)
+    expect(s.picked[0]?.length === 3, 'multi-select accepts custom input alongside options').toBe(true)
+    s = select(s, questions, CUSTOM_OPTION_ID).state
+    expect(
+      s.custom[0] === '额外要求' && toAnswers(s, questions)[0]?.custom_text === '',
+      'deselecting custom input preserves its draft'
+    ).toBe(true)
+    s = select(s, questions, CUSTOM_OPTION_ID).state
+    expect(toAnswers(s, questions)[0]?.custom_text === '额外要求', 'reselecting custom input restores its draft').toBe(true)
+    s = editCustom(s, '', questions)
+    expect(s.picked[0]?.length === 2 && allAnswered(s, questions), 'clearing custom input preserves fixed choices').toBe(true)
+  })
+
+  it('rejects disabled or unknown options and initializes new questions as unanswered', () => {
+    const questions = [q('q0', 'Format', false, false)]
+    const s = start(questions)
+    expect(editCustom(s, 'text', questions) === s, 'disabled custom input cannot change state').toBe(true)
+    expect(select(s, questions, CUSTOM_OPTION_ID).state === s, 'disabled custom options cannot be selected').toBe(true)
+    expect(select(s, questions, 'unknown').state === s, 'unknown options cannot be selected').toBe(true)
+    expect(!allAnswered(createQuestionState(0), []), 'empty question sets cannot be submitted').toBe(true)
+    const grown = syncQuestionState(s, 2)
+    expect(grown.custom[1] === '' && grown.picked[1]?.length === 0, 'new questions start unanswered').toBe(true)
+  })
+})
 
 const ask = (callId: string, requestId: string): AgentChunk => ({
   type: 'step',
@@ -170,55 +306,48 @@ function reduce(frames: AgentChunk[]): AgentMessage {
   return msg
 }
 
-{
-  const parts = reduce([ask('call-1', 'req-1'), outcome('call-1', 'answered')])
-    .parts!
-  const steps = parts.filter((p) => p.kind === 'step')
-  check(
-    'an outcome frame closes the ask in place instead of appending a card',
-    steps.length === 1,
-    `${steps.length} step parts`
-  )
-  const meta = steps[0]!.kind === 'step' ? steps[0]!.step.meta : {}
-  check('the card now reads as answered', meta.state === 'answered')
-  check(
-    'and it still knows what was asked',
-    Array.isArray(meta.questions) && meta.questions.length === 1,
-    'the outcome frame carries no questions; losing them empties the summary'
-  )
-  check(
-    'the answers arrive with it',
-    JSON.stringify(meta.answers) ===
-      JSON.stringify([{ question_id: 'q0', labels: ['Format B'] }])
-  )
-}
+describe('question streaming merge', () => {
+  it('merges an answered outcome into its ask while preserving questions and answers', () => {
+    const parts = reduce([ask('call-1', 'req-1'), outcome('call-1', 'answered')])
+      .parts!
+    const steps = parts.filter((p) => p.kind === 'step')
+    expect(
+      steps.length === 1,
+      `an outcome frame closes the ask in place instead of appending a card: ${steps.length} step parts`
+    ).toBe(true)
+    const meta = steps[0]!.kind === 'step' ? steps[0]!.step.meta : {}
+    expect(meta.state === 'answered', 'the card now reads as answered').toBe(true)
+    expect(
+      Array.isArray(meta.questions) && meta.questions.length === 1,
+      'and it still knows what was asked: the outcome frame carries no questions; losing them empties the summary'
+    ).toBe(true)
+    expect(
+      meta.answers,
+      'the answers arrive with it'
+    ).toStrictEqual([{ question_id: 'q0', labels: ['Format B'] }])
+  })
 
-{
-  const parts = reduce([
-    ask('call-1', 'req-1'),
-    ask('call-2', 'req-2'),
-    outcome('call-2', 'skipped')
-  ]).parts!
-  const steps = parts.filter((p) => p.kind === 'step')
-  check(
-    'an outcome only closes its own ask',
-    steps.length === 2 &&
-      (steps[0]!.kind === 'step' ? steps[0]!.step.meta.state : '') ===
-        'pending' &&
-      (steps[1]!.kind === 'step' ? steps[1]!.step.meta.state : '') === 'skipped'
-  )
-}
+  it('closes only the ask matching a skipped outcome', () => {
+    const parts = reduce([
+      ask('call-1', 'req-1'),
+      ask('call-2', 'req-2'),
+      outcome('call-2', 'skipped')
+    ]).parts!
+    const steps = parts.filter((p) => p.kind === 'step')
+    expect(
+      steps.length === 2 &&
+        (steps[0]!.kind === 'step' ? steps[0]!.step.meta.state : '') ===
+          'pending' &&
+        (steps[1]!.kind === 'step' ? steps[1]!.step.meta.state : '') === 'skipped',
+      'an outcome only closes its own ask'
+    ).toBe(true)
+  })
 
-{
-  const parts = reduce([outcome('call-9', 'cancelled')]).parts!
-  check(
-    'an orphan outcome still renders (a replay may start mid-ask)',
-    parts.filter((p) => p.kind === 'step').length === 1
-  )
-}
-
-if (failed) {
-  console.error(`\n${failed} check(s) failed`)
-  process.exit(1)
-}
-console.log('\nall question checks ok')
+  it('renders an orphan cancelled outcome when replay starts mid-ask', () => {
+    const parts = reduce([outcome('call-9', 'cancelled')]).parts!
+    expect(
+      parts.filter((p) => p.kind === 'step').length === 1,
+      'an orphan outcome still renders (a replay may start mid-ask)'
+    ).toBe(true)
+  })
+})

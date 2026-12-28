@@ -56,27 +56,49 @@ def test_attached_files_exists_flag_and_kind(tmp_path):
     assert gone.size is None
 
 
-def test_reconstruct_user_message_strips_block(tmp_path):
-    (tmp_path / "user_files").mkdir()
-    (tmp_path / "user_files" / "a.txt").write_text("hi")
+def test_replay_does_not_expose_directories_outside_workspace(tmp_path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (tmp_path / "outside").mkdir()
+    (root / "link").symlink_to(tmp_path / "outside", target_is_directory=True)
+    files = _attached_files(_project(root), ["../outside", "link"])
+    assert len(files) == 2
+    assert all(not f.exists and f.type != "folder" for f in files)
+
+
+def test_reconstruct_file_references_are_explicit_and_turn_local(tmp_path):
+    user_files = tmp_path / "user_files"
+    user_files.mkdir()
+    for name in ("reference.txt", "upload.txt", "photo.png"):
+        (user_files / name).write_bytes(b"abc")
+    (tmp_path / "gallery.png").mkdir()
+    paths = ["user_files/reference.txt", "user_files/upload.txt", "gallery.png",
+             "user_files/deleted.txt"]
+    references = [paths[0], "gallery.png", "user_files/deleted.txt", "user_files/photo.png"]
+    display = "inspect these\n\n[Attached files]\n" + "\n".join(f"- {p}" for p in paths)
     rows = [
-        {
-            "seq": 0,
-            "role": "user",
-            "content": (
-                "1\n\n[Attached files] (paths are relative to the project "
-                "workspace root; use the file tools to read them):\n"
-                "- user_files/a.txt\n"
-            ),
-        }
+        {"_type": "skill_invocation", "original_text": display,
+         "skill_ids": ["reader"], "file_references": references},
+        {"role": "user", "content": "expanded skill prompt", "attachments": [
+            {"type": "image", "path": "user_files/photo.png", "delivery": "degraded"},
+        ]},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": display + "\n- user_files/photo.png"},
+        {"_type": "skill_invocation", "original_text": display, "skill_ids": []},
+        {"role": "user", "content": display},
     ]
-    msgs = _reconstruct(rows, _project(tmp_path))
-    assert len(msgs) == 1
-    m = msgs[0]
-    assert m.role == "user"
-    assert m.content == "1"  # attachment block stripped from display text
-    assert len(m.files) == 1 and m.files[0].path == "user_files/a.txt"
-    assert m.files[0].exists is True
+    first, _, unmarked, legacy = _reconstruct(rows, _project(tmp_path))
+    assert first.content == "inspect these"
+    assert [file.path for file in first.files] == paths + ["user_files/photo.png"]
+    assert [file.reference for file in first.files] == [True, False, True, True, True]
+    reference, upload, folder, deleted, image = first.files
+    assert reference.type == upload.type == "file"
+    assert reference.size == upload.size == 3
+    assert folder.type == "folder" and folder.exists and folder.size is None
+    assert not deleted.exists and deleted.size is None
+    assert image.type == "image" and image.delivery == "degraded" and image.exists
+    assert not any(file.reference for file in unmarked.files + legacy.files)
+    assert unmarked.files[-1].delivery is None
 
 
 def test_reconstruct_plain_user_message_unchanged(tmp_path):
@@ -180,6 +202,46 @@ def _steps(msgs, kind):
     ]
 
 
+@pytest.mark.parametrize("args", [
+    {"path": "gone.md"},
+    {"paths": ["gone.md", "data.bin"]},
+    {"paths": ["gone.md", "ok.md", "data.bin"]},
+])
+async def test_read_failures_match_live_and_replay(tmp_path, args):
+    from omegaconf import OmegaConf
+    from ms_agent.tools.filesystem_tool import FileSystemTool
+    from app.backends.ms_agent.chat import _TurnMapper
+
+    tool = FileSystemTool(OmegaConf.create({"output_dir": str(tmp_path), "tools": {"file_system": {}}}))
+    (tmp_path / "data.bin").write_bytes(b"\xff")
+    (tmp_path / "ok.md").write_text("Read file <other.md> failed: FileNotFound")
+    result = await tool.read_file(**args)
+    name = "file_system---read_file"
+    mapper = _TurnMapper()
+    mapper.map({"type": "tool_call_started", "name": name, "call_id": "c", "arguments": args})
+    live, = mapper.map({"type": "tool_call_completed", "name": name, "call_id": "c", "result": result})
+    (tmp_path / "gone.md").write_text("created later")
+    replay, = _steps(_reconstruct([
+        {"seq": 0, "role": "assistant", "content": "", "tool_calls": [
+            {"id": "c", "tool_name": name, "arguments": args}]},
+        {"seq": 1, "role": "tool", "tool_call_id": "c", "content": result},
+    ], _project(tmp_path)), "file_read")
+    for meta in (live.meta, replay.meta):
+        assert meta["arguments"] == args
+        if "ok.md" in args.get("paths", []):
+            assert meta["paths"] == ["ok.md"] and not meta.get("status")
+        else:
+            assert meta["status"] == "error"
+        if "paths" in args:
+            missing, binary = meta["read_failures"]
+            assert binary["arguments"]["paths"] == ["data.bin"]
+            assert "binary" in binary["error"] and "gone.md" not in binary["error"]
+            assert missing["arguments"]["paths"] == ["gone.md"]
+        else:
+            missing = meta
+        assert missing["error"] == "Read file <gone.md> failed: FileNotFound"
+
+
 @pytest.mark.parametrize("name", ["python_executor", "notebook_executor"])
 def test_reconstruct_keeps_removed_local_tool_history(tmp_path, name):
     """Historical calls and current sandbox calls still need terminal cards."""
@@ -237,6 +299,11 @@ def test_list_messages_replays_compaction_from_original_session_log(tmp_path, mo
     log.append({"role": "user", "content": "third question"})
     log.append({"role": "assistant", "content": "third answer"})
     log.record_loop_end({"duration_ms": 2000})
+    log.record_context_operation({"id": "noop", "trigger": "manual", "status": "not_needed"})
+    manual = {"_type": "context_operation", "id": "manual-1", "trigger": "manual"}
+    log.append({**manual, "status": "running", "timestamp": "2026-01-01T00:00:00Z"})
+    log.record_compaction({"operation_id": "manual-1", "trigger": "manual", "status": "completed"})
+    log.append({**manual, "status": "completed", "timestamp": "2026-01-01T00:00:06.688Z"})
 
     path = tmp_path / "compaction-history.jsonl"
     original = path.read_bytes()
@@ -259,7 +326,9 @@ def test_list_messages_replays_compaction_from_original_session_log(tmp_path, mo
     ]
     assert [step.meta["group"] for step in _steps(messages, "file_read")] == [1, 1]
     assert [step.meta["result"] for step in _steps(messages, "file_read")] == ["original result"] * 2
-    for step, before, after in zip(_steps(messages, "context_compaction"), (12000, 8000), (8000, 3000)):
+    first, second, manual_step = _steps(messages, "context_compaction")
+    assert manual_step.meta["duration_ms"] == 6688
+    for step, before, after in zip((first, second), (12000, 8000), (8000, 3000)):
         live = chat._TurnMapper().map({"type": "context_compacted", "before_tokens": before,
                                       "after_tokens": after})[0]
         assert {"kind": step.kind, **step.meta} == live.meta

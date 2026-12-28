@@ -30,7 +30,10 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
-*output*
+# Generated data directories, not source files such as output_handler.py.
+output/
+outputs/
+output_video/
 /package
 /temp
 **/tmp/
@@ -181,6 +184,7 @@ webui/work_dir/
 
 .ms_agent_snapshots/
 .ms_agent/
+.locks/
 
 # React Router's generated route/type artefacts.
 webui/frontend/.react-router

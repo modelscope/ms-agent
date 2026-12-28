@@ -1,5 +1,5 @@
 import { App, Form, Input, Modal, Radio, Segmented } from 'antd'
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { CodeEditor } from '~/components/common/CodeEditor'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
@@ -54,7 +54,13 @@ export function McpCustomModal({
     description: string
   }>()
 
-  useEffect(() => {
+  const editor = useRef({ open, scope, editingId: editingMcp?.id ?? null, lifetime: 0 })
+  const pending = useRef<symbol | null>(null)
+
+  useLayoutEffect(() => {
+    editor.current = { open, scope, editingId: editingMcp?.id ?? null, lifetime: editor.current.lifetime + 1 }
+    pending.current = null
+    setSubmitting(false)
     if (open) {
       setTab('form')
       if (editingMcp) {
@@ -73,53 +79,76 @@ export function McpCustomModal({
         form.resetFields()
       }
     }
-  }, [open, form, editingMcp])
-
-  const submitForm = async () => {
-    const values = await form.validateFields()
-    setSubmitting(true)
-    try {
-      if (isEdit) {
-        await api.updateMcp(editingMcp!.id, values)
-      } else {
-        await api.createMcp({ ...values, enabled: true, scope })
-      }
-      onSaved()
-    } finally {
-      setSubmitting(false)
+    return () => {
+      editor.current.open = false
+      editor.current.lifetime++
+      pending.current = null
     }
+    // A refreshed object for the same server must not replace an unsaved draft.
+  }, [open, scope, form, editingMcp?.id])
+
+  const closeEditor = () => {
+    editor.current.open = false
+    editor.current.lifetime++
+    pending.current = null
+    setSubmitting(false)
+    onClose()
   }
 
-  const submitJson = async () => {
-    let parsed
-    try {
-      parsed = fromMcpServers(text)
-    } catch (e) {
-      message.error(`${t.mcpImport.customInvalid} (${(e as Error).message})`)
-      return
-    }
-    if (parsed.length === 0) {
-      onClose()
-      return
-    }
-    // Editing targets ONE existing server: creating from here would leave the
-    // edited server untouched and silently add a duplicate beside it.
-    if (isEdit && parsed.length > 1) {
-      message.error(t.mcpImport.editSingleOnly)
-      return
-    }
+  const submit = async () => {
+    const { lifetime } = editor.current
+    const editingId = editingMcp?.id ?? null
+    if (!editor.current.open || editor.current.scope !== scope
+      || editor.current.editingId !== editingId || pending.current) return
+    const request = Symbol()
+    // Validation and saving must share the original editor lifetime.
+    const isCurrent = () => editor.current.open && editor.current.scope === scope
+      && editor.current.editingId === editingId && editor.current.lifetime === lifetime
+      && pending.current === request
+    pending.current = request
     setSubmitting(true)
     try {
-      if (isEdit) {
-        await api.updateMcp(editingMcp!.id, parsed[0])
+      if (tab === 'form') {
+        const values = await form.validateFields()
+        if (!isCurrent()) return
+        if (editingId) {
+          await api.updateMcp(editingId, values)
+        } else {
+          await api.createMcp({ ...values, enabled: true, scope })
+        }
       } else {
-        for (const m of parsed) {
-          await api.createMcp({ ...m, scope })
+        let parsed
+        try {
+          parsed = fromMcpServers(text)
+        } catch (e) {
+          message.error(`${t.mcpImport.customInvalid} (${(e as Error).message})`)
+          return
+        }
+        if (parsed.length === 0) {
+          closeEditor()
+          return
+        }
+        // Editing targets ONE existing server, never an additional duplicate.
+        if (editingId && parsed.length > 1) {
+          message.error(t.mcpImport.editSingleOnly)
+          return
+        }
+        if (editingId) {
+          await api.updateMcp(editingId, parsed[0])
+        } else {
+          for (const m of parsed) {
+            if (!isCurrent()) return
+            await api.createMcp({ ...m, scope })
+          }
         }
       }
-      onSaved()
+      if (isCurrent()) onSaved()
     } finally {
-      setSubmitting(false)
+      // Old responses cannot unlock a newer save, even in the same scope.
+      if (isCurrent()) {
+        pending.current = null
+        setSubmitting(false)
+      }
     }
   }
 
@@ -128,7 +157,7 @@ export function McpCustomModal({
   return (
     <Modal
       open={open}
-      onCancel={onClose}
+      onCancel={closeEditor}
       title={
         <div className="flex items-center gap-2">
           <span>
@@ -139,7 +168,7 @@ export function McpCustomModal({
       }
       okText={isEdit ? t.resources.save : t.mcpImport.customConfirm}
       cancelText={t.resources.cancel}
-      onOk={tab === 'form' ? submitForm : submitJson}
+      onOk={submit}
       okButtonProps={{ loading: submitting }}
       destroyOnHidden
       width={620}

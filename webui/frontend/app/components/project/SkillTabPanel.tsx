@@ -5,6 +5,7 @@ import AddIcon from '~/assets/icons/add.svg?react'
 import { MsaButton } from '~/components/common/MsaButton'
 import {
   SkillCollection,
+  SkillUpdateMenu,
   type SkillImportSource
 } from '~/components/resources/SkillCollection'
 import { useT } from '~/lib/i18n'
@@ -37,31 +38,34 @@ export function SkillTabPanel({ project }: { project: Project }) {
             )
           }
         />
-        <Dropdown
-          trigger={['click']}
-          menu={{
-            items: [
-              {
-                key: 'link',
-                label: t.skillManagement.fromLink,
-                onClick: () => setImporting('link')
-              },
-              {
-                key: 'local',
-                label: t.skillManagement.fromLocal,
-                onClick: () => setImporting('local')
-              }
-            ]
-          }}
-        >
-          <MsaButton
-            variant="primary"
-            className="rounded-[12px] text-[13px]"
-            icon={<AddIcon className="h-5 w-5" />}
+        <div className="flex items-center gap-2">
+          <SkillUpdateMenu key={scope} scope={scope} />
+          <Dropdown
+            trigger={['hover', 'click']}
+            menu={{
+              items: [
+                {
+                  key: 'link',
+                  label: t.skillManagement.fromLink,
+                  onClick: () => setImporting('link')
+                },
+                {
+                  key: 'local',
+                  label: t.skillManagement.fromLocal,
+                  onClick: () => setImporting('local')
+                }
+              ]
+            }}
           >
-            {t.resources.addSkill}
-          </MsaButton>
-        </Dropdown>
+            <MsaButton
+              variant="primary"
+              className="rounded-[12px] text-[13px]"
+              icon={<AddIcon className="h-5 w-5" />}
+            >
+              {t.resources.addSkill}
+            </MsaButton>
+          </Dropdown>
+        </div>
       </div>
       <SkillCollection
         key={scope}
