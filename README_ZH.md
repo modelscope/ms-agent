@@ -57,6 +57,8 @@
 
 ## 🎉 新闻
 
+- **MS-Agent v1.7.1** 加快了 WebUI 启动和大量历史会话的加载速度，改进了工具调用后的上下文预算计算，并支持 MCP 1.x 和 2.x。models.dev 更新失败时，可在[模型设置](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/webui.md#模型能力与上下文)中查看原因，排查后重试。
+
 - 🚀 **2026年11月26日：发布 MS-Agent v1.7.0 —— 全面升级多端工作台与可定制 Agent Harness，让复杂长程任务更可控、更易扩展。** 现已同步发布 [PyPI 安装包](https://pypi.org/project/ms-agent/1.7.0/) 与 Docker 镜像，也可在 [魔搭 Agent 实验场](https://www.modelscope.cn/agents/playground) 在线体验（[Release Notes](https://github.com/modelscope/ms-agent/releases/tag/v1.7.0)）：
   - **全新 WebUI 工作台与终端 TUI**：重构浏览器工作台（`ms-agent ui`）并推出默认终端界面（`ms-agent`），与 SDK 共享统一运行时底座，围绕本地项目支持全过程任务观测、运行中动态干预与交互决策、多路径会话分支探索及工作区文件协同。[WebUI 指南](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/webui.md) · [TUI 指南](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/tui.md)
   - **面向长程任务的多层上下文与记忆架构**：将完整会话历史、模型活跃上下文与跨会话长期记忆解耦治理，支持可组合的上下文裁剪与自动/手动压缩策略、多后端可插拔的统一记忆体系（涵盖本地文件及 ReMe、mem0 等生态适配），并原生兼容 `AGENTS.md` 等主流工作区指令与提示词模板体系，保障复杂长链路任务稳定演进与断点续接。[上下文管理](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/core/context.md) · [记忆架构](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/core/memory.md)
@@ -218,7 +220,7 @@
 | ☁️ **[Agent 实验场](https://www.modelscope.cn/agents/playground)** | 零安装、在魔搭社区直接体验 MS-Agent 能力 | [立即体验 modelscope.cn/agents/playground](https://www.modelscope.cn/agents/playground) |
 | 🖥️ **[WebUI](#webui)** | 浏览器本地项目工作台，实时查看执行过程、编辑文件（Python 3.12+、Node 22.22.0+、pnpm） | `python -m pip install -U "ms-agent[webui]"` → `ms-agent ui` |
 | ⌨️ **[TUI / CLI / SDK](#终端与-sdk)** | 终端持续协作、脚本自动化或嵌入 Python 应用（Python 3.10+） | `python -m pip install -U ms-agent` → `ms-agent` |
-| 🐳 **[Docker 镜像](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/deployment.md#docker)** | 宿主机零 Python / Node 环境，一键启动工作台 | `docker run ... ms-agent:1.7.0`（见[部署指南](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/deployment.md#docker)） |
+| 🐳 **[Docker 镜像](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/deployment.md#docker)** | 宿主机零 Python / Node 环境，一键启动工作台 | `docker run ... ms-agent:TAG`（见[部署指南](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/deployment.md#docker)） |
 
 项目默认支持 ModelScope 推理服务，可在[访问令牌页面](https://modelscope.cn/my/myaccesstoken)获取 API Key；以下本地安装步骤均以 PyPI 为例。
 
