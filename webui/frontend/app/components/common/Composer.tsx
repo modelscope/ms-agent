@@ -795,7 +795,7 @@ export function Composer({
     for (const element of [toolbar, pills, actions, ...pills.children]) observer.observe(element)
     measure()
     return () => observer.disconnect()
-  }, [searchNeedsKey, sessionId, attachable])
+  }, [searchNeedsKey, draftKey, sessionId, effectiveProjectId, attachable])
   const visionOff = activeModel !== undefined && !activeModel.effective_supports_vision
   const catalogNoImage = !!activeModel?.catalog?.input_modalities.length &&
     !activeModel.catalog.input_modalities.includes('image')

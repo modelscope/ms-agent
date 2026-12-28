@@ -101,8 +101,10 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
       answers: []
     })
 
-  const onSelect = (optionId: string) =>
+  const onSelect = (optionId: string, clickCount: number) => {
+    if (clickCount > 1) return
     setQs((prev) => select(prev, questions, optionId).state)
+  }
 
   const current = questions[qs.tab]
   const ready = allAnswered(qs, questions)
@@ -111,6 +113,8 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
   const inputId = `question-${String(step.meta.call_id ?? requestId)}-${qs.tab}`
   const moveQuestion = (offset: number) =>
     setQs((prev) => setTab(prev, prev.tab + offset))
+  const continueDisabled = qs.submitting ||
+    (!ready && (!isAnswered(qs, qs.tab) || qs.tab === questions.length - 1))
   const continueAnswering = () => {
     if (ready) void onSubmit()
     else moveQuestion(1)
@@ -176,7 +180,7 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
                     role={current.multi_select ? 'checkbox' : 'radio'}
                     aria-checked={picked}
                     disabled={qs.submitting}
-                    onClick={() => onSelect(option.id)}
+                    onClick={(e) => onSelect(option.id, e.detail)}
                     className={`flex w-full items-start gap-3 rounded-lg border px-2 py-2 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-msa-text-brand1 ${
                       picked ? 'border-msa-text-brand1 bg-msa-fill-2' : 'border-transparent bg-transparent hover:bg-msa-fill-2'
                     }`}
@@ -203,7 +207,7 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
                     aria-label={t.chat.questionCustomOption}
                     aria-checked={customSelected}
                     disabled={qs.submitting}
-                    onClick={() => onSelect(CUSTOM_OPTION_ID)}
+                    onClick={(e) => onSelect(CUSTOM_OPTION_ID, e.detail)}
                     className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded border border-msa-line-1 bg-transparent p-0 text-msa-text-3"
                   >
                     {customSelected ? <TaskDoneIcon className="h-5 w-5 text-msa-text-brand1" /> : <EditIcon className="h-5 w-5" />}
@@ -216,12 +220,18 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
                   value={customValue}
                   disabled={qs.submitting}
                   placeholder={t.chat.questionCustomPlaceholder}
-                  autoSize={{ minRows: 1 }}
+                  autoSize={{ minRows: 2, maxRows: 6 }}
                   onFocus={() => {
                     if (customValue.trim() && !customSelected)
                       setQs((prev) => editCustom(prev, prev.custom[prev.tab] ?? '', questions))
                   }}
                   onChange={(e) => setQs((prev) => editCustom(prev, e.target.value, questions))}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229 ||
+                      e.key !== 'Enter' || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return
+                    e.preventDefault()
+                    if (!continueDisabled) continueAnswering()
+                  }}
                 />
                 {customValue.trim() && (
                   <p role="status" className={`m-0 text-xs ${customSelected ? 'text-msa-text-brand1' : 'text-msa-text-3'}`}>
@@ -256,7 +266,7 @@ export function QuestionStepCard({ step }: { step: AgentStep }) {
             <MsaButton variant="ghost" disabled={qs.submitting} onClick={onSkip}>{t.chat.questionSkip}</MsaButton>
             <MsaButton
               variant="primary"
-              disabled={qs.submitting || (!ready && (!isAnswered(qs, qs.tab) || qs.tab === questions.length - 1))}
+              disabled={continueDisabled}
               onClick={continueAnswering}
             >
               {ready ? t.chat.questionSubmit : t.chat.questionContinue}

@@ -109,7 +109,9 @@ export function select(
       : [...current, optionId]
     : [optionId]
   // Changing selection preserves the question's draft.
-  return { state: store(state, state.tab, next) }
+  const selected = store(state, state.tab, next)
+  return { state: !question.multi_select && optionId !== CUSTOM_OPTION_ID
+    ? setTab(selected, state.tab + 1) : selected }
 }
 
 export function editCustom(
