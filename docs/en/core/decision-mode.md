@@ -146,6 +146,8 @@ The result is `supported`, `contradicted`, or `review`. Treat obscured, loading 
 
 The budget covers visible messages, tool definitions, reasoning fields and estimated image input. Without a reliable tokenizer, a conservative estimate is used and checked again before main-model generation. Below the trigger, no decision request is made.
 
+The trigger ratio uses the full context window. Compression starts at the earliest of that threshold, the session threshold and the hard input limit after the output reserve. With an 18,000-token window, 4,096 reserved for output and both ratios at 85%, the trigger is 13,904 tokens.
+
 - Preserve system instructions, user requirements, the latest two complete tool groups, unresolved explicit failures, images and signed messages.
 - Evaluate the complete contents of other tool outputs. Replace an output with a short preview and source reference only when its full-content retention score is at most 0.05.
 - If that candidate meets the target budget, commit it without summarization.

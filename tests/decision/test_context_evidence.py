@@ -44,6 +44,31 @@ def assemble(log, judge, **options):
                           'compression_threshold': size - 1})
 
 
+@pytest.mark.parametrize('trigger,expected', [
+    ('session', False), ('earlier', True), ('hard', True),
+])
+def test_output_reserve_is_not_discounted_twice(tmp_path, trigger, expected):
+    async def run():
+        log = many_results(tmp_path)
+        rows = log.get_visible_messages()
+        size = count_tokens(rows)
+        hard = size if trigger == 'hard' else size + 100
+        config = {
+            'context_limit': size * 2,
+            'input_limit': hard,
+            'output_reserve': size * 2 - hard,
+            'compression_threshold': size if trigger == 'earlier' else hard,
+        }
+        judge = Judge()
+        strategy = DecisionContextCompactor(Summarizer(), client=judge, log=log)
+        await ContextAssembler(log, [strategy], config).aassemble()
+        assert bool(log.get_compaction_events()) is expected
+        assert bool(judge.calls) is expected
+        if not expected:
+            assert log.get_visible_messages() == rows
+    asyncio.run(run())
+
+
 def test_large_inputs_split_and_explicit_budget_is_respected(tmp_path):
     async def run():
         for n in (2, 12):

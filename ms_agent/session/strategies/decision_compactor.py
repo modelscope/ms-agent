@@ -13,6 +13,7 @@ from ms_agent.decision.excerpts import (original_page, repetitive_excerpt,
                                         source_lines)
 from ms_agent.decision.types import DecisionError, DecisionRequest
 from ms_agent.llm import token_budget
+from ms_agent.llm.context_budget import compression_trigger
 from ms_agent.llm.multimodal import has_image_blocks
 from ms_agent.session.context_assembler import ContextBudgetExceeded
 from ms_agent.session.session_log import source_seq
@@ -177,10 +178,16 @@ class DecisionContextCompactor:
         extra = dict(config)
         extra.setdefault('tool_tokens', config.get('extra_tokens', 0))
         before = count_tokens(visible, extra)
-        target, trigger = int(usable * options['target_ratio']), int(
-            usable * options['trigger_ratio'])
+        # Match the session trigger without discounting the output reserve
+        # twice. Legacy callers without a resolved input limit keep their
+        # ratio relative to the available input.
+        window = (config.get('context_limit', usable)
+                  if 'input_limit' in config else usable)
+        trigger = min(usable,
+                      compression_trigger(window, options['trigger_ratio']))
         if config.get('compression_threshold') is not None:
             trigger = min(trigger, config['compression_threshold'])
+        target = int(usable * options['target_ratio'])
         target = min(target, int(
             trigger * options['target_ratio'] / options['trigger_ratio']))
         if usable <= 0:
