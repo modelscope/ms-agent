@@ -2,12 +2,12 @@
 
 决策模式的基础能力包括：在上下文接近上限时筛选工具输出，以及在出现重复执行或准备交付时复核证据。主模型继续负责理解任务、调用工具和生成答案；决策模型只回答代码定义的问题，不能直接执行命令或授予工具权限。
 
-这项功能适合工具输出多、验证步骤长的任务。未启用起始选型且未调用语义工具时，短问答通常不调用决策服务。它不保证任务正确，也不保证每次更快：筛选、摘要、缓存变化和原文恢复都可能增加开销。
+这项功能适合工具输出多、验证步骤长的任务。未调用语义工具时，短问答通常不调用决策服务。它不保证任务正确，也不保证每次更快：筛选、摘要、缓存变化和原文恢复都可能增加开销。
 
 ## 在 WebUI 中启用
 
-1. 在“设置 → 模型”中配置供应商及凭据。例如百炼 Token Plan 的 Base URL 为 `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`。
-2. 在“设置 → 个性化 → 决策模型”中选择该供应商，填写 `decision-model-preview` 并保存。“测试连接”会发起一次很小的付费请求；保存和切换模式本身不调用模型。
+1. 在“设置 → 模型”中配置供应商和凭据。例如，百炼北京地域的兼容接口为 `https://dashscope.aliyuncs.com/compatible-mode/v1`。
+2. 在“设置 → 个性化 → 决策模型”中选择该供应商，填写 `decision-model` 并保存。“测试连接”会发起一次很小的付费请求；保存和切换模式本身不调用模型。
 3. 新建会话，在输入框上方选择“决策模式”，再发送消息。聊天模型仍单独选择；不要把决策模型设为聊天模型。
 
 显式选择模式会更新后续新会话的默认值。每个会话在首次执行被服务端接受后锁定模式和策略配置，即使随后取消或服务报错，也需要新建会话才能换模式。恢复旧会话不会改变全局默认值，分支继承来源会话的模式和配置。密钥轮换使用供应商当前凭据，不把密钥写进执行配置快照。
@@ -21,7 +21,7 @@ from ms_agent.config.decision import DecisionSettings
 from ms_agent.project.paths import global_home
 
 DecisionSettings(global_home()).update(
-    decision={"provider": "ath", "model": "decision-model-preview"},
+    decision={"provider": "ath", "model": "decision-model"},
     default_execution_mode="decision",
 )
 ```
@@ -33,7 +33,7 @@ execution:
   mode: decision
 decision:
   provider: ath
-  model: decision-model-preview
+  model: decision-model
   protocol: systemone
   policy_version: v1
   context:
@@ -56,7 +56,7 @@ compaction:
 
 `DecisionSettings` 校验配置而不试探服务。决策模式需要保留会话日志；禁用日志会明确报错。若关闭上下文压缩，生命周期监督仍可单独运行。
 
-## 语义工具与起始选型（v2）
+## 语义工具（v2）
 
 新建会话前，可在决策模型设置中启用两个语义工具。它们会把候选材料发送给配置的决策供应商，仅在本地文件工具可用时注册，沿用工作区范围、忽略规则和读取权限。
 
@@ -67,9 +67,7 @@ compaction:
 
 结果包括路径、原始行号、内容哈希、候选数、调用用量，以及 `matched`、`uncertain`、`unprocessed` 等状态。无效响应、超时、截断和未处理材料不会被悄悄当作无关内容删除。大结果写入工作区 `.ms_agent/artifacts/`，返回 `artifact_path`；工具卡片可打开原文及详细结果。检索结果只覆盖已枚举候选，不能证明整个仓库不存在其他实现。
 
-起始选型默认关闭。开启后，配置一个候选模型及其适用任务；已收录模型使用目录能力，自定义模型需要确认工具调用和上下文容量。没有足够信息、任务超出判断预算或服务出错时保留当前模型。选型在首次生成前完成，后续工具循环、续聊和恢复不重新判断；手动选模型优先。选择记录不保存凭据。候选不可用时，恢复会明确报错，避免悄悄换回另一模型。候选并不天然比默认模型更便宜，需要按自己的供应商和套餐验证。
-
-自动选到不同模型时使用候选的供应商默认生成设置，仅沿用公共输出上限和流式开关，不复制默认模型的思考参数。WebUI 的模型菜单显示实际模型；如需调整候选的思考强度，先手动选择该模型。
+新会话始终使用你选择的聊天模型。已有会话沿用已保存的配置。
 
 在原有 YAML 中将 `decision.policy_version` 设为 `v2`，再添加以下字段：
 
@@ -80,20 +78,11 @@ compaction:
     max_candidates: 128
     concurrency: 8
     budget_seconds: 45
-  routing:
-    enabled: false
-    economy_provider: your-chat-provider
-    economy_model: your-candidate-model
-    economy_description: 有明确验收条件的查询、分类和小改动
-    threshold: 0.75
-    # 以下覆盖仅在确认能力后填写；0/false 继续读取目录。
-    context_limit: 0
-    supports_tools: false
 ```
 
 `search_candidates` 只限制语义定位；批量筛选使用 `max_candidates`，超出部分明确标为未处理。单条材料独立判断，并发受限，停止时取消在途请求。默认匹配阈值 0.65、拒绝阈值 0.10，介于两者之间保留复核；这些分数不是校准后的正确率。可通过 `tools.semantic.include: [semantic_find]` 或 `[select_materials]` 只开放一个工具（同时设置 `mcp: false`）。默认同时开放，不强制每个任务都调用或串联。
 
-已有 v1 会话不增加工具、不自动选模型。测试应分别比较固定默认模型、固定候选模型、起始路由，并计入决策请求、缓存命中、失败和重试；仅报告工具调用变快不等于完整任务变快。
+比较模式时固定主模型，同时记录决策调用、缓存用量、失败与重试。
 
 ### 可选的工具改版
 
@@ -117,7 +106,7 @@ compaction:
 
 ```json
 {
-  "model": "decision-model-preview",
+  "model": "decision-model",
   "state": {"test_result": {"return_code": 1}},
   "questions": {
     "passed": {

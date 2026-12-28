@@ -1,4 +1,5 @@
 """Decision modes share the SDK session transaction and never leak credentials."""
+from dataclasses import replace
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -81,7 +82,14 @@ def test_routing_history_and_actual_model_survive_reload(client):
     source = client.post('/api/sessions', json={
         'title': 'Routing', 'execution_mode': 'decision'}).json()['data']
     project, session, manager = common.find_session(source['id'])
-    session, _ = session_models.prepare(project, session)
+    session, snapshot = session_models.prepare(project, session)
+    assert not session.execution_profile['routing']['enabled']
+    assert not snapshot.settings['decision']['routing']['enabled']
+    # Simulate a session already locked by an older version with a fixed route.
+    historical = DecisionSettings(common.home()).snapshot()
+    assert historical['routing']['enabled']
+    session = replace(session, execution_profile=historical)
+    manager._save_meta(session)
     log = manager.get_session_log(session)
     selected = {'provider': session.model_provider, 'model': session.model}
     log.commit_initial_model_route({'requested': selected, 'selected': selected})

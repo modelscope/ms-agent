@@ -2,12 +2,12 @@
 
 Decision mode’s core helpers cover selecting tool outputs when context approaches its limit, and checking evidence when execution appears repetitive or the agent is about to finish. The main model still interprets the task, calls tools and writes the answer. The decision model answers predefined questions; it cannot execute commands or grant permissions.
 
-This is intended for tasks with substantial tool output and verification work. Without initial selection or semantic-tool calls, short conversations usually make no decision calls. It does not guarantee correctness or lower latency: decisions, summaries, cache changes and original-output reads all have a cost.
+This is intended for tasks with substantial tool output and verification work. Without semantic-tool calls, short conversations usually make no decision calls. It does not guarantee correctness or lower latency: decisions, summaries, cache changes and original-output reads all have a cost.
 
 ## Enable it in WebUI
 
-1. Configure a provider and its credentials in **Settings → Models**. For example, Bailian Token Plan uses `https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` as its base URL.
-2. In **Settings → Personalization → Decision model**, select that provider, enter `decision-model-preview`, and save. **Test connection** makes one small paid request; saving or selecting a mode does not call the model.
+1. Configure a provider and its credentials in **Settings → Models**. The Bailian Beijing endpoint is `https://dashscope.aliyuncs.com/compatible-mode/v1`.
+2. In **Settings → Personalization → Decision model**, select that provider, enter `decision-model`, and save. **Test connection** makes one small paid request; saving or selecting a mode does not call the model.
 3. Create a conversation and choose **Decision** above the composer before sending. Select the main chat model separately; a decision model is not a chat model.
 
 An explicit selection updates the default for future conversations. Each conversation locks its mode and policy when the server accepts its first execution, including runs that later fail or are cancelled. Create a new conversation to change modes. Restoring history does not change the global default; branches inherit their source profile. Credential rotation uses the provider's current key without copying it into the execution profile.
@@ -21,7 +21,7 @@ from ms_agent.config.decision import DecisionSettings
 from ms_agent.project.paths import global_home
 
 DecisionSettings(global_home()).update(
-    decision={"provider": "ath", "model": "decision-model-preview"},
+    decision={"provider": "ath", "model": "decision-model"},
     default_execution_mode="decision",
 )
 ```
@@ -33,7 +33,7 @@ execution:
   mode: decision
 decision:
   provider: ath
-  model: decision-model-preview
+  model: decision-model
   protocol: systemone
   policy_version: v1
   context:
@@ -56,7 +56,7 @@ Model catalog limits, explicit context settings and the generation output limit 
 
 `DecisionSettings` validates configuration without probing the service. Decision mode requires session logging and reports an error if it is disabled. Supervision can operate independently when context compaction is disabled.
 
-## Semantic tools and initial model selection (v2)
+## Semantic tools (v2)
 
 Enable both semantic tools in decision settings before creating a conversation. Candidate material is sent to the configured decision provider. The tools are registered only with a local filesystem backend and honor workspace boundaries, ignore rules and read permissions.
 
@@ -67,9 +67,7 @@ Both tools are available together. Pass original IDs returned by either tool to 
 
 Results include source paths, original line numbers, content hashes, counts, usage and states such as `matched`, `uncertain` and `unprocessed`. Invalid responses, timeouts, truncation and unprocessed material are never silently treated as irrelevant. Large results are stored under workspace `.ms_agent/artifacts/` and linked through `artifact_path`. UI cards open the original file and result details. Search covers enumerated candidates; it does not prove repository-wide absence.
 
-Initial selection is off by default. Configure one candidate and its task scope. Catalog metadata supplies known capabilities; unlisted models need verified tool support and context capacity. Missing information, oversized tasks or decision failures retain the current model. Selection occurs before the first generation and is reused for tool loops, follow-ups and restoration. Manual model selection wins. Records contain no credentials. If a pinned candidate becomes unavailable, restoration reports an error instead of silently switching models. A candidate is not inherently cheaper; verify your own provider and plan.
-
-When routing selects a different model, it uses that provider’s default generation settings, preserving only the shared output limit and streaming flag. Reasoning parameters from the default model are not copied. The WebUI model menu shows the actual model; select it manually before customizing its reasoning settings.
+New conversations use the chat model you select. Existing conversations retain their saved configuration.
 
 Set `decision.policy_version: v2` in the existing YAML and add:
 
@@ -80,20 +78,11 @@ Set `decision.policy_version: v2` in the existing YAML and add:
     max_candidates: 128
     concurrency: 8
     budget_seconds: 45
-  routing:
-    enabled: false
-    economy_provider: your-chat-provider
-    economy_model: your-candidate-model
-    economy_description: Bounded lookups, classification and small changes with clear acceptance criteria
-    threshold: 0.75
-    # Override only verified capabilities; 0/false still consult the catalog.
-    context_limit: 0
-    supports_tools: false
 ```
 
 `search_candidates` limits location only; batch selection uses `max_candidates`, with excess records explicitly unprocessed. Each material is judged independently with bounded concurrency; stopping cancels outstanding requests. Default match/reject thresholds are 0.65/0.10; intermediate results require review. Scores are not calibrated correctness probabilities. Set `tools.semantic.include: [semantic_find]` or `[select_materials]` with `mcp: false` to expose only one. Both are exposed by default, without requiring every task to call or compose them.
 
-Existing v1 conversations keep their original behavior. Compare a fixed default model, fixed candidate and initial routing, including decision calls, cache usage, failures and retries. Faster individual tool calls do not establish faster complete tasks.
+Keep the chat model fixed when comparing modes and count decision calls, cache hits, failures and retries.
 
 ### Optional tool revisions
 
@@ -117,7 +106,7 @@ The initial adapter supports Bailian's compatible System One endpoint. It posts 
 
 ```json
 {
-  "model": "decision-model-preview",
+  "model": "decision-model",
   "state": {"test_result": {"return_code": 1}},
   "questions": {
     "passed": {"type": "noul", "instructions": "Did the test pass?"}

@@ -4,7 +4,7 @@ The tool/task scripts run SDK tools and `LLMAgent`. The lifecycle evaluator also
 
 ## Credentials and environment
 
-Use the repository `.env` for `OPENAI_API_KEY` / `OPENAI_BASE_URL` (generation) and `ATH_API_KEY` / `ATH_BASE_URL` (SystemOne decisions). Do not copy values into prompts or tracked configuration. The current trial defaults use `qwen3.8-max`, `deepseek-v4.1-flash-1017` and `decision-model-preview`; verify these names on your endpoint before a run. The generation endpoint need not support the SystemOne protocol.
+Use OPENAI_API_KEY and OPENAI_BASE_URL in the repository .env for the chat and System One endpoints. Keep credentials out of prompts and tracked files. The example models are qwen3.8-flash, deepseek-v4.1-flash-1214 and decision-model. Check that your endpoint supports them before running a trial.
 
 Run from the repository root with the project Python environment. `evaluate_agent.py` currently requires macOS `sandbox-exec` to keep shell tools away from answer keys, sibling runs and local histories, and to deny subprocess network access. Other platforms need an equivalent container isolation layer before using this evaluator. Both arms retain ordinary shell/scripts and file tools.
 
@@ -26,17 +26,17 @@ python examples/capability/decision_model/evaluate_tools.py \
 python examples/capability/decision_model/evaluate_agent.py \
   --workspace /path/to/quicksilver/bench/data/s08 \
   --prompt /path/to/prompts/ci.txt \
-  --arm baseline --model deepseek-v4.1-flash-1017 \
+  --arm baseline --model deepseek-v4.1-flash-1214 \
   --output /path/to/results/runs/ci-baseline
 
 python examples/capability/decision_model/evaluate_agent.py \
   --workspace /path/to/quicksilver/bench/data/s08 \
   --prompt /path/to/prompts/ci.txt \
-  --arm tools --model deepseek-v4.1-flash-1017 \
+  --arm tools --model deepseek-v4.1-flash-1214 \
   --output /path/to/results/runs/ci-tools
 ```
 
-`--arm route-only --model qwen3.8-max` tests initial selection without semantic tools. `--semantic-tools find|select|both` controls the tool ablation. Defaults are 16 agent rounds, 240 seconds, 8,192 output tokens per generation and routing threshold 0.75. Run separate processes for concurrency because SDK configuration uses process-level state; the pilot used three simultaneous agents.
+`--arm route-only --model qwen3.8-flash` tests initial selection without semantic tools. `--semantic-tools find|select|both` controls the tool ablation. Defaults are 16 agent rounds, 240 seconds, 8,192 output tokens per generation and routing threshold 0.75. Run separate processes for concurrency because SDK configuration uses process-level state; the pilot used three simultaneous agents.
 
 Each result records completion status, model selection, tool attempts, final answer and provider usage. Round-limit failures are not successes; unavailable-tool attempts are not successful tool use. Tool-side uncertain/unprocessed results must not be silently dropped. Scan outputs for secrets before sharing.
 

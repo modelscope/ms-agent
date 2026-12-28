@@ -26,10 +26,5 @@ export function ExecutionModeSelector({ selection, disabled }: { selection: Sess
         </Button>
       </Dropdown></span>
     </Tooltip>
-    {selection.routedModel && <Tooltip title={labels.routingFixed}>
-      <span className="max-w-[240px] truncate rounded-full bg-msa-fill-2 px-2 py-1 text-xs text-msa-text-2">
-        {labels.selectedModel} · {selection.routedModel}
-      </span>
-    </Tooltip>}
   </div>
 }

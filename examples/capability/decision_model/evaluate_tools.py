@@ -28,7 +28,7 @@ async def evaluate(args):
     client = SystemOneClient(
         base_url=env[args.decision_prefix + '_BASE_URL'],
         api_key=env[args.decision_prefix + '_API_KEY'],
-        model='decision-model-preview')
+        model='decision-model')
     root = Path(args.data_root).resolve()
     rows = []
     try:
@@ -93,5 +93,5 @@ if __name__ == '__main__':
     parser.add_argument('--queries', default='')
     parser.add_argument('--concurrency', type=int, default=8)
     parser.add_argument('--max-candidates', type=int, default=128)
-    parser.add_argument('--decision-prefix', default='ATH')
+    parser.add_argument('--decision-prefix', default='OPENAI')
     asyncio.run(evaluate(parser.parse_args()))

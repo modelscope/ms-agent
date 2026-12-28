@@ -35,10 +35,10 @@ async def evaluate(args):
     providers = {
         'experiment': {'protocol': 'openai', 'base_url': env['OPENAI_BASE_URL'],
                        'api_key': env['OPENAI_API_KEY'],
-                       'models': ['qwen3.8-max', 'deepseek-v4.1-flash-1017']},
-        'decision-experiment': {'protocol': 'openai', 'base_url': env['ATH_BASE_URL'],
-                               'api_key': env['ATH_API_KEY'],
-                               'models': ['decision-model-preview']}}
+                       'models': ['qwen3.8-flash', 'deepseek-v4.1-flash-1214']},
+        'decision-experiment': {'protocol': 'openai', 'base_url': env['OPENAI_BASE_URL'],
+                               'api_key': env['OPENAI_API_KEY'],
+                               'models': ['decision-model']}}
     settings = private / 'settings.json'
     shutil.copytree(Path(args.workspace).resolve(), workspace,
                     ignore=shutil.ignore_patterns('.git', '.ms_agent', 'node_modules'))
@@ -129,14 +129,14 @@ async def evaluate(args):
             config.tools.semantic = {'mcp': False, 'include': [
                 'semantic_find' if args.semantic_tools == 'find' else 'select_materials']}
         config.decision = profile({
-            'provider': 'decision-experiment', 'model': 'decision-model-preview',
-            'base_url': env['ATH_BASE_URL'], 'policy_version': 'v2',
+            'provider': 'decision-experiment', 'model': 'decision-model',
+            'base_url': env['OPENAI_BASE_URL'], 'policy_version': 'v2',
             'context': {'enabled': False}, 'supervision': {'enabled': False},
             'retrieval': {'enabled': args.arm != 'route-only',
                           'max_candidates': args.max_candidates, **retrieval_options},
             'routing': {'enabled': args.arm in ('routed', 'route-only'),
                         'economy_provider': 'experiment',
-                        'economy_model': 'deepseek-v4.1-flash-1017',
+                        'economy_model': 'deepseek-v4.1-flash-1214',
                         'supports_tools': True, 'context_limit': 1_000_000,
                         'threshold': args.routing_threshold}})
     # Create private credentials only after setup succeeds; clean them even when
@@ -203,7 +203,7 @@ if __name__ == '__main__':
     parser.add_argument('--prompt', required=True)
     parser.add_argument('--output', required=True)
     parser.add_argument('--arm', choices=['baseline', 'tools', 'routed', 'route-only'], default='tools')
-    parser.add_argument('--model', default='qwen3.8-max')
+    parser.add_argument('--model', default='qwen3.8-flash')
     parser.add_argument('--max-candidates', type=int, default=128)
     parser.add_argument('--semantic-tools', choices=['both', 'find', 'select'], default='both')
     parser.add_argument('--routing-threshold', type=float, default=.75)

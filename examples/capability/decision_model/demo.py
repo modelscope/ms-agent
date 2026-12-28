@@ -4,7 +4,7 @@ From the repository root:
     python3 examples/capability/decision_model/demo.py --dry-run
     python3 examples/capability/decision_model/demo.py --output /tmp/jev-demo.json
 
-Uses ATH_API_KEY and ATH_BASE_URL from the root .env (or the environment).
+Uses OPENAI_API_KEY and OPENAI_BASE_URL from the root .env (or the environment).
 No SDK installation is required. This demonstrates a compatible decision model,
 not TypeSafe's Jev weights. Policy thresholds below are illustrative only.
 """
@@ -102,7 +102,7 @@ def read_env(path):
             if tokens and '=' in tokens[0]:
                 key, value = tokens[0].split('=', 1)
                 values[key] = value
-    for key in ('ATH_API_KEY', 'ATH_BASE_URL'):
+    for key in ('OPENAI_API_KEY', 'OPENAI_BASE_URL'):
         if key in os.environ:
             values[key] = os.environ[key]
     return values
@@ -172,7 +172,7 @@ def main():
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--case', choices=[name for name, _, _ in examples()])
     args = parser.parse_args()
-    cases = [(name, {'model': 'decision-model-preview', 'state': state,
+    cases = [(name, {'model': 'decision-model', 'state': state,
                      'questions': questions})
              for name, state, questions in examples()]
     if args.case:
@@ -181,13 +181,13 @@ def main():
         print(json.dumps(dict(cases), ensure_ascii=False, indent=2))
         return
     env = read_env(args.env_file)
-    key = env.get('ATH_API_KEY')
-    base_url = env.get('ATH_BASE_URL', '').rstrip('/')
+    key = env.get('OPENAI_API_KEY')
+    base_url = env.get('OPENAI_BASE_URL', '').rstrip('/')
     url = base_url + '/systemone'
     parsed = urlsplit(url)
     if (parsed.scheme != 'https' or parsed.username or parsed.password
             or parsed.query or parsed.fragment or not key):
-        raise SystemExit('Configure ATH_API_KEY and an HTTPS ATH_BASE_URL')
+        raise SystemExit('Configure OPENAI_API_KEY and an HTTPS OPENAI_BASE_URL')
     opener = urllib.request.build_opener(NoRedirect())
     record = {'recorded_at_utc': datetime.now(timezone.utc).isoformat(),
               'endpoint': url, 'synthetic_data': True, 'runs': []}

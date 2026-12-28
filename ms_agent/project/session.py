@@ -182,6 +182,12 @@ class SessionManager:
             return current
         cfg = DecisionSettings(self._base).snapshot(
         ) if current.execution_mode == 'decision' else None
+        # Never apply a saved experimental route to a new conversation.
+        # Already locked sessions above retain their original model selection.
+        if cfg and cfg.get('routing', {}).get('enabled'):
+            from ms_agent.config.decision import profile
+            cfg['routing']['enabled'] = False
+            cfg = profile(cfg)
         updated = replace(
             current,
             execution_mode_locked_at=_now_iso(),
