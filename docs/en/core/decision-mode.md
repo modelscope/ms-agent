@@ -152,7 +152,7 @@ The budget covers visible messages, tool definitions, reasoning fields and estim
 - Keep outputs without valid decisions intact. If the resulting window is still too large, summarize the original material with the current task objective as a separate data field. The default budget allows up to four summary calls.
 - Commit one transaction only when the candidate reduces context, preserves valid tool exchanges and still matches its source revision. If protected input cannot fit the hard limit, stop explicitly instead of repeatedly compressing the same snapshot or discarding required evidence.
 
-When the budget permits, previews of repetitive numeric logs keep lines outside the dominant pattern, samples from both ends and character offsets. For example, a correction between hundreds of heartbeat records can stay visible. Read the original to verify an individual measurement, compute counts or check completeness.
+When the budget permits, previews of repetitive numeric logs list every line outside the dominant pattern first, followed by its first and last samples. They include line numbers and character offsets. The folded rows match the samples except for digits. For example, a correction between hundreds of heartbeat records can stay visible. Read the original to verify an individual measurement, compute counts or check completeness.
 
 Recovered pages normally stay visible. Only when the window reaches its hard limit and protected content leaves no space for even a minimum summary can an older page be reconsidered, after checking the original tool, call ID, range and text against the journal. Invalid references, unresolved errors and the latest two tool groups remain protected. Recovered pages point directly to the original source.
 

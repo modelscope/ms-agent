@@ -74,19 +74,27 @@ def repetitive_excerpt(content, ref):
     pattern, n = Counter(shapes).most_common(1)[0]
     if n < max(12, len(lines) * .7) or len(pattern) < 4:
         return None
-    matches = [i for i, shape in enumerate(shapes) if shape == pattern]
-    hidden = set(matches[1:-1])
-    parts = [
-        f'[Partial tool output. {len(lines)} lines; {n - 2} repeated-format '
-        f'rows with varying values omitted. Original: {ref}]\n'
-    ]
+    # The model needs to know which evidence it can rely on. Put every
+    # exception before the two samples and preserve the actual line numbers
+    # and character offsets. Never label changing digits as identical data.
+    first = shapes.index(pattern)
+    last = len(shapes) - shapes[::-1].index(pattern) - 1
+    samples, exceptions = [], []
     offset = 0
-    for i, line in enumerate(lines):
-        if i not in hidden:
+    for i, (shape, line) in enumerate(zip(shapes, lines)):
+        if shape != pattern or i in (first, last):
             if len(line) > 430:
                 return None
-            parts.append(f'L{i + 1} @{offset}: ' + line)
+            entry = f'L{i + 1} @{offset}: ' + line.rstrip('\r\n')
+            (samples if shape == pattern else exceptions).append(entry)
         offset += len(line)
-    parts.append('\n[Offsets are characters. Read the original only if missing values matter.]')
-    out = ''.join(parts)
+    coverage = ('The one other line is shown verbatim.' if len(exceptions) == 1
+                else f'All {len(exceptions)} other lines are shown verbatim.')
+    header = (
+        f'[Source {ref} | {len(lines)} rows. Only {n - 2} records matching '
+        'the samples below except for digits are folded. '
+        f'{coverage} Line numbers preserve original order.]')
+    note = ('[First and last numeric sample. Read the source if omitted '
+            'numbers matter.]')
+    out = '\n'.join([header, *exceptions, note, *samples])
     return out if len(out) <= min(len(content) * .45, 1250) else None

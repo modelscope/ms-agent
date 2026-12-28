@@ -24,7 +24,9 @@ def telemetry():
 def test_repetitive_preview_keeps_exceptions_and_character_offsets():
     body = telemetry()
     view = repetitive_excerpt(body, 'ctx:1:log')
-    assert 'ctx:1:log' in view and '78 repeated-format' in view
+    assert 'ctx:1:log' in view and '78 records matching' in view
+    assert 'one other line is shown verbatim' in view
+    assert view.index('Owner changed') < view.index('worker-0 ')
     assert 'worker-0 ' in view and 'worker-79 ' in view
     assert 'worker-39 ' not in view
     assert f"L47 @{body.index('作业')}: 作业审批已经撤回。Owner changed to Bea." in view
