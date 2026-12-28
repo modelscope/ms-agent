@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 from contextlib import asynccontextmanager
 
@@ -30,6 +31,15 @@ from app.core.envelope import error_response, register_exception_handlers
 from app.core.settings import settings
 
 
+def _omit_access_query(record: logging.LogRecord) -> bool:
+    # Uvicorn logs (client, method, request target, http version, status).
+    # Only change the access log, never the ASGI scope used by the API.
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+    return True
+
+
 def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
@@ -47,10 +57,13 @@ def create_app() -> FastAPI:
         except DefaultProjectMissingError:
             app.state.recovery = recovery.RecoveryStatus(required=True)
         await _log_effective_home()
+        access = logging.getLogger("uvicorn.access")
+        access.addFilter(_omit_access_query)
         try:
             skill_management.start_monitor()
             yield
         finally:
+            access.removeFilter(_omit_access_query)
             await _shutdown()
 
     app = FastAPI(title="ms-agent-webui backend", version="0.2.0", lifespan=lifespan)
@@ -88,7 +101,6 @@ def create_app() -> FastAPI:
     # Runs in the startup hook (not at import) so uvicorn's logging is wired;
     # uvicorn.error is the logger whose handlers reach the dev console.
     async def _log_effective_home() -> None:
-        import logging
         import os
 
         from app.backends.ms_agent.common import home
