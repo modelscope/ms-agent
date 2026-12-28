@@ -71,7 +71,7 @@ class SessionInputController:
             self._apply_input_order(refs)
             return self.inputs
 
-        self.inputs, open_task = self._scan_journal(log, apply_order)
+        self.inputs, open_task = self._scan_journal(log.records(), apply_order)
         # Process restart never replays accepted work without an explicit act.
         # A delivered input is never replayed, even if its task did not finish.
         for item in self.inputs.values():
@@ -151,10 +151,10 @@ class SessionInputController:
         ]
 
     @staticmethod
-    def _scan_journal(log, apply_order=None):
+    def _scan_journal(records, apply_order=None):
         inputs = {}
         open_task = None
-        for row in log.records():
+        for row in records:
             if row.get('_type') == 'input_event':
                 if row.get('input'):
                     inputs[row['input']['input_id']] = deepcopy(row['input'])
@@ -172,7 +172,12 @@ class SessionInputController:
 
     @staticmethod
     def persisted_pending(log):
-        inputs, _ = SessionInputController._scan_journal(log)
+        return SessionInputController.pending_from_records(log.records())
+
+    @staticmethod
+    def pending_from_records(records):
+        """Inspect a journal snapshot without recovering or writing any inputs."""
+        inputs, _ = SessionInputController._scan_journal(records)
         return [item for item in inputs.values() if item['state'] == 'pending']
 
     def validate_files(self, request):
