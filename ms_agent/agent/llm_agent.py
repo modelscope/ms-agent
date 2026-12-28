@@ -3730,8 +3730,9 @@ class LLMAgent(Agent):
         if getattr(msg, '_duration_ms', None) is not None:
             d['duration_ms'] = msg._duration_ms
         for key in ('decision_feedback', 'context_summary', 'origin_seq'):
-            if hasattr(msg, '_' + key):
-                d[key] = getattr(msg, '_' + key)
+            value = getattr(msg, '_' + key, None)
+            if value is not None:
+                d[key] = value
         if getattr(msg, 'is_error', False):
             d['is_error'] = True
         prompt_tokens = int(getattr(msg, 'prompt_tokens', 0) or 0)

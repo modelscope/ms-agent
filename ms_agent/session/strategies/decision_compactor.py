@@ -11,6 +11,7 @@ from ms_agent.decision.types import DecisionError, DecisionRequest
 from ms_agent.llm import token_budget
 from ms_agent.llm.multimodal import has_image_blocks
 from ms_agent.session.context_assembler import ContextBudgetExceeded
+from ms_agent.session.session_log import source_seq
 from .tool_pruner import begin_compaction, invalidate_usage
 
 
@@ -116,7 +117,7 @@ class DecisionContextCompactor:
             for i, group in enumerate(chunks) if i in recent or any(
                 r.get('role') in
                 ('system', 'user') and not r.get('context_summary')
-                or r.get('_origin_seq', r.get('origin_seq', r.get('seq')))
+                or source_seq(r)
                 in snapshot.protected_seqs
                 or r.get('attachments') or r.get('hook_attachments')
                 or has_image_blocks(r.get('content'))
@@ -182,7 +183,7 @@ class DecisionContextCompactor:
                 if (row.get('role') != 'tool' or row.get('decision_preview')
                         or not isinstance(content, str) or len(content) < 400):
                     continue
-                seq = row.get('_origin_seq', row.get('origin_seq', row.get('seq')))
+                seq = source_seq(row)
                 original = next(
                     (m for m in self.log.records() if m.get('seq') == seq
                      and m.get('_source') != 'compaction'),
@@ -274,8 +275,7 @@ class DecisionContextCompactor:
                     replacement = by_seq[row['seq']]
                     replacement['content'] = previews[key]
                     replacement['decision_preview'] = True
-                    replacement['origin_seq'] = row.get(
-                        'origin_seq', row['seq'])
+                    replacement['origin_seq'] = source_seq(row)
         return candidate if count_tokens(candidate, extra) <= target else None
 
     async def _summary(self, chunks, protected, config, target, usable, extra):
@@ -294,7 +294,7 @@ class DecisionContextCompactor:
             return None, 0
         for row in material:
             if row.get('role') == 'tool':
-                seq = row.get('_origin_seq', row.get('origin_seq', row.get('seq')))
+                seq = source_seq(row)
                 row['content'] = (text(row.get('content'))
                                   + f"\nOriginal: ctx:{seq}:{row.get('tool_call_id')}")
         engine = SummaryCompactor(self.llm)

@@ -84,6 +84,7 @@ class EvidenceSnapshot:
 
 
 def evidence(rows) -> EvidenceSnapshot:
+    from ms_agent.session.session_log import source_seq
     rows = original_rows(rows)
     start = next(
         (i for i in range(len(rows) - 1, -1, -1)
@@ -103,13 +104,13 @@ def evidence(rows) -> EvidenceSnapshot:
     for row in rows[start:]:
         for call in row.get('tool_calls') or []:
             calls[call.get('id')] = call_parts(call)
-            rounds[call.get('id')] = row.get('origin_seq', row.get('seq'))
+            rounds[call.get('id')] = source_seq(row)
         if row.get('role') != 'tool':
             continue
         name, args = calls.get(
             row.get('tool_call_id'), (row.get('name', ''), {}))
         body = text(row.get('content', ''))
-        seq = row.get('origin_seq', row.get('seq'))
+        seq = source_seq(row)
         # Without the original call, matching by tool name alone could hide
         # an unrelated failure when another invocation succeeds.
         key = digest([name, args] if row.get('tool_call_id') in

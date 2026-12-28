@@ -44,6 +44,19 @@ from ms_agent.utils.atomic_file import atomic_write_json
 from ms_agent.utils.file_lock import file_lock
 
 
+def source_seq(row):
+    """First concrete journal address. Imported rows can carry null origins.
+
+    Zero is a valid sequence. New entries get their own address and compacted
+    copies continue to reference the original, including across older logs.
+    """
+    for key in ('_origin_seq', 'origin_seq', 'seq'):
+        value = row.get(key)
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
 class SessionLog:
     """Append-only JSONL session log — the source of truth for message history."""
 
@@ -423,7 +436,7 @@ class SessionLog:
 
     def pause_context(self, identity: str) -> None:
         """Bind a retry to real conversation rows, independent of view copies."""
-        tail = max((m.get('_origin_seq', m['seq'])
+        tail = max((source_seq(m)
                     for m in self.get_visible_messages()
                     if not m.get('context_summary')),
                    default=-1)
@@ -443,7 +456,7 @@ class SessionLog:
         if not pending or pending.get('status') != 'resuming':
             return
         advanced = any(
-            m.get('_origin_seq', m['seq']) > pending['tail_seq'] and
+            source_seq(m) > pending['tail_seq'] and
             not m.get('context_summary') and not m.get('content_placeholder')
             for m in self.get_all_messages())
         self.set_metadata_field(
@@ -459,14 +472,14 @@ class SessionLog:
         tail = pending['tail_seq']
         if any(
                 m.get('role') == 'user' and not m.get('context_summary')
-                and m.get('_origin_seq', m['seq']) > tail for m in rows):
+                and source_seq(m) > tail for m in rows):
             raise ValueError(
                 'The paused request was superseded by a newer message')
         seals = [
-            m.get('_origin_seq', m['seq']) for m in rows
+            source_seq(m) for m in rows
             if (m.get('errored') or
                 (m.get('interrupted') and m.get('content_placeholder')))
-            and m.get('_origin_seq', m['seq']) > tail
+            and source_seq(m) > tail
         ]
         self._append_line({
             '_type': 'context_resume',

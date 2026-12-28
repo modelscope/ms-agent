@@ -34,7 +34,7 @@ from typing import (Any, Callable, Dict, List, Optional, Protocol, Tuple,
 
 from ms_agent.llm.io import run_in_llm_executor
 from ms_agent.llm.utils import Message
-from .session_log import SessionLog
+from .session_log import SessionLog, source_seq
 from .strategies.tool_pruner import (_estimate_message_tokens,
                                      _estimate_tokens,
                                      invalidate_usage)
@@ -343,8 +343,7 @@ class ContextAssembler:
             if message.get('role') == 'system' or message.get(
                     'context_summary') or message.get('decision_feedback'):
                 continue
-            seq = message.get('_origin_seq',
-                              message.get('origin_seq', message['seq']))
+            seq = source_seq(message)
             rows.setdefault(seq, message)
             if boundary_before <= message['seq'] <= boundary_after:
                 wanted.add(seq)
@@ -455,8 +454,7 @@ class ContextAssembler:
                              'reasoning_tokens', 'tokens', 'api_calls')
             }
             if 'seq' in msg and not msg.get('context_summary'):
-                clean['_origin_seq'] = msg.get(
-                    '_origin_seq', msg.get('origin_seq', msg['seq']))
+                clean['_origin_seq'] = source_seq(msg)
             window.append(clean)
         self.session_log.commit_compaction(window, event)
         return self._prepare_window()
@@ -544,8 +542,7 @@ def _dicts_to_messages(dicts: List[Dict[str, Any]]) -> List[Message]:
             result[-1].context_summary = bool(d.get('context_summary'))
             result[-1]._decision_feedback = bool(d.get('decision_feedback'))
             result[-1]._context_summary = bool(d.get('context_summary'))
-            result[-1]._origin_seq = d.get(
-                '_origin_seq', d.get('origin_seq', d.get('seq')))
+            result[-1]._origin_seq = source_seq(d)
         else:
             result.append(Message(role='user', content=str(d)))
     return result

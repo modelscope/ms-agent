@@ -581,3 +581,35 @@ def test_pending_rollback_discards_completed_context_candidate(tmp_path):
         assert log._path.read_bytes() == before
 
     asyncio.run(run())
+
+def test_import_without_original_ids_preserves_distinct_addresses(tmp_path):
+    from ms_agent.agent.llm_agent import LLMAgent
+    from ms_agent.decision.evidence import evidence
+    from ms_agent.session.context_assembler import _dicts_to_messages
+    from ms_agent.session.session_log import source_seq
+
+    async def run():
+        source = log_fixture(tmp_path)
+        imported = SessionLog(str(tmp_path), 'imported')
+        for row in source.get_all_messages():
+            raw = {k: v for k, v in row.items() if k != 'seq'}
+            msg = _dicts_to_messages([raw])[0]
+            fresh = LLMAgent._msg_to_dict(msg)
+            assert 'origin_seq' not in fresh
+            # Historical logs could contain a null property from conversion.
+            imported.append({**fresh, 'origin_seq': None})
+
+        snapshot = evidence(imported.records())
+        assert snapshot.tool_round_count == 3
+        assert len({e['id'] for e in snapshot.tools}) == 3
+        assert source_seq({'_origin_seq': 0, 'seq': 7}) == 0
+        assert source_seq({'_origin_seq': None, 'origin_seq': 0, 'seq': 7}) == 0
+        assert source_seq({'_origin_seq': None, 'origin_seq': None, 'seq': 7}) == 7
+        _, assembler = compactor(imported, Judge())
+        await assembler.aassemble()
+        assert imported.get_compaction_events()[-1]['strategy'] == 'decision_selection'
+        previews = [m for m in imported.get_visible_messages() if m.get('decision_preview')]
+        assert previews and all('ctx:None' not in p['content'] for p in previews)
+        assert len({source_seq(p) for p in previews}) == len(previews)
+
+    asyncio.run(run())
