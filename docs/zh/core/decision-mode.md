@@ -110,7 +110,7 @@ compaction:
 | `openai_decisions` | [OpenAI](https://developers.openai.com/api/docs/guides/decisions) `gpt-6-luna` | `/decisions` | 将状态放进 `input_json`。把是非题转换为 `predicate`，评分最多 10 级。 |
 | `gemini_decisions` | [Gemini](https://ai.google.dev/gemini-api/docs/decisions) `gemini-decision-2` | `/decisions` | 在 `input` 中传递序列化的 JSON。使用 `x-goog-api-key`，官方地址前缀为 `https://generativelanguage.googleapis.com/v1beta`。 |
 
-此处只覆盖三类接口共有的结构化文本判断。百炼已做真实调用，其他供应商按公开协议做了模拟响应测试。可用“测试连接”验证自己的账号。拒答、缺项或不合法的概率会触发降级，不能当成否定判断。
+百炼正式版已做真实文本和图片调用。其他供应商按公开协议测试了模拟响应，实际可用性取决于模型与账号，可先用“测试连接”验证文本请求。拒答、缺项或不合法的概率会触发降级，不能当成否定判断。
 
 下面是 System One 的实际请求结构。
 
@@ -130,6 +130,16 @@ compaction:
 响应通过相同问题 ID 对齐，例如 `answers.passed = {"type":"noul","noul":0.01}`。`noul` 是命题成立的模型分数，`choice` 返回选项 ID 及分布，`score` 返回有序标准上的分布与期望分数。分数未经本项目校准，不能当作任务完成率。
 
 `DecisionHTTPClient` 根据指定协议转换 `DecisionRequest` 和 `DecisionResponse`。已有 `SystemOneClient` 调用保持兼容。
+
+## 核对一张界面截图（可选）
+
+在 SDK 中把一张经过脱敏、大小不超过 4 MiB 的本地 PNG 作为 `DecisionRequest(image_png=...)` 的字节参数。示例会把图片与问题发给指定供应商，可能产生费用。请预先配置 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。更换供应商时，同时指定 `--model` 和 `--protocol`。
+
+```bash
+python examples/capability/decision_model/screen_check.py screen.png "是否显示保存成功？"
+```
+
+结果区分可见的支持证据（`supported`）、相反证据（`contradicted`）和需人工复核（`review`）。遮挡、加载和低置信结果需要复核。此示例不会自行截屏、访问图片网址、操作界面或授权下一步。判断页面状态不能代替核对后端数据。
 
 ## 上下文如何缩小
 

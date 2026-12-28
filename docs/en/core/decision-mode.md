@@ -110,7 +110,7 @@ Select a provider and protocol in WebUI or set `decision.protocol` in the SDK. E
 | `openai_decisions` | [OpenAI](https://developers.openai.com/api/docs/guides/decisions) `gpt-6-luna` | `/decisions` | Send `input_json`, translate yes/no questions to `predicate` and use up to 10 score levels. |
 | `gemini_decisions` | [Gemini](https://ai.google.dev/gemini-api/docs/decisions) `gemini-decision-2` | `/decisions` | Serialize JSON into `input` and send `x-goog-api-key`. The official base is `https://generativelanguage.googleapis.com/v1beta`. |
 
-This integration covers structured text decisions common to all three protocols. Bailian has been tested live. The other providers have mock tests against their published schemas. Use **Test connection** to check your account. A refusal, missing answer or invalid probability triggers fallback.
+Bailian has been tested live with text and images. The other providers have mock tests against their published schemas. Use **Test connection** to check that your account accepts text decisions. A refusal, missing answer or invalid probability triggers fallback.
 
 A native System One request looks like this.
 
@@ -127,6 +127,16 @@ A native System One request looks like this.
 Answers use the same question IDs, for example `answers.passed = {"type":"noul","noul":0.01}`. `noul` scores a proposition; `choice` returns an option ID and distribution; `score` returns a distribution over ordered criteria and its expected score. These scores have not been calibrated by this project and are not task completion percentages.
 
 `DecisionHTTPClient` translates `DecisionRequest` and `DecisionResponse` for the selected protocol. Existing `SystemOneClient` callers remain compatible.
+
+## Check a screenshot (optional)
+
+Pass the bytes of a single sanitized local PNG up to 4 MiB to `DecisionRequest(image_png=...)`. The example sends the image and question to the configured provider and may incur charges. Set `OPENAI_BASE_URL` and `OPENAI_API_KEY`. Supply `--model` and `--protocol` together when changing providers.
+
+```bash
+python examples/capability/decision_model/screen_check.py screen.png "Is a successful save visible?"
+```
+
+The result is `supported`, `contradicted`, or `review`. Treat obscured, loading or low-confidence states as requiring review. The example never captures a screen, fetches an image URL, acts on the UI or grants permission. Verify backend state separately.
 
 ## Context reduction
 

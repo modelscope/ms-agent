@@ -1,17 +1,26 @@
 """Wire formats for typed decisions. Adapters never turn a review into chat."""
 from __future__ import annotations
 
+import base64
 import json
+import uuid
 
 from .types import (DecisionCapabilities, DecisionError, DecisionRequest,
                     DecisionResponse, unique_object)
+
+
+MAX_PNG_BYTES = 4 * 1024 * 1024
+
+
+def _image(request):
+    return base64.b64encode(request.image_png).decode('ascii')
 
 
 class SystemOne:
     """System One as exposed by TypeSafe, OpenRouter and Bailian."""
 
     path = '/systemone'
-    capabilities = DecisionCapabilities()
+    capabilities = DecisionCapabilities(max_png_bytes=MAX_PNG_BYTES)
 
     @staticmethod
     def headers(key):
@@ -19,11 +28,19 @@ class SystemOne:
 
     @staticmethod
     def encode(model: str, request: DecisionRequest):
-        return {
+        data = {
             'model': model,
             'state': request.state,
             'questions': request.questions
         }
+        if request.image_png is not None:
+            marker = uuid.uuid4().hex
+            data['state'] = {'context': request.state, 'screenshot': marker}
+            data['assets'] = {
+                marker: {'type': 'image', 'format': 'png',
+                         'data_base64': _image(request)}
+            }
+        return data
 
     @staticmethod
     def decode(raw, request):
@@ -41,12 +58,16 @@ class GeminiDecisions(SystemOne):
     def encode(model, request):
         # The text input is a compact JSON document. Values in untrusted
         # state cannot inject Gemini parts or cause remote file fetches.
-        return {
-            'model': model,
-            'input': json.dumps(
-                request.state, ensure_ascii=False, separators=(',', ':')),
-            'questions': request.questions,
-        }
+        content = json.dumps(
+            request.state, ensure_ascii=False, separators=(',', ':'))
+        if request.image_png is not None:
+            content = [
+                {'type': 'text', 'text': content},
+                {'type': 'image', 'mime_type': 'image/png',
+                 'data': _image(request)}
+            ]
+        return {'model': model, 'input': content,
+                'questions': request.questions}
 
     @staticmethod
     def decode(raw, request):
@@ -60,7 +81,7 @@ class GeminiDecisions(SystemOne):
 
 class OpenAIDecisions(SystemOne):
     path = '/decisions'
-    capabilities = DecisionCapabilities(max_levels=10)
+    capabilities = DecisionCapabilities(max_levels=10, max_png_bytes=MAX_PNG_BYTES)
 
     @staticmethod
     def encode(model, request):
@@ -85,10 +106,13 @@ class OpenAIDecisions(SystemOne):
                     for i, text in enumerate(item['criteria'])
                 ]
             questions.append(question)
-        part = {'type': 'input_json', 'data': request.state}
+        parts = [{'type': 'input_json', 'data': request.state}]
+        if request.image_png is not None:
+            parts.append({'type': 'input_image',
+                          'image_url': 'data:image/png;base64,' + _image(request)})
         return {
             'model': model,
-            'input': [{'role': 'user', 'content': [part]}],
+            'input': [{'role': 'user', 'content': parts}],
             'questions': questions
         }
 

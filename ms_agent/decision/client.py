@@ -56,10 +56,15 @@ class DecisionHTTPClient:
         import httpx
         request.validate(self.capabilities)
         started = time.monotonic()
+        headers = {}
+        if self._wire is SystemOne and request.image_png is not None:
+            # Native System One requires explicit per-request image opt-in.
+            headers['TypeSafe-Danger-Zone-Images'] = 'true'
         try:
             response = await asyncio.wait_for(
                 self._http.post(
                     self._url,
+                    headers=headers,
                     json=self._wire.encode(self._model, request),
                     timeout=timeout), timeout)
             response.raise_for_status()

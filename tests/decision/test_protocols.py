@@ -172,3 +172,36 @@ def test_limits_and_unknown_protocol_fail_before_io():
              base='https://example.test/v1/systemone')
     with pytest.raises(ValueError):
         profile({'protocol': 'unknown'})
+
+
+@pytest.mark.parametrize('protocol', [
+    'systemone', 'openai_decisions', 'gemini_decisions'
+])
+def test_explicit_screenshot_only_and_no_remote_urls(protocol):
+    import base64
+    from dataclasses import replace
+    png = b'\x89PNG\r\n\x1a\n' + b'fixture'
+    encoded = base64.b64encode(png).decode()
+
+    def handler(req):
+        data = json.loads(req.content)
+        if protocol == 'systemone':
+            assert req.headers['TypeSafe-Danger-Zone-Images'] == 'true'
+            marker = data['state']['screenshot']
+            assert data['assets'][marker]['data_base64'] == encoded
+        elif protocol == 'openai_decisions':
+            part = data['input'][0]['content'][1]
+            assert part == {'type': 'input_image',
+                            'image_url': 'data:image/png;base64,' + encoded}
+        else:
+            assert data['input'][1] == {
+                'type': 'image', 'data': encoded, 'mime_type': 'image/png'}
+        return httpx.Response(200, json=fixture(protocol))
+
+    req = replace(REQUEST, image_png=png)
+    assert 'fixture' not in repr(req)
+    call(protocol, handler, request=req)
+    for image in (b'https://example.test/screenshot', png + bytes(4 * 1024 * 1024)):
+        with pytest.raises(DecisionError, match='PNG'):
+            call(protocol, lambda _: pytest.fail('Unexpected request'),
+                 request=replace(REQUEST, image_png=image))

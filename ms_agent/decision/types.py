@@ -18,6 +18,7 @@ class DecisionCapabilities:
     max_options: int = 255
     max_input_chars: int = 64000
     max_levels: int = 255
+    max_png_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -25,8 +26,15 @@ class DecisionRequest:
     state: dict[str, Any]
     questions: dict[str, dict[str, Any]]
     request_id: str = ''
+    # Only caller-supplied image bytes. Never capture a browser or fetch a URL.
+    image_png: bytes | None = field(default=None, repr=False)
 
     def validate(self, caps: DecisionCapabilities) -> None:
+        if self.image_png is not None:
+            if (not isinstance(self.image_png, bytes)
+                    or not self.image_png.startswith(b'\x89PNG\r\n\x1a\n')
+                    or len(self.image_png) > caps.max_png_bytes):
+                raise DecisionError('Unsupported or oversized PNG input')
         if not isinstance(self.state, dict) or not isinstance(
                 self.questions, dict):
             raise DecisionError(
