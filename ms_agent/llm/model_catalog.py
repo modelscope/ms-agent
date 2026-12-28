@@ -394,9 +394,7 @@ def _read(path, maximum):
     return raw
 
 
-def validate_bundle(directory: Path = DATA_DIR) -> tuple[dict, dict]:
-    """Fail closed for release builds; never fetch or repair resources."""
-    directory = Path(directory)
+def _read_manifest(directory: Path) -> dict:
     manifest = _decode(_read(directory / MANIFEST, 32768), 32768)
     _require(
         isinstance(manifest, dict) and manifest.get('format') == 1,
@@ -412,6 +410,13 @@ def validate_bundle(directory: Path = DATA_DIR) -> tuple[dict, dict]:
     _require(
         datetime.fromisoformat(fetched_at.replace('Z', '+00:00')).tzinfo
         is not None, 'timezone-aware fetched_at')
+    return manifest
+
+
+def validate_bundle(directory: Path = DATA_DIR) -> tuple[dict, dict]:
+    """Fail closed for release builds; never fetch or repair resources."""
+    directory = Path(directory)
+    manifest = _read_manifest(directory)
     license_bytes = _read(directory / 'LICENSE', 65536)
     _require(
         manifest.get('license') == 'MIT'
@@ -423,7 +428,9 @@ def validate_bundle(directory: Path = DATA_DIR) -> tuple[dict, dict]:
         and b'Copyright (c) 2025 models.dev' in license_bytes,
         'upstream license')
     raw = _read(directory / SNAPSHOT, MAX_SNAPSHOT_BYTES)
-    _require(hashlib.sha256(raw).hexdigest() == digest, 'snapshot checksum')
+    _require(
+        hashlib.sha256(raw).hexdigest() == manifest['sha256'],
+        'snapshot checksum')
     providers = validate_snapshot(raw)
     _require(
         manifest.get('provider_count') == len(providers)

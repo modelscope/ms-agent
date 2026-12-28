@@ -1,7 +1,8 @@
 """Catalog refresh contracts: no provider credentials or public network."""
 import asyncio
 import json
-from unittest.mock import AsyncMock
+import shutil
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -39,6 +40,45 @@ def test_refresh_is_atomic_pinned_and_selects_freshest(isolated, monkeypatch):
     assert service.choose_bundle(bundled)[1]['location'] == 'bundled'
 
 
+def test_refresh_reuses_content_and_keeps_last_distinct_version(isolated, monkeypatch):
+    root = service.cache_dir()
+    provider = json.loads(isolated)['deepseek']
+    download = AsyncMock()
+    monkeypatch.setattr(service, 'download', download)
+
+    def refresh(name):
+        download.return_value = json.dumps({'deepseek': dict(provider, name=name)}).encode()
+        assert asyncio.run(service.update(force=True))['result'] == 'updated'
+        return root / (root / 'current').read_text()
+
+    first, second = refresh('A'), refresh('B')
+    assert first != second
+    assert refresh('B') == second
+    assert refresh('A') == first
+    current = refresh('C')
+    assert set(root.glob('version-*')) == {first, current}
+    (current / catalog.SNAPSHOT).write_bytes(b'{}')
+    repaired = refresh('C')
+    assert service.cached_bundle()[0]['deepseek']['name'] == 'C'
+    assert set(root.glob('version-*')) == {first, repaired}
+
+
+def test_refresh_retries_cleanup_of_legacy_duplicates(isolated, monkeypatch):
+    monkeypatch.setattr(service, 'download', AsyncMock(return_value=isolated))
+    asyncio.run(service.update(force=True))
+    root = service.cache_dir()
+    current = root / (root / 'current').read_text()
+    duplicate = shutil.copytree(current, root / 'version-duplicate')
+    personal = root / 'version-notes'
+    personal.mkdir()
+    (personal / 'notes').write_text('keep')
+    with patch('shutil.rmtree', side_effect=PermissionError):
+        assert asyncio.run(service.update(force=True))['result'] == 'updated'
+    assert duplicate.exists()
+    assert asyncio.run(service.update(force=True))['result'] == 'updated'
+    assert set(root.glob('version-*')) == {current, personal}
+
+
 def test_cancel_and_concurrent_refresh_leave_old_pointer(isolated, monkeypatch):
     async def run():
         entered = asyncio.Event()
@@ -69,6 +109,7 @@ def test_publish_failure_and_policy_keep_local_fallback(isolated, monkeypatch):
     monkeypatch.setattr(service, 'download', downloader)
     assert asyncio.run(service.update(force=True))['result'] == 'failed'
     assert service.cached_bundle() is None
+    assert not list(service.cache_dir().glob('version-*'))
     assert catalog.catalog_info()['available']
     downloader.reset_mock()
     assert asyncio.run(service.update())['result'] == 'cached'
