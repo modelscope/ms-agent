@@ -288,6 +288,9 @@ class LLMAgent(Agent):
         self.session_log: Optional[SessionLog] = None
         self.context_assembler: Optional[ContextAssembler] = None
         self._decision_client = None
+        # A run-scoped factory lets embedded hosts inject a typed provider
+        # without putting its credentials in session data or global settings.
+        self._decision_client_factory = kwargs.get('decision_client_factory')
         self._decision_supervisor = None
         self.context_operation: Optional[Dict[str, Any]] = None
         self.max_chat_round: int = 0
@@ -967,6 +970,7 @@ class LLMAgent(Agent):
         if supervisor is not None:
             feedback = await supervisor.check(
                 finishing=would_stop,
+                visible_messages=messages,
                 reply=assistant.content
                 if isinstance(assistant.content, str) else '',
                 hard_stop=self.runtime.should_stop
@@ -2296,10 +2300,12 @@ class LLMAgent(Agent):
         cfg = profile(
             OmegaConf.to_container(raw, resolve=True) if raw else settings.
             snapshot())
-        if not cfg.get('base_url'):
-            cfg = settings.snapshot(value=cfg)
-        self._decision_client = ManagedDecisionClient(
-            lambda: settings.client(cfg))
+        factory = getattr(self, '_decision_client_factory', None)
+        if factory is None:
+            if not cfg.get('base_url'):
+                cfg = settings.snapshot(value=cfg)
+            factory = lambda: settings.client(cfg)
+        self._decision_client = ManagedDecisionClient(factory)
         self._decision_profile = cfg
         self._initial_router = None
         self._initial_route_checked = False

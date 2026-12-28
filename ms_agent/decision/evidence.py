@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 
 
@@ -135,6 +136,10 @@ def evidence(rows) -> EvidenceSnapshot:
             'result_hash':
             digest(body)
         }
+        call_id = row.get('tool_call_id')
+        if (isinstance(seq, int) and isinstance(call_id, str)
+                and re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', call_id)):
+            entry['ref'] = f'ctx:{seq}:{call_id}'
         result.tools.append(entry)
         if entry['status'] == 'error':
             unresolved[key] = entry
