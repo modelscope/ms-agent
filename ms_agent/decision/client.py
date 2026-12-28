@@ -1,22 +1,23 @@
-"""System One transport. No chat emulation, redirects, or implicit retries."""
+"""Typed decision transport. No chat emulation, redirects, or implicit retries."""
 from __future__ import annotations
 
 import asyncio
 import time
 from urllib.parse import urlsplit
 
-from .types import (DecisionCapabilities, DecisionError, DecisionRequest,
-                    DecisionResponse)
+from .protocols import PROTOCOLS, SystemOne, parse_response
+from .types import DecisionError, DecisionRequest, DecisionResponse
 
 
-class SystemOneClient:
-    capabilities = DecisionCapabilities()
+class DecisionHTTPClient:
+    capabilities = SystemOne.capabilities
 
     def __init__(self,
                  *,
                  base_url: str,
                  api_key: str,
                  model: str,
+                 protocol: str,
                  transport=None):
         import httpx
         parsed = urlsplit(base_url)
@@ -26,12 +27,24 @@ class SystemOneClient:
             raise DecisionError('Invalid decision endpoint')
         if not api_key or not model:
             raise DecisionError('Decision model credentials are missing')
+        if protocol not in PROTOCOLS:
+            raise DecisionError('Unknown decision protocol')
+        self._wire = PROTOCOLS[protocol]
+        self.capabilities = self._wire.capabilities
         base = base_url.rstrip('/')
-        self._url = base if base.endswith(
-            '/systemone') else base + '/systemone'
+        # The Gemini chat compatibility URL adds an /openai suffix.
+        # Never switch hosts or infer a protocol from a model name.
+        if (protocol == 'gemini_decisions'
+                and parsed.hostname == 'generativelanguage.googleapis.com'
+                and base.endswith('/v1beta/openai')):
+            base = base[:-len('/openai')]
+        path = self._wire.path
+        if base.endswith(('/systemone', '/decisions')) and not base.endswith(path):
+            raise DecisionError('Endpoint does not match the decision protocol')
+        self._url = base if base.endswith(path) else base + path
         self._model = model
         self._http = httpx.AsyncClient(
-            headers={'Authorization': 'Bearer ' + api_key},
+            headers=self._wire.headers(api_key),
             follow_redirects=False,
             timeout=5,
             transport=transport)
@@ -47,17 +60,14 @@ class SystemOneClient:
             response = await asyncio.wait_for(
                 self._http.post(
                     self._url,
-                    json={
-                        'model': self._model,
-                        'state': request.state,
-                        'questions': request.questions
-                    },
+                    json=self._wire.encode(self._model, request),
                     timeout=timeout), timeout)
             response.raise_for_status()
             if len(response.content) > 1_000_000:
                 raise DecisionError('Decision response is too large')
-            return DecisionResponse.parse(
+            return parse_response(
                 response.text,
+                self._wire,
                 request,
                 elapsed_ms=(time.monotonic() - started) * 1000)
         except (TimeoutError, httpx.TimeoutException):
@@ -71,3 +81,15 @@ class SystemOneClient:
 
     async def aclose(self):
         await self._http.aclose()
+
+
+class SystemOneClient(DecisionHTTPClient):
+    """Backwards-compatible constructor for native System One providers."""
+
+    def __init__(self, *, base_url, api_key, model, transport=None):
+        super().__init__(
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            protocol='systemone',
+            transport=transport)

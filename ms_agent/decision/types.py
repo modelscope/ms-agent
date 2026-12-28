@@ -17,6 +17,7 @@ class DecisionCapabilities:
     max_questions: int = 16
     max_options: int = 255
     max_input_chars: int = 64000
+    max_levels: int = 255
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,8 @@ class DecisionRequest:
             if (kind == 'choice' and not isinstance(criteria, dict)
                     or kind == 'score' and not isinstance(criteria, list)):
                 raise DecisionError('Invalid decision criteria')
-            if not 2 <= len(criteria) <= caps.max_options:
+            limit = caps.max_levels if kind == 'score' else caps.max_options
+            if not 2 <= len(criteria) <= limit:
                 raise DecisionError('Invalid number of decision options')
             if isinstance(criteria, dict) and not all(
                     isinstance(k, str) and k for k in criteria):
@@ -97,7 +99,16 @@ class DecisionResponse:
     def parse(cls, body: str, request: DecisionRequest, *, elapsed_ms=0):
         try:
             raw = json.loads(body, object_pairs_hook=unique_object)
+        except (ValueError, TypeError, RecursionError):
+            raise DecisionError('Malformed decision response') from None
+        return cls.from_mapping(raw, request, elapsed_ms=elapsed_ms)
+
+    @classmethod
+    def from_mapping(cls, raw, request: DecisionRequest, *, elapsed_ms=0):
+        try:
             answers = raw['answers']
+            if not isinstance(answers, dict):
+                raise DecisionError('Invalid decision answers')
             if set(answers) != set(request.questions):
                 raise DecisionError('Decision question IDs do not match')
             for key, question in request.questions.items():
@@ -116,8 +127,10 @@ class DecisionResponse:
                 if set(probabilities) != expected:
                     raise DecisionError('Decision options do not match')
                 values = [_prob(p) for p in probabilities.values()]
-                # System One preview rounds distributions to two decimal places.
-                if abs(sum(values) - 1) > 0.005 * len(values) + 1e-9:
+                # Some providers round to two places. A long list must not
+                # make empty distributions or grossly invalid mass acceptable.
+                tolerance = min(0.1, 0.005 * len(values)) + 1e-9
+                if abs(sum(values) - 1) > tolerance:
                     raise DecisionError('Invalid decision distribution')
                 if 'confidence' in answer:
                     _prob(answer['confidence'])
@@ -138,8 +151,13 @@ class DecisionResponse:
                             or abs(score - mean) > tolerance):
                         raise DecisionError('Invalid decision score')
             usage = raw.get('usage', {})
-            return cls(answers, str(raw.get('model', '')),
-                       usage if isinstance(usage, dict) else {}, elapsed_ms)
+            if not isinstance(usage, dict):
+                raise DecisionError('Invalid decision usage')
+            for key in ('input_tokens', 'output_tokens', 'total_tokens'):
+                if key in usage and (type(usage[key]) is not int
+                                     or usage[key] < 0):
+                    raise DecisionError('Invalid decision token count')
+            return cls(answers, str(raw.get('model', '')), usage, elapsed_ms)
         except DecisionError:
             raise
         except (ValueError, TypeError, KeyError, AttributeError):

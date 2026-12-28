@@ -16,7 +16,7 @@ def _ps():
     return PersonalizationSettings(global_dir=home())
 
 
-async def test_decision_connection(provider: str, model: str) -> dict:
+async def test_decision_connection(provider: str, model: str, protocol: str = 'systemone') -> dict:
     """Explicit, tiny paid probe; never changes defaults or session profiles."""
     from app.backends.errors import BadRequest
     from ms_agent.config.decision import DecisionSettings
@@ -24,7 +24,7 @@ async def test_decision_connection(provider: str, model: str) -> dict:
     client = None
     try:
         settings = DecisionSettings(home())
-        cfg = settings.snapshot(value={'provider': provider, 'model': model})
+        cfg = settings.snapshot(value={'provider': provider, 'model': model, 'protocol': protocol})
         client = settings.client(cfg)
         response = await client.decide(DecisionRequest(
             {'value': 2}, {'valid': {'type': 'noul', 'instructions': 'Is value equal to two?'}}), timeout=5)
@@ -58,6 +58,7 @@ def get_settings() -> AgentSettings:
         default_execution_mode=selection['default_execution_mode'],
         decision_provider_id=selection['decision'].get('provider'),
         decision_model=selection['decision'].get('model'),
+        decision_protocol=selection['decision'].get('protocol', 'systemone'),
         decision_available=available,
         decision_tools_enabled=bool(selection['decision'].get('retrieval', {}).get('enabled')),
         decision_routing_enabled=bool(selection['decision'].get('routing', {}).get('enabled')),
@@ -109,7 +110,7 @@ def update_settings(body: AgentSettings) -> AgentSettings:
     with settings_lock():
         from ms_agent.config.decision import DecisionSettings
         decisions = DecisionSettings(home())
-        decision_keys = ('decision_provider_id', 'decision_model',
+        decision_keys = ('decision_provider_id', 'decision_model', 'decision_protocol',
                          'decision_tools_enabled', 'decision_routing_enabled',
                          'decision_economy_model_id', 'decision_economy_context_limit',
                          'decision_economy_supports_tools', 'decision_economy_description',
@@ -121,7 +122,9 @@ def update_settings(body: AgentSettings) -> AgentSettings:
                 cfg.pop('base_url', None)
             if 'decision_model' in patch:
                 cfg['model'] = patch['decision_model']
-            if any(key in patch for key in decision_keys[2:]):
+            if 'decision_protocol' in patch:
+                cfg['protocol'] = patch['decision_protocol']
+            if any(key in patch for key in decision_keys[3:]):
                 cfg['policy_version'] = 'v2'
                 if patch.get('decision_tools_enabled') is not None:
                     cfg.setdefault('retrieval', {})['enabled'] = patch['decision_tools_enabled']

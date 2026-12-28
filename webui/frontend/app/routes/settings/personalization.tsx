@@ -334,7 +334,7 @@ export default function PersonalizationSettings() {
         </div>
       </section>
 
-      <DecisionModelSettings />
+      {settings && <DecisionModelSettings settings={settings} />}
     </div>
   )
 }

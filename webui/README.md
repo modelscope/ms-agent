@@ -99,7 +99,7 @@ For further guidance, see the [WebUI guide](../docs/en/user-guide/webui.md), [mo
 
 ## Decision mode (experimental)
 
-Configure a System One provider and model under **Settings → Personalization → Decision model**, for example Bailian `decision-model`. Select **Decision** above the composer before the first message. The mode locks when execution starts. An explicit selection becomes the new-chat default; restoring an existing conversation does not change that default.
+Configure a provider, protocol and model under **Settings → Personalization → Decision model**, for example Bailian `decision-model`. Select **Decision** above the composer before the first message. The mode locks when execution starts. An explicit selection becomes the new-chat default; restoring an existing conversation does not change that default.
 
 Decision mode selects tool outputs when needed while keeping originals recoverable, and reviews evidence when execution looks repetitive or the agent is about to finish. Insufficient selection falls back to an LLM summary. Chat models and tool permissions remain separate. Benefits depend on the task and model; this experimental feature does not guarantee better speed or accuracy. See [SDK configuration, execution boundaries and validation](../docs/en/core/decision-mode.md).
 

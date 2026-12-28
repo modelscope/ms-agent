@@ -102,7 +102,17 @@ These options target repeated work within particular steps. They do not guarante
 
 ## Input and output
 
-The initial adapter supports Bailian's compatible System One endpoint. It posts JSON to `base_url + /systemone`, without Chat Completions messages, text streaming or tool calls:
+Select a provider and protocol in WebUI or set `decision.protocol` in the SDK. Each request carries a state and named questions. Answers are matched by name. Check the endpoint, model name and access when switching providers.
+
+| Protocol | Providers and example models | Path suffix | Mapping |
+| --- | --- | --- | --- |
+| `systemone` | [Bailian](https://help.aliyun.com/zh/model-studio/decision-model-api) `decision-model`, [TypeSafe](https://api.typesafe.ai/openapi.json) `jev-latest`, [OpenRouter](https://openrouter.ai/docs/guides/community/jev) `typesafe/jev-1.14` | `/systemone` | Send `state` and `questions` using a Bearer token. |
+| `openai_decisions` | [OpenAI](https://developers.openai.com/api/docs/guides/decisions) `gpt-6-luna` | `/decisions` | Send `input_json`, translate yes/no questions to `predicate` and use up to 10 score levels. |
+| `gemini_decisions` | [Gemini](https://ai.google.dev/gemini-api/docs/decisions) `gemini-decision-2` | `/decisions` | Serialize JSON into `input` and send `x-goog-api-key`. The official base is `https://generativelanguage.googleapis.com/v1beta`. |
+
+This integration covers structured text decisions common to all three protocols. Bailian has been tested live. The other providers have mock tests against their published schemas. Use **Test connection** to check your account. A refusal, missing answer or invalid probability triggers fallback.
+
+A native System One request looks like this.
 
 ```json
 {
@@ -116,7 +126,7 @@ The initial adapter supports Bailian's compatible System One endpoint. It posts 
 
 Answers use the same question IDs, for example `answers.passed = {"type":"noul","noul":0.01}`. `noul` scores a proposition; `choice` returns an option ID and distribution; `score` returns a distribution over ordered criteria and its expected score. These scores have not been calibrated by this project and are not task completion percentages.
 
-`DecisionRequest`, `DecisionResponse` and `DecisionClient` define the shared contract. `SystemOneClient` implements the wire protocol. Future adapters can implement that contract and declare their supported question types and input limits. The current implementation does not emulate this protocol with a chat model.
+`DecisionHTTPClient` translates `DecisionRequest` and `DecisionResponse` for the selected protocol. Existing `SystemOneClient` callers remain compatible.
 
 ## Context reduction
 

@@ -1,63 +1,105 @@
-import { App, Button, Input, Select, Switch } from 'antd'
-import { useEffect, useState } from 'react'
+import { App, Button, Input, Select } from 'antd'
+import { useState } from 'react'
+import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
-import type { Provider } from '~/lib/types'
+import { useAgentSettings, useProviders } from '~/lib/resources'
+import type { AgentSettings, DecisionProtocol } from '~/lib/types'
 
-export function DecisionModelSettings() {
+const protocols: { value: DecisionProtocol; label: string; example: string }[] = [
+  { value: 'systemone', label: 'System One', example: 'decision-model' },
+  { value: 'openai_decisions', label: 'OpenAI Decisions', example: 'gpt-6-luna' },
+  { value: 'gemini_decisions', label: 'Gemini Decisions', example: 'gemini-decision-2' }
+]
+
+export function DecisionModelSettings({ settings }: { settings: AgentSettings }) {
   const { t } = useT()
+  const labels = t.decisionMode
   const { message } = App.useApp()
-  const [providers, setProviders] = useState<Provider[]>([])
-  const [provider, setProvider] = useState<string>()
-  const [model, setModel] = useState('decision-model')
-  const [saving, setSaving] = useState(false)
-  const [testing, setTesting] = useState(false)
-  const [toolsEnabled, setToolsEnabled] = useState(false)
-  useEffect(() => {
-    let active = true
-    void Promise.all([api.listProviders(), api.getAgentSettings()]).then(([list, settings]) => {
-      if (!active) return
-      setProviders(list)
-      setProvider(settings.decision_provider_id ?? undefined)
-      setModel(settings.decision_model ?? 'decision-model')
-      setToolsEnabled(settings.decision_tools_enabled ?? false)
-    }).catch(() => {})
-    return () => { active = false }
-  }, [])
-  const save = async () => {
-    setSaving(true)
-    try {
-      await api.putAgentSettings({ decision_provider_id: provider, decision_model: model.trim(),
-        decision_tools_enabled: toolsEnabled })
-      void message.success(t.decisionMode.saved)
-    } finally { setSaving(false) }
+  const providers = useProviders().items ?? []
+  const { refresh } = useAgentSettings()
+  const [draft, setDraft] = useState<Partial<AgentSettings>>({})
+  const [pending, setPending] = useState<'save' | 'test' | null>(null)
+  const [latency, setLatency] = useState<number>()
+  const values = { ...settings, ...draft }
+  const protocol = values.decision_protocol ?? 'systemone'
+  const provider = values.decision_provider_id ?? undefined
+  const model = values.decision_model ?? protocols.find(p => p.value === protocol)!.example
+  const enabled = providers.filter(p => p.enabled)
+  const ready = provider && enabled.some(p => p.id === provider) && model.trim()
+  const patch = (change: Partial<AgentSettings>) => {
+    setDraft(previous => ({ ...previous, ...change }))
+    setLatency(undefined)
   }
-  const test = async () => {
-    if (!provider) return
-    setTesting(true)
+  const submit = async (action: 'test' | 'save') => {
+    if (!provider || !ready || pending) return
+    setPending(action)
     try {
-      await api.testDecisionConnection(provider, model.trim())
-      void message.success(t.decisionMode.connected)
-    } finally { setTesting(false) }
+      if (action === 'test') {
+        setLatency(undefined)
+        const result = await api.testDecisionConnection(provider, model.trim(), protocol)
+        setLatency(result.elapsed_ms)
+        return
+      }
+      await api.putAgentSettings({
+        decision_provider_id: provider,
+        decision_protocol: protocol,
+        decision_model: model.trim(),
+        decision_tools_enabled: values.decision_tools_enabled ?? false
+      })
+      void message.success(labels.saved)
+      await refresh()
+      setDraft({})
+    } finally {
+      setPending(null)
+    }
   }
-  return <section className="space-y-3">
-    <h2 className="text-base font-semibold text-msa-text-1">{t.decisionMode.settingsTitle}</h2>
-    <p className="text-sm text-msa-text-3">{t.decisionMode.settingsDescription}</p>
-    <div className="flex flex-wrap items-center gap-3">
-      <Select aria-label={t.decisionMode.provider} className="min-w-[220px]" value={provider}
-        placeholder={t.decisionMode.provider} onChange={setProvider}
-        options={providers.filter(p => p.enabled).map(p => ({ value: p.id, label: p.name }))} />
-      <Input aria-label={t.decisionMode.model} className="!w-[260px]" value={model} onChange={event => setModel(event.target.value)} />
-      <Button disabled={!provider || !model.trim()} loading={saving} onClick={() => { void save().catch(() => {}) }}>{t.decisionMode.save}</Button>
-      <Button disabled={!provider || !model.trim()} loading={testing} onClick={() => { void test().catch(() => {}) }}>{t.decisionMode.test}</Button>
+  return <section className="space-y-4">
+    <div>
+      <h2 className="text-base font-semibold text-msa-text-1">{labels.settingsTitle}</h2>
+      <p className="mt-1 text-sm text-msa-text-3">{labels.settingsDescription}</p>
     </div>
-    <div className="space-y-3 rounded-xl border border-msa-line-1 p-4">
-      <label className="flex items-center gap-3 text-sm text-msa-text-1">
-        <Switch checked={toolsEnabled} onChange={setToolsEnabled} aria-label={t.decisionMode.semanticTools} />
-        {t.decisionMode.semanticTools}
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <label className="flex min-w-0 flex-col gap-1.5 text-sm text-msa-text-2">
+        {labels.provider}
+        <Select aria-label={labels.provider} value={provider} disabled={!!pending}
+          placeholder={labels.provider} onChange={value => patch({ decision_provider_id: value })}
+          options={enabled.map(p => ({ value: p.id, label: p.name }))} />
       </label>
-      <p className="text-sm text-msa-text-3">{t.decisionMode.semanticDescription}</p>
-      <p className="text-xs text-msa-text-3">{t.decisionMode.newConversationsOnly}</p>
+      <label className="flex min-w-0 flex-col gap-1.5 text-sm text-msa-text-2">
+        {labels.protocol}
+        <Select<DecisionProtocol> aria-label={labels.protocol} value={protocol} disabled={!!pending}
+          options={protocols} onChange={value => {
+            const preset = protocols.some(p => p.example === model) || model === 'decision-model-preview'
+            patch({ decision_protocol: value,
+              ...(preset ? { decision_model: protocols.find(p => p.value === value)!.example } : {}) })
+          }} />
+      </label>
+      <label className="flex min-w-0 flex-col gap-1.5 text-sm text-msa-text-2">
+        {labels.model}
+        <Input aria-label={labels.model} value={model} disabled={!!pending}
+          onChange={event => patch({ decision_model: event.target.value })} />
+      </label>
+    </div>
+    <p className="text-xs text-msa-text-3">
+      {model === 'decision-model-preview' ? labels.previewRetired : labels.protocolHint}
+    </p>
+    <div className="flex items-center justify-between gap-5">
+      <div>
+        <div className="text-sm font-medium text-msa-text-1">{labels.semanticTools}</div>
+        <p className="mt-1 text-xs text-msa-text-3">{labels.semanticDescription}</p>
+      </div>
+      <MsaSwitch checked={values.decision_tools_enabled ?? false} disabled={!!pending}
+        ariaLabel={labels.semanticTools} onChange={value => patch({ decision_tools_enabled: value })} />
+    </div>
+    <div className="flex flex-wrap items-center gap-3">
+      <Button type="primary" disabled={!ready || pending === 'test'} loading={pending === 'save'}
+        onClick={() => { void submit('save').catch(() => {}) }}>{labels.save}</Button>
+      <Button disabled={!ready || pending === 'save'} loading={pending === 'test'}
+        onClick={() => { void submit('test').catch(() => {}) }}>{labels.test}</Button>
+      <span role="status" className="text-xs text-msa-text-3">
+        {latency !== undefined && labels.latency.replace('{ms}', String(latency))}
+      </span>
     </div>
   </section>
 }

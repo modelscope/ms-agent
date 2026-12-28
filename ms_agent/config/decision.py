@@ -43,7 +43,8 @@ def profile(value: dict) -> dict:
     for key in ('provider', 'model', 'base_url', 'protocol', 'policy_version'):
         if key in value:
             result[key] = value[key]
-    if result['protocol'] != 'systemone' or result['policy_version'] not in ('v1', 'v2'):
+    from ms_agent.decision.protocols import PROTOCOLS
+    if result['protocol'] not in PROTOCOLS or result['policy_version'] not in ('v1', 'v2'):
         raise ValueError('Unsupported decision protocol or policy version')
     if result.get('base_url'):
         from urllib.parse import urlsplit
@@ -178,12 +179,15 @@ class DecisionSettings:
 
     def client(self, snapshot):
         from ms_agent.config.model_settings import resolve_model_settings
-        from ms_agent.decision.client import SystemOneClient
+        from ms_agent.decision.client import DecisionHTTPClient, SystemOneClient
         from ms_agent.config.secrets import resolve_secret
         cfg = profile(snapshot)
         resolved = resolve_model_settings(
             read_json(self.path), cfg['provider'], cfg['model'])
-        return SystemOneClient(
+        kwargs = dict(
             base_url=cfg['base_url'],
             api_key=resolve_secret(resolved.get('api_key', ''), home=self.path.parent),
             model=cfg['model'])
+        if cfg['protocol'] == 'systemone':
+            return SystemOneClient(**kwargs)
+        return DecisionHTTPClient(protocol=cfg['protocol'], **kwargs)

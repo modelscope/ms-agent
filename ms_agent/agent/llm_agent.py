@@ -2358,7 +2358,8 @@ class LLMAgent(Agent):
                 'prompt_tokens': usage.get('input_tokens'),
                 'completion_tokens': usage.get('output_tokens', 0)})
             entry = {'record_id': uuid4().hex, 'model': payload.get('model', ''),
-                     'protocol': 'systemone', 'usage': normalized,
+                     'protocol': getattr(self, '_decision_profile', {}).get('protocol', 'systemone'),
+                     'usage': normalized,
                      'raw_usage': usage, 'usage_available': 'input_tokens' in usage,
                      'usage_status': 'complete' if 'input_tokens' in usage else 'unknown',
                      'cost': estimate_cost(None, normalized),

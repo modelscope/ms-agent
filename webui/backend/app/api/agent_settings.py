@@ -25,4 +25,4 @@ def update_settings(body: AgentSettings) -> AgentSettings:
 @router.post("/decision/test")
 async def test_decision_connection(body: DecisionConnectionTest) -> dict:
     from app.backends.ms_agent import agent_settings
-    return await agent_settings.test_decision_connection(body.provider, body.model)
+    return await agent_settings.test_decision_connection(body.provider, body.model, body.protocol)

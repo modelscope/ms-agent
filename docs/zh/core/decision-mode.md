@@ -102,7 +102,17 @@ compaction:
 
 ## 输入输出协议
 
-当前适配器支持百炼兼容的 System One 接口，向 `base_url + /systemone` 发送 JSON。它不使用 Chat Completions 的 `messages`、流式文本或 tool calls：
+在 WebUI 中选择供应商和接口协议，或在 SDK 中指定 `decision.protocol`。每次请求发送一份状态和若干具名问题，响应按名称对齐。只向所选供应商发送数据。更换协议后，核对该供应商的地址、模型名和访问权限。
+
+| 接口协议 | 供应商与示例模型 | 地址后缀 | 适配方式 |
+| --- | --- | --- | --- |
+| `systemone` | [百炼](https://help.aliyun.com/zh/model-studio/decision-model-api) `decision-model`、[TypeSafe](https://api.typesafe.ai/openapi.json) `jev-latest`、[OpenRouter](https://openrouter.ai/docs/guides/community/jev) `typesafe/jev-1.14` | `/systemone` | 直接传递 `state` 和 `questions`。使用 Bearer 凭据。 |
+| `openai_decisions` | [OpenAI](https://developers.openai.com/api/docs/guides/decisions) `gpt-6-luna` | `/decisions` | 将状态放进 `input_json`。把是非题转换为 `predicate`，评分最多 10 级。 |
+| `gemini_decisions` | [Gemini](https://ai.google.dev/gemini-api/docs/decisions) `gemini-decision-2` | `/decisions` | 在 `input` 中传递序列化的 JSON。使用 `x-goog-api-key`，官方地址前缀为 `https://generativelanguage.googleapis.com/v1beta`。 |
+
+此处只覆盖三类接口共有的结构化文本判断。百炼已做真实调用，其他供应商按公开协议做了模拟响应测试。可用“测试连接”验证自己的账号。拒答、缺项或不合法的概率会触发降级，不能当成否定判断。
+
+下面是 System One 的实际请求结构。
 
 ```json
 {
@@ -119,7 +129,7 @@ compaction:
 
 响应通过相同问题 ID 对齐，例如 `answers.passed = {"type":"noul","noul":0.01}`。`noul` 是命题成立的模型分数，`choice` 返回选项 ID 及分布，`score` 返回有序标准上的分布与期望分数。分数未经本项目校准，不能当作任务完成率。
 
-`DecisionRequest`、`DecisionResponse` 和 `DecisionClient` 定义公共契约；`SystemOneClient` 负责网络协议。后续供应商可实现同一客户端契约，声明输入限制与支持的问题类型。当前没有通过普通聊天模型模拟决策协议。
+`DecisionHTTPClient` 根据指定协议转换 `DecisionRequest` 和 `DecisionResponse`。已有 `SystemOneClient` 调用保持兼容。
 
 ## 上下文如何缩小
 

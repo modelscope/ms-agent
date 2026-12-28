@@ -182,3 +182,18 @@ def test_explicit_probe_closes_client_without_saving(client, monkeypatch):
     assert result.status_code == 200 and result.json()['data']['ok']
     assert calls == ['decide', 'closed']
     assert (Path(common.home()) / 'settings.json').read_bytes() == before
+
+
+@pytest.mark.parametrize('protocol', ['openai_decisions', 'gemini_decisions'])
+def test_protocol_is_explicit_and_frozen(client, protocol):
+    cfg = {'decision_provider_id': 'fixture', 'decision_model': 'fixture-model',
+           'decision_protocol': protocol}
+    r = client.patch('/api/agent-settings', json=cfg)
+    assert r.status_code == 200 and r.json()['data']['decision_protocol'] == protocol
+    sid = client.post('/api/sessions', json={'title': 'Test', 'execution_mode': 'decision'}).json()['data']['id']
+    project, session, manager = common.find_session(sid)
+    session_models.prepare(project, session)
+    assert client.patch('/api/agent-settings', json={'decision_protocol': 'systemone'}).status_code == 200
+    assert manager.get(sid).execution_profile['protocol'] == protocol
+    assert client.post('/api/agent-settings/decision/test', json={
+        'provider': 'fixture', 'model': 'bad', 'protocol': 'chat'}).status_code == 422

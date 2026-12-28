@@ -507,10 +507,13 @@ export interface GenerationDefaults {
   effective_supports_vision: boolean
 }
 
+export type DecisionProtocol = 'systemone' | 'openai_decisions' | 'gemini_decisions'
+
 export interface AgentSettings {
   default_execution_mode?: ExecutionMode
   decision_provider_id?: string | null
   decision_model?: string | null
+  decision_protocol?: DecisionProtocol
   decision_available?: boolean
   decision_tools_enabled?: boolean | null
   decision_routing_enabled?: boolean | null
