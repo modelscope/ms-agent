@@ -75,7 +75,7 @@ class DecisionHTTPClient:
                 self._wire,
                 request,
                 elapsed_ms=(time.monotonic() - started) * 1000)
-        except (TimeoutError, httpx.TimeoutException):
+        except (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException):
             raise DecisionError('Decision request timed out') from None
         except httpx.HTTPStatusError as exc:
             raise DecisionError(

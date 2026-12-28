@@ -168,6 +168,8 @@ Check for stalled work after two independent rounds with identical failures or t
 
 A user task allows at most six process checks, two finish checks, two process reflections shared with rule-based checks, and one finish correction. Process reflections have a cooldown of three tool groups. Feedback references actual evidence through a fixed template and does not adopt instructions from tool output. User input, honestly reported blockers, cancellation, permission refusals and hard execution limits must remain effective.
 
+Finish review uses the complete draft up to 10,000 characters. Longer drafts record `skipped / draft_too_long` instead of judging a clipped claim. A timeout or state change uses a request attempt but leaves the correction available at a subsequent finish check within the same budget.
+
 Review precedes completion checkpoints, memory ingestion and waiting for input. Internal feedback does not start a new task or reset its budget. `decision_event` records counts, references and timing without duplicating full decision inputs. Default timeouts are two seconds for supervision and five seconds for context selection, with a short cooldown after repeated failures.
 
 ## Validation and limits

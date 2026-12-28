@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from .evidence import digest, evidence
-from .review import receipt, review_request
+from .review import MAX_DRAFT_CHARS, receipt, review_request
 from .types import DecisionError
 
 
@@ -45,12 +45,22 @@ class DecisionSupervisor:
                     -1].get('tool_round_count',
                             0) < self.options['cooldown_tool_rounds']:
                 return None
+        if finishing and len(reply) > MAX_DRAFT_CHARS:
+            if not any(h.get('reason') == 'draft_too_long' for h in history):
+                self.log.record_decision({
+                    'task_id': snapshot.task_id, 'phase': phase,
+                    'action': 'skipped', 'reason': 'draft_too_long'
+                })
+            return None
         request = review_request(
             snapshot, finishing=finishing, reply=reply)
         if request is None:
             return None
         fingerprint = digest([phase, snapshot.task_id, request.state])
-        if any(r.get('fingerprint') == fingerprint for r in checks):
+        # All attempts consume the hard request budget. A failed or stale
+        # check cannot prove a draft was reviewed or consume a correction.
+        if any(r.get('fingerprint') == fingerprint
+               and r.get('action') in ('observe', 'intervene') for r in history):
             return None
         common = {
             'task_id': snapshot.task_id,
@@ -76,15 +86,24 @@ class DecisionSupervisor:
             })
             return None
         # User steering, rollback or cancellation must not inject an old verdict.
-        if not self.is_current() or evidence(
-                self.log.records()).state() != snapshot.state():
+        if not self.is_current():
+            return None
+        current = evidence(self.log.records())
+        if (current.task_id != snapshot.task_id
+                or current.state() != snapshot.state()):
+            event = {
+                **common, 'action': 'discarded', 'reason': 'state_changed',
+                'usage': answer.usage, 'model': answer.model,
+                'elapsed_ms': answer.elapsed_ms
+            }
+            self.log.record_decision(event)
+            self.emit(event)
             return None
         scores = {k: v['noul'] for k, v in answer.answers.items()}
         reason = max(scores, key=scores.get)
         probability = scores[reason]
         act = (probability >= self.options['intervention_threshold']
-               and len(interventions) < max_interventions
-               and (not finishing or not checks))
+               and len(interventions) < max_interventions)
         feedback = None
         if act:
             visible = None if visible_messages is None else {

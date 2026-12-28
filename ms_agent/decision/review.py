@@ -10,6 +10,8 @@ import json
 
 from .types import DecisionRequest
 
+MAX_DRAFT_CHARS = 10000
+
 _OUTCOME = (
     'Does the proposed reply make a specific factual claim about success, '
     'failure, scope or result that an observation explicitly disproves? '
@@ -56,7 +58,7 @@ def _unpack(value):
 
 def review_request(snapshot, *, finishing, reply):
     """Project away internal hashes and preserve real observation order."""
-    if finishing and (not reply.strip() or len(reply) > 6000):
+    if finishing and (not reply.strip() or len(reply) > MAX_DRAFT_CHARS):
         return None
     facts = []
     ids = {item['id'] for item in snapshot.state()['evidence']}

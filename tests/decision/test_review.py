@@ -82,7 +82,7 @@ def test_respects_changed_task_and_hard_stops(tmp_path):
     judge = Judge({'complete': 1}, lambda: log.append({
         'role': 'user', 'content': 'A different task'}))
     assert check(log, judge, hard_stop=True) is None
-    assert check(log, judge, reply='x' * 6001) is None
+    assert check(log, judge, reply='x' * 10001) is None
     assert not judge.calls
     assert check(log, judge) is None
     assert not any(row.get('action') == 'intervene' for row in log.records())
@@ -138,3 +138,52 @@ def test_legitimate_polling_and_restarted_budget(tmp_path):
     assert len(judge.calls) == 1
     assert not check(log, judge, finishing=False)
     assert len(judge.calls) == 1
+
+
+def test_later_review_can_correct_after_timeout_without_unbounded_retries(tmp_path):
+    log = session(tmp_path)
+    tool(log, 'first', 'failed')
+
+    def offline():
+        raise DecisionError('timeout')
+
+    assert check(log, Judge(action=offline)) is None
+    recovered = Judge({'outcome': 1})
+    assert check(log, recovered)
+    assert check(log, recovered, reply='Another draft') is None
+    assert len(recovered.calls) == 1
+    assert sum(e.get('action') == 'requested' for e in log.records()) == 2
+
+
+def test_changed_evidence_marks_review_discarded_with_usage(tmp_path):
+    log = session(tmp_path)
+    tool(log, 'first', 'failed')
+    judge = Judge({'outcome': 1}, lambda: tool(log, 'later', 'ok', 0))
+    assert check(log, judge) is None
+    assert log.records()[-1]['action'] == 'discarded'
+    assert log.records()[-1]['usage']['input_tokens'] == 32
+    assert check(log, Judge({'stale': 1}), reply='A different claim')
+
+
+def test_already_reviewed_draft_stays_deduplicated(tmp_path):
+    log = session(tmp_path)
+    tool(log, 'first', 'failed')
+    judge = Judge()
+    assert check(log, judge) is None
+    assert check(log, judge) is None
+    assert len(judge.calls) == 1
+    assert check(log, Judge({'complete': 1}), reply='New claim')
+
+
+def test_full_long_draft_is_sent_or_explicitly_skipped(tmp_path):
+    log = session(tmp_path)
+    tool(log, 'first', 'failed')
+    judge = Judge()
+    long = 'report' * 1400
+    assert check(log, judge, reply=long) is None
+    assert judge.calls[-1].state['draft'] == long
+    assert check(log, judge, reply=long * 2) is None
+    assert len(judge.calls) == 1
+    assert log.records()[-1]['action'] == 'skipped'
+    assert log.records()[-1]['reason'] == 'draft_too_long'
+    assert 'report' not in str(log.records()[-1])
