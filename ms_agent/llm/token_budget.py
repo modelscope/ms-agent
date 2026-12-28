@@ -40,7 +40,7 @@ def _estimate_tool_tokens(text: str) -> int:
         sum(1 for _ in _TOOL_PIECES.finditer(text)))
 
 
-def estimate_message_tokens(message: Any) -> int:
+def estimate_message_tokens(message: Any, *, single_digits=False) -> int:
     estimate = (
         _estimate_tool_tokens
         if field(message, 'role') == 'tool' else estimate_text_tokens)
@@ -53,6 +53,14 @@ def estimate_message_tokens(message: Any) -> int:
         total += len(refs) * multimodal.IMAGE_TOKEN_ESTIMATE
     else:
         total = multimodal.estimate_content_tokens(content, estimate)
+    if single_digits and isinstance(content, str):
+        # Qwen splits decimal digits individually. In pasted CSV columns
+        # separators between numbers also need at least one token each.
+        digits = sum(content.count(d) for d in '0123456789')
+        if digits > total // 2:
+            separators = sum(1 for _ in re.finditer(
+                r'(?<=[0-9])[^0-9]+(?=[0-9])', content))
+            total = max(total, digits + separators)
     calls = field(message, 'tool_calls')
     if calls:
         total += estimate_text_tokens(json.dumps(calls, ensure_ascii=False))
@@ -68,26 +76,69 @@ def estimate_message_tokens(message: Any) -> int:
     return 4 + total
 
 
-def estimate_total_tokens(messages: list, tool_tokens: int = 0) -> int:
-    heuristic = tool_tokens + sum(estimate_message_tokens(m) for m in messages)
+def request_key(identity, tools):
+    return hashlib.sha256(json.dumps(
+        [identity, tools or []], sort_keys=True, default=str).encode()).hexdigest()
+
+
+def prefix_digest(messages, key):
+    """Bind the receipt to the actual prefix, including edits and tool schemas."""
+    fields = ('role', 'content', 'tool_calls', 'tool_call_id', 'name',
+              'reasoning_content', 'reasoning_signature', 'attachments',
+              'hook_attachments', '_responses_output_items')
+    digest = hashlib.sha256(key.encode())
+    for message in messages:
+        row = [field(message, k) or None for k in fields]
+        digest.update(json.dumps(row, ensure_ascii=False, sort_keys=True,
+                                 default=str).encode())
+    return digest.hexdigest()
+
+
+def estimate_total_tokens(messages: list, tool_tokens: int = 0, *,
+                          request_key=None, injected_tokens=0,
+                          single_digits=False) -> int:
+    """Use the final complete receipt only while its measured prefix matches."""
+
+    def estimate(rows):
+        return sum(estimate_message_tokens(m, single_digits=single_digits)
+                   for m in rows)
+
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
-        if field(msg, 'role') != 'assistant' or field(msg,
-                                                      '_usage_invalidated'):
+        if field(msg, 'role') != 'assistant':
             continue
-        # Continuation totals are billing evidence; only the latest request
-        # describes the current context. Tool schemas are already in its usage.
+        if field(msg, '_usage_invalidated'):
+            break
         records = field(msg, 'usage_records') or []
-        usage = records[-1]['usage'] if records else msg
-        prompt = int(field(usage, 'prompt_tokens', 0) or 0)
-        completion = int(field(usage, 'completion_tokens', 0) or 0)
-        if prompt or completion:
-            anchored = prompt + completion + sum(
-                estimate_message_tokens(m) for m in messages[i + 1:])
-            # Prompt/media replacement before the anchor can increase the
-            # request without appending a message. Preserve upstream's guard.
-            return max(anchored, heuristic)
-    return heuristic
+        record = records[-1] if records else {}
+        if request_key:
+            if (not isinstance(record, Mapping)
+                    or not record.get('usage_available')
+                    or record.get('usage_status') != 'complete'
+                    or not record.get('context_digest')
+                    or record['context_digest'] != prefix_digest(
+                        messages[:i + 1], request_key)):
+                break
+        usage = record.get('usage') or msg
+        prompt = field(usage, 'prompt_tokens', 0)
+        completion = field(usage, 'completion_tokens', 0)
+        if (type(prompt) is not int or type(completion) is not int
+                or prompt <= 0 or completion < 0):
+            break
+        anchored = prompt + completion + estimate(messages[i + 1:])
+        if request_key:
+            return anchored + injected_tokens
+        # Standalone legacy callers have no deployment or tool identity.
+        return max(anchored, tool_tokens + estimate(messages)) + injected_tokens
+    return tool_tokens + injected_tokens + estimate(messages)
+
+
+def estimate_request(messages, config):
+    return estimate_total_tokens(
+        messages, config.get('tool_tokens', 0),
+        request_key=config.get('request_key'),
+        single_digits=config.get('single_digits', False),
+        injected_tokens=config.get('injected_tokens', 0))
 
 
 def summary_attempt_key(messages: list, budget: Any) -> str:

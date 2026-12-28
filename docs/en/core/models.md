@@ -57,7 +57,9 @@ In the Provider router, `llm.protocol` can select `openai` or `anthropic`; the w
 - Caching, reasoning budgets, continuation, and rate limiting differ. Anthropic protocol support does not imply that every caching control is implemented.
 - For 401/403, check keys/access; for 404, URL/model ID; for 400, parameters, tools, and content types; for timeouts, connectivity and budgets.
 
-Some ModelScope models use capability metadata from models.dev's `alibaba-cn` entries or official Alibaba Model Studio documentation. Reasoning options vary by model, and `auto` uses server defaults. Actual capabilities and limits depend on the serving endpoint.
+The Beijing `dashscope` endpoint maps to `alibaba-cn` in models.dev. For reviewed models on the official ModelScope endpoint, MS-Agent prefers Beijing catalog entries for context limits, reasoning, modalities and tools. Verified gateway limits take precedence. Documented fallbacks apply only to ModelScope. Unmapped models keep their native records. Requests and pricing retain ModelScope IDs, URLs, credentials and prices. When input limits depend on thinking mode, `auto` uses the service default for budgeting.
+
+For ModelScope and Beijing Model Studio models with known thinking options, the WebUI lists only supported settings. The SDK raises `ValueError` before sending an unsupported `reasoning_effort`. Qwen3.5-27B offers `auto`, `off` and `on`. Qwen3.8-27B offers `auto`, `off`, `low`, `medium` and `xhigh`. When restoring a conversation or loading model defaults, the WebUI uses `auto` for retired options and preserves supported choices.
 
 ## Usage and cost
 

@@ -132,3 +132,24 @@ def test_summary_keeps_latest_image_only_message():
     result, meta = SummaryCompactor(llm).apply(rows, rows, {
         'context_limit': 2000, 'reserved_buffer': 0})
     assert meta is not None and result[-1]['attachments'] == refs
+
+
+def test_receipt_replaces_estimate_only_for_unchanged_request_prefix():
+    from ms_agent.llm.cost import response_usage
+
+    rows = [{'role': 'user', 'content': '很长的内容' * 100},
+            {'role': 'assistant', 'content': 'done', **response_usage(
+                {'prompt_tokens': 280, 'completion_tokens': 5})}]
+    key = token_budget.request_key('model', [{'name': 'read'}])
+    rows[-1]['usage_records'][0]['context_digest'] = token_budget.prefix_digest(rows, key)
+    rows.append({'role': 'user', 'content': 'more'})
+    assert token_budget.estimate_total_tokens(rows, 100, request_key=key) == 290
+    assert token_budget.estimate_total_tokens(rows, request_key='changed') > 500
+    rows[0]['content'] = '不同的内容' * 100
+    assert token_budget.estimate_total_tokens(rows, request_key=key) > 500
+
+
+def test_dense_numeric_input_triggers_compaction_for_single_digit_tokenizers():
+    rows = [{'role': 'user', 'content': '123,456,' * 2100}]
+    assert token_budget.estimate_request(rows, {'single_digits': True}) >= 16800
+    assert token_budget.estimate_request(rows, {}) < 8400

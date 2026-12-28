@@ -30,10 +30,15 @@ def data(response):
 
 @pytest.mark.parametrize("name,source,output,effort", [
     ("Qwen/Qwen3.8-Flash-Next", "models.dev/alibaba-cn", 131072, "medium"),
+    ("deepseek-ai/DeepSeek-V4.1-Flash-1214", "models.dev/alibaba-cn", 393216, "max"),
     ("deepseek-ai/DeepSeek-V4.1-Flash-1017", "Alibaba Model Studio", 393216, "high"),
 ])
-def test_fallback_metadata_and_selected_effort_reach_session(state, name, source, output, effort):
+def test_modelscope_metadata_and_selected_effort_reach_session(state, name, source, output, effort):
     from app.main import create_app
+
+    if source == "Alibaba Model Studio":
+        model_catalog._cache[0]["modelscope"]["models"].pop(name, None)
+        model_catalog._cache[0]["alibaba-cn"]["models"].pop("deepseek-v4.1-flash-1017", None)
 
     with TestClient(create_app()) as client:
         data(client.patch("/api/providers/modelscope", json={"api_key": "test-placeholder"}))
@@ -44,13 +49,20 @@ def test_fallback_metadata_and_selected_effort_reach_session(state, name, source
         assert model["catalog"]["source"] == source
         assert model["catalog"]["provider_id"] == "modelscope"
         assert model["catalog"]["output_limit"] == output
-        assert model["context_budget"]["context_limit"] == 1000000
+        assert model["context_budget"]["context_limit"] == (1048576 if name.startswith("deepseek-ai/") else 1000000)
         assert model["generation_defaults"]["wire_params"] == {}
         preview = data(client.get("/api/models/generation-defaults", params={
             "provider_id": "modelscope", "model": name, "reasoning_effort": effort,
         }))
         assert preview["effective"] == effort
         assert preview["wire_params"] == {"reasoning_effort": effort}
+
+        if name.startswith("Qwen/"):
+            assert preview["context_budget"]["input_limit"] == 983616
+            off = data(client.get("/api/models/generation-defaults", params={
+                "provider_id": "modelscope", "model": name, "reasoning_effort": "off",
+            }))
+            assert off["context_budget"]["input_limit"] == 991808
 
         project = common.pm().create(name="Automatic model defaults", memory_enabled=False)
         session = session_models.create(project, model_id=model["id"])
@@ -72,3 +84,31 @@ def test_fallback_metadata_and_selected_effort_reach_session(state, name, source
             "provider_id": "modelscope"})) if row["id"] == model["id"])
         assert restored["generation_defaults"]["effort"] == effort
         assert restored["generation_defaults"]["wire_params"] == preview["wire_params"]
+
+
+def test_retired_effort_falls_back_only_for_saved_selections(state):
+    from app.backends.ms_agent import models, sidecar
+    from app.backends.ms_agent.mapping import session_to_schema
+    from app.backends.errors import BadRequest
+    from app.schemas.model import ModelCreate, ModelUpdate
+
+    name = "Qwen/Qwen3.5-27B"
+    model = models.create_model(ModelCreate(provider_id="modelscope", name=name))
+    project = common.pm().create(name="Legacy thinking", memory_enabled=False)
+    old = common.sm_for(project).create(model_provider="modelscope", model=name,
+                                        reasoning_efforts={"modelscope": {name: "high"}})
+    sidecar.merge("models", model.id, {"advanced_params": {"reasoning_effort": "high"}})
+    restored = models.list_models("modelscope")[0]
+    assert restored.advanced_params["reasoning_effort"] == restored.generation_defaults.effort == "auto"
+    assert not restored.generation_defaults.configuration_error
+    fresh = session_models.create(project, model_id=model.id)
+    for session in (old, fresh):
+        assert session_to_schema(session).reasoning_efforts[model.id] == "auto"
+        _, snapshot = session_models.prepare(project, session)
+        assert snapshot.metadata["models"][model.id]["advanced_params"]["reasoning_effort"] == "auto"
+    assert sidecar.get("models", model.id)["advanced_params"]["reasoning_effort"] == "high"
+    assert common.sm_for(project).get(old.id).reasoning_efforts["modelscope"][name] == "high"
+    with pytest.raises(BadRequest, match="thinking"):
+        models.update_model(model.id, ModelUpdate(reasoning_effort="high"))
+    session_models.change_thinking(project, old.id, model.id, "on")
+    assert session_to_schema(common.sm_for(project).get(old.id)).reasoning_efforts[model.id] == "on"

@@ -23,8 +23,7 @@ def _estimate_tokens(text: str) -> int:
     return token_budget.estimate_text_tokens(text)
 
 
-def _estimate_message_tokens(msg: Dict[str, Any]) -> int:
-    return token_budget.estimate_message_tokens(msg)
+_estimate_message_tokens = token_budget.estimate_message_tokens
 
 
 def _estimate_total_tokens(messages: List[Dict[str, Any]],
@@ -107,8 +106,7 @@ class ToolOutputPruner:
         config: Dict[str, Any],
     ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         protect = config.get('prune_protect', 40000)
-        fixed = config.get('tool_tokens', 0) + config.get('injected_tokens', 0)
-        tokens_before = _estimate_total_tokens(visible, fixed)
+        tokens_before = token_budget.estimate_request(visible, config)
         if tokens_before < compression_threshold(config):
             return visible, None
 
@@ -135,7 +133,7 @@ class ToolOutputPruner:
 
         begin_compaction(config)
         invalidate_usage(visible)
-        tokens_after = _estimate_total_tokens(visible, fixed)
+        tokens_after = token_budget.estimate_request(visible, config)
         logger.info(f'[tool_pruner] Pruned {pruned_count} tool outputs '
                     f'({tokens_before} -> {tokens_after} tokens)')
 

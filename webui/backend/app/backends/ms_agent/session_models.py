@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ms_agent.config.model_settings import resolve_model_settings
 
@@ -65,11 +65,11 @@ def _remember_effort(session, key, data, metadata, effort=None):
     if effort is None and key[1] in values.get(key[0], {}):
         return values
     if effort is None:
-        from app.backends.ms_agent.config import _deep_merge
+        from app.backends.ms_agent.config import _deep_merge, restored_effort
         params = _deep_merge(data.get('generation_config') or {},
                              (metadata.get('providers', {}).get(key[0]) or {}).get('default_generation_params') or {})
         params = _deep_merge(params, (metadata.get('models', {}).get(encode_model_id(*key)) or {}).get('advanced_params') or {})
-        effort = params.get('reasoning_effort') or 'auto'
+        effort = restored_effort(*key, params.get('reasoning_effort') or 'auto')
     values.setdefault(key[0], {})[key[1]] = effort
     return values
 
@@ -153,7 +153,14 @@ def prepare(project, session) -> tuple[object, ModelSnapshot]:
         llm = resolve_model_settings(data, *key)
         if "api_key" in llm and not llm["api_key"]:
             raise BadRequest("The selected provider's API key is empty. Configure it before sending.")
-        effort = current.reasoning_efforts[key[0]][key[1]]
+        from app.backends.ms_agent.config import restored_effort
+
+        saved = current.reasoning_efforts[key[0]][key[1]]
+        effort = restored_effort(*key, saved)
+        if effort != saved:
+            # Queue admission reads the returned session, execution reads the snapshot.
+            values = _remember_effort(current, key, data, metadata, effort)
+            current = replace(current, reasoning_efforts=values)
         # Copy into the per-turn metadata, never mutate global defaults on restore.
         metadata = copy.deepcopy(metadata)
         model_meta = metadata.setdefault('models', {}).setdefault(encode_model_id(*key), {})

@@ -13,9 +13,8 @@ from ms_agent.llm import token_budget
 from ms_agent.utils.logger import get_logger
 # Both strategies MUST use the same estimator and trigger boundary.
 from .tool_pruner import (_estimate_message_tokens, _estimate_tokens,
-                          _estimate_total_tokens, begin_compaction,
-                          compression_threshold, invalidate_usage,
-                          protected_indices)
+                          begin_compaction, compression_threshold,
+                          invalidate_usage, protected_indices)
 
 logger = get_logger()
 
@@ -91,7 +90,7 @@ class SummaryCompactor:
         self.last_result = 'not_needed'
         tool_tokens = config.get('tool_tokens', 0) + config.get(
             'injected_tokens', 0)
-        tokens_before = _estimate_total_tokens(visible, tool_tokens)
+        tokens_before = token_budget.estimate_request(visible, config)
         if (not config.get('force_compaction')
                 and tokens_before < compression_threshold(config)):
             return visible, None
@@ -106,7 +105,9 @@ class SummaryCompactor:
         # Never pay for an impossible compaction of an oversized latest turn.
         hard_limit = config.get('input_limit',
                                 config.get('context_limit', 128000))
-        fixed = tool_tokens + sum(map(_estimate_message_tokens, kept))
+        fixed = tool_tokens + sum(
+            _estimate_message_tokens(m, single_digits=config.get('single_digits', False))
+            for m in kept)
         if fixed + SUMMARY_OVERHEAD >= hard_limit:
             self.last_result = 'blocked'
             return visible, None
@@ -152,7 +153,7 @@ class SummaryCompactor:
         })
         result.extend(m for m in kept if m.get('role') != 'system')
         invalidate_usage(result)
-        tokens_after = _estimate_total_tokens(result, tool_tokens)
+        tokens_after = token_budget.estimate_request(result, config)
         # A failed/non-shrinking summary is never persisted over the live view.
         if tokens_after >= tokens_before or tokens_after > hard_limit:
             return visible, None

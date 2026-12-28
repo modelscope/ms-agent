@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -960,6 +961,34 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+def restored_effort(provider: str, model: str, effort: str) -> str:
+    """Only stored WebUI choices may outlive the catalog that offered them."""
+    from ms_agent.utils.llm_utils import InvalidGenerationParameter
+
+    if model and effort not in (None, "auto"):
+        try:
+            thinking_plan("", provider, effort, model=model)
+        except InvalidGenerationParameter:
+            return "auto"
+    return effort
+
+
+def restore_thinking_params(provider: str, model: str, params) -> None:
+    """Resolve stale choices on a detached settings or runtime copy."""
+    from ms_agent.utils.llm_utils import InvalidGenerationParameter
+
+    if "reasoning_effort" in params:
+        params["reasoning_effort"] = restored_effort(provider, model, params["reasoning_effort"])
+    extra = params.get("extra_body") or {}
+    if isinstance(extra, Mapping) and "reasoning_effort" in extra:
+        try:
+            thinking_plan("", provider, model=model, existing={"extra_body": extra})
+        except InvalidGenerationParameter:
+            # Native fields bypass the standard control. Omit just the retired
+            # field so that 'auto' never goes on the wire as a literal value.
+            params["extra_body"] = {k: v for k, v in extra.items() if k != "reasoning_effort"}
+
+
 def _webui_generation_params(provider: str, model: str) -> dict:
     """Provider defaults + model overrides stored in WebUI sidecar metadata.
 
@@ -1009,6 +1038,8 @@ def _apply_webui_generation_params(config):
     model = str(OmegaConf.select(config, "llm.model", default="") or "")
     for key, value in _webui_generation_params(provider, model).items():
         OmegaConf.update(config, f"generation_config.{key}", value, merge=True)
+    if config.get("generation_config"):
+        restore_thinking_params(provider, model, config.generation_config)
     # Not a generation param — it decides whether image attachments are put on
     # the wire at all, so it lands on `llm` where the SDK's resolver reads it.
     # Only written when the user has actually set it, so "unset" stays unset.

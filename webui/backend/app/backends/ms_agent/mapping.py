@@ -95,6 +95,7 @@ def project_to_schema(project) -> ProjectSchema:
 
 
 def session_to_schema(session) -> SessionSchema:
+    from app.backends.ms_agent.config import restored_effort
     from app.backends.ms_agent.session_models import selection
 
     key = selection(session)
@@ -108,7 +109,7 @@ def session_to_schema(session) -> SessionSchema:
         unread=bool(meta.get("unread", False)),
         category=meta.get("category", ""),
         model_id=encode_model_id(*key) if key else "",
-        reasoning_efforts={encode_model_id(provider, model): effort
+        reasoning_efforts={encode_model_id(provider, model): restored_effort(provider, model, effort)
                            for provider, models in getattr(session, 'reasoning_efforts', {}).items()
                            for model, effort in models.items()},
     )
@@ -189,18 +190,20 @@ def decode_model_id(model_id: str) -> tuple[str, str]:
 
 def model_to_schema(provider_id: str, name: str) -> ModelSchema:
     from app.backends.ms_agent.models import generation_defaults
-    from app.backends.ms_agent.config import _KNOWN_EMBED_MODELS
+    from app.backends.ms_agent.config import _KNOWN_EMBED_MODELS, restore_thinking_params
 
     mid = encode_model_id(provider_id, name)
     meta = sidecar.get("models", mid, {}) or {}
     defaults = generation_defaults(provider_id, name)
+    advanced = dict(meta.get("advanced_params") or {})
+    restore_thinking_params(provider_id, name, advanced)
     return ModelSchema(
         id=mid,
         provider_id=provider_id,
         name=name,
         display_name=meta.get("display_name") or name,
         is_builtin=False,
-        advanced_params=meta.get("advanced_params", {}),
+        advanced_params=advanced,
         purpose=meta.get("purpose") or (
             "embedding" if _KNOWN_EMBED_MODELS.get(provider_id) == name else "unknown"),
         supports_vision=meta.get("supports_vision"),

@@ -271,6 +271,25 @@ def _settings_fingerprint(project, model_snapshot=None) -> str:
     return digest.hexdigest()
 
 
+def _context_fingerprint(project, snapshot) -> str:
+    """Scope the meter to this selection without narrowing runtime invalidation."""
+    from dataclasses import replace
+    from app.backends.ms_agent.mapping import encode_model_id
+
+    if snapshot is None:
+        return _settings_fingerprint(project)
+    # prepare() has already resolved the active provider into settings["llm"].
+    # An unrelated model edit must not hide the last response on reload.
+    settings = {k: v for k, v in snapshot.settings.items() if k != "providers"}
+    meta = snapshot.metadata
+    scoped = {"agent_settings": meta.get("agent_settings")}
+    for group, key in (("models", encode_model_id(*snapshot.key)),
+                       ("providers", snapshot.key[0]), ("projects", project.id)):
+        scoped[group] = {key: (meta.get(group) or {}).get(key) or {}}
+    selected = replace(snapshot, settings=settings, metadata=scoped)
+    return "context:" + _settings_fingerprint(project, selected)
+
+
 def _ask_timeout_for(permission_mode: str | None) -> float | None:
     """``None`` — wait indefinitely — whenever the user chose to be asked.
 
@@ -481,7 +500,7 @@ class SessionRuntime:
         # runtimes that sat untouched past the TTL — an idle vector project
         # otherwise pins its embedded qdrant lock and its in-RAM vectors until
         # the server restarts.
-        self.agent._context_config_signature = self.settings_fingerprint
+        self.agent._context_config_signature = _context_fingerprint(project, model_snapshot)
         from app.backends.ms_agent.conversations import conversations
         conversation = conversations.get(session.id)
         if conversation is not None:

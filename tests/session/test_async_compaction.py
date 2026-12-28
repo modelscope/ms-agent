@@ -781,3 +781,28 @@ async def test_resume_input_does_not_append_a_second_user_turn(tmp_path):
     assert len(messages) == 2
     assert runtime.resume_context_requested
     assert log.get_visible_messages()[-1]['content'] == 'original'
+
+
+@run_async
+async def test_provider_overflow_compacts_once_before_retry(tmp_path):
+    log = SessionLog(tmp_path)
+    log.append_messages([{'role': 'user', 'content': 'old ' * 1000},
+                         {'role': 'assistant', 'content': 'done'},
+                         {'role': 'user', 'content': 'latest'}])
+    llm = NS(generate=Mock(return_value=Message('assistant', 'Summary.')))
+    agent = make_agent(log, [SummaryCompactor(llm)])
+    attempts = []
+
+    async def step(messages):
+        attempts.append([m.content for m in messages])
+        if len(attempts) == 1:
+            with agent._request_boundary():
+                raise ValueError('Error code: 400 - Range of input length should be [1, 30720]')
+        agent.runtime.should_stop = True
+        yield messages
+
+    agent.step = step
+    await run_agent(agent)
+    assert len(attempts) == 2 and 'Summary.' in attempts[1][0]
+    assert attempts[1][-1] == 'latest'
+    assert len(log.get_compaction_events()) == 1

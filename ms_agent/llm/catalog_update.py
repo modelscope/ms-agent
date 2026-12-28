@@ -6,9 +6,11 @@ import asyncio
 import json
 import math
 import os
+import shutil
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -95,12 +97,83 @@ async def download(timeout: float = 8) -> bytes:
     return await catalog.download(timeout)
 
 
+def _cache_versions(root: Path, current: str,
+                    digest: str) -> tuple[Path | None, set[Path]]:
+    """Return the matching version and paths outside the two-version cache."""
+    versions = set()
+    candidates = []
+    files = {catalog.SNAPSHOT, catalog.MANIFEST, 'LICENSE'}
+    for path in root.glob('version-*'):
+        # Never follow directory links or prune unrelated files.
+        with suppress(OSError, ValueError, RecursionError):
+            if path.is_symlink() or path.resolve() != path:
+                continue
+            entries = list(path.iterdir())
+            if {p.name for p in entries} != files:
+                continue
+            if any(p.is_symlink() or not p.is_file() for p in entries):
+                continue
+            versions.add(path)
+            info = catalog._read_manifest(path)
+            candidates.append((path.name == current, _timestamp(info), path,
+                               info['sha256'] == digest))
+
+    # Prefer the active pointer over timestamps. Check full contents only
+    # for candidates we might keep, even when upgrading a large old cache.
+    reusable = previous = None
+    for _, _, path, matches in sorted(candidates, reverse=True):
+        if (matches and reusable) or (not matches and previous):
+            continue
+        try:
+            catalog.validate_bundle(path)
+        except (OSError, ValueError, TypeError, RecursionError):
+            continue
+        if matches:
+            reusable = path
+        else:
+            previous = path
+    return reusable, versions - {reusable, previous}
+
+
 def _publish(raw: bytes, fetched_at: str) -> dict:
-    from ms_agent.utils.atomic_file import atomic_write_json, atomic_write_text
+    from ms_agent.utils.atomic_file import (atomic_write_bytes,
+                                            atomic_write_json,
+                                            atomic_write_text)
 
     manifest = catalog.manifest_for(raw, fetched_at)
-    root = cache_dir()
+    root = cache_dir().resolve()
     root.mkdir(parents=True, exist_ok=True)
+    current = ''
+    with suppress(OSError, ValueError):
+        current = (root / 'current').read_text().strip()
+    reusable, expired = _cache_versions(root, current, manifest['sha256'])
+    if reusable:
+        # Renew freshness without rewriting the snapshot or its license.
+        version = reusable
+        original = (version / catalog.MANIFEST).read_bytes()
+        atomic_write_json(version / catalog.MANIFEST, manifest, fsync=True)
+    else:
+        version = _install(root, raw, manifest)
+
+    if version.name != current:
+        try:
+            atomic_write_text(root / 'current', version.name, fsync=True)
+        except OSError:
+            # A failed switch must not change which previous version is newest.
+            if reusable:
+                atomic_write_bytes(version / catalog.MANIFEST, original)
+            else:
+                shutil.rmtree(version, ignore_errors=True)
+            raise
+    for path in expired:
+        with suppress(OSError):
+            shutil.rmtree(path)
+    return manifest
+
+
+def _install(root: Path, raw: bytes, manifest: dict) -> Path:
+    from ms_agent.utils.atomic_file import atomic_write_json
+
     with tempfile.TemporaryDirectory(
             prefix='.download-', dir=root) as temporary:
         stage = Path(temporary)
@@ -114,10 +187,9 @@ def _publish(raw: bytes, fetched_at: str) -> dict:
         atomic_write_json(stage / catalog.MANIFEST, manifest, fsync=True)
         catalog.validate_bundle(stage)
         # Publish the entire validated directory before switching the pointer.
-        version = 'version-' + stage.name.removeprefix('.download-')
-        os.replace(stage, root / version)
-        atomic_write_text(root / 'current', version, fsync=True)
-    return manifest
+        version = root / ('version-' + stage.name.removeprefix('.download-'))
+        os.replace(stage, version)
+        return version
 
 
 async def update(*, force: bool = False, timeout: float = 8) -> dict:

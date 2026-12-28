@@ -135,6 +135,12 @@ def wait_before_retry(delay: float, cancelled: Optional[Event], owner=None):
         raise_if_cancelled(cancelled, owner)
 
 
+class InvalidGenerationParameter(ValueError):
+    """A local configuration error that cannot be fixed by retrying."""
+
+    status_code = 400
+
+
 def retry(max_attempts: int = 3,
           delay: float = 1.0,
           backoff_factor: float = 2.0,
@@ -160,6 +166,8 @@ def retry(max_attempts: int = 3,
                         result = func(*args, **kwargs)
                         raise_if_cancelled(cancelled, owner)
                         return result
+                    except InvalidGenerationParameter:
+                        raise
                     except exceptions as e:
                         raise_if_cancelled(cancelled, owner)
                         detail = exception_summary(e)
