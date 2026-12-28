@@ -351,6 +351,18 @@ class TestRetry(unittest.TestCase):
         self.assertEqual(2, calls['n'])
 
 
+class TestDashScopeClients(unittest.TestCase):
+    def test_responses_uses_sdk_timeout_and_transport(self):
+        from ms_agent.llm.openai_llm import OpenAI
+        llm = OpenAI(OmegaConf.create({
+            'llm': {'model': 'test', 'connect_timeout': 7},
+            'generation_config': {'use_responses_api': True}
+        }), base_url='https://dashscope.invalid/v1', api_key='test')
+        with llm.client, llm._responses_client:
+            self.assertEqual(llm.client.timeout.connect, 7)
+            self.assertEqual(llm._responses_client.timeout.connect, 60)
+
+
 class TestOpenAICompatHelpers(unittest.TestCase):
 
     @unittest.skipUnless(test_level() >= 0, 'skip test in current test level')

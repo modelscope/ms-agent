@@ -259,7 +259,7 @@ async def test_cancel_drains_late_summary_without_commit_or_next_step(tmp_path, 
 @run_async
 async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
         tmp_path, monkeypatch, protocol, legacy, phase):
-    import httpx
+    from ms_agent.llm.transport.http_client import httpx_for_sdk
     from ms_agent.llm.router import LLMProvider
     from ms_agent.llm.openai_llm import OpenAI
     from ms_agent.llm.transport.openai_compat import OpenAICompatTransport
@@ -270,7 +270,7 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
     release, closed, finished = (threading.Event() for _ in range(3))
     requests = []
     if protocol == 'anthropic':
-        pytest.importorskip('anthropic')
+        sdk = pytest.importorskip('anthropic')
         from ms_agent.llm.anthropic_llm import Anthropic
         from ms_agent.llm.transport.anthropic_messages import AnthropicMessagesTransport
         cls = Anthropic if legacy else AnthropicMessagesTransport
@@ -281,6 +281,7 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
             'usage': {'input_tokens': 1, 'output_tokens': 1},
         }
     else:
+        import openai as sdk
         cls = OpenAI if legacy else OpenAICompatTransport
         payload = {
             'id': 'summary', 'object': 'chat.completion', 'created': 0,
@@ -288,6 +289,8 @@ async def test_sdk_summary_cancel_stops_retries_and_allows_reuse(
                 'message': {'role': 'assistant', 'content': 'Concise prior findings.'}}],
             'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2},
         }
+
+    httpx = httpx_for_sdk(sdk)
 
     class Body(httpx.SyncByteStream):
         def __iter__(self):

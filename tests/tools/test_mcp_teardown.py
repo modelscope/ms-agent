@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
+import json
 import os
 from datetime import timedelta
 from types import SimpleNamespace
@@ -24,6 +25,68 @@ def test_session_read_timeout_matches_installed_client():
         assert value == timedelta(seconds=12)
     else:
         assert value == 12.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_streamable_http_uses_factory_and_closes_client(cancel):
+    from mcp.client import streamable_http
+    if hasattr(streamable_http, 'streamablehttp_client'):
+        import httpx
+    else:
+        import httpx2 as httpx
+
+    requests = []
+    clients = []
+
+    started = asyncio.Event()
+
+    async def respond(request):
+        requests.append(request)
+        started.set()
+        if cancel:
+            await asyncio.Event().wait()
+        message = json.loads(request.content)
+        if 'id' not in message:
+            return httpx.Response(202)
+        result = {'tools': []}
+        if message['method'] == 'initialize':
+            result = {
+                'protocolVersion': message['params']['protocolVersion'],
+                'capabilities': {'tools': {}},
+                'serverInfo': {'name': 'fixture', 'version': '1'}
+            }
+        return httpx.Response(200, json={
+            'jsonrpc': '2.0', 'id': message['id'], 'result': result})
+
+    def factory(**kwargs):
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+        clients.append(client)
+        return client
+
+    agent = MCPClient()
+    try:
+        config = {
+            'url': 'https://fixture.invalid/mcp',
+            'headers': {'Authorization': 'Bearer test'},
+            'httpx_client_factory': factory,
+            'sse_read_timeout': timedelta(seconds=42),
+        }
+        connecting = asyncio.create_task(
+            agent.connect_single_server('fixture', config, startup_timeout=5))
+        if cancel:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            connecting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connecting
+        else:
+            await connecting
+        assert agent.is_connected('fixture') is not cancel
+        assert requests[0].headers['Authorization'] == 'Bearer test'
+        assert requests[0].extensions['timeout']['read'] == 42
+    finally:
+        await agent.cleanup()
+    assert clients[0].is_closed
 
 
 def test_tool_call_error_reads_mcp2_name_then_mcp1_name():

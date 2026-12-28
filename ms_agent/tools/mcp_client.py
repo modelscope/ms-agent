@@ -18,12 +18,9 @@ import uuid
 from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
 from datetime import timedelta
-from mcp import ClientSession, ListToolsResult, StdioServerParameters
-from mcp.client.sse import sse_client
-from mcp.client.stdio import stdio_client
 from omegaconf import DictConfig
 from types import TracebackType
-from typing import Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 
 from ms_agent.config import Config
 from ms_agent.config.env import Env
@@ -32,6 +29,9 @@ from ms_agent.tools.base import ToolBase
 from ms_agent.utils import get_logger
 from ms_agent.utils.artifact_manager import ArtifactManager
 from ms_agent.utils.package_env import PACKAGE_ENV_PASSTHROUGH
+
+if TYPE_CHECKING:
+    from mcp import ClientSession, ListToolsResult
 
 logger = get_logger()
 
@@ -42,12 +42,52 @@ def _session_read_timeout(seconds: float):
     mcp 1.x takes a ``timedelta``. mcp 2.x takes seconds as a float and
     adds that number to ``anyio.current_time()``.
     """
+    from mcp import ClientSession
     param = inspect.signature(
         ClientSession.__init__).parameters.get('read_timeout_seconds')
     annotation = '' if param is None else str(param.annotation)
     if 'timedelta' in annotation and 'float' not in annotation:
         return timedelta(seconds=seconds)
     return float(seconds)
+
+
+async def _open_streamable_http(stack: AsyncExitStack, url: str,
+                                options: dict):
+    """Keep the HTTP client alive through session teardown, including DELETE."""
+    from mcp.client import streamable_http
+
+    headers = options.get('headers')
+    timeout = options.get('timeout', DEFAULT_STREAMABLE_HTTP_TIMEOUT)
+    read = options.get('sse_read_timeout',
+                       DEFAULT_STREAMABLE_HTTP_SSE_READ_TIMEOUT)
+    factory = options.get('httpx_client_factory')
+    if hasattr(streamable_http, 'streamablehttp_client'):
+        # MCP 1 owns its client and also returns a session ID callback.
+        extra = {
+            'httpx_client_factory': factory
+        } if factory is not None else {}
+        incoming, outgoing, _ = await stack.enter_async_context(
+            streamable_http.streamablehttp_client(
+                url,
+                headers=headers,
+                timeout=timeout,
+                sse_read_timeout=read,
+                **extra))
+        return incoming, outgoing
+
+    # MCP 2 takes an already configured client and leaves closing it to us.
+    import httpx2
+
+    def seconds(value):
+        return value.total_seconds() if isinstance(value, timedelta) else value
+
+    client = (factory or streamable_http.create_mcp_http_client)(
+        headers=headers,
+        timeout=httpx2.Timeout(seconds(timeout), read=seconds(read)),
+        auth=None)
+    await stack.enter_async_context(client)
+    return await stack.enter_async_context(
+        streamable_http.streamable_http_client(url, http_client=client))
 
 
 def _tool_call_is_error(response) -> bool:
@@ -719,6 +759,8 @@ class MCPClient(ToolBase):
         caller must also close — see :meth:`_own_server` for why that has to
         happen in the same task.
         """
+        from mcp import ClientSession
+
         # transport: stdio, sse, streamable_http, websocket
         transport = kwargs.get('transport') or kwargs.get('type')
         command = kwargs.get('command')
@@ -727,6 +769,7 @@ class MCPClient(ToolBase):
         self.startup_phases[server_name] = 'connect'
         if url:
             if transport and transport.lower() == 'sse':
+                from mcp.client.sse import sse_client
                 logger.info(
                     '`transport` or `type` is configured as "sse", using sse transport.'
                 )
@@ -758,29 +801,7 @@ class MCPClient(ToolBase):
                 logger.info(
                     'Using streamable_http transport. To configure a different transport such as sse, please'
                     'set the `type` or `transport` variable to "sse".')
-                try:
-                    from mcp.client.streamable_http import \
-                        streamablehttp_client
-                except ImportError:
-                    raise ImportError(
-                        'Could not import streamablehttp_client. '
-                        'To use streamable http connections, please upgrade to the latest version of mcp with: '
-                        "'pip install -U mcp'") from None
-                httpx_client_factory = kwargs.get('httpx_client_factory')
-                other_kwargs = {}
-                if httpx_client_factory is not None:
-                    other_kwargs['httpx_client_factory'] = httpx_client_factory
-                streamable_transport = await stack.enter_async_context(
-                    streamablehttp_client(
-                        url,
-                        headers=kwargs.get('headers'),
-                        timeout=kwargs.get('timeout',
-                                           DEFAULT_STREAMABLE_HTTP_TIMEOUT),
-                        sse_read_timeout=kwargs.get(
-                            'sse_read_timeout',
-                            DEFAULT_STREAMABLE_HTTP_SSE_READ_TIMEOUT),
-                        **other_kwargs))
-                read, write, _ = streamable_transport
+                read, write = await _open_streamable_http(stack, url, kwargs)
 
             session_kwargs = session_kwargs or {}
             timeout = max(
@@ -794,6 +815,8 @@ class MCPClient(ToolBase):
 
         elif command:
             # transport: 'stdio'
+            from mcp import StdioServerParameters
+            from mcp.client.stdio import stdio_client
             args = kwargs.get('args') or []
             if os.name == 'nt':
                 child_env = kwargs.get('env')
