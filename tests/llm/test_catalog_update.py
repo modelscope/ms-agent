@@ -1,7 +1,8 @@
 """Catalog refresh contracts: no provider credentials or public network."""
 import asyncio
 import json
-from unittest.mock import AsyncMock
+import shutil
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -39,6 +40,45 @@ def test_refresh_is_atomic_pinned_and_selects_freshest(isolated, monkeypatch):
     assert service.choose_bundle(bundled)[1]['location'] == 'bundled'
 
 
+def test_refresh_reuses_content_and_keeps_last_distinct_version(isolated, monkeypatch):
+    root = service.cache_dir()
+    provider = json.loads(isolated)['deepseek']
+    download = AsyncMock()
+    monkeypatch.setattr(service, 'download', download)
+
+    def refresh(name):
+        download.return_value = json.dumps({'deepseek': dict(provider, name=name)}).encode()
+        assert asyncio.run(service.update(force=True))['result'] == 'updated'
+        return root / (root / 'current').read_text()
+
+    first, second = refresh('A'), refresh('B')
+    assert first != second
+    assert refresh('B') == second
+    assert refresh('A') == first
+    current = refresh('C')
+    assert set(root.glob('version-*')) == {first, current}
+    (current / catalog.SNAPSHOT).write_bytes(b'{}')
+    repaired = refresh('C')
+    assert service.cached_bundle()[0]['deepseek']['name'] == 'C'
+    assert set(root.glob('version-*')) == {first, repaired}
+
+
+def test_refresh_retries_cleanup_of_legacy_duplicates(isolated, monkeypatch):
+    monkeypatch.setattr(service, 'download', AsyncMock(return_value=isolated))
+    asyncio.run(service.update(force=True))
+    root = service.cache_dir()
+    current = root / (root / 'current').read_text()
+    duplicate = shutil.copytree(current, root / 'version-duplicate')
+    personal = root / 'version-notes'
+    personal.mkdir()
+    (personal / 'notes').write_text('keep')
+    with patch('shutil.rmtree', side_effect=PermissionError):
+        assert asyncio.run(service.update(force=True))['result'] == 'updated'
+    assert duplicate.exists()
+    assert asyncio.run(service.update(force=True))['result'] == 'updated'
+    assert set(root.glob('version-*')) == {current, personal}
+
+
 def test_cancel_and_concurrent_refresh_leave_old_pointer(isolated, monkeypatch):
     async def run():
         entered = asyncio.Event()
@@ -69,6 +109,7 @@ def test_publish_failure_and_policy_keep_local_fallback(isolated, monkeypatch):
     monkeypatch.setattr(service, 'download', downloader)
     assert asyncio.run(service.update(force=True))['result'] == 'failed'
     assert service.cached_bundle() is None
+    assert not list(service.cache_dir().glob('version-*'))
     assert catalog.catalog_info()['available']
     downloader.reset_mock()
     assert asyncio.run(service.update())['result'] == 'cached'
@@ -76,3 +117,26 @@ def test_publish_failure_and_policy_keep_local_fallback(isolated, monkeypatch):
     monkeypatch.setenv('MS_AGENT_MODEL_CATALOG', 'bundled')
     assert asyncio.run(service.update(force=True))['result'] == 'disabled'
     downloader.assert_not_called()
+
+
+def test_failures_are_actionable_and_never_expose_exception_text(isolated, monkeypatch):
+    import httpx
+    import ssl
+
+    certificate = httpx.ConnectError('private proxy URL and credentials')
+    certificate.__cause__ = ssl.SSLCertVerificationError('untrusted issuer')
+    denied = httpx.Response(403, request=httpx.Request('GET', catalog.SOURCE))
+    for error, code in [(certificate, 'certificate'),
+                        (httpx.HTTPStatusError('private URL', request=denied.request,
+                                               response=denied), 'http'),
+                        (httpx.ReadTimeout('private URL'), 'timeout'),
+                        (httpx.ConnectError('private proxy'), 'network'),
+                        (ValueError('invalid snapshot'), 'invalid_data'),
+                        (PermissionError('private home path'), 'storage')]:
+        monkeypatch.setattr(service, 'download', AsyncMock(side_effect=error))
+        result = asyncio.run(service.update(force=True))
+        assert result == {'result': 'failed', 'error_code': code,
+                          'error_type': type(error).__name__}
+        assert service.status()['last_check']['error_code'] == code
+        assert 'private' not in json.dumps(service.status())
+        assert catalog.catalog_info()['available']

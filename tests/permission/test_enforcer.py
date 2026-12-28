@@ -267,7 +267,7 @@ class TestNetworkCommandsAsk:
                 return PermissionResponse(action=PermissionAction.ALLOW_ONCE)
 
         config = PermissionConfig.from_dict({
-            'mode': 'auto',
+            'mode': 'full-access',
             'whitelist': ['code_executor---shell_executor'],
         })
         enforcer = PermissionEnforcer(
@@ -279,6 +279,42 @@ class TestNetworkCommandsAsk:
                                  {'command': 'curl https://example.com'})
         assert r.action == 'allow'
         assert Probe.asked == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'provider_action,expected_action,expected_asks',
+        [('allow_once', 'allow', 0), ('deny', 'deny', 0),
+         ('uncertain', 'allow', 1)],
+    )
+    async def test_curl_uses_provider_in_auto_mode(
+            self, tmp_path, provider_action, expected_action, expected_asks):
+        from ms_agent.permission.provider import ProviderDecision
+
+        class Provider:
+
+            async def decide(self, tool_name, tool_args, context, suggestions):
+                assert context == f'Ask rule matched: {tool_name}:curl *'
+                return ProviderDecision(provider_action, 'Provider reason')
+
+        class Handler:
+            asked = 0
+
+            async def ask(self, tool_name, tool_args, context, suggestions=None):
+                self.asked += 1
+                assert context == 'Provider reason'
+                return PermissionResponse(action=PermissionAction.ALLOW_ONCE)
+
+        handler = Handler()
+        enforcer = PermissionEnforcer(
+            config=PermissionConfig.from_dict({'mode': 'auto'}),
+            handler=handler,
+            memory=PermissionMemory(project_path=tmp_path),
+            provider=Provider(),
+        )
+        decision = await enforcer.check('code_executor---shell_executor',
+                                        {'command': 'curl https://example.com'})
+        assert decision.action == expected_action
+        assert handler.asked == expected_asks
 
     @pytest.mark.asyncio
     async def test_ordinary_command_unaffected_in_auto_mode(self, tmp_path):
@@ -312,7 +348,7 @@ class TestNetworkCommandsAsk:
         r = await enforcer.check('code_executor---shell_executor',
                                  {'command': 'curl https://example.com'})
         assert r.action == 'deny'
-        assert 'curl' in r.reason
+        assert 'No permission decision provider is configured' in r.reason
 
     @pytest.mark.asyncio
     async def test_allow_network_opts_out(self, tmp_path):

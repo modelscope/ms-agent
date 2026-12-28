@@ -264,7 +264,8 @@ mcp_server.main()
                 *(session.call_tool('noisy', {'value': i}) for i in range(3)))
             assert [json.loads(r.content[0].text)['value']
                     for r in results] == [0, 1, 2]
-            assert not any(r.isError for r in results)
+            assert not any(r.is_error if hasattr(r, 'is_error') else r.isError
+                           for r in results)
             assert len((await session.list_tools()).tools) == 1
 
 
@@ -281,23 +282,21 @@ async def test_http_handler_does_not_replace_stdout():
 
 
 def test_http_server_honors_port(monkeypatch):
-    from mcp.server import fastmcp
+    import mcp.server
     from ms_agent.capabilities import mcp_server
 
     recorded = {}
 
-    class Server:
+    def run(self, *, transport, **kwargs):
+        recorded['transport'] = transport
+        recorded['port'] = (kwargs['port'] if 'port' in kwargs
+                            else self.settings.port)
 
-        def __init__(self, name, **kwargs):
-            recorded.update(kwargs)
-
-        def tool(self, **kwargs):
-            return lambda fn: fn
-
-        def run(self, *, transport):
-            recorded['transport'] = transport
-
-    monkeypatch.setattr(fastmcp, 'FastMCP', Server)
+    if hasattr(mcp.server, 'MCPServer'):
+        server = mcp.server.MCPServer
+    else:
+        from mcp.server.fastmcp import FastMCP as server
+    monkeypatch.setattr(server, 'run', run)
     monkeypatch.setattr(mcp_server, '_load_env', lambda _: None)
     monkeypatch.setattr(
         sys, 'argv',

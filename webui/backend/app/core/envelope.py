@@ -49,18 +49,75 @@ _CHANGE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _NO_BROADCAST_PREFIXES = ("/api/presence", "/api/chat", "/api/recovery", "/api/events")
 
 
-def _broadcast_change(request: Request, status: int) -> None:
-    """Announce a successful management write so every open page can refresh.
-    Carries the path and method; the frontend maps them to the lists to reload."""
+async def _broadcast_change(request: Request, status: int,
+                            data: Any = None) -> None:
+    """Announce successful writes, including known Skill/MCP locations."""
     if request.method not in _CHANGE_METHODS or not (200 <= status < 300):
         return
     path = request.url.path
+    if path.startswith('/api/skills/') and (
+        status == 202 or path.startswith('/api/skills/operations/')
+    ):
+        # Async Skill operations announce committed content / check results
+        # when ready; acknowledging queued work is not a resource mutation.
+        return
     if any(path.startswith(p) for p in _NO_BROADCAST_PREFIXES):
         return
     # Imported lazily so this core module stays free of app-package import order
     # concerns; publishing never blocks or raises.
     from app.core.events import event_bus
-    event_bus.publish({"path": path, "method": request.method})
+    event = {"path": path, "method": request.method}
+    if path in ('/api/skills', '/api/mcps') or path.startswith(
+            ('/api/skills/', '/api/mcps/')):
+        rows = data if isinstance(data, list) else [data]
+        scopes = list(dict.fromkeys(row['scope'] for row in rows)) if rows and all(
+            isinstance(row, dict) and isinstance(row.get('scope'), str)
+            for row in rows) else []
+        if not scopes:
+            scope = None
+            try:
+                if (request.method, path) in (
+                        ('POST', '/api/skills'),
+                        ('POST', '/api/skills/import-path'),
+                        ('POST', '/api/mcps'), ('PUT', '/api/mcps')):
+                    # Empty replacements have no response rows; FastAPI has
+                    # already validated and cached the JSON request body.
+                    body = await request.json()
+                    scope = body.get('scope') if isinstance(body, dict) else None
+                elif skill_id := request.path_params.get('skill_id'):
+                    from app.backends.ms_agent.skills import _SRC, _dec_src
+                    if skill_id.startswith(_SRC):
+                        scope, _ = _dec_src(skill_id)
+                    # Sidecar-only IDs carry no location. Never look up a
+                    # deleted entity; omit scopes for a safe full refresh.
+                elif mcp_id := request.path_params.get('mcp_id'):
+                    from app.backends.ms_agent.mcps import _decode_id
+                    scope, _ = _decode_id(mcp_id)
+            except (StarletteHTTPException, ValueError):
+                pass  # Scope hints must not turn a committed write into an error.
+            if isinstance(scope, str):
+                scopes = [scope]
+        # Global Skill writes also affect same-ID project Skills.
+        if scopes and not (path.startswith('/api/skills') and 'global' in scopes):
+            event['scopes'] = scopes
+    elif path == '/api/instructions':
+        event['scopes'] = [request.query_params.get('scope', 'global')]
+    event_bus.publish(event)
+    pid = request.path_params.get("project_id")
+    if pid and path.startswith(f"/api/projects/{pid}/workspace/files"):
+        # Notify other tabs when a raw edit or folder move affects the
+        # document displayed by the memory panel. Use the resolved upload
+        # destination, including any server-side collision suffix.
+        paths = [request.path_params.get("file_path")]
+        if isinstance(data, dict):
+            paths.append(data.get("path"))
+        if request.method == "POST" and path.endswith("/files/move"):
+            paths.append((await request.json()).get("src"))
+        memory = ".ms_agent/memory/memory.md"
+        if any(p and (memory == p.casefold() or memory.startswith(p.casefold().rstrip("/") + "/"))
+               for p in paths):
+            event_bus.publish({"path": f"/api/projects/{pid}/memory/doc",
+                               "method": request.method})
 
 
 class EnvelopeRoute(APIRoute):
@@ -90,7 +147,7 @@ class EnvelopeRoute(APIRoute):
             # Preserve the RESTful status code (e.g. 201 Created). A 204 becomes
             # 200 since the envelope now carries a body.
             status = 200 if response.status_code == 204 else response.status_code
-            _broadcast_change(request, status)
+            await _broadcast_change(request, status, data)
             return success_response(data, status_code=status)
 
         return custom
@@ -183,8 +240,15 @@ async def _validation_exception_handler(
     message = "Please check your input and try again."
     if errors:
         message = _friendly_validation_message(errors[0])
-    # Keep the raw error list in `data` for debugging / field-level UIs.
-    return error_response(422, message, data=errors)
+    # Never echo input (which may include credentials) or a validator's
+    # exception in ctx.error. Exception objects are not JSON serializable.
+    safe_errors = []
+    for error in errors:
+        detail = {key: value for key, value in error.items() if key != "input"}
+        if "error" in (detail.get("ctx") or {}):
+            detail.pop("ctx")
+        safe_errors.append(detail)
+    return error_response(422, message, data=safe_errors)
 
 
 async def _unhandled_exception_handler(
@@ -195,6 +259,12 @@ async def _unhandled_exception_handler(
 
 def register_exception_handlers(app: FastAPI) -> None:
     """Install envelope-shaped handlers for HTTP, validation, and crash errors."""
+    from ms_agent.config.secrets import SecretError, SecretInputError
+
+    async def secret_exception_handler(request: Request, exc: SecretError) -> JSONResponse:
+        return error_response(400 if isinstance(exc, SecretInputError) else 409, str(exc))
+
+    app.add_exception_handler(SecretError, secret_exception_handler)
     app.add_exception_handler(StarletteHTTPException, _http_exception_handler)
     app.add_exception_handler(RequestValidationError,
                               _validation_exception_handler)

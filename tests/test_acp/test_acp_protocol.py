@@ -473,7 +473,7 @@ class TestPermissionSchema:
         ]
         tool_call = MagicMock()
 
-        result = asyncio.get_event_loop().run_until_complete(
+        result = asyncio.run(
             client.request_permission(options, 'ses_1', tool_call))
 
         assert isinstance(result, RequestPermissionResponse)
@@ -494,7 +494,7 @@ class TestPermissionSchema:
         ]
         tool_call = MagicMock()
 
-        result = asyncio.get_event_loop().run_until_complete(
+        result = asyncio.run(
             client.request_permission(
                 [o for o in options if 'deny' in o.kind],
                 'ses_1', tool_call))

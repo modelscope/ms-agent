@@ -5,14 +5,19 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from urllib.parse import quote
 
 from app.backends.errors import NotFound, Conflict
 from app.backends.ms_agent import sidecar
 from app.backends.ms_agent.common import (
-    autoname_session,
+    _first_user_title,
+    _is_default_name,
+    _title_from_text,
     find_session,
     pm,
     resolve_project,
@@ -44,35 +49,104 @@ def list_sessions(project_id: str | None = None) -> list[Session]:
     else:
         projects = manager.list()
 
-    # Pair each session with its SessionManager: the live preview reads the
-    # session log, and after the sort the (project, session) association is gone.
-    pairs: list[tuple] = []
+    pairs = []
     for proj in projects:
         sm = sm_for(proj)
-        for s in sm.list():
-            # backfill a display title for still-default sessions that have history
-            pairs.append((sm, autoname_session(proj, s)))
+        pairs.extend((sm, session) for session in sm.list())
     pairs.sort(key=lambda p: p[1].updated_at, reverse=True)
-    out: list[Session] = []
-    for sm, s in pairs:
-        schema = _with_running(session_to_schema(s))
-        # Preview = the user's LAST message, read live from the log, not the
-        # sidecar snapshot (which only ever held the FIRST message, and only for
-        # sessions started via the project-page first-message path). Falls back
-        # to the snapshot when the log has no readable user text yet.
-        preview = _last_user_preview(sm, s)
-        if preview:
-            schema.preview = preview
-        out.append(schema)
-    return out
+    metadata = sidecar.section("sessions") if pairs else {}
+    # Don't let a scan larger than the cache evict the most recent sessions.
+    return [
+        _session_summary(sm, session, backfill_title=True,
+                         meta=metadata.get(session.id) or {}, cache=index < _RECENT_HISTORY)
+        for index, (sm, session) in enumerate(pairs)
+    ]
 
 
-def _with_running(schema: Session) -> Session:
-    """Stamp the live turn-in-flight flag (registry state; lazy import keeps
-    mapping.py free of a runtime dependency)."""
+@dataclass(frozen=True)
+class _HistorySummary:
+    title: str = ""
+    preview: str = ""
+    pending: bool = False
+    has_execution: bool = False
+
+
+# Concurrent sidebar requests should share a cold read. Limit both locks and
+# cache entries, and retain only the short display fields, never entire logs.
+_history_locks = [Lock() for _ in range(32)]
+_RECENT_HISTORY = 8192
+
+
+@lru_cache(maxsize=_RECENT_HISTORY + 1024)  # room for changed and individually opened logs
+def _cached_history(path: Path, fingerprint: tuple[int, ...]) -> _HistorySummary:
+    return _read_history(path)
+
+
+def _read_history(path: Path) -> _HistorySummary:
+    from ms_agent.session.input_controller import SessionInputController
+    from ms_agent.session.replay import context_messages, read_records
+    from ms_agent.project.session import SessionManager
+
+    with path.open("rb") as stream:
+        records = read_records(stream)
+        if not any("seq" in row for row in records):
+            # A pre-journal transcript can still supply a display title.
+            stream.seek(0)
+            title = _first_user_title(stream)
+            return _HistorySummary(title=title, has_execution=bool(title))
+
+    first = next((row["content"] for row in records
+                  if row.get("role") == "user" and row.get("content")), "")
+    try:
+        preview = _last_user_preview(context_messages(records, start=0))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # A damaged context event must not hide the session or its queue.
+        preview = ""
+    try:
+        pending = bool(SessionInputController.pending_from_records(records))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # A malformed scheduling event should not break the entire sidebar.
+        pending = False
+    return _HistorySummary(_title_from_text(_message_text(first)), preview, pending,
+                           SessionManager.has_execution_history(records))
+
+
+def _history_summary(path: Path, *, cache: bool) -> _HistorySummary:
+    # Also notice appends and atomic replacements made by the CLI or TUI.
+    with _history_locks[hash(path) % len(_history_locks)]:
+        try:
+            if not cache:
+                return _read_history(path)
+            stat = path.stat()
+            return _cached_history(path, (stat.st_dev, stat.st_ino, stat.st_size,
+                                          stat.st_mtime_ns, stat.st_ctime_ns))
+        except OSError:
+            # New, concurrently deleted or unreadable log. Keep the sidecar.
+            return _HistorySummary()
+
+
+def _session_summary(sm, session, *, backfill_title: bool = False,
+                     meta: dict | None = None, cache: bool = True) -> Session:
+    from app.backends.ms_agent import conversations
     from app.backends.ms_agent.runtime import registry
 
+    schema = session_to_schema(session, meta=meta)
+    history = _history_summary(sm.sessions_dir / session.id / f"{session.session_key}.jsonl", cache=cache)
+    if history.has_execution:
+        schema.execution_mode_locked = True
+    if backfill_title and _is_default_name(schema.title) and history.title:
+        schema.title = history.title
+    if history.preview:
+        schema.preview = history.preview
+    # Running, waiting and live admissions can change without a disk write.
     schema.running = registry.is_running(schema.id)
+    schema.waiting_status = registry.waiting_status(schema.id)
+    conversation = conversations.conversations.get(schema.id)
+    if conversation is not None:
+        schema.pending_status = conversations.pending_status(conversation.state())
+    elif history.pending:
+        # Recovered admissions wait for explicit resume; reading must not recover them.
+        schema.pending_status = 'paused'
     return schema
 
 
@@ -117,11 +191,7 @@ def get_session(sid: str) -> Session:
     if not found:
         raise NotFound("Conversation not found.")
     _project, session, sm = found
-    schema = _with_running(session_to_schema(session))
-    preview = _last_user_preview(sm, session)
-    if preview:
-        schema.preview = preview
-    return schema
+    return _session_summary(sm, session)
 
 
 def _history_step(
@@ -149,7 +219,7 @@ def _history_step(
     frontend can open it (or render a non-clickable "deleted" card when it's
     gone).
     """
-    from app.backends.ms_agent.chat import _as_dict, _tool_step_meta
+    from app.backends.ms_agent.chat import _apply_read_errors, _as_dict, _tool_step_meta
 
     fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
     name = tc.get("tool_name") or fn.get("name") or ""
@@ -179,6 +249,8 @@ def _history_step(
         # the timeline never showed.
         if has_auth_card and "denied" in str(errored[call_id]).lower():
             return None
+    elif kind == "file_read":
+        _apply_read_errors(meta)
     # NOTE: an errored/interrupted file step used to be re-kinded to `tool_call`
     # here, to get the rich accordion (arguments + error) instead of the
     # simplified "wrote x" one-liner. The file card renders that accordion itself
@@ -246,6 +318,21 @@ def _permission_step(row: dict) -> SessionStep | None:
     if kind != "authorization" and state == "approved":
         return None
     return SessionStep(kind=kind, meta=meta)
+
+
+def _question_step(row: dict) -> SessionStep | None:
+    """Map recorded questions and outcomes to a question card."""
+    questions = row.get("questions")
+    answers = row.get("answers")
+    return SessionStep(
+        kind="question",
+        meta={
+            "state": str(row.get("status") or "answered"),
+            "call_id": str(row.get("call_id") or ""),
+            "questions": questions if isinstance(questions, list) else [],
+            "answers": answers if isinstance(answers, list) else [],
+        },
+    )
 
 
 def _plan_entries(tc: dict, results: dict[str, str]) -> list | None:
@@ -370,6 +457,14 @@ def list_messages(sid: str) -> list[SessionMessage]:
             if record.get('_type') == 'decision_event':
                 extra.append(record)
                 continue
+            if record.get('_type') == 'context_operation':
+                # Manual boundaries time a committed step. No-ops stay hidden.
+                status = record.get('status')
+                if status in ('blocked', 'failed', 'cancelled') or (
+                    record.get('trigger') == 'manual' and status in ('running', 'completed')
+                ):
+                    extra.append(record)
+                continue
             if record.get('_type') != 'input_event':
                 continue
             item = record.get('input') or {}
@@ -384,13 +479,16 @@ def list_messages(sid: str) -> list[SessionMessage]:
                               'segment_id': reply['message_id']})
         # Display-only records (excluded from the LLM context) are read
         # separately and merged back into the timeline by seq: error records
-        # (API/turn errors) and permission records (restricted-mode auth cards).
+        # (API/turn errors), permission records (restricted-mode auth cards) and
+        # question records (what the model asked and what was chosen).
         if hasattr(log, "get_errors"):
             extra += log.get_errors()
         if hasattr(log, "get_notices"):
             extra += log.get_notices()
         if hasattr(log, "get_permissions"):
             extra += log.get_permissions()
+        if hasattr(log, "get_questions"):
+            extra += log.get_questions()
         if hasattr(log, "get_skill_invocations"):
             extra += log.get_skill_invocations()
         if hasattr(log, "get_loop_ends"):
@@ -488,7 +586,7 @@ def _split_attached(content: str) -> tuple[str, list[str]]:
     return text, paths
 
 
-def _last_user_preview(sm, session) -> str:
+def _last_user_preview(rows: list[dict]) -> str:
     """First line of the LAST user message in the session log — the recent-
     conversations subtitle. Read live so it tracks the newest thing the user
     typed and grows with the conversation (the sidecar snapshot only held the
@@ -496,10 +594,6 @@ def _last_user_preview(sm, session) -> str:
     attached-files block so the subtitle shows the typed text, not machinery,
     and skips a trailing attachment-only turn (no typed text) so it falls back
     to the last thing actually said; "" when there is no user text yet."""
-    try:
-        rows = sm.get_session_log(session).get_all_messages()
-    except Exception:  # a preview must never break the list
-        return ""
     for msg in reversed(rows):
         if msg.get("role") != "user" or not msg.get("content"):
             continue
@@ -530,16 +624,23 @@ def _attached_files(project,
                     paths: list[str],
                     deliveries: dict[str, str] | None = None
                     ) -> list[SessionFile]:
-    root = Path(project.path)
+    from ms_agent.project.workspace import Workspace
+
+    workspace = Workspace(project.path, create=False)
     deliveries = deliveries or {}
     out: list[SessionFile] = []
     for p in paths:
         size: int | None = None
+        kind = _file_kind(p)
         try:
-            fp = root / p
-            exists = fp.is_file()
-            if exists:
-                size = fp.stat().st_size
+            fp = workspace._resolve_safe(p)
+            if fp.is_dir():
+                exists = True
+                kind = "folder"
+            else:
+                exists = fp.is_file()
+                if exists:
+                    size = fp.stat().st_size
         except OSError:
             exists = False
         out.append(
@@ -547,7 +648,7 @@ def _attached_files(project,
                 name=p.split("/")[-1],
                 path=p,
                 url=_raw_url(project.id, p),
-                type=_file_kind(p),
+                type=kind,
                 size=size,
                 exists=exists,
                 delivery=deliveries.get(p),
@@ -602,6 +703,18 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
         and isinstance(r.get("duration_ms"), (int, float))
     }
 
+    # Outcomes may persist before or after tool calls; restore position by call_id.
+    question_records = {
+        str(row.get('call_id')): row for row in rows
+        if row.get('_type') == 'question' and row.get('call_id')
+    }
+    question_calls = {
+        str(call.get('id')) for row in rows if row.get('role') == 'assistant'
+        for call in row.get('tool_calls') or [] if isinstance(call, dict)
+        and str(call.get('id')) in question_records
+    }
+    rendered_questions: set[str] = set()
+
     # Workspace root + the session's plan-file locations (reported by the todo
     # tool in these rows), for classifying file writes into the changed-files
     # summary: out-of-workspace writes and plan files are not deliverables.
@@ -641,6 +754,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
     logical_turn: str | None = None
     skipped = {str(r.get('tool_call_id')) for r in rows
                if r.get('execution_status') == 'skipped'}
+    completed = _successful_tool_call_ids(rows)
 
     def _perm_key(tool: str, args) -> str:
         # Normalize dict or JSON-string arguments to a canonical form so a
@@ -715,6 +829,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
             parts.append(SessionPart(kind="text", text=text))
 
     compaction_parts: dict[str, SessionPart] = {}
+    manual_starts: dict[str, str] = {}
     for row in rows:
         if row.get('decision_feedback') or row.get('context_summary'):
             continue
@@ -728,7 +843,27 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
             # Compacted-view re-appends duplicate earlier rows for the LLM
             # window only; replaying them would double the timeline.
             continue
-        if row.get("_type") == "compaction_event":
+        if row.get("_type") == "context_operation" and row.get("trigger") == "manual":
+            # One operation can commit several strategies. Time the whole
+            # attempt independently of the preceding conversation's loop_end.
+            operation_id = row.get("id")
+            if row.get("status") == "running":
+                if operation_id and row.get("timestamp"):
+                    manual_starts[operation_id] = row["timestamp"]
+                continue
+            started = manual_starts.pop(operation_id, None)
+            if row.get("status") == "completed":
+                part = compaction_parts.get(operation_id)
+                if not (part and part.step and started):
+                    continue
+                try:
+                    elapsed = datetime.fromisoformat(row.get("timestamp")) - datetime.fromisoformat(started)
+                except (TypeError, ValueError):
+                    continue
+                if elapsed > timedelta(0):
+                    part.step.meta["duration_ms"] = elapsed // timedelta(milliseconds=1)
+                continue
+        if row.get("_type") in ("compaction_event", "context_operation"):
             meta = _context_compaction_meta(row)
             if meta is not None:
                 # Keep the marker at its seq within the CURRENT turn. Flushing
@@ -758,6 +893,12 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                 turn_plan_file = pf
             continue
         if row.get("_type") == "error":
+            # A blocked operation already describes this turn failure, including
+            # in exports. Keep the raw exception in the original SDK log.
+            if (str(row.get("message") or "").startswith("ContextBudgetExceeded:")
+                    and any(p.step and p.step.kind == "context_compaction"
+                            and p.step.meta.get("status") == "blocked" for p in parts)):
+                continue
             # Accumulate into the CURRENT turn instead of flushing it early.
             # Flushing here emitted the error as its own message and closed the
             # turn before the `loop_end` marker (which lands at a later seq) had
@@ -782,6 +923,13 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
             # authorized, matching the live frame order.
             pending_perms.append(row)
             continue
+        if row.get("_type") == "question":
+            # Linked records render with their tool calls; keep orphan records here.
+            if str(row.get('call_id') or '') not in question_calls:
+                qstep = _question_step(row)
+                if qstep is not None:
+                    parts.append(SessionPart(kind="step", step=qstep))
+            continue
         if row.get("_type") == "skill_invocation":
             # A slash-skill turn persists the EXPANDED prompt as the user row
             # (that is what the model must see); this marker precedes it and
@@ -795,6 +943,10 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                 "segments": [
                     s for s in (row.get("segments") or [])
                     if isinstance(s, dict)
+                ],
+                "file_references": [
+                    p for p in (row.get("file_references") or [])
+                    if isinstance(p, str)
                 ],
             }
             continue
@@ -814,6 +966,7 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                 display = _REMINDER_RE.sub("", display).strip()
                 skill_ids = (pending_skill or {}).get("skill_ids") or []
                 sent_segments = (pending_skill or {}).get("segments") or []
+                reference_paths = (pending_skill or {}).get("file_references") or []
                 pending_skill = None
                 text, paths = _split_attached(display)
                 # Images are persisted structurally on the row as well. Prefer
@@ -835,6 +988,8 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                         deliveries[att_path] = str(att["delivery"])
                 files = (_attached_files(project, paths, deliveries)
                          if paths and project is not None else [])
+                for file in files:
+                    file.reference = file.path in reference_paths
                 # Configuration-style echo: prefer the segments AS SENT by the
                 # composer (skill id + display name + text); fall back to
                 # rebuilding from bare skill ids for older records.
@@ -903,8 +1058,9 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                     # Accumulate this loop's written/edited files (plus
                     # "plan.md" for todo writes) for the turn's changed-files
                     # summary.
-                    was_skipped = str(tc.get('id') or '') in skipped
-                    wpath = None if was_skipped else _changed_entry(tc, ws, plan_paths)
+                    call_id = str(tc.get('id') or '')
+                    was_skipped = call_id in skipped
+                    wpath = _changed_entry(tc, ws, plan_paths) if call_id in completed else None
                     if wpath and wpath not in turn_changed_seen:
                         turn_changed_seen.add(wpath)
                         turn_changed.append(wpath)
@@ -937,6 +1093,13 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
                             pstep.meta["group"] = group_seq
                             parts.append(
                                 SessionPart(kind="step", step=pstep))
+                    if call_id in question_records:
+                        if call_id not in rendered_questions:
+                            qstep = _question_step(question_records[call_id])
+                            qstep.meta['group'] = group_seq
+                            parts.append(SessionPart(kind='step', step=qstep))
+                            rendered_questions.add(call_id)
+                        continue
                     step = _history_step(tc,
                                          errored,
                                          results,
@@ -1161,6 +1324,15 @@ def _changed_entry(
     return _workspace_rel(workspace, ap)
 
 
+def _successful_tool_call_ids(rows: list[dict]) -> set[str]:
+    return {
+        str(row["tool_call_id"]) for row in rows
+        if row.get("role") == "tool" and row.get("tool_call_id")
+        and row.get("_source") != "compaction" and not row.get("is_error")
+        and row.get("execution_status", "completed") == "completed"
+    }
+
+
 def changed_files_in_rows(
     rows: list[dict],
     workspace: str | None = None,
@@ -1178,12 +1350,12 @@ def changed_files_in_rows(
         plan_paths = plan_paths_in_rows(rows, workspace)
     ordered: list[str] = []
     seen: set[str] = set()
-    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
+    completed = _successful_tool_call_ids(rows)
     for row in rows:
-        if row.get("role") != "assistant":
+        if row.get("role") != "assistant" or row.get("_source") == "compaction":
             continue
         for tc in row.get("tool_calls") or []:
-            if tc.get('id') in skipped:
+            if str(tc.get("id") or "") not in completed:
                 continue
             path = _changed_entry(tc, workspace, plan_paths)
             if path and path not in seen:
@@ -1237,19 +1409,10 @@ def list_artifacts(sid: str) -> list[Artifact]:
     except Exception:
         pass
 
-    ordered: list[str] = []
-    seen: set[str] = set()
-    skipped = {r.get('tool_call_id') for r in rows if r.get('execution_status') == 'skipped'}
-    for row in rows:
-        if row.get("role") != "assistant":
-            continue
-        for tc in row.get("tool_calls") or []:
-            if tc.get('id') in skipped:
-                continue
-            rel = _changed_entry(tc, ws, plan_paths)
-            if rel and rel != "plan.md" and rel not in seen:
-                seen.add(rel)
-                ordered.append(rel)
+    ordered = [
+        path for path in changed_files_in_rows(rows, ws, plan_paths)
+        if path != "plan.md"
+    ]
 
     out: list[Artifact] = []
     for path in ordered:

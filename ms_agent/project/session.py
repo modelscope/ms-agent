@@ -90,6 +90,10 @@ class SessionManager:
     def sessions_dir(self) -> Path:
         return self._sessions_dir
 
+    def session_id_for_request(self, request_id: str) -> str:
+        return uuid.uuid5(uuid.NAMESPACE_URL,
+                          f'ms-agent:{self._project.id}:{request_id}').hex[:24]
+
     @locked(lambda self, *args, **kwargs: self._projects_root)
     def create(self,
                name: str = '',
@@ -99,21 +103,17 @@ class SessionManager:
                reasoning_efforts: dict | None = None,
                request_id: str | None = None) -> Session:
         self.initialize()
-        from ms_agent.config.decision import DecisionSettings, mode
-        decision_settings = DecisionSettings(self._base)
-        execution_mode = mode(
-            execution_mode
-            or decision_settings.get()['default_execution_mode'])
-        if execution_mode == 'decision':
-            decision_settings.snapshot()
-        session_id = (
-            uuid.uuid5(uuid.NAMESPACE_URL,
-                       f'ms-agent:{self._project.id}:{request_id}').hex[:24]
-            if request_id else uuid.uuid4().hex[:12])
+        session_id = (self.session_id_for_request(request_id)
+                      if request_id else uuid.uuid4().hex[:12])
         if request_id:
             existing = self.get(session_id)
             if existing is not None:
                 return existing
+        from ms_agent.config.decision import DecisionSettings, mode
+        decision_settings = DecisionSettings(self._base)
+        execution_mode = mode(execution_mode or decision_settings.get()['default_execution_mode'])
+        if execution_mode == 'decision':
+            decision_settings.snapshot()
         session_key = f'session_{session_id}'
         session = Session(
             id=session_id,
@@ -135,9 +135,13 @@ class SessionManager:
         if not path.exists():
             return False
         from ms_agent.session.replay import read_records
-        return any(
-            r.get('role') and r.get('_source') != 'compaction'
-            for r in read_records(path))
+        return self.has_execution_history(read_records(path))
+
+    @staticmethod
+    def has_execution_history(records) -> bool:
+        """Legacy sessions lack a lock timestamp. Reuse an existing journal read."""
+        return any(r.get('role') and r.get('_source') != 'compaction'
+                   for r in records)
 
     @locked(lambda self, *args, **kwargs: self._projects_root)
     def set_execution_mode(self, session_id: str, value: str) -> Session:
@@ -213,12 +217,6 @@ class SessionManager:
             k: v
             for k, v in data.items() if k in Session.__dataclass_fields__
         })
-        if not session.execution_mode_locked_at and self.execution_locked(
-                session):
-            # Legacy conversations have no profile fields and are standard.
-            # Expose their existing lock without rewriting history on a read.
-            session = replace(
-                session, execution_mode_locked_at=session.created_at)
         return session
 
     def list(self) -> list[Session]:

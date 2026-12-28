@@ -1,4 +1,3 @@
-import httpx
 import inspect
 import json
 from omegaconf import DictConfig, OmegaConf
@@ -7,7 +6,8 @@ from typing import Any, Dict, Generator, Iterator, List, Optional, Union
 from ms_agent.llm import LLM
 from ms_agent.llm.cost import (response_usage, set_response_usage,
                                update_usage_snapshot)
-from ms_agent.llm.io import OpenedStream, interrupt_stream
+from ms_agent.llm.io import (OpenedStream, OwnedResponse,
+                             create_owned_response, interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
                                    create_with_thinking_fallback)
 from ms_agent.llm.utils import Message, Tool, ToolCall, normalize_finish_reason
@@ -15,111 +15,6 @@ from ms_agent.utils import assert_package_exist, get_logger, retry
 from ms_agent.utils.constants import get_service_config
 
 logger = get_logger()
-
-
-class _SSEEventInjector(httpx.SyncByteStream):
-    """Injects SSE ``event:`` lines into DashScope's streaming response.
-
-    DashScope only emits ``data:`` lines in its SSE stream.  The Anthropic
-    SDK's ``MessageStream`` relies on ``event:`` lines to route events.
-    This wrapper extracts the ``type`` from the JSON payload and prepends
-    the matching ``event:`` line so the SDK can process events correctly.
-    """
-
-    def __init__(self, stream):
-        self._stream = stream
-        self._buffer = b''
-
-    def __iter__(self):
-        for chunk in self._stream:
-            self._buffer += chunk
-            while b'\n\n' in self._buffer:
-                block, self._buffer = self._buffer.split(b'\n\n', 1)
-                if block.strip():
-                    yield self._inject(block) + b'\n\n'
-        if self._buffer.strip():
-            yield self._inject(self._buffer) + b'\n\n'
-
-    @staticmethod
-    def _inject(block: bytes) -> bytes:
-        for line in block.split(b'\n'):
-            s = line.strip()
-            if s.startswith(b'data:'):
-                try:
-                    t = json.loads(s[5:].strip()).get('type', '')
-                    if t:
-                        return b'event: ' + t.encode() + b'\n' + block
-                except (json.JSONDecodeError, ValueError):
-                    pass
-        return block
-
-    def close(self):
-        if hasattr(self._stream, 'close'):
-            self._stream.close()
-
-
-class DashScopeAnthropicTransport(httpx.BaseTransport):
-    """Routes Anthropic SDK requests to DashScope's compatible-mode endpoint.
-
-    DashScope returns Anthropic-format SSE responses for vertex AI Claude models
-    (e.g. vertex_ai.claude-opus-4-6), but expects requests at
-    /compatible-mode/v1/chat/completions with a native protocol flag rather than
-    the standard Anthropic /v1/messages path.  This transport transparently
-    rewrites URL, auth headers, and body so the Anthropic SDK works unmodified.
-    """
-
-    def __init__(self,
-                 dashscope_url: str,
-                 api_key: str,
-                 supplier: Optional[str] = None):
-        self.dashscope_url = dashscope_url
-        self.api_key = api_key
-        self.supplier = supplier
-        self._transport = httpx.HTTPTransport()
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        is_streaming = bool(body.get('stream'))
-
-        ext = body.setdefault('dashscope_extend_params', {})
-        ext['using_native_protocol'] = True
-        if self.supplier and 'supplier' not in ext:
-            ext['supplier'] = self.supplier
-
-        new_headers = {
-            'content-type': 'application/json',
-            'authorization': f'Bearer {self.api_key}',
-        }
-        _skip = frozenset({
-            'x-api-key', 'content-type', 'authorization', 'content-length',
-            'host', 'transfer-encoding'
-        })
-        for key, value in request.headers.items():
-            k = key.lower()
-            if k not in _skip and not k.startswith('anthropic'):
-                new_headers[key] = value
-
-        new_content = json.dumps(body).encode('utf-8')
-        new_request = httpx.Request(
-            method=request.method,
-            url=self.dashscope_url,
-            headers=new_headers,
-            content=new_content,
-            extensions=request.extensions,
-        )
-        response = self._transport.handle_request(new_request)
-
-        if is_streaming:
-            return httpx.Response(
-                status_code=response.status_code,
-                headers=response.headers,
-                stream=_SSEEventInjector(response.stream),
-                extensions=response.extensions,
-            )
-        return response
-
-    def close(self):
-        self._transport.close()
 
 
 class Anthropic(LLM):
@@ -131,7 +26,10 @@ class Anthropic(LLM):
         api_key: Optional[str] = None,
     ):
         super().__init__(config)
-        assert_package_exist('anthropic', 'anthropic')
+        assert_package_exist(
+            'anthropic',
+            "Install the Anthropic integration with "
+            "`pip install 'anthropic>=0.117.0,<1'`.")
         import anthropic
 
         self.model: str = config.llm.model
@@ -139,6 +37,8 @@ class Anthropic(LLM):
         base_url = base_url or config.llm.get(
             'anthropic_base_url') or get_service_config('anthropic').base_url
         api_key = api_key or config.llm.get('anthropic_api_key')
+        from ms_agent.config.secrets import resolve_secret
+        api_key = resolve_secret(api_key, config=config)
 
         if not api_key:
             raise ValueError('Anthropic API key is required.')
@@ -148,22 +48,12 @@ class Anthropic(LLM):
         self._is_dashscope = bool(base_url and 'dashscope' in base_url.lower())
 
         if self._is_dashscope:
-            dashscope_url = base_url
-            if not dashscope_url.rstrip('/').endswith('/chat/completions'):
-                dashscope_url = dashscope_url.rstrip('/') + '/chat/completions'
-            supplier = config.llm.get('dashscope_supplier', None)
-            transport = DashScopeAnthropicTransport(
-                dashscope_url=dashscope_url,
-                api_key=api_key,
-                supplier=supplier,
-            )
-            http_client = httpx.Client(
-                transport=transport,
-                timeout=httpx.Timeout(300.0, connect=60.0),
-            )
+            from ms_agent.llm.transport.dashscope_anthropic import \
+                create_client
             self.client = anthropic.Anthropic(
                 api_key=api_key,
-                http_client=http_client,
+                http_client=create_client(
+                    base_url, api_key, config.llm.get('dashscope_supplier')),
             )
         else:
             self.client = anthropic.Anthropic(
@@ -177,6 +67,9 @@ class Anthropic(LLM):
 
     def interrupt(self) -> None:
         """Close the owned HTTP stream, including before iteration starts."""
+        cancelled = getattr(self, '_request_cancel', None)
+        if cancelled is not None:
+            cancelled.set()
         stream = self._active_stream
         interrupt_stream(stream)
         if self._active_stream is stream:
@@ -281,7 +174,7 @@ class Anthropic(LLM):
                 opened = OpenedStream(self.client.messages.stream(**call))
                 self._active_stream = opened
                 return opened
-            return self.client.messages.create(**call)
+            return create_owned_response(self.client.messages, self, **call)
 
         # This legacy engine owned no repair at all: a model that cannot think
         # rejected the `thinking` block with a hard 400 and the error went
@@ -292,7 +185,8 @@ class Anthropic(LLM):
         return create_with_thinking_fallback(_send, self.client, self.model,
                                              logger, **rest)
 
-    @retry(max_attempts=LLM.retry_count, delay=3.0)
+    @retry(max_attempts=LLM.retry_count, delay=3.0,
+           cancellation_owner=lambda self: self)
     def generate(self,
                  messages: List[Message],
                  tools: Optional[List[Tool]] = None,
@@ -333,6 +227,7 @@ class Anthropic(LLM):
         )
         tool_call_id_map = {}  # index -> tool_call_id (用于去重 yield)
         with stream_manager as stream:
+            stream = OwnedResponse(stream)
             self._active_stream = stream
             try:
                 full_content = ''

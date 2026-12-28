@@ -8,6 +8,7 @@ import {
 export default [
   route('login', 'routes/login.tsx'),
   route('recovery', 'routes/recovery.tsx'),
+  route('__ms_agent_ready', 'routes/ready.tsx'),
   // Main app shell — sidebar + chat surfaces.
   layout('layouts/app.tsx', [
     index('routes/home.tsx'),

@@ -304,24 +304,21 @@ a {
   background-color: color-mix(in srgb, var(--msa-text-3) 60%, transparent);
 }
 
-/* --- Keyboard focus ring ---------------------------------------------------
-   One brand-coloured ring for the whole app. antd bakes its own
-   `:focus-visible` outline from a pale derived tint (colorPrimaryBorder,
-   #d2c4ff) at a heavy 3px, and elements antd doesn't reset fall back to the
-   browser's black ring — so the same keyboard focus looked pale here and
-   black there.
-
-   Layering does the work, not specificity: root.tsx pins the order
-   `… antd, antdx, components, utilities`, so a rule in `components` outranks
-   every antd focus outline (in `antd`/`antdx`) by layer precedence alone —
-   no matter how many `.ant-*` classes those selectors stack — while still
-   sitting BELOW `utilities`, so a deliberate Tailwind `outline-none` on a
-   component that manages its own focus keeps winning. Colour is the
-   theme-aware brand token (adapts light/dark), thinner than antd's default. */
+/* Inset focus outlines stay visible inside clipped and scrollable containers. */
 @layer components {
   :focus-visible {
     outline: 2px solid var(--msa-text-brand1);
-    outline-offset: 1px;
+    outline-offset: -2px;
+  }
+
+  .ant-btn:not(.ant-btn-color-default):not(.ant-btn-color-primary):focus-visible {
+    outline-color: var(--ant-btn-color-base, var(--msa-text-brand1));
+  }
+
+  /* A contrasting inset separates the focus outline from a same-colour fill. */
+  .ant-btn:not(.ant-btn-color-default).ant-btn-variant-solid:focus-visible {
+    outline-offset: -3px;
+    box-shadow: inset 0 0 0 4px currentColor;
   }
 
   /* Text-entry fields already carry their own focus treatment (antd draws a
@@ -374,6 +371,7 @@ a {
 }
 
 @keyframes msa-session-dot {
+
   0%,
   60%,
   100% {
@@ -386,6 +384,7 @@ a {
 }
 
 @keyframes msa-agent-gaze-working {
+
   0%,
   8%,
   28%,
@@ -414,6 +413,7 @@ a {
 }
 
 @keyframes msa-agent-left-eye-working {
+
   0%,
   30%,
   38%,
@@ -436,6 +436,7 @@ a {
 }
 
 @keyframes msa-agent-right-eye-working {
+
   0%,
   30%,
   38%,
@@ -477,6 +478,7 @@ a {
 }
 
 @media (prefers-reduced-motion: reduce) {
+
   .msa-agent-working .task-icon-eyes,
   .msa-agent-working .task-icon-eye {
     animation: none;

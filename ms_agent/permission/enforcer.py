@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from .config import PermissionConfig
@@ -66,6 +66,17 @@ class PermissionEnforcer:
         self._ask_lock: asyncio.Lock | None = None
         self._ask_lock_loop = None
 
+    def set_mode(self, mode: str) -> None:
+        from .config import normalize_permission_mode
+
+        mode = normalize_permission_mode(mode)
+        if mode == self._config.mode:
+            return
+        self._config = replace(self._config, mode=mode)
+        recheck = getattr(self._handler, 'reevaluate_pending', None)
+        if recheck is not None:
+            recheck(enabled=mode != 'ask')
+
     def _ask_lock_for_loop(self) -> 'asyncio.Lock':
         loop = asyncio.get_running_loop()
         if self._ask_lock is None or self._ask_lock_loop is not loop:
@@ -90,8 +101,9 @@ class PermissionEnforcer:
         # ``call_id`` is a newer, optional kwarg (see check()). A handler that
         # predates it — or a lightweight test double — need not accept it; drop
         # it for such handlers so their fixed signature keeps working.
-        if 'call_id' in kwargs and not self._handler_accepts('call_id'):
-            kwargs.pop('call_id')
+        for param in ('call_id', 'recheck'):
+            if param in kwargs and not self._handler_accepts(param):
+                kwargs.pop(param)
         if getattr(self._handler, 'supports_concurrent_asks', False):
             # A handler that services asks concurrently needs to know which of
             # them are safety confirmations, so a remembered answer is never
@@ -128,12 +140,15 @@ class PermissionEnforcer:
         missing provider escalates to the user when someone can answer, and
         otherwise refuses. A failure is never treated as permission.
         """
-        from .provider import ProviderDecision, request_provider_decision
+        from .provider import (ProviderDecision, request_provider_decision,
+                               sanitize_sensitive_text)
 
         suggestions = generate_suggestions(tool_name, tool_args)
         if self._provider is None:
             provider_decision = ProviderDecision(
-                'uncertain', 'No permission decision provider is configured')
+                'uncertain',
+                'No permission decision provider is configured',
+                source='not_configured')
         else:
             provider_decision = await request_provider_decision(
                 self._provider,
@@ -143,6 +158,15 @@ class PermissionEnforcer:
                 suggestions=suggestions,
                 timeout=self._config.provider_timeout,
             )
+
+        logger.info(
+            'permission decision call_id=%r action=%s source=%s reason=%r',
+            call_id,
+            provider_decision.action,
+            provider_decision.source,
+            sanitize_sensitive_text(
+                provider_decision.reason or provider_decision.feedback)[:500],
+        )
 
         if provider_decision.action == 'allow_once':
             return PermissionDecision(
@@ -161,15 +185,7 @@ class PermissionEnforcer:
         uncertain = (provider_decision.reason
                      or 'The decision provider was uncertain')
         if self._can_ask_human():
-            response = await self._ask_user(
-                forced=True,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                context=uncertain,
-                suggestions=suggestions,
-                call_id=call_id,
-            )
-            return self._process_response(response, tool_name, tool_args)
+            return PermissionDecision(action='ask', reason=uncertain)
         return PermissionDecision(
             action='deny',
             reason=f'Auto mode was uncertain: {uncertain}',
@@ -192,6 +208,47 @@ class PermissionEnforcer:
         *,
         force_decision: PermissionDecision | None = None,
         call_id: str = '',
+    ) -> PermissionDecision:
+        async def evaluate() -> PermissionDecision:
+            while True:
+                config = self._config
+                decision = await self._check_policy(
+                    tool_name, tool_args, force_decision=force_decision,
+                    call_id=call_id)
+                if config is self._config:
+                    return decision
+
+        decision = await evaluate()
+        if decision.action != 'ask':
+            return decision
+
+        async def recheck() -> PermissionResponse | None:
+            updated = await evaluate()
+            if updated.action == 'ask':
+                return None
+            return PermissionResponse(
+                action=(PermissionAction.ALLOW_ONCE
+                        if updated.action == 'allow' else PermissionAction.DENY),
+                feedback=updated.reason)
+
+        response = await self._ask_user(
+            forced=not decision.rememberable,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            context=decision.reason,
+            suggestions=generate_suggestions(tool_name, tool_args),
+            call_id=call_id,
+            recheck=recheck,
+        )
+        return self._process_response(response, tool_name, tool_args)
+
+    async def _check_policy(
+        self,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        *,
+        force_decision: PermissionDecision | None,
+        call_id: str,
     ) -> PermissionDecision:
         # ``call_id`` (the tool_call this ask is gating) is threaded to the
         # handler so a UI can record/correlate the decision against the exact
@@ -220,28 +277,19 @@ class PermissionEnforcer:
                     context=force_decision.reason or '',
                     call_id=call_id,
                 )
-            suggestions = generate_suggestions(tool_name, tool_args)
-            response = await self._ask_user(
-                forced=not rememberable,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                context=force_decision.reason or '',
-                suggestions=suggestions,
-                call_id=call_id,
-            )
-            return self._process_response(response, tool_name, tool_args)
+            return PermissionDecision(
+                action='ask', reason=force_decision.reason or '',
+                rememberable=rememberable)
 
-        # 1b. Ask rules → confirm, in EVERY mode. Until now this config existed
-        # but only the hook path consulted it, so an ask rule was silently
-        # inert on the ordinary route. It outranks the mode and the whitelist —
-        # that is the whole point of "ask even under full access" — but not the
-        # user's own remembered answer below, so consenting once still sticks.
+        # Ask rules require a decision even in full-access mode and take
+        # precedence over the whitelist. In auto mode the provider decides.
         ask_rule = next(
             (p for p in self._config.ask_rules
              if self._matcher.match_with_content(p, tool_name, tool_args)),
             None,
         )
-        if ask_rule and not self._can_ask_human():
+        if (ask_rule and self._config.mode != 'auto'
+                and not self._can_ask_human()):
             # Headless (AutoPermissionHandler allows everything): there is
             # nobody to confirm, and silently running the thing an ask rule was
             # written to gate would be worse than refusing.
@@ -276,17 +324,15 @@ class PermissionEnforcer:
                 reason='Allowed by remembered permission',
             )
 
-        # 5. Ask user via handler (serialized unless it opts into concurrency)
-        suggestions = generate_suggestions(tool_name, tool_args)
-        response = await self._ask_user(
-            tool_name=tool_name,
-            tool_args=tool_args,
-            context='',
-            suggestions=suggestions,
-            call_id=call_id,
-        )
+        if ask_rule and self._config.mode == 'auto':
+            return await self._decide_for_user(
+                tool_name,
+                tool_args,
+                context=f'Ask rule matched: {ask_rule}',
+                call_id=call_id,
+            )
 
-        return self._process_response(response, tool_name, tool_args)
+        return PermissionDecision(action='ask', reason='', rememberable=True)
 
     def _remember_pattern(self, response: PermissionResponse, tool_name: str,
                           tool_args: dict[str, Any]) -> str:

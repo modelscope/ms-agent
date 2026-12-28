@@ -193,8 +193,12 @@ def test_global_instruction_writes_user_region(home):
     assert text.lstrip().startswith('---')
     assert 'Always answer in French.' in text
     assert wf.read_global_instruction() == 'Always answer in French.'
+
+    st = (home / 'AGENTS.md').stat()
+    wf.write_global_instruction('Always answer in German.')
+    os.utime(home / 'AGENTS.md', ns=(st.st_atime_ns, st.st_mtime_ns))
     block = wf.global_instructions_block()
-    assert 'Always answer in French.' in block
+    assert 'Always answer in German.' in block
     assert 'legacy:settings.json' not in block
 
 

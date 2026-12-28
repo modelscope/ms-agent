@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 
-from ms_agent.utils.file_lock import locked
+from ms_agent.utils.file_lock import file_lock, locked
 from ms_agent.utils.json_store import read_json
 from ms_agent.utils.atomic_file import atomic_write_json
 
@@ -31,22 +31,45 @@ _PROVIDER_BRAND_NAME_MIGRATIONS = {
 def bootstrap() -> None:
     from app.backends.ms_agent.common import apply_home_env, home, pm
 
-    from app.backends.ms_agent import model_link
+    from app.backends.ms_agent import model_link, sidecar
 
     apply_home_env()
     _export_env()
     manager = pm()
-    manager.initialize()
+    legacy = None
+    with file_lock(Path(home()) / "projects"):
+        manager.initialize()
+        try:
+            sidecar.reconcile_project_drops(manager)
+            legacy = sidecar.section("sessions")
+        except (OSError, ValueError, TypeError):
+            import logging
+            logging.getLogger(__name__).warning(
+                "Project recovery deferred. Check permissions or restore webui_meta.json "
+                "from a backup before restarting.", exc_info=True)
     for project in manager.list():
         sessions = manager.session_manager(project, auto_initialize=False)
         sessions.initialize()
-        from app.backends.ms_agent.session_models import migrate
-        for session in sessions.list():
-            migrate(project, session)
+        if legacy is None:
+            continue  # Model migration also reads webui_meta.json.
+        from app.backends.ms_agent.session_models import migrate_project_sessions
+        migrate_project_sessions(sessions, legacy)
+    from ms_agent.config.secrets import SecretError, migrate_home
+    try:
+        migrate_home(home())
+    except SecretError as exc:
+        import logging
+        logging.getLogger(__name__).warning("Credential migration pending: %s", exc)
+        # The management UI must remain available for recovery. Avoid other
+        # rewrites when legacy plaintext cannot yet be safely migrated.
+        _ensure_prompt_files(home())
+        _export_fastembed_cache()
+        return
     _ensure_prompt_files(home())
     _seed_tools_settings(home())
     _seed_llm_settings(home())
-    _migrate_provider_brand_names(home())
+    if legacy is not None:
+        _migrate_provider_brand_names(home())
     # Normalize the model link so the chat dropdown lists the active model and
     # default_model is a full "provider/model" (see model_link).
     model_link.ensure_link()
@@ -107,7 +130,8 @@ def _migrate_provider_brand_names(home_dir: str) -> None:
                         entry["name"] = canonical_name
                         changed = True
             if changed:
-                atomic_write_json(path, data)
+                from ms_agent.config.secrets import write_managed_config
+                write_managed_config(path, data, home=home_dir)
 
         sidecar.merge("flags", migration_key, {"migrated": True})
     except Exception:  # a migration must never block boot
@@ -165,14 +189,13 @@ def _seed_llm_settings(home_dir: str) -> None:
     # CredentialResolver pick up that provider's own env vars
     # (DASHSCOPE_API_KEY, DEEPSEEK_API_KEY, …).
     if provider == "openai":
-        if settings.openai_api_key:
-            llm["api_key"] = settings.openai_api_key
         if settings.openai_base_url:
             llm["base_url"] = settings.openai_base_url
     data["llm"] = llm
     data.setdefault("default_model", f"{provider}/{model}")
 
-    atomic_write_json(path, data)
+    from ms_agent.config.secrets import write_managed_config
+    write_managed_config(path, data, home=home_dir)
 
 
 

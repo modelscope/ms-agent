@@ -204,6 +204,12 @@ def _markdown_tasks(part: SessionPart) -> list[str]:
 def _compaction_notice(step: SessionStep) -> str:
     # Exports currently use English labels throughout. Keep this informational,
     # just like the localized WebUI row, rather than a successful tool card.
+    if step.meta.get("status") == "blocked":
+        return "Context compression failed. The request exceeded the context window."
+    if step.meta.get("status") == "failed":
+        return "Context compression failed."
+    if step.meta.get("status") == "cancelled":
+        return "Context compression stopped."
     text = "Earlier context has been compacted; conversation history is preserved"
     before, after = step.meta.get("before_tokens"), step.meta.get("after_tokens")
     if type(before) is int and before > 0 and type(after) is int and after >= 0:

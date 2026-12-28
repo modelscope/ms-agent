@@ -12,6 +12,9 @@ The DRIVER_ERROR branch calls this before the done frame. Its contract:
 - the error record is written at most once per turn.
 """
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 import app.backends.ms_agent.chat as chat
 from app.backends.ms_agent.chat import _INTERRUPTED_PLACEHOLDER, _seal_errored_turn
@@ -139,3 +142,67 @@ def test_consecutive_pre_agent_failures_each_get_their_own_record(monkeypatch):
         "user", "assistant", "user", "assistant", "user", "assistant"
     ]
     assert [e["message"] for e in log.errors] == ["E: 1", "E: 2", "E: 3"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('command', [False, True])
+async def test_controller_seal_preserves_sdk_error_and_deduplicates_same_input(tmp_path, command):
+    from ms_agent.session.input_controller import SessionInputController
+    from ms_agent.session.session_log import SessionLog
+
+    log = SessionLog(tmp_path, session_key='error-identity')
+    c = SessionInputController(log)
+    reason = 'RuntimeError: fixture failed'
+    for identity in ['old', 'current']:
+        prepared = {'prompt': '/help' if command else 'hello', 'command': command}
+        await c.accept(identity, {'message': {'role': 'user', 'content': prepared['prompt']}},
+                       AsyncMock(return_value=prepared))
+        c.start_next()
+        if command:
+            if identity == 'current':
+                c.deliver_command(identity)
+        else:
+            c.append_message({'role': 'user', 'content': 'hello'})
+        if identity == 'current':
+            log.record_error({'message': reason, 'round': 2, 'recoverable': False})
+        _seal_errored_turn(None, 'sid', prepared['prompt'], message=reason, controller=c)
+        _seal_errored_turn(None, 'sid', prepared['prompt'], message=reason, controller=c)
+        assert len(log.get_errors()) == (1 if identity == 'old' else 2)
+        c.stopped()
+    errors = log.get_errors()
+    assert errors[0]['input_id'] == 'old'
+    assert errors[1]['round'] == 2 and 'input_id' not in errors[1]
+    restored_log = SessionLog(tmp_path, session_key='error-identity')
+    restored = SessionInputController(restored_log)
+    records = list(restored_log.records())
+    for identity in ['old', 'current']:
+        item = await restored.accept(identity, c.inputs[identity]['request'], AsyncMock())
+        assert item['state'] == 'delivered'
+    assert restored_log.records() == records
+    assert all(m['content'] != '/help' for m in restored_log.get_all_messages())
+
+
+@pytest.mark.asyncio
+async def test_completed_seal_does_not_use_another_tasks_untagged_error(tmp_path):
+    from ms_agent.session.input_controller import SessionInputController
+    from ms_agent.session.session_log import SessionLog
+
+    log = SessionLog(tmp_path, session_key='later-error')
+    c = SessionInputController(log)
+    identities = []
+    for input_id in ['first', 'second']:
+        await c.accept(input_id, {'message': {'role': 'user', 'content': 'hello'}},
+                       AsyncMock(return_value={'prompt': 'hello'}))
+        c.start_next()
+        identities.append({'input_id': c.active_input, 'turn_id': c.active_turn,
+                           'segment_id': c.segment_id})
+        c.append_message({'role': 'user', 'content': 'hello'})
+        c.append_message({'role': 'assistant', 'content': 'reply'})
+        c.finish()
+    reason = 'RuntimeError: memory ingestion failed'
+    log.record_error({'message': reason, 'round': 2})
+    for identity in identities:
+        _seal_errored_turn(None, 'sid', 'hello', message=reason,
+                           controller=c, turn_identity=identity)
+    assert len(log.get_errors()) == 2
+    assert log.get_errors()[-1]['input_id'] == 'first'

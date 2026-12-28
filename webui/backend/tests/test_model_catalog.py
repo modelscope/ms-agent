@@ -41,12 +41,12 @@ def test_unknown_model_still_supports_manual_configuration(state):
     ModelSettingsManager(state).add_provider("private", protocol="openai", base_url="https://private.invalid/v1")
     model = models.create_model(ModelCreate(provider_id="private", name="private-deployment"))
     assert model.catalog is None
-    assert model.context_budget.context_limit == 128_000
+    assert model.context_budget.context_limit == 200_000
     assert not model.effective_supports_vision
     updated = models.update_model(model.id, ModelUpdate(supports_vision=True, context_limit=32_000))
     assert updated.effective_supports_vision and updated.context_budget.context_limit == 32_000
     restored = models.update_model(model.id, ModelUpdate(context_limit=None))
-    assert restored.context_budget.context_limit == 128_000
+    assert restored.context_budget.context_limit == 200_000
 
 
 def test_effort_patch_preserves_advanced_parameters_and_nested_defaults(state):
@@ -152,3 +152,30 @@ def test_invalid_saved_budget_remains_editable(state):
     assert models.list_models("anthropic")[0].id == model.id
     fixed = models.update_model(model.id, ModelUpdate(advanced_params={"max_tokens": 8192}))
     assert fixed.generation_defaults.configuration_error == ""
+
+
+def test_update_reports_failure_even_when_state_cannot_be_written(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.api.catalog import router
+    from ms_agent.llm import catalog_update as service, model_catalog as catalog
+    from ms_agent.utils import atomic_file
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path))
+    monkeypatch.setattr(catalog, '_cache', catalog._UNSET)
+    monkeypatch.setattr(service, 'download', AsyncMock(side_effect=TimeoutError('private proxy')))
+
+    def fail_write(*args, **kwargs):
+        raise PermissionError('private storage path')
+
+    monkeypatch.setattr(atomic_file, 'atomic_write_json', fail_write)
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        result = client.post('/api/model-catalog/update').json()['data']
+    assert result['result'] == 'failed'
+    assert result['error_code'] == 'storage'
+    assert result['last_check'] == {}
+    assert result['active']['available']
+    assert 'private' not in str(result)

@@ -34,13 +34,14 @@ def test_selection_invalidates_usage_and_preserves_inline_images(tmp_path):
         rows = log.get_all_messages()[:-1]
         rows.extend([{'role': 'assistant', 'seq': 8, 'tool_calls': [{'id': 'image', 'tool_name': 'view', 'arguments': '{}'}]},
                      {'role': 'tool', 'seq': 9, 'tool_call_id': 'image', 'content': image}])
-        rows[2]['usage_records'] = [{'usage': {'prompt_tokens': 100000}}]
+        # Only the most recent assistant turn can anchor current usage.
+        rows[-2]['usage_records'] = [{'usage': {'prompt_tokens': 100000}}]
         strategy = DecisionContextCompactor(Summarizer(), client=Judge(), options={'protect_recent_groups': 1})
         result, meta = await strategy.aapply(rows, rows, {'input_limit': 4500, 'context_limit': 100000, 'tool_tokens': 20})
         assert meta and meta['strategy'] == 'decision_selection'
         assert any(r.get('content') == image for r in result)
         assert count_tokens(result, 20) < 4500
-        assert rows[2]['usage_records'][0]['usage']['prompt_tokens'] == 100000
+        assert rows[-2]['usage_records'][0]['usage']['prompt_tokens'] == 100000
     asyncio.run(run())
 
 

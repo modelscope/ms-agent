@@ -108,6 +108,41 @@ def check_unbuffered_proxy(frontend, env, log_path):
     ports_closed((port, ))
 
 
+def check_startup(base, process, log_path):
+    """Wait for the supervisor before the smoke test requests a real home page."""
+    deadline = time.monotonic() + 120
+    while True:
+        output = log_path.read_text(errors='replace')
+        if 'MS-Agent WebUI ready:' in output:
+            break
+        assert process.poll() is None and time.monotonic() < deadline, log_path
+        time.sleep(0.1)
+    assert 'GET /__ms_agent_ready 200' in output
+    assert 'GET / ' not in output and 'GET /api/sessions ' not in output
+    for path in ('/__ms_agent_ready', '/api/health'):
+        with smoke.request(base, path + '?agent_token=log-canary') as response:
+            assert response.status == 200
+            response.read()
+
+
+def run_preparation(command, cwd, env, log, timeout=600):
+    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=log,
+                               stderr=subprocess.STDOUT)
+    try:
+        code = process.wait(timeout=timeout)
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+    finally:
+        if process.poll() is None:
+            # Let the launcher stop its dependency-install process groups first.
+            process.terminate()
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--logs', type=Path, required=True)
@@ -147,14 +182,7 @@ def main():
             for path in modes:
                 path.chmod(0o555 if path.is_dir() else 0o444)
             with (args.logs / 'installed-prepare.log').open('w') as log:
-                subprocess.run(
-                    command + ['--prepare-only'],
-                    cwd=root,
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    check=True,
-                    timeout=600)
+                run_preparation(command + ['--prepare-only'], root, env, log)
             stamps = list(
                 (root / 'cache').glob('*/frontend/.node-dependencies.json'))
             assert len(stamps) == 1
@@ -181,6 +209,7 @@ def main():
                         stdout=log,
                         stderr=subprocess.STDOUT)
                     try:
+                        check_startup(base, process, Path(log.name))
                         smoke.ready(base, timeout=90)
                         assert process.poll() is None
                         assert stamps[0].stat().st_mtime_ns == stamp
@@ -201,6 +230,8 @@ def main():
                         if process.poll() is None:
                             process.terminate()
                             process.wait(timeout=20)
+                output = Path(log.name).read_text(errors='replace')
+                assert 'log-canary' not in output
                 ports_closed((public, api))
             # Explicit occupied ports must fail before dependencies or children.
             with socket.socket() as occupied:

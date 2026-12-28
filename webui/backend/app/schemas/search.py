@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -39,6 +41,7 @@ class SearchSettings(BaseModel):
     enabled: bool
     provider: str
     has_key: bool
+    key_status: Literal["unset", "configured", "unavailable"] = "unset"
     # Whether the SELECTED provider works without a key. Carried on the settings
     # object (not just the provider list) so the composer can decide whether to
     # warn from the one object it already loads.
@@ -46,8 +49,8 @@ class SearchSettings(BaseModel):
 
 
 class SearchSettingsUpdate(BaseModel):
-    enabled: bool
-    provider: str
+    enabled: bool | None = None
+    provider: str | None = None
     # Tri-state, because the field starts blank on every page load and a blank
     # submit must not wipe a working key:
     #   None -> leave the stored key untouched

@@ -94,12 +94,14 @@ def project_to_schema(project) -> ProjectSchema:
     )
 
 
-def session_to_schema(session) -> SessionSchema:
+def session_to_schema(session, *, meta: dict | None = None) -> SessionSchema:
+    from app.backends.ms_agent.config import restored_effort
     from app.backends.ms_agent.session_models import selection
     from app.backends.ms_agent import common
 
-    key = selection(session)
-    meta = sidecar.get("sessions", session.id, {}) or {}
+    if meta is None:
+        meta = sidecar.get("sessions", session.id, {}) or {}
+    key = selection(session, legacy=meta)
     project = common.pm().get(session.project_id) if getattr(session, 'execution_mode', 'standard') == 'decision' else None
     routed = common.sm_for(project).routed_model_selection(session) if project else None
     return SessionSchema(
@@ -115,7 +117,7 @@ def session_to_schema(session) -> SessionSchema:
         routed_model_id=encode_model_id(routed['provider'], routed['model']) if routed else None,
         execution_mode=getattr(session, 'execution_mode', 'standard'),
         execution_mode_locked=bool(getattr(session, 'execution_mode_locked_at', None)),
-        reasoning_efforts={encode_model_id(provider, model): effort
+        reasoning_efforts={encode_model_id(provider, model): restored_effort(provider, model, effort)
                            for provider, models in getattr(session, 'reasoning_efforts', {}).items()
                            for model, effort in models.items()},
     )
@@ -128,6 +130,9 @@ def builtin_provider_to_schema(spec, override: dict | None = None) -> ProviderSc
     """A registry ProviderSpec, optionally merged with a settings.json custom
     entry of the same id (how a user sets creds for a built-in provider)."""
     override = override or {}
+    from ms_agent.config.secrets import credential_view
+    from app.backends.ms_agent.common import home
+    key_status, key_masked = credential_view(override.get("api_key"), home=home())
     meta = sidecar.get("providers", spec.name, {}) or {}
     # Honor a user's protocol override (e.g. pointing a built-in provider at
     # another vendor's Anthropic-compatible endpoint); fall back to the spec's
@@ -146,7 +151,8 @@ def builtin_provider_to_schema(spec, override: dict | None = None) -> ProviderSc
         # this, `name` was the odd one out.
         name=override.get("name") or spec.display_name or spec.name,
         base_url=override.get("base_url") or spec.default_base_url,
-        api_key_masked=_mask(override.get("api_key", "")),
+        api_key_masked=key_masked,
+        api_key_status=key_status,
         protocol=protocol,
         enabled=meta.get("enabled", True),
         default_generation_params=meta.get("default_generation_params", {}),
@@ -157,6 +163,9 @@ def builtin_provider_to_schema(spec, override: dict | None = None) -> ProviderSc
 
 def custom_provider_to_schema(pid: str, entry: dict) -> ProviderSchema:
     entry = entry or {}
+    from ms_agent.config.secrets import credential_view
+    from app.backends.ms_agent.common import home
+    key_status, key_masked = credential_view(entry.get("api_key"), home=home())
     meta = sidecar.get("providers", pid, {}) or {}
     proto = entry.get("protocol")
     protocol = proto if proto in ("openai", "anthropic") else "openai"
@@ -165,7 +174,8 @@ def custom_provider_to_schema(pid: str, entry: dict) -> ProviderSchema:
         kind="custom",
         name=entry.get("name", pid),
         base_url=entry.get("base_url", ""),
-        api_key_masked=_mask(entry.get("api_key", "")),
+        api_key_masked=key_masked,
+        api_key_status=key_status,
         protocol=protocol,
         enabled=meta.get("enabled", True),
         default_generation_params=meta.get("default_generation_params", {}),
@@ -188,18 +198,20 @@ def decode_model_id(model_id: str) -> tuple[str, str]:
 
 def model_to_schema(provider_id: str, name: str) -> ModelSchema:
     from app.backends.ms_agent.models import generation_defaults
-    from app.backends.ms_agent.config import _KNOWN_EMBED_MODELS
+    from app.backends.ms_agent.config import _KNOWN_EMBED_MODELS, restore_thinking_params
 
     mid = encode_model_id(provider_id, name)
     meta = sidecar.get("models", mid, {}) or {}
     defaults = generation_defaults(provider_id, name)
+    advanced = dict(meta.get("advanced_params") or {})
+    restore_thinking_params(provider_id, name, advanced)
     return ModelSchema(
         id=mid,
         provider_id=provider_id,
         name=name,
         display_name=meta.get("display_name") or name,
         is_builtin=False,
-        advanced_params=meta.get("advanced_params", {}),
+        advanced_params=advanced,
         purpose=meta.get("purpose") or (
             "embedding" if _KNOWN_EMBED_MODELS.get(provider_id) == name else "unknown"),
         supports_vision=meta.get("supports_vision"),

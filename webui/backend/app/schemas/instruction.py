@@ -11,3 +11,4 @@ class Instruction(BaseModel):
 
 class InstructionUpsert(BaseModel):
     content: str = ""
+    expected_content: str | None = None

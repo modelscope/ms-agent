@@ -3,6 +3,10 @@ import asyncio
 import functools
 import re
 import time
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass
+from threading import Event
 from typing import (Any, AsyncGenerator, Callable, Optional, Tuple, Type,
                     TypeVar, Union)
 
@@ -11,6 +15,7 @@ from .logger import get_logger
 logger = get_logger()
 
 T = TypeVar('T')
+_request_scope = ContextVar('llm_request_cancellation', default=None)
 
 # 4xx statuses that CAN succeed on a resend: request timeout, lock conflict,
 # too-early, and rate limiting. Every other 4xx is a verdict on the request
@@ -38,6 +43,28 @@ def http_status_of(exc: BaseException) -> Optional[int]:
     return None
 
 
+def exception_summary(exc: BaseException) -> str:
+    """Keep provider bodies, request URLs and credentials out of logs and UI.
+
+    Classify the original exception separately for retry decisions. A wrapper
+    may include the whole upstream error in its message, too.
+    """
+    cause = exc
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        status = http_status_of(cause)
+        if status or any(
+                cls.__module__.split('.')[0] in ('openai', 'anthropic',
+                                                 'httpx', 'httpcore',
+                                                 'dashscope')
+                for cls in type(cause).__mro__):
+            detail = f'HTTP {status}' if status else 'Provider request failed'
+            return f'{type(cause).__name__}: {detail}'
+        cause = cause.__cause__ or cause.__context__
+    return f'{type(exc).__name__}: {exc}'
+
+
 def is_retryable_error(exc: BaseException) -> bool:
     """Whether resending the same request could plausibly succeed.
 
@@ -54,39 +81,109 @@ def is_retryable_error(exc: BaseException) -> bool:
     return True
 
 
+@dataclass
+class _RequestScope:
+    owner: Any
+    cancelled: Event
+    bind_owner: bool = True
+    active: bool = True
+
+
+@contextmanager
+def request_cancellation(owner, cancelled=None, *, bind_owner=True):
+    current = _request_scope.get()
+    # Copied contexts can outlive the request that created them.
+    same_request = (
+        current is not None and current.active and current.owner is owner
+        and (cancelled is None or cancelled is current.cancelled))
+    if same_request:
+        if not bind_owner or current.bind_owner:
+            yield current.cancelled
+            return
+        cancelled = current.cancelled
+    if cancelled is None:
+        cancelled = Event()
+    scope = _RequestScope(owner, cancelled, bind_owner=bind_owner)
+    token = _request_scope.set(scope)
+    if bind_owner:
+        owner._request_cancel = cancelled
+    try:
+        yield cancelled
+    finally:
+        scope.active = False
+        if bind_owner and getattr(owner, '_request_cancel', None) is cancelled:
+            owner._request_cancel = None
+        _request_scope.reset(token)
+
+
+def raise_if_cancelled(cancelled: Optional[Event], owner=None):
+    if cancelled is not None and cancelled.is_set():
+        if (owner is not None
+                and getattr(owner, '_request_cancel', None) is cancelled):
+            try:
+                owner.interrupt()
+            except Exception:
+                pass
+        raise asyncio.CancelledError()
+
+
+def wait_before_retry(delay: float, cancelled: Optional[Event], owner=None):
+    if cancelled is None:
+        time.sleep(delay)
+    else:
+        cancelled.wait(delay)
+        raise_if_cancelled(cancelled, owner)
+
+
+class InvalidGenerationParameter(ValueError):
+    """A local configuration error that cannot be fixed by retrying."""
+
+    status_code = 400
+
+
 def retry(max_attempts: int = 3,
           delay: float = 1.0,
           backoff_factor: float = 2.0,
           exceptions: Union[Type[Exception], Tuple[Type[Exception],
-                                                   ...]] = Exception):
+                                                   ...]] = Exception,
+          cancellation_owner: Optional[Callable] = None):
     """Retry doing something"""
 
     def decorator(func: Callable[..., T]) -> Callable[..., T]:
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs) -> T:
-            current_delay = delay
-            last_exception = None
-
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    return func(*args, **kwargs)
-                except exceptions as e:
-                    import traceback
-                    logger.warning(traceback.format_exc())
-                    last_exception = e
-                    if attempt < max_attempts:
-                        logger.warning(
-                            f'Attempt {attempt}/{max_attempts} fails: {func.__name__}. '
-                            f'Exception message: {e}. Will retry in {current_delay:.2f} seconds.'
-                        )
-                        time.sleep(current_delay)
-                        current_delay *= backoff_factor
-                    else:
-                        logger.error(
-                            f'Attempt to call {func.__name__} over {max_attempts} times. '
-                            f'The last exception message: {e}')
-            raise last_exception
+            owner = cancellation_owner(args[0]) if cancellation_owner else None
+            scope = (
+                request_cancellation(owner)
+                if owner is not None else nullcontext())
+            with scope as cancelled:
+                current_delay = delay
+                last_exception = None
+                for attempt in range(1, max_attempts + 1):
+                    raise_if_cancelled(cancelled, owner)
+                    try:
+                        result = func(*args, **kwargs)
+                        raise_if_cancelled(cancelled, owner)
+                        return result
+                    except InvalidGenerationParameter:
+                        raise
+                    except exceptions as e:
+                        raise_if_cancelled(cancelled, owner)
+                        detail = exception_summary(e)
+                        last_exception = e
+                        if attempt < max_attempts:
+                            logger.warning(
+                                f'Attempt {attempt}/{max_attempts} fails: {func.__name__}. '
+                                f'Exception message: {detail}. Will retry in {current_delay:.2f} seconds.'
+                            )
+                            wait_before_retry(current_delay, cancelled, owner)
+                            current_delay *= backoff_factor
+                        else:
+                            logger.error(
+                                f'Attempt to call {func.__name__} over {max_attempts} times. '
+                                f'The last exception message: {detail}')
+                raise last_exception
 
         return wrapper
 
@@ -119,26 +216,25 @@ def async_retry(max_attempts: int = 3,
                         yield item
                     return
                 except exceptions as e:
-                    import traceback
-                    logger.warning(traceback.format_exc())
+                    detail = exception_summary(e)
                     last_exception = e
                     if retry_if is not None and not retry_if(e):
                         logger.error(
                             f'{func.__name__} failed unrecoverably on attempt '
                             f'{attempt}/{max_attempts}; not retrying. '
-                            f'Exception message: {e}')
+                            f'Exception message: {detail}')
                         break
                     if attempt < max_attempts:
                         logger.warning(
                             f'Attempt {attempt}/{max_attempts} fails: {func.__name__}. '
-                            f'Exception message: {e}. Will retry in {current_delay:.2f} seconds.'
+                            f'Exception message: {detail}. Will retry in {current_delay:.2f} seconds.'
                         )
                         await asyncio.sleep(current_delay)
                         current_delay *= backoff_factor
                     else:
                         logger.error(
                             f'Attempt to call {func.__name__} over {max_attempts} times. '
-                            f'The last exception message: {e}')
+                            f'The last exception message: {detail}')
             raise last_exception
 
         return wrapper

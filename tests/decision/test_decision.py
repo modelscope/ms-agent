@@ -313,6 +313,20 @@ def settings_fixture(tmp_path):
     return DecisionSettings(tmp_path)
 
 
+def test_connection_uses_decrypted_provider_key_without_copying_to_profile(tmp_path, monkeypatch):
+    from ms_agent.config.secrets import contains_ciphertext
+    settings = settings_fixture(tmp_path)
+    settings.update(default_execution_mode='decision')
+    assert contains_ciphertext(json.loads(settings.path.read_text()))
+    snapshot = settings.snapshot()
+    assert 'api_key' not in snapshot
+    seen = []
+    monkeypatch.setattr('ms_agent.decision.client.SystemOneClient',
+                        lambda **kwargs: seen.append(kwargs['api_key']))
+    settings.client(snapshot)
+    assert seen == ['private-test-key']
+
+
 def test_mode_lock_and_default_isolation(tmp_path):
     settings = settings_fixture(tmp_path)
     manager = SessionManager(

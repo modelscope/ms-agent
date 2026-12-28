@@ -36,7 +36,7 @@ from ms_agent.llm.io import run_in_llm_executor
 from ms_agent.llm.utils import Message
 from .session_log import SessionLog
 from .strategies.tool_pruner import (_estimate_message_tokens,
-                                     _estimate_tokens, _estimate_total_tokens,
+                                     _estimate_tokens,
                                      invalidate_usage)
 
 
@@ -46,9 +46,15 @@ class ContextBudgetExceeded(ValueError):
     # Reuse the SDK's existing permanent-request-error retry policy.
     status_code = 400
 
+    def __init__(self, message: str, *, reason: str = 'window_exceeded',
+                 provider_rejected: bool = False):
+        super().__init__(message)
+        self.reason = reason
+        self.provider_rejected = provider_rejected
+
 
 def check_context_budget(messages, config, tools=None):
-    import json
+    from ms_agent.llm import token_budget
 
     limit = config.get('input_limit')
     tool_tokens = config.get('tool_tokens', 0)
@@ -56,14 +62,35 @@ def check_context_budget(messages, config, tools=None):
         tool_tokens = max(
             tool_tokens,
             _estimate_tokens(json.dumps(tools, ensure_ascii=False)))
-    tokens = _estimate_total_tokens(messages, tool_tokens)
-    if limit is not None and tokens > limit:
+    fixed = tool_tokens + config.get('injected_tokens', 0)
+    tokens = token_budget.estimate_request(messages, dict(config, tool_tokens=tool_tokens))
+    if (limit is not None and tokens > limit
+            and (not limit or config.get('enforce_limit', True))):
+        system = sum(
+            _estimate_message_tokens(m) for m in messages
+            if token_budget.field(m, 'role') == 'system')
+        reason = 'window_exceeded'
+        if limit <= 0:
+            advice = 'Reduce the output reservation or increase the context limit.'
+        elif system + fixed >= limit:
+            if system + tool_tokens >= limit:
+                reason = 'fixed_context'
+            advice = (
+                'System instructions, tools and runtime context alone '
+                f'need about {system + fixed} tokens. Disable unused tools, '
+                'reduce memory or instructions, or increase the context limit.'
+            )
+        else:
+            advice = ('Shorten the latest message/attachments, reduce tool '
+                      'results or choose a larger context.')
         raise ContextBudgetExceeded(
             f'Context budget exceeded: estimated input {tokens} > {limit} tokens '
             f'(context={config.get("context_limit")}, '
             f'output reserve={config.get("output_reserve")}). '
-            'Shorten the latest message/attachments or choose a larger context. '
-            'Original session records were retained.')
+            f'{advice} '
+            'Original session records were retained.',
+            reason=reason)
+    return tokens
 
 
 # ------------------------------------------------------------------
@@ -230,7 +257,17 @@ class ContextAssembler:
         def apply():
             # Cancellation may arrive while queued in the bounded executor.
             if not abandoned.is_set():
-                return strategy.apply(visible, all_msgs, config)
+                if llm is None:
+                    return strategy.apply(visible, all_msgs, config)
+                from ms_agent.llm.router import LLMProvider
+                from ms_agent.utils.llm_utils import (raise_if_cancelled,
+                                                      request_cancellation)
+                owner = llm.transport if isinstance(llm, LLMProvider) else llm
+                with request_cancellation(owner, abandoned):
+                    raise_if_cancelled(abandoned)
+                    result = strategy.apply(visible, all_msgs, config)
+                    raise_if_cancelled(abandoned, owner)
+                    return result
 
         worker = asyncio.create_task(run_in_llm_executor(apply))
         try:
@@ -268,10 +305,9 @@ class ContextAssembler:
         lc_seq = self.session_log.last_consolidated
         visible = _slice_visible(all_msgs, lc_seq)
         model = self.config.get('model')
-        if model and any(
-            (m.get('usage_records') or [{}])[-1].get('model') not in (None, '',
-                                                                      model)
-                for m in visible):
+        if model and not self.config.get('request_key') and any(
+                (m.get('usage_records') or [{}])[-1].get('model')
+                not in (None, '', model) for m in visible):
             invalidate_usage(visible)
         return all_msgs, lc_seq, visible
 

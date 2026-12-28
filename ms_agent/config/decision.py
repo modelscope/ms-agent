@@ -145,7 +145,10 @@ class DecisionSettings:
         }
 
     def update(self, *, default_execution_mode=None, decision=None):
-        with json_transaction(self.path) as data:
+        from functools import partial
+        from ms_agent.config.secrets import write_managed_config
+        writer = partial(write_managed_config, home=self.path.parent)
+        with json_transaction(self.path, writer=writer) as data:
             if decision is not None:
                 candidate = profile(decision)
                 self.snapshot(data=data, value=candidate)
@@ -176,10 +179,11 @@ class DecisionSettings:
     def client(self, snapshot):
         from ms_agent.config.model_settings import resolve_model_settings
         from ms_agent.decision.client import SystemOneClient
+        from ms_agent.config.secrets import resolve_secret
         cfg = profile(snapshot)
         resolved = resolve_model_settings(
             read_json(self.path), cfg['provider'], cfg['model'])
         return SystemOneClient(
             base_url=cfg['base_url'],
-            api_key=resolved.get('api_key', ''),
+            api_key=resolve_secret(resolved.get('api_key', ''), home=self.path.parent),
             model=cfg['model'])

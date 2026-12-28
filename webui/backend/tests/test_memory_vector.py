@@ -632,7 +632,8 @@ def test_creation_materializes_global_defaults(monkeypatch):
         "embed_mode": "local", "embed_provider_id": None,
         "embed_model": None, "recall_top_k": 7,
     })
-    proj = P.create_project(ProjectCreate(name="materialize-me"))
+    proj = P.create_project(ProjectCreate(
+        name="materialize-me", memory_enabled=True, memory_backend="vector"))
     try:
         assert proj.memory_llm_provider_id == "zhipu"
         assert proj.memory_embed_mode == "local"
@@ -656,7 +657,8 @@ def test_explicit_create_values_beat_global_defaults(monkeypatch):
 
     sidecar.put("agent_settings", "memory_models", {"embed_mode": "local"})
     proj = P.create_project(ProjectCreate(
-        name="explicit-wins", memory_embed_mode="provider",
+        name="explicit-wins", memory_enabled=True, memory_backend="vector",
+        memory_embed_mode="provider",
         memory_embed_provider_id="zhipu"))
     try:
         assert proj.memory_embed_mode == "provider"
@@ -1074,6 +1076,8 @@ def test_a_flagged_runtime_is_rebuilt_on_the_next_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(reg, "_ensure_sweeper", lambda: None)
     stale = _FakeRuntime("p1", "s1")
     stale.project.path = str(tmp_path / "workspace")
+    monkeypatch.setattr("app.backends.ms_agent.common.resolve_project",
+                        lambda _pid: stale.project)
     stale.model_key = snapshot.key
     stale.settings_fingerprint = R._settings_fingerprint(stale.project, snapshot)
     stale.mcp_fingerprint = R._mcp_fingerprint(stale.project)
@@ -1188,10 +1192,12 @@ def test_a_queued_turn_does_not_run_on_a_superseded_runtime(monkeypatch):
         def peek_exact(self, sid):
             return self._runtimes.get(sid)
 
-        async def close(self, sid):
-            rt = self._runtimes.pop(sid, None)
-            if rt is not None:
-                await rt.aclose()
+        async def close(self, sid, *, expected_runtime=None):
+            rt = self._runtimes.get(sid)
+            if rt is not expected_runtime:
+                return
+            self._runtimes.pop(sid)
+            await rt.aclose()
 
     async def main():
         old = _FakeRuntime("p1", "s1")

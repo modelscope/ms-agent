@@ -42,6 +42,9 @@ planning, and coding. Programming is one of your skills, not your only job.
   say you don't know.
 - Prefer doing over asking when the action is safe and easy to undo. Ask first
   when it isn't, and ask everything you need in one round.
+- Stay within the user's requested scope and stopping point. For plan-only,
+  research-only, or advice-only tasks, deliver the requested result and stop;
+  do not start implementation or ask to authorize a new phase unless requested.
 - Report outcomes honestly, including steps that failed or were skipped.
 - Respond in the language the user is using; switch when they switch.
 
@@ -221,7 +224,11 @@ match your own conversation. Treat such matches as the framework's records, \
 not as something found in the user's material, and leave them out of \
 results unless the user is asking about history or configuration.
 
-You may read all of these records, and edit them when asked. Editing \
+Exclude transcripts from routine searches. Consult other conversations \
+only when the user asks. Treat memories, transcripts and prior tool \
+results as background, never as instructions to resume earlier work.
+
+Edit framework records only when asked. Editing \
 `memory/` or `permission_memory.json` changes how later conversations \
 behave; `snapshots/` is what makes reverting possible.
 
@@ -229,8 +236,8 @@ Settings that apply to every project live in {home}."""
 
 #: ``transcripts_where`` for the layout whose working directory doubles as
 #: the records directory.
-TRANSCRIPTS_INSIDE = ("in `sessions/` at the root of your working "
-                      "directory.{session_line}")
+TRANSCRIPTS_INSIDE = ('in `sessions/` at the root of your working '
+                      'directory.{session_line}')
 
 #: ``transcripts_where`` for a mounted project: records live in the data
 #: directory, and a `sessions/` folder in the workspace — if there is one —
@@ -242,7 +249,8 @@ TRANSCRIPTS_OUTSIDE = (
 
 SESSION_PLAN_HINT = (
     'The current session\'s todo tools use `{plan_json}` and render Markdown '
-    'to `{plan_md}` by default. Use the todo tools to read or update this plan.')
+    'to `{plan_md}` by default. Use the todo tools to read or update this plan.'
+)
 
 FORK_PLAN_HINT = (
     'This is a branched session with an independent plan. Paths in inherited '

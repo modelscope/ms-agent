@@ -247,6 +247,27 @@ class PermissionResolved(AgentEvent):
     action: str = ''  # e.g. allow_once | deny | allow_always
 
 
+# ── question (model-initiated, human-in-the-loop) ─────────────────────────
+
+
+@dataclass(frozen=True)
+class QuestionRequested(AgentEvent):
+    """Request user input with serialized Question contracts."""
+    EVENT_TYPE: ClassVar[str] = 'question_requested'
+    request_id: str = ''
+    call_id: str = ''
+    questions: List[dict] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class QuestionResolved(AgentEvent):
+    """Broadcast an outcome so clients close the matching call_id card."""
+    EVENT_TYPE: ClassVar[str] = 'question_resolved'
+    call_id: str = ''
+    status: str = ''  # answered | skipped | cancelled | timeout | unavailable
+    answers: List[dict] = field(default_factory=list)
+
+
 # ── context / system notices ──────────────────────────────────────────────
 
 
@@ -259,6 +280,17 @@ class ContextCompacted(AgentEvent):
     operation_id: str = ''
     trigger: str = 'auto'
     memory_status: str = 'skipped'
+
+
+@dataclass(frozen=True)
+class ContextCompactionStatus(AgentEvent):
+    """A live attempt. Successful commits retain the ContextCompacted event."""
+    EVENT_TYPE: ClassVar[str] = 'context_compaction_status'
+    operation_id: str = ''
+    trigger: str = 'auto'
+    status: str = 'running'
+    reason: str = ''
+    started_at_ms: int = 0
 
 
 @dataclass(frozen=True)

@@ -15,5 +15,10 @@ def catalog_status() -> dict:
 @router.post('/update')
 async def update_catalog() -> dict:
     from ms_agent.llm.catalog_update import status, update
-    result = await update(force=True)
-    return dict(status(), result=result['result'])
+    # Allow slow downloads on explicit refresh without delaying startup.
+    result = await update(force=True, timeout=30)
+    # A failed state write cannot be recovered from last_check.
+    response = dict(status(), result=result['result'])
+    if 'error_code' in result:
+        response['error_code'] = result['error_code']
+    return response

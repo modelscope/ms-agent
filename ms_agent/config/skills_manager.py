@@ -193,6 +193,22 @@ class SkillsConfigManager:
         scope: str = 'global',
         project_path: Optional[str] = None,
     ) -> List[str]:
+        from ms_agent.skill.management import (SkillManagementService,
+                                               SkillScope, skill_mutation)
+        target = SkillScope(project_path if scope == 'project' else None)
+        manager = SkillManagementService(str(self._global_dir))
+        with skill_mutation(manager.tree(target)):
+            return self._import_from_path(source, scope, project_path, manager,
+                                          target)
+
+    def _import_from_path(
+        self,
+        source: str,
+        scope: str,
+        project_path,
+        manager,
+        target,
+    ) -> List[str]:
         """Copy Skill directories into this scope's managed live tree.
 
         A directory with ``SKILL.md`` is one skill; otherwise each immediate
@@ -200,6 +216,7 @@ class SkillsConfigManager:
         what the catalog discovers — no ``skills.json`` source row is added.
         """
         import shutil
+        import tempfile
 
         root = Path(os.path.expanduser(str(source))).resolve()
         if not root.is_dir():
@@ -221,13 +238,39 @@ class SkillsConfigManager:
             if dest.resolve() == src_dir.resolve():
                 imported.append(src_dir.name)
                 continue
-            if dest.exists():
-                shutil.rmtree(dest)
-            shutil.copytree(src_dir, dest)
+            with tempfile.TemporaryDirectory(dir=dest_root.parent) as tmp:
+                stage = Path(tmp) / 'incoming'
+                shutil.copytree(src_dir, stage, symlinks=True)
+                before = dest.rename(Path(tmp)
+                                     / 'old') if dest.exists() else None
+                try:
+                    stage.rename(dest)
+                    manager.record_local(target, {dest.name: before})
+                except BaseException:
+                    if dest.exists():
+                        shutil.rmtree(dest)
+                    if before:
+                        before.rename(dest)
+                    raise
             imported.append(src_dir.name)
         return imported
 
     def remove_imported(
+        self,
+        skill_id: str,
+        scope: str = 'global',
+        project_path: Optional[str] = None,
+    ) -> Path:
+        from ms_agent.skill.management import (SkillManagementService,
+                                               SkillScope, skill_mutation)
+        target = SkillScope(project_path if scope == 'project' else None)
+        manager = SkillManagementService(str(self._global_dir))
+        with skill_mutation(manager.tree(target)):
+            result = self._remove_imported(skill_id, scope, project_path)
+            manager.forget(target, skill_id)
+            return result
+
+    def _remove_imported(
         self,
         skill_id: str,
         scope: str = 'global',

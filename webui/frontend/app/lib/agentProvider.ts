@@ -1,6 +1,4 @@
-import type { ForkOrigin } from "./types";
-
-import type { ReasoningEffort } from './types';
+import type { ForkOrigin, ReasoningEffort, SessionMessage } from "./types";
 import {
   AbstractChatProvider,
   type TransformMessage,
@@ -83,7 +81,8 @@ export interface ChatFileRef {
   path: string;
   url?: string;
   size?: number;
-  type?: "file" | "image" | "audio" | "video";
+  reference?: boolean;
+  type?: "file" | "folder" | "image" | "audio" | "video";
   // False when reconstructed from history and the workspace file has since been
   // deleted — the bubble then shows a generic card + "deleted" note. Live
   // uploads leave this undefined (treated as present).
@@ -97,16 +96,19 @@ export interface ChatFileRef {
 
 /** Request body sent to the backend. */
 /** One segment of a configuration-style message content array. Skills are
- * inline segments (no separate field); the backend parses the array and the
- * session history echoes the same shape back for re-rendering. */
+ * inline, and file segments refer to attachments by path. The backend and
+ * session history echo the same shape back for re-rendering. */
 export type MessageSegment =
   | { type: "text"; text: string }
+  | { type: "file"; path: string }
   | { type: "skill"; id: string; name?: string };
 
 export interface AgentInput {
   execution_mode?: "standard" | "decision";
   input_id?: string;
   expected_turn_id?: string | null;
+  expected_input_id?: string | null;
+  delivery?: 'queue' | 'steer';
   session_id?: string | null;
   model_id?: string;
   reasoning_effort?: ReasoningEffort;
@@ -148,6 +150,7 @@ export type StepKind =
   | "browser"
   | "artifact"
   | "authorization"
+  | "question"
   | "tasks"
   // Display-only notice, not a tool: optional before_tokens/after_tokens in
   // meta, no group/status/call_id. Does not finish a thought or the turn.
@@ -357,37 +360,7 @@ export class AgentChatProvider extends AbstractChatProvider<
           typeof meta.category === "string" ? meta.category : undefined;
         this.onSessionMeta?.({ sessionId: sid, title, category });
       }
-      // The loop boundary (SDK loop_end): its wall-clock duration is what the
-      // turn header shows once processing is done; changed_files are the
-      // turn's deliverables (file cards after the summary).
-      const durationMs =
-        typeof meta.duration_ms === "number" ? meta.duration_ms : undefined;
-      const changed = Array.isArray(meta.changed_files)
-        ? (meta.changed_files as unknown[]).filter(
-            (p): p is string => typeof p === "string" && !!p,
-          )
-        : undefined;
-      const planFile =
-        typeof meta.plan_file === "string" && meta.plan_file
-          ? meta.plan_file
-          : undefined;
-      let out = base;
-      if (typeof meta.fork_after_seq === "number") out = { ...out, forkAfterSeq: meta.fork_after_seq };
-      if (typeof meta.log_seq === "number") out = { ...out, logSeq: meta.log_seq };
-      if (durationMs != null) out = { ...out, loopDurationMs: durationMs };
-      if (changed?.length) out = { ...out, changedFiles: changed };
-      if (planFile) out = { ...out, planFile };
-      // The turn is over: close any thought still marked live. A thought
-      // normally closes on `reasoning_ended`, so this only bites when an error
-      // ended the turn while reasoning was still streaming AND the `error` frame
-      // didn't already run this cleanup (e.g. it was suppressed as a duplicate) —
-      // last-resort stop for the "thinking Ns" counter.
-      if (out.parts?.some((p) => p.kind === "thought" && !p.done)) {
-        const parts = [...out.parts];
-        finalizeOpenThoughts(parts);
-        out = { ...out, parts };
-      }
-      return out;
+      return applyChunk(base, c);
     }
     // Content-bearing frames fold in via the shared reducer (also used by the
     // attach reader, so live turns and rejoined turns render identically).
@@ -398,8 +371,7 @@ export class AgentChatProvider extends AbstractChatProvider<
 /**
  * Fold one streamed AgentChunk into an assistant message (immutably). Shared
  * by the useXChat provider (live turns) and the attach reader (re-joining a
- * background turn), so both render identically. `done` is a no-op here —
- * terminal handling is the caller's business.
+ * background turn), so both render identically.
  */
 export function applyChunk(base: AgentMessage, c: AgentChunk): AgentMessage {
   const parts: AgentPart[] = base.parts ? [...base.parts] : [];
@@ -410,6 +382,22 @@ export function applyChunk(base: AgentMessage, c: AgentChunk): AgentMessage {
   if (base.turnStartedAt == null) base = { ...base, turnStartedAt: Date.now() };
 
   switch (c.type) {
+    case "done": {
+      let out = base;
+      if (typeof meta.duration_ms === "number") out = { ...out, loopDurationMs: meta.duration_ms };
+      if (typeof meta.fork_after_seq === "number") out = { ...out, forkAfterSeq: meta.fork_after_seq };
+      if (typeof meta.log_seq === "number") out = { ...out, logSeq: meta.log_seq };
+      const changed = Array.isArray(meta.changed_files)
+        ? meta.changed_files.filter((p): p is string => typeof p === "string" && !!p)
+        : [];
+      if (changed.length) out = { ...out, changedFiles: changed };
+      if (typeof meta.plan_file === "string" && meta.plan_file) out = { ...out, planFile: meta.plan_file };
+      if (parts.some((p) => p.kind === "thought" && !p.done)) {
+        finalizeOpenThoughts(parts);
+        out = { ...out, parts };
+      }
+      return out;
+    }
     case "turn": {
       // Server-reported age of the running turn: re-base the local counter so
       // it survives a reload (re-attach) and can't drift from the server.
@@ -704,7 +692,17 @@ function appendStepPart(parts: AgentPart[], meta: Record<string, unknown>): void
   }
   if (meta.kind === CONTEXT_COMPACTION) {
     // No tool merge, placeholder sweep or workspace notification for upkeep.
-    parts.push({ kind: "step", step: { kind: CONTEXT_COMPACTION, meta } });
+    const index = meta.operation_id ? parts.findIndex(
+      p => p.kind === "step" && p.step.kind === CONTEXT_COMPACTION &&
+        p.step.meta.operation_id === meta.operation_id
+    ) : -1;
+    if (meta.status === "not_needed") {
+      if (index >= 0) parts.splice(index, 1);
+      return;
+    }
+    const part: AgentPart = { kind: "step", step: { kind: CONTEXT_COMPACTION, meta } };
+    if (index >= 0) parts[index] = part;
+    else parts.push(part);
     return;
   }
   // "Still writing this call" placeholders: one per tool-call index, updated in
@@ -728,6 +726,33 @@ function appendStepPart(parts: AgentPart[], meta: Record<string, unknown>): void
   }
   // A real step landed: the round is represented by its own cards now.
   sweepComposing(parts);
+
+  // A question's OUTCOME frame (answered / skipped / cancelled / timed out)
+  // carries no `questions` — the ask frame did. The generic call_id merge below
+  // replaces meta wholesale, which would leave the card with an outcome and
+  // nothing to show it against, so this one merges instead of replacing.
+  if (meta.kind === "question") {
+    const qCallId = String(meta.call_id ?? "");
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const p = parts[i];
+      if (p.kind !== "step" || p.step.kind !== "question") continue;
+      const sameCall = !!qCallId && String(p.step.meta.call_id ?? "") === qCallId;
+      const requestId = String(meta.request_id ?? "");
+      const sameRequest = !!requestId && String(p.step.meta.request_id ?? "") === requestId;
+      if (!sameCall && !sameRequest) continue;
+      const questions = Array.isArray(meta.questions)
+        ? meta.questions
+        : p.step.meta.questions;
+      parts[i] = {
+        kind: "step",
+        step: { kind: "question", meta: { ...p.step.meta, ...meta, questions,
+          request_id: meta.state === "pending" ? meta.request_id : "" } },
+      };
+      return;
+    }
+    parts.push({ kind: "step", step: { kind: "question", meta } });
+    return;
+  }
 
   const isRunning = meta.status === "running";
   // Paths this step just wrote, handed to the workspace listeners so a freshly
@@ -895,10 +920,10 @@ export interface HistoryMessage {
   // User turns only: files attached to the message, reconstructed by the
   // backend from the persisted attachment block (with an `exists` flag).
   files?: ChatFileRef[];
-  // User turns only: configuration-style content echo (skill pills + text),
+  // User turns only: content echo (skills, workspace references and text),
   // same segment shape the composer sent (loose backend shape, narrowed in
   // historyToAgentMessages).
-  segments?: { type: "text" | "skill"; text?: string; id?: string; name?: string }[];
+  segments?: SessionMessage["segments"];
   // Assistant turns only: this is the trailing message of a turn that is STILL
   // RUNNING — the rounds it finished are on disk, the rest is still coming over
   // the live stream. A viewer attached to that stream is receiving the same
@@ -928,12 +953,11 @@ export function historyToAgentMessages(
     if (row.partial) msg.partial = true;
     if (row.files && row.files.length > 0) msg.files = row.files;
     if (row.segments && row.segments.length > 0)
-      msg.segments = row.segments.map(
-        (s): MessageSegment =>
-          s.type === "skill"
-            ? { type: "skill", id: s.id ?? "", name: s.name }
-            : { type: "text", text: s.text ?? "" },
-      );
+      msg.segments = row.segments.map((s): MessageSegment => {
+        if (s.type === "file") return { type: "file", path: s.path ?? "" };
+        if (s.type === "skill") return { type: "skill", id: s.id ?? "", name: s.name };
+        return { type: "text", text: s.text ?? "" };
+      });
     if (row.parts && row.parts.length > 0) {
       msg.parts = row.parts.map((part): AgentPart => {
         if (part.kind === "tasks") {

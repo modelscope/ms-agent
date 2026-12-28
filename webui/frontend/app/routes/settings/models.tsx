@@ -1,6 +1,6 @@
 import { Button, Popconfirm, Select, Tooltip } from 'antd'
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useSearchParams } from 'react-router'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams, type ShouldRevalidateFunctionArgs } from 'react-router'
 import { AddProviderModal } from '~/components/models/AddProviderModal'
 import { ModelEditModal } from '~/components/models/ModelEditModal'
 import { CatalogSettings } from '~/components/models/CatalogSettings'
@@ -11,8 +11,8 @@ import { EmptyState, EmptyStateAction } from '~/components/common/EmptyState'
 import { KeyStatusTag } from '~/components/common/KeyStatus'
 import { DeferredSkeleton } from '~/components/common/DeferredSkeleton'
 import { ScrollArea } from '~/components/common/ScrollArea'
-import { api } from '~/lib/api'
-import { useOnModelsChanged } from '~/lib/events'
+import { api, enqueueApiWrite, orThrow } from '~/lib/api'
+import { loadResourceSnapshot, useAgentSettings, useModels, useProviders } from '~/lib/resources'
 import { useT } from '~/lib/i18n'
 import type { AgentSettings, Model, Provider } from '~/lib/types'
 import EditIcon from '~/assets/icons/edit.svg?react'
@@ -26,19 +26,44 @@ export function meta({ matches }: Route.MetaArgs) {
   return [{ title: pageTitle(t, t.settings.navModels, t.settings.title) }]
 }
 
+export async function loader() {
+  const [providers, models, agentSettings] = await orThrow(Promise.all([
+    api.listProviders(), api.listModels(), api.getAgentSettings()
+  ]))
+  return { providers, models, agentSettings }
+}
+
+export function clientLoader({ serverLoader }: Route.ClientLoaderArgs) {
+  return loadResourceSnapshot(serverLoader, (
+    ['providers', 'models', 'agentSettings'] as const
+  ).map((kind) => ({ kind, scope: 'global' })))
+}
+
+export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
+  if ((!formMethod || formMethod === 'GET') && currentUrl.pathname === nextUrl.pathname
+    && currentUrl.search !== nextUrl.search) return false
+  return defaultShouldRevalidate
+}
+
 export default function ModelsSettings() {
   const { t } = useT()
   const [searchParams] = useSearchParams()
-  // null = not loaded yet (skeleton), [] = genuinely no providers (empty
-  // state). Collapsing the two would flash "no providers" on every visit.
-  const [providers, setProviders] = useState<Provider[] | null>(null)
-  const [models, setModels] = useState<Model[]>([])
-  const [settings, setSettings] = useState<AgentSettings | null>(null)
+  const providerResource = useProviders()
+  const modelResource = useModels()
+  const settingsResource = useAgentSettings()
+  const [providers, setProviders] = useState<Provider[] | null>(providerResource.items)
+  const [models, setModels] = useState<Model[]>(modelResource.items ?? [])
+  const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
+  const defaultProviderDraft = useRef<string | null>(null)
+  const settingsVersion = useRef(0)
+  const settingsPending = useRef(0)
+  const reorderVersion = useRef(0)
+  const reorderPending = useRef(0)
   // `?provider=` lets a caller open this page on the provider it was talking
   // about — the composer's model picker sends the one whose list it found empty.
   // A seed only: the selection is the user's from here on.
   const [activeProviderId, setActiveProviderId] = useState<string | null>(() =>
-    searchParams.get('provider')
+    searchParams.get('provider') ?? providerResource.items?.[0]?.id ?? null
   )
 
   // Provider add/edit share one modal: null = closed, { provider: null } = add,
@@ -62,43 +87,29 @@ export default function ModelsSettings() {
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropId, setDropId] = useState<string | null>(null)
 
-  const refresh = useCallback(
-    () =>
-      Promise.all([
-        api.listProviders(),
-        api.listModels(),
-        api.getAgentSettings()
-      ])
-        .then(([ps, ms, s]) => {
-          setProviders(ps)
-          setModels(ms)
-          setSettings(s)
-          // Default-select the first provider when nothing is selected. A seed
-          // naming a provider this instance does not have is dropped here rather
-          // than left selected, which would render as a blank detail pane.
-          setActiveProviderId((prev) =>
-            prev && ps.some((p) => p.id === prev) ? prev : (ps[0]?.id ?? null)
-          )
-        })
-        // `null` gates the skeletons on this page, so a failure has to settle the
-        // lists to `[]` or they stay skeletons for good. `Promise.all` means any
-        // one of the three failing takes the other two down with it — the page
-        // then reads as empty rather than broken, which the toast has to explain.
-        // `settings` stays `null`: every read of it is optional-chained.
-        .catch(() => {
-          setProviders([])
-          setModels([])
-        }),
-    []
-  )
+  const refresh = useCallback(() => Promise.all([
+    providerResource.refresh(), modelResource.refresh(), settingsResource.refresh()
+  ]).catch(() => {}), [providerResource.refresh, modelResource.refresh, settingsResource.refresh])
 
   useEffect(() => {
-    refresh()
-  }, [refresh])
-
-  // An external API call (or another tab) that adds/edits a model is relayed
-  // here by the server-event bridge, so this page reflects it without a reload.
-  useOnModelsChanged(refresh)
+    if (reorderPending.current) return
+    const rows = providerResource.items
+    if (!rows) {
+      if (providerResource.failed) setProviders([])
+      return
+    }
+    setProviders(rows)
+    setActiveProviderId((prev) => prev && rows.some((p) => p.id === prev) ? prev : rows[0]?.id ?? null)
+  }, [providerResource.items, providerResource.failed])
+  useEffect(() => {
+    if (modelResource.items) setModels(modelResource.items)
+  }, [modelResource.items])
+  useEffect(() => {
+    if (!settingsPending.current && settingsResource.items && !settingsResource.refreshing && !settingsResource.failed) {
+      setSettings(defaultProviderDraft.current ? { ...settingsResource.items,
+        default_provider_id: defaultProviderDraft.current, default_model_id: null } : settingsResource.items)
+    }
+  }, [settingsResource.items])
 
   const activeProvider = useMemo(
     () => providers?.find((p) => p.id === activeProviderId) ?? null,
@@ -118,8 +129,26 @@ export default function ModelsSettings() {
 
   const updateSettings = async (patch: Partial<AgentSettings>) => {
     if (!settings) return
-    const next = await api.putAgentSettings(patch)
-    setSettings(next)
+    const version = ++settingsVersion.current
+    settingsPending.current++
+    setSettings(current => current ? { ...current, ...patch } : current)
+    try {
+      const next = await api.putAgentSettings(patch)
+      if (settingsVersion.current === version) {
+        defaultProviderDraft.current = null
+        setSettings(next)
+      }
+    } catch {
+      if (settingsVersion.current === version) {
+        const next = await api.getAgentSettings({ fresh: true }).catch(() => null)
+        if (next && settingsVersion.current === version) {
+          defaultProviderDraft.current = null
+          setSettings(next)
+        }
+      }
+    } finally {
+      settingsPending.current--
+    }
   }
 
   // Move `fromId` to `toId`'s slot and persist the whole list. Optimistic: the
@@ -132,11 +161,26 @@ export default function ModelsSettings() {
     const next = [...providers]
     const [moved] = next.splice(from, 1)
     next.splice(to, 0, moved)
+    const version = ++reorderVersion.current
+    reorderPending.current++
     setProviders(next)
-    api.reorderProviders(next.map((p) => p.id)).catch(() => refresh())
+    void enqueueApiWrite('provider-order', async () => {
+      try {
+        await api.reorderProviders(next.map((p) => p.id))
+      } catch {
+        if (reorderVersion.current === version) {
+          const rows = await api.listProviders({ fresh: true }).catch(() => null)
+          if (rows && reorderVersion.current === version) setProviders(rows)
+        }
+      } finally {
+        reorderPending.current--
+      }
+    })
   }
 
   const selectDefaultProvider = (providerId: string) => {
+    defaultProviderDraft.current = providerId
+    ++settingsVersion.current
     setSettings((prev) =>
       prev
         ? {
@@ -183,7 +227,6 @@ export default function ModelsSettings() {
 
   return (
     <div className="flex h-full flex-col">
-      <CatalogSettings />
       {/* Default model picker */}
       <section className="mb-6 shrink-0">
         <div className="mb-3 text-base font-semibold text-msa-text-1">
@@ -277,8 +320,11 @@ export default function ModelsSettings() {
 
       {/* Providers admin — two-pane layout */}
       <section className="flex min-h-0 flex-1 flex-col">
-        <div className="mb-3 shrink-0 text-base font-semibold text-msa-text-1">
-          {t.settings.providers}
+        <div className="mb-3 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="shrink-0 text-base font-semibold text-msa-text-1">
+            {t.settings.providers}
+          </div>
+          <CatalogSettings />
         </div>
 
         {/* The two-pane shell ALWAYS renders (it is the page's default look);
@@ -391,7 +437,7 @@ export default function ModelsSettings() {
                   try {
                     await api.deleteProvider(activeProvider.id)
                     setActiveProviderId(null)
-                    refresh()
+                    setProviders((rows) => rows?.filter((p) => p.id !== activeProvider.id) ?? null)
                   } catch {
                     // API errors surface via the global toast.
                   }
@@ -402,7 +448,7 @@ export default function ModelsSettings() {
                 onDeleteModel={async (m) => {
                   try {
                     await api.deleteModel(m.id)
-                    refresh()
+                    setModels((rows) => rows.filter((row) => row.id !== m.id))
                   } catch {
                     // API errors surface via the global toast.
                   }
@@ -423,8 +469,10 @@ export default function ModelsSettings() {
         onClose={() => setProviderModal(null)}
         onSaved={(p) => {
           setProviderModal(null)
+          setProviders((rows) => rows?.some((row) => row.id === p.id)
+            ? rows.map((row) => row.id === p.id ? p : row)
+            : [...(rows ?? []), p])
           setActiveProviderId(p.id)
-          refresh()
         }}
       />
       <ModelEditModal
@@ -436,12 +484,6 @@ export default function ModelsSettings() {
         onSaved={async (m) => {
           const asDefault = modelEdit?.asDefault ?? false
           setModelEdit(null)
-          // Coming from the default-model picker, the new model is what the
-          // user was there to choose. The provider rides along because picking
-          // one is local state until a model is saved with it — the reload
-          // below would otherwise restore the previously persisted provider and
-          // drop the model out of sight. Awaited, since a concurrent GET can
-          // still answer with the pre-save settings.
           if (asDefault && m.purpose !== 'embedding') {
             try {
               await updateSettings({
@@ -452,7 +494,9 @@ export default function ModelsSettings() {
               // API errors surface via the global toast.
             }
           }
-          refresh()
+          setModels((rows) => rows.some((row) => row.id === m.id)
+            ? rows.map((row) => row.id === m.id ? m : row)
+            : [...rows, m])
         }}
       />
     </div>
@@ -548,10 +592,10 @@ function ProviderDetail({
       </div>
       <div className="mb-6 flex flex-col gap-1.5">
         <div className="text-[13px] leading-5 text-msa-text-3">
-          {t.modelsAdmin.baseUrl}：{provider.base_url || '—'}
+          {t.modelsAdmin.baseUrl}{t.common.colon}{provider.base_url || '—'}
         </div>
         <div className="text-[13px] leading-5 text-msa-text-3">
-          {t.modelsAdmin.protocol}：
+          {t.modelsAdmin.protocol}{t.common.colon}
           {provider.protocol === 'openai'
             ? t.modelsAdmin.protocolOpenAI
             : t.modelsAdmin.protocolAnthropic}
@@ -561,9 +605,11 @@ function ProviderDetail({
             Same tag and wording as that modal's field label — it reports the
             same fact, so it should not read as a second, different signal. */}
         <div className="flex items-center gap-1 text-[13px] leading-5 text-msa-text-3">
-          {t.modelsAdmin.apiKey}：
+          {t.modelsAdmin.apiKey}{t.common.colon}
           <KeyStatusTag set={hasKey}>
-            {hasKey
+            {provider.api_key_status === 'unavailable'
+              ? t.modelsAdmin.apiKeyUnavailable
+              : hasKey
               ? t.modelsAdmin.apiKeyConfigured
               : t.modelsAdmin.apiKeyMissing}
           </KeyStatusTag>

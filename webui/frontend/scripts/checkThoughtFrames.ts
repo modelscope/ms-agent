@@ -7,7 +7,7 @@
  * Per scenario: nothing left ticking, the seconds are the SERVER's, and the
  * replay matches the live pass.
  */
-import assert from 'node:assert/strict'
+import { describe, expect, it } from 'vitest'
 import {
   applyChunk,
   finalizeOpenThoughts,
@@ -250,79 +250,120 @@ const reduce = (frames: AgentChunk[], finalize = false): AgentMessage => {
   return msg
 }
 
-let failed = 0
-const fail = (name: string, why: string) => {
-  failed++
-  console.error(`  ✗ ${name}: ${why}`)
-}
+describe('thought frame sequences', () => {
+  it.each(SCENARIOS)('$name', (scenario) => {
+    // Same frames, same reducer: only WHEN they arrive differs in the product,
+    // which is why the numbers have to come from the server.
+    const live = reduce(scenario.frames, scenario.finalize)
+    const replay = reduce(scenario.frames, scenario.finalize)
+    const got = headers(live)
 
-for (const s of SCENARIOS) {
-  // Same frames, same reducer: only WHEN they arrive differs in the product,
-  // which is why the numbers have to come from the server.
-  const live = reduce(s.frames, s.finalize)
-  const replay = reduce(s.frames, s.finalize)
-  const got = headers(live)
-  const want = JSON.stringify(s.expect)
-
-  if (JSON.stringify(got) !== want)
-    fail(s.name, `expected ${want}, got ${JSON.stringify(got)}`)
-  else if (staleDerived(live, s.frames))
-    fail(s.name, 'a block kept a client-derived duration although the server sent one')
-  else if (JSON.stringify(headers(replay)) !== JSON.stringify(got))
-    fail(s.name, 'replay disagrees with the live pass')
-  else console.log(`  ✓ ${s.name} → ${JSON.stringify(got)}`)
-}
+    expect(got, 'thought headers match the expected server durations').toStrictEqual(scenario.expect)
+    expect(
+      staleDerived(live, scenario.frames),
+      'no block keeps a client-derived duration when the server sent one'
+    ).toBe(false)
+    expect(headers(replay), 'replay matches the live pass').toStrictEqual(got)
+  })
+})
 
 // Compaction is not a tool result or a turn boundary. Exercise the same reducer
 // used for live SSE and attach, plus persisted-history conversion, without a DOM.
-const beforeNotice = reduce([text('narration'), composing()])
-const withNotice = applyChunk(beforeNotice, compaction())
-assert.equal(withNotice.content, beforeNotice.content)
-assert.equal(withNotice.turnStartedAt, beforeNotice.turnStartedAt)
-assert.equal(withNotice.loopDurationMs, undefined)
-assert.deepEqual(withNotice.parts?.slice(0, -1), beforeNotice.parts)
-assert.equal(splitTurn(withNotice.parts ?? [], true).loopDone, false)
+describe('context compaction and turn boundaries', () => {
+  it('settles a live compression in place and removes no-ops', () => {
+    const frame = (status: string) => step('context_compaction', { operation_id: 'op', status })
+    const running = reduce([frame('running')])
+    expect(applyChunk(running, frame('blocked')).parts).toEqual(reduce([frame('blocked')]).parts)
+    expect(applyChunk(running, frame('not_needed')).parts).toEqual([])
+  })
 
-const runningTool = step('file_read', { status: 'running', path: 'a.txt' })
-const toolsAndNotice = reduce([runningTool, compaction(), step('file_read', { path: 'a.txt' })])
-assert.equal(toolsAndNotice.parts?.length, 2) // completion replaces only the tool
-assert.deepEqual(toolsAndNotice.parts?.[0], {
-  kind: 'step', step: { kind: 'file_read', meta: { kind: 'file_read', call_id: 'c1', group: 1, path: 'a.txt' } }
+  it('preserves narration and an open turn when a compaction notice arrives', () => {
+    const beforeNotice = reduce([text('narration'), composing()])
+    const withNotice = applyChunk(beforeNotice, compaction())
+
+    expect(withNotice.content).toBe(beforeNotice.content)
+    expect(withNotice.turnStartedAt).toBe(beforeNotice.turnStartedAt)
+    expect(withNotice.loopDurationMs).toBeUndefined()
+    expect(withNotice.parts?.slice(0, -1)).toStrictEqual(beforeNotice.parts)
+    expect(splitTurn(withNotice.parts ?? [], true).loopDone).toBe(false)
+  })
+
+  it('replaces only the completed tool and retains its adjacent compaction notice', () => {
+    const runningTool = step('file_read', { status: 'running', path: 'a.txt' })
+    const toolsAndNotice = reduce([runningTool, compaction(), step('file_read', { path: 'a.txt' })])
+
+    expect(toolsAndNotice.parts?.length).toBe(2)
+    expect(toolsAndNotice.parts?.[0]).toStrictEqual({
+      kind: 'step', step: { kind: 'file_read', meta: { kind: 'file_read', call_id: 'c1', group: 1, path: 'a.txt' } }
+    })
+    expect(toolsAndNotice.parts?.[1]).toStrictEqual({
+      kind: 'step', step: { kind: 'context_compaction', meta: compaction().meta }
+    })
+  })
+
+  it('restores compaction metadata and the answer summary from persisted history', () => {
+    const [history] = historyToAgentMessages([{
+      role: 'assistant', content: 'answer', parts: [
+        { kind: 'step', step: { kind: 'context_compaction', meta: { before_tokens: 12000, after_tokens: 4000 } } },
+        { kind: 'text', text: 'answer' }
+      ]
+    }])
+    const historyNotice = history.parts?.[0]
+
+    expect(history.content).toBe('answer')
+    expect(historyNotice?.kind).toBe('step')
+    if (historyNotice?.kind === 'step') {
+      expect(historyNotice.step.kind).toBe('context_compaction')
+      expect(historyNotice.step.meta).toStrictEqual({ before_tokens: 12000, after_tokens: 4000 })
+    }
+    expect(splitTurn(history.parts ?? [], false).summary?.text).toBe('answer')
+  })
+
+  it('folds automatic work even at the end and keeps manual actions separate', () => {
+    const auto = step('context_compaction', { trigger: 'auto' })
+    const manual = step('context_compaction', { trigger: 'manual', status: 'cancelled' })
+    const { parts = [] } = reduce([auto, text('answer'), auto, manual])
+    const turn = splitTurn(parts, false)
+    expect(turn.summary?.text).toBe('answer')
+    expect(turn.processParts).toEqual([parts[0], parts[2]])
+    expect(turn.trailingNotices).toEqual([parts[3]])
+  })
+
+  it('allows a failed automatic attempt to continue and fold with the answer', () => {
+    const attempt = reduce([step('context_compaction', { trigger: 'auto', status: 'failed' })])
+    expect(splitTurn(attempt.parts!, true).interrupted).toBe(false)
+    const done = applyChunk(attempt, text('answer'))
+    expect(splitTurn(done.parts!, false)).toMatchObject({ processParts: attempt.parts, summary: { text: 'answer' } })
+  })
+
+  it('keeps the entire interrupted process open, separate from later manual compression', () => {
+    const { parts = [] } = reduce([
+      step('file_read'), text('Checking…'),
+      step('context_compaction', { trigger: 'auto', status: 'blocked' }),
+      step('context_compaction', { trigger: 'manual' })
+    ])
+    expect(splitTurn(parts, false)).toMatchObject({
+      interrupted: true, loopDone: false, summary: null,
+      processParts: parts.slice(0, 3), trailingNotices: [parts[3]]
+    })
+  })
+
+  it('keeps trailing compaction notices outside the completed answer summary', () => {
+    const afterAnswer = reduce([text('answer'), compaction(), compaction()])
+    const completed = splitTurn(afterAnswer.parts ?? [], false)
+
+    expect(completed.summary?.text).toBe('answer')
+    expect(completed.processParts).toStrictEqual([])
+    expect(completed.trailingNotices.length).toBe(2)
+  })
+
+  it('keeps compaction notices in process parts while the turn is streaming', () => {
+    const afterAnswer = reduce([text('answer'), compaction(), compaction()])
+    const streaming = splitTurn(afterAnswer.parts ?? [], true)
+
+    expect(streaming.summary).toBeNull()
+    expect(streaming.processParts).toStrictEqual(afterAnswer.parts)
+    expect(streaming.trailingNotices).toStrictEqual([])
+  })
+
 })
-assert.deepEqual(toolsAndNotice.parts?.[1], {
-  kind: 'step', step: { kind: 'context_compaction', meta: compaction().meta }
-})
-
-const [history] = historyToAgentMessages([{
-  role: 'assistant', content: 'answer', parts: [
-    { kind: 'step', step: { kind: 'context_compaction', meta: { before_tokens: 12000, after_tokens: 4000 } } },
-    { kind: 'text', text: 'answer' }
-  ]
-}])
-const historyNotice = history.parts?.[0]
-assert.equal(history.content, 'answer')
-assert.equal(historyNotice?.kind, 'step')
-if (historyNotice?.kind === 'step') {
-  assert.equal(historyNotice.step.kind, 'context_compaction')
-  assert.deepEqual(historyNotice.step.meta, { before_tokens: 12000, after_tokens: 4000 })
-}
-assert.equal(splitTurn(history.parts ?? [], false).summary?.text, 'answer')
-const afterAnswer = reduce([text('answer'), compaction(), compaction()])
-const completed = splitTurn(afterAnswer.parts ?? [], false)
-assert.equal(completed.summary?.text, 'answer')
-assert.deepEqual(completed.processParts, [])
-assert.equal(completed.trailingNotices.length, 2)
-const streaming = splitTurn(afterAnswer.parts ?? [], true)
-assert.equal(streaming.summary, null)
-assert.deepEqual(streaming.processParts, afterAnswer.parts)
-assert.deepEqual(streaming.trailingNotices, [])
-const interrupted = splitTurn([...(afterAnswer.parts ?? []), { kind: 'interrupted' }], false)
-assert.equal(interrupted.loopDone, false)
-assert.equal(interrupted.summary, null)
-console.log('Context compaction reducer, history and turn-boundary checks passed')
-
-if (failed) {
-  console.error(`\n${failed} scenario(s) failed`)
-  process.exit(1)
-}
-console.log(`\n${SCENARIOS.length} scenarios ok`)

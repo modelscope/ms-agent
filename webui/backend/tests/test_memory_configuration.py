@@ -23,12 +23,13 @@ def configured(monkeypatch):
 
 
 def test_env_credentials_reach_both_memory_clients(configured):
+    configured["providers"]["gateway"]["base_url"] += "/chat/completions"
     llm = C._mem0_llm(configured)
     embed = C._resolve_embedder(configured, {
         "embed_provider_id": "gateway", "embed_model": "embed"})
     assert llm["config"]["api_key"] == embed["api_key"] == "env-only-secret"
     assert llm["config"]["model"] == "chat"
-    assert llm["config"]["openai_base_url"] == embed["base_url"]
+    assert llm["config"]["openai_base_url"] == embed["base_url"] == "https://example.test/v1"
     assert "api_key" not in configured["providers"]["gateway"]
 
 
@@ -78,23 +79,27 @@ def test_embedding_model_rejected_for_extraction(configured, monkeypatch):
     assert [e.code for e in result.errors] == ["llm_model_type"]
 
 
-def test_probe_errors_are_safe_and_typed(configured, monkeypatch):
-    import openai
+@pytest.mark.parametrize("status,body,expected", [
+    (400, {"errors": {"message": "Invalid model id: secret"}}, "embed_invalid_model"),
+    (400, {"error": {"code": "ModelNotFound"}}, "embed_model_not_found"),
+    (400, {"error": {"message": "This model does not support embeddings"}}, "embed_model_type"),
+    (400, {"error": {"message": "Invalid request: secret"}}, "embed_bad_request"),
+    (401, {}, "embed_auth_failed"),
+    (403, {}, "embed_access_denied"),
+    (404, {"error": {"message": "Not found the model or Permission denied"}}, "embed_model_not_found"),
+    (404, {}, "embed_endpoint"),
+    (200, {"base_resp": {"status_code": 2013, "status_msg": "expr_path=texts"}}, "embed_protocol"),
+    (429, {}, "embed_rate_limit"),
+    (200, {"data": [], "detail": "secret"}, "embed_probe_failed"),
+])
+def test_probe_errors_are_safe_and_typed(configured, monkeypatch, status, body, expected):
+    import httpx
 
-    class Client:
-        def __init__(self, **kwargs):
-            self.embeddings = self
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-        def create(self, **kwargs):
-            raise ValueError("echoed credential: env-only-secret")
-
-    monkeypatch.setattr(openai, "OpenAI", Client)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request",
+                        lambda self, request: httpx.Response(status, json=body))
     result = MC.check_models(MemoryModelCheck(
         memory_embed_provider_id="gateway", memory_embed_model="embed", probe=True))
-    assert result.errors[0].code == "embed_probe_failed"
+    assert result.errors[0].code == expected
     assert "secret" not in result.model_dump_json()
 
 

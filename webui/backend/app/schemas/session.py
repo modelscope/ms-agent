@@ -1,5 +1,6 @@
 from typing import Literal
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 from app.schemas.model import ReasoningEffort
@@ -16,6 +17,8 @@ class Session(BaseModel):
     # True while this session has a turn in flight (live or continuing in the
     # background after its viewer navigated away) — drives the sidebar spinner.
     running: bool = False
+    pending_status: Literal['queued', 'paused'] | None = None
+    waiting_status: Literal['permission', 'question'] | None = None
     # A turn finished with nobody watching this session, and it has not been
     # opened since — drives the sidebar's unread dot, which is the only hint
     # a background answer is waiting once the spinner goes away. Set on the
@@ -138,6 +141,7 @@ class SessionFile(BaseModel):
     type: str | None = None  # 'file' | 'image' | 'audio' | 'video'
     size: int | None = None  # bytes (None when the file no longer exists)
     exists: bool = True
+    reference: bool = False
     # For images: what actually happened to this picture when the turn was
     # answered — 'delivered' | 'degraded' | 'unreadable'. None for non-images
     # and for turns recorded before this was tracked. It is the only way a

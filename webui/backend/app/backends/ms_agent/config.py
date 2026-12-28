@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -47,10 +48,13 @@ def _apply_webui_defaults(config):
         "skills.enable_manage": False,
         "skills.disabled": [],
         # Skill changes are announced as in-conversation <system-reminder>
-        # notices (chat._maybe_skill_notice); the SDK then keeps the system
+        # notices at the SDK's durable user-turn boundary; keep the system
         # prompt byte-stable per session (head_refresh_enabled=False) so the
         # provider prefix cache never breaks on a skill change.
         "skills.update_notice": True,
+        # Opt in separately: update_notice alone preserves host-owned delivery
+        # for existing SDK clients, including TUI.
+        "skills.update_notice_in_sdk": True,
     }.items():
         if OmegaConf.select(config, key, default=None) is None:
             OmegaConf.update(config, key, value, merge=True)
@@ -209,8 +213,9 @@ def _resolve_embedder(settings: dict, mem_cfg: dict) -> dict:
     pid = explicit_pid or (settings.get("llm") or {}).get("provider") or ""
     entry = providers.get(pid) or {}
     model = mem_cfg.get("embed_model") or _KNOWN_EMBED_MODELS.get(pid)
-    from ms_agent.llm.credentials import CredentialResolver
+    from ms_agent.llm.credentials import CredentialResolver, normalize_openai_base_url
     api_key, base_url = CredentialResolver.resolve_fields(pid, entry)
+    base_url = normalize_openai_base_url(base_url)
     if api_key and base_url and model:
         return {
             "mode": "provider",
@@ -302,6 +307,51 @@ def _store_embedder_identity(project, identity: dict) -> None:
                        _embedder_identity_path(project), e)
 
 
+def _embedding_error(exc: Exception) -> MemoryConfigError:
+    """Map provider evidence to safe messages, never echo an HTTP body."""
+    from openai import APIConnectionError
+
+    status = getattr(exc, "status_code", None)
+    # ModelScope sends errors.message, while the OpenAI client normally
+    # unwraps error.message. Classify explicit signals without echoing the body.
+    body = getattr(exc, "body", None)
+    error = body if isinstance(body, dict) else {}
+    if isinstance(error.get("errors"), dict):
+        error = error["errors"]
+    code = str(getattr(exc, "code", None) or error.get("code", "")).lower().replace("_", "").replace("-", "")
+    detail = str(error.get("message", "")).strip().lower() if status in (400, 404, 422) else ""
+    if status == 401:
+        return MemoryConfigError("embed_auth_failed", "Check the provider API key.")
+    if status == 403:
+        return MemoryConfigError("embed_access_denied",
+            "Check this account's access to the embedding model.")
+    if status == 429:
+        return MemoryConfigError("embed_rate_limit",
+            "Embedding quota or rate limit reached. Check quota or try later.")
+    if code == "invalidmodelid" or detail.startswith("invalid model id"):
+        return MemoryConfigError("embed_invalid_model",
+            "This embedding endpoint does not accept the model ID. Check the ID or choose a different provider.")
+    if (code in {"modelnotfound", "modelnotexist", "invalidparameter.modelnotfound"}
+            or any(token in detail for token in (
+                "model not found", "model does not exist", "not found the model", "模型不存在"))):
+        return MemoryConfigError("embed_model_not_found",
+            "Model not found on this endpoint. Check the model ID and account access.")
+    if (code in {"unsupportedmodel", "modelnotsupported", "unsupportedtask", "unsupportedmodeltype"}
+            or any(token in detail for token in ("does not support embedding", "not an embedding model",
+                                                 "not supported for embedding", "不支持向量", "不支持嵌入"))):
+        return MemoryConfigError("embed_model_type",
+            "The provider does not support this model for embeddings. Choose an embedding model.")
+    if isinstance(exc, APIConnectionError) or status in (404, 405, 408) or (status and status >= 500):
+        return MemoryConfigError("embed_endpoint",
+            "Embedding endpoint unavailable. Check the base URL and service status.")
+    if status in (400, 422):
+        return MemoryConfigError("embed_bad_request",
+            "The provider rejected the embedding request. Verify that this endpoint serves "
+            "the model through /embeddings for your account.")
+    return MemoryConfigError("embed_probe_failed",
+        "Could not verify embeddings. Check the provider's embedding API and response format.")
+
+
 def _probe_embed_dimension(desc: dict) -> tuple[int, bool]:
     """``(dimension, provider_accepts_dimensions_param)`` for the resolved
     embedder — measured, not assumed (mempalace's RFC 001 approach): the
@@ -329,27 +379,38 @@ def _probe_embed_dimension(desc: dict) -> tuple[int, bool]:
                                           app_settings.ms_agent_embed_model_source)
         return int(TextEmbedding(model_name=desc["model"]).embedding_size), False
 
+    import math
     from openai import OpenAI
+
+    def probe(client, **options) -> int:
+        # Match mem0's OpenAIEmbedding.embed, including the single-item list.
+        response = client.embeddings.create(
+            model=desc["model"], input=["dimension probe"], encoding_format="float", **options)
+        if not response.data:
+            # MiniMax's native API returns HTTP 200 and requires "texts".
+            error = getattr(response, "base_resp", None)
+            if (isinstance(error, dict) and error.get("status_code") == 2013
+                    and "expr_path=texts" in str(error.get("status_msg"))):
+                raise MemoryConfigError("embed_protocol",
+                    "This endpoint does not accept OpenAI-compatible embedding requests. Try another endpoint.")
+            raise ValueError("Missing embedding data")
+        vector = response.data[0].embedding
+        if not isinstance(vector, list) or not vector or not all(math.isfinite(x) for x in vector):
+            raise ValueError("Invalid embedding")
+        return len(vector)
 
     try:
         with OpenAI(api_key=desc["api_key"], base_url=desc["base_url"],
                     timeout=15, max_retries=0) as client:
-            native = len(client.embeddings.create(
-                model=desc["model"], input="dimension probe").data[0].embedding)
-            if not native:
-                raise ValueError("Empty embedding")
+            native = probe(client)
             try:
-                echoed = len(client.embeddings.create(
-                    model=desc["model"], input="dimension probe",
-                    dimensions=native).data[0].embedding)
-                return native, echoed == native
+                return native, probe(client, dimensions=native) == native
             except Exception:
                 return native, False
+    except MemoryConfigError:
+        raise
     except Exception as exc:
-        # Do not return raw HTTP bodies: gateways can echo credentials there.
-        raise MemoryConfigError("embed_probe_failed",
-            f"Embedding check failed for {desc.get('provider')}/{desc['model']} "
-            f"({type(exc).__name__}). Check the model, endpoint and credentials.") from exc
+        raise _embedding_error(exc) from exc
 
 
 def _openai_compat_base_url(provider: str) -> str | None:
@@ -432,7 +493,7 @@ def _mem0_llm(settings: dict, mem_cfg: dict | None = None) -> dict:
         raise MemoryConfigError("llm_unavailable", "No model is configured for memory fact extraction.")
     pid = llm.get("provider") or ""
     entry = (settings.get("providers") or {}).get(pid) or {}
-    from ms_agent.llm.credentials import CredentialResolver
+    from ms_agent.llm.credentials import CredentialResolver, normalize_openai_base_url
     from ms_agent.llm.spec import TRANSPORT_OPENAI_COMPAT
     fields = {**entry, **{k: v for k, v in llm.items() if v is not None}}
     api_key, base_url = CredentialResolver.resolve_fields(pid, fields)
@@ -444,6 +505,7 @@ def _mem0_llm(settings: dict, mem_cfg: dict | None = None) -> dict:
         "openai" if CredentialResolver.provider_spec(pid).transport == TRANSPORT_OPENAI_COMPAT
         else "anthropic")
     if protocol == "openai":
+        base_url = normalize_openai_base_url(base_url)
         if base_url:
             return {
                 "provider": "openai",
@@ -727,6 +789,10 @@ _PERMISSION_WHITELIST = [
     "todo_list---*",
     "unified_memory---*",
     "skills---*",
+    # The ask tool's whole purpose is to consult the user, so gating it behind
+    # an authorization card would ask permission to ask permission — two cards
+    # for one interaction, the first of them meaningless.
+    "ask_user---*",
 ]
 
 
@@ -895,6 +961,34 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+def restored_effort(provider: str, model: str, effort: str) -> str:
+    """Only stored WebUI choices may outlive the catalog that offered them."""
+    from ms_agent.utils.llm_utils import InvalidGenerationParameter
+
+    if model and effort not in (None, "auto"):
+        try:
+            thinking_plan("", provider, effort, model=model)
+        except InvalidGenerationParameter:
+            return "auto"
+    return effort
+
+
+def restore_thinking_params(provider: str, model: str, params) -> None:
+    """Resolve stale choices on a detached settings or runtime copy."""
+    from ms_agent.utils.llm_utils import InvalidGenerationParameter
+
+    if "reasoning_effort" in params:
+        params["reasoning_effort"] = restored_effort(provider, model, params["reasoning_effort"])
+    extra = params.get("extra_body") or {}
+    if isinstance(extra, Mapping) and "reasoning_effort" in extra:
+        try:
+            thinking_plan("", provider, model=model, existing={"extra_body": extra})
+        except InvalidGenerationParameter:
+            # Native fields bypass the standard control. Omit just the retired
+            # field so that 'auto' never goes on the wire as a literal value.
+            params["extra_body"] = {k: v for k, v in extra.items() if k != "reasoning_effort"}
+
+
 def _webui_generation_params(provider: str, model: str) -> dict:
     """Provider defaults + model overrides stored in WebUI sidecar metadata.
 
@@ -924,8 +1018,7 @@ def _webui_generation_params(provider: str, model: str) -> dict:
 def _webui_supports_vision(provider: str, model: str) -> bool | None:
     """The model's "image understanding" switch, or None when never set.
 
-    Tri-state is load-bearing: None means the SDK decides (provider capability,
-    then learning from a refusal), which is why this cannot collapse to a bool.
+    None delegates to the SDK's offline model input modalities.
     """
     if not provider or not model:
         return None
@@ -945,6 +1038,8 @@ def _apply_webui_generation_params(config):
     model = str(OmegaConf.select(config, "llm.model", default="") or "")
     for key, value in _webui_generation_params(provider, model).items():
         OmegaConf.update(config, f"generation_config.{key}", value, merge=True)
+    if config.get("generation_config"):
+        restore_thinking_params(provider, model, config.generation_config)
     # Not a generation param — it decides whether image attachments are put on
     # the wire at all, so it lands on `llm` where the SDK's resolver reads it.
     # Only written when the user has actually set it, so "unset" stays unset.
@@ -984,19 +1079,21 @@ _MCP_META = frozenset({
 
 
 def build_agent(project, session, *, event_sink, input_source, mcp_config=None,
-                permission_handler=None, model_snapshot=None):
+                permission_handler=None, model_snapshot=None, question_handler=None):
     token = _model_snapshot.set(model_snapshot)
     try:
         return _build_agent(project, session, event_sink=event_sink, input_source=input_source,
-                            mcp_config=mcp_config, permission_handler=permission_handler)
+                            mcp_config=mcp_config, permission_handler=permission_handler,
+                            question_handler=question_handler)
     finally:
         _model_snapshot.reset(token)
 
 
 def _build_agent(project, session, *, event_sink, input_source, mcp_config=None,
-                 permission_handler=None):
+                 permission_handler=None, question_handler=None):
     from ms_agent.agent.llm_agent import LLMAgent
     from ms_agent.config import ConfigResolver
+    from ms_agent.interaction import AutoQuestionHandler
     from ms_agent.permission.handler import AutoPermissionHandler
     from ms_agent.tui.managed_config import (
         merge_skills_into_config,
@@ -1054,6 +1151,7 @@ def _build_agent(project, session, *, event_sink, input_source, mcp_config=None,
             selected["protocol"] = llm["protocol"]
         OmegaConf.update(cfg, "llm", selected, merge=False)
     cfg = _apply_webui_defaults(cfg)
+    cfg._managed_credentials = True
     cfg = _apply_webui_memory(cfg, project)
     # Restricted-by-default permission; the project sidecar's explicit
     # restricted/full-access choice (composer selector) overrides.
@@ -1137,4 +1235,8 @@ def _build_agent(project, session, *, event_sink, input_source, mcp_config=None,
     # (tests/scripts) get auto-allow so restricted mode can't hang them on a
     # CLI prompt.
     agent.set_permission_handler(permission_handler or AutoPermissionHandler())
+    # Same shape for questions, with the opposite default: a direct caller gets
+    # a handler that declares it cannot ask, which withholds the ask tool
+    # entirely rather than letting a script hang on a card nobody will see.
+    agent.set_question_handler(question_handler or AutoQuestionHandler())
     return agent

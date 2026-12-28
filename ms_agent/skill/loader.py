@@ -3,12 +3,24 @@ from __future__ import annotations
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
 import re
+from functools import wraps
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Union
 
 from ms_agent.utils.logger import logger
 from .discovery import SkillDescriptor
 from .schema import SkillSchema, SkillSchemaParser
+
+
+def _managed_reads(function):
+    @wraps(function)
+    def guarded(self, skills):
+        from ms_agent.skill.management.usage import (managed_skill_trees,
+                                                     skill_read)
+        values = [skills] if isinstance(skills, str) else skills or []
+        with skill_read(managed_skill_trees(values)):
+            return function(self, skills)
+    return guarded
 
 
 class SkillLoader:
@@ -27,6 +39,7 @@ class SkillLoader:
                                     tuple[tuple[int, int, int],
                                           Optional[SkillDescriptor]]] = {}
 
+    @_managed_reads
     def load_skills(
         self, skills: Union[str, List[str], List[SkillSchema]]
     ) -> Dict[str, SkillSchema]:
@@ -84,6 +97,7 @@ class SkillLoader:
 
         return all_skills
 
+    @_managed_reads
     def discover_skills(
             self, skills: Union[str, List[str]]) -> Dict[str, SkillDescriptor]:
         """Discover local skills without traversing their support files.

@@ -1,4 +1,7 @@
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import pytest
 from ms_agent.project.manager import ProjectManager
@@ -90,6 +93,43 @@ class TestProjectManager:
         project = pm.create(name='ToDelete')
         pm.delete(project.id)
         assert pm.get(project.id) is None
+
+    @pytest.mark.parametrize('reopen', [False, True])
+    def test_restart_recovers_uncommitted_delete(self, pm, reopen):
+        folder = str(pm.base_dir / 'mounted') if reopen else None
+        project = pm.create(name='Interrupted', path=folder)
+        note = Path(project.path) / 'note.txt'
+        note.write_text('keep')
+        child = subprocess.run([sys.executable, '-c', """
+import os, sys
+from ms_agent.project.manager import ProjectManager
+with ProjectManager(sys.argv[1]).staged_delete(sys.argv[2]):
+    os._exit(91)
+""", str(pm.base_dir), project.id], timeout=30)
+        assert child.returncode == 91
+        if reopen:
+            assert pm.open_folder(folder) == project
+        restarted = ProjectManager(str(pm.base_dir))
+        assert restarted.get(project.id) == project
+        assert note.read_text() == 'keep'
+        restarted.delete(project.id)
+        assert ProjectManager(str(pm.base_dir)).get(project.id) is None
+
+    def test_restart_finishes_committed_delete_without_removing_other_files(self, pm, monkeypatch):
+        project = pm.create(name='Committed')
+        note = Path(project.path) / 'note.txt'
+        note.write_text('remove')
+        unrelated = pm.base_dir / 'projects' / '.deleting-ms-agent-other' / 'committed'
+        unrelated.mkdir(parents=True)
+        with monkeypatch.context() as patch:
+            def busy(*args, **kwargs):
+                raise PermissionError('busy')
+            patch.setattr('shutil.rmtree', busy)
+            pm.delete(project.id)
+        assert list(pm.base_dir.rglob('note.txt'))
+        assert ProjectManager(str(pm.base_dir)).get(project.id) is None
+        assert not list(pm.base_dir.rglob('note.txt'))
+        assert unrelated.is_dir()
 
     def test_delete_default_raises(self, pm):
         with pytest.raises(ValueError, match='Cannot delete'):
@@ -197,3 +237,72 @@ class TestProjectManager:
         default = pm.get_default_project()
         opened = pm.open_folder(default.path)
         assert opened.id == DEFAULT_PROJECT_ID
+
+
+@pytest.mark.parametrize('layout', ['.ms_agent', '.ms-agent'])
+def test_sdk_delete_checks_alias_reader_before_project_metadata(
+        tmp_path, monkeypatch, layout):
+    from contextlib import contextmanager
+    from pathlib import Path
+    import ms_agent.project.manager as module
+    from ms_agent.config.skills_manager import SkillsConfigManager
+    from ms_agent.skill.management import SkillManagementError, SkillUseLease
+
+    manager = ProjectManager(str(tmp_path / 'home'))
+    owner = manager.create('owner', init_workspace=False)
+    tree = Path(owner.path) / layout / 'skills'
+    skill = tree / 'sample'
+    skill.mkdir(parents=True)
+    marker = skill / 'SKILL.md'
+    marker.write_text('---\nname: sample\ndescription: Fixture\n---\nBody')
+    alias = tmp_path / 'alias'
+    alias.symlink_to(owner.path, target_is_directory=True)
+    reader = manager.create('alias', path=str(alias), init_workspace=False)
+    config = SkillsConfigManager(str(manager.base_dir))
+    locking_metadata = []
+    lock = module.file_lock
+
+    @contextmanager
+    def observed(resource, *args, **kwargs):
+        if Path(resource) == manager._projects_root:
+            locking_metadata.append(True)
+        with lock(resource, *args, **kwargs):
+            yield
+
+    with SkillUseLease(manager=config, project_path=reader.path):
+        monkeypatch.setattr(module, 'file_lock', observed)
+        with pytest.raises(SkillManagementError) as error:
+            manager.delete(owner.id)
+        assert error.value.code == 'SKILL_BUSY'
+        # No project metadata lock is entered before content admission succeeds.
+        assert locking_metadata == []
+        assert manager.get(owner.id) is not None
+        assert marker.read_text().endswith('Body')
+    manager.delete(owner.id)
+    assert manager.get(owner.id) is None
+    assert not Path(owner.path).exists()
+    assert manager.get(reader.id) is not None
+    assert locking_metadata == [True]
+
+
+def test_sdk_delete_also_protects_skills_in_the_removed_storage_directory(tmp_path):
+    from pathlib import Path
+    from ms_agent.skill.management import SkillManagementError, SkillUseLease
+
+    manager = ProjectManager(str(tmp_path / 'home'))
+    owner = manager.create('managed', init_workspace=False)
+    tree = Path(owner.path) / '.ms_agent/skills'
+    skill = tree / 'sample'
+    skill.mkdir(parents=True)
+    marker = skill / 'SKILL.md'
+    marker.write_text('---\nname: sample\ndescription: Fixture\n---\nBody')
+    # Updating the SDK path field does not move the original managed storage.
+    manager.update(owner.id, path=str(tmp_path / 'mounted'))
+    with SkillUseLease([tree]):
+        with pytest.raises(SkillManagementError) as error:
+            manager.delete(owner.id)
+        assert error.value.code == 'SKILL_BUSY'
+        assert marker.exists()
+        assert manager.get(owner.id) is not None
+    manager.delete(owner.id)
+    assert not marker.exists()

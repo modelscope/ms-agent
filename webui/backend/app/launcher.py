@@ -28,7 +28,15 @@ DEFAULT_PORT = 8000
 PORT_SPAN = 32
 READY_TIMEOUT_S = 120.0
 MIN_NODE_VERSION = (22, 22, 0)
-_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Never follow a fallback to the workspace or forward a probe cookie.
+        return None
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 class LaunchError(RuntimeError):
@@ -126,11 +134,13 @@ def _wait_for_http(
     headers: dict[str, str] | None = None,
 ) -> None:
     last_error = "not ready"
-    while time.monotonic() < deadline:
+    retry_delay = 0.2
+    while (remaining := deadline - time.monotonic()) > 0:
         _check_children(processes)
         try:
             request = urllib.request.Request(url, headers=headers or {})
-            with _LOOPBACK_OPENER.open(request, timeout=2) as response:
+            timeout = min(remaining, 5 if kind == "page" else 2)
+            with _LOOPBACK_OPENER.open(request, timeout=timeout) as response:
                 content = response.read()
                 valid = response.status == 200
                 if kind == "health":
@@ -143,13 +153,20 @@ def _wait_for_http(
                         and hashlib.sha256(content).hexdigest() == expected
                     )
                 else:
-                    valid = valid and expected.encode() in content
-                if valid:
+                    valid = (
+                        valid
+                        and response.headers.get_content_type() == "text/html"
+                        and b'data-ms-agent-ready="true"' in content
+                        and expected.encode() in content
+                    )
+                if valid and time.monotonic() <= deadline:
                     return
                 last_error = f"unexpected {kind} response"
         except (OSError, urllib.error.URLError, ValueError) as exc:
             last_error = str(exc)
-        time.sleep(0.2)
+        time.sleep(min(retry_delay, max(0, deadline - time.monotonic())))
+        if kind == "page":
+            retry_delay = min(2, retry_delay * 2)
     raise LaunchError(f"Timed out waiting for {kind} at {url}: {last_error}")
 
 
@@ -283,6 +300,8 @@ def main(argv: list[str] | None = None) -> None:
                 MS_AGENT_API_BASE_URL=api_url,
                 MS_AGENT_FRONTEND_API_BASE_URL=api_url,
             )
+            from ms_agent.config.secrets import subprocess_env
+            env = subprocess_env(env)
             processes.append(
                 (
                     "frontend",
@@ -295,8 +314,9 @@ def main(argv: list[str] | None = None) -> None:
             )
             url = public_url(host, public)
             _wait_for_http(url + "/api/health", processes, deadline, kind="health")
+            # A slow workspace must not turn retries into concurrent home page loads.
             _wait_for_http(
-                url + "/", processes, deadline, kind="page", expected=css_href,
+                url + "/__ms_agent_ready", processes, deadline, kind="page", expected=css_href,
                 headers=probe_headers,
             )
             _wait_for_http(

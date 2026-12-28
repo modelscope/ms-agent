@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { api } from '~/lib/api'
+import { clearFailedDrafts } from '~/lib/composerDraft'
 import { useAuth } from '~/lib/auth'
 import { useT } from '~/lib/i18n'
 import { MsaButton } from './MsaButton'
@@ -14,6 +15,7 @@ export function SignOutButton() {
     setBusy(true)
     try {
       await api.logout()
+      clearFailedDrafts()
       window.location.replace('/login')
     } catch {
       // The shared API client displays the error; keep the current session.

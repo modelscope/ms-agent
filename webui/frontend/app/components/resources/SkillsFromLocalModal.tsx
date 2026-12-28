@@ -44,13 +44,23 @@ function relativePath(file: File): string {
   return rel || file.name
 }
 
+// Keep text bundles compatible and preserve binary assets byte for byte.
+async function bundleFile({ file, path }: DroppedFile) {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  try {
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+    return { path, content: decoder.decode(bytes) }
+  } catch {
+    const chunks: string[] = []
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      chunks.push(String.fromCharCode(...bytes.subarray(i, i + 0x8000)))
+    }
+    return { path, encoding: 'base64', content: btoa(chunks.join('')) }
+  }
+}
+
 async function bundleContent(files: DroppedFile[]): Promise<string> {
-  const payloadFiles = await Promise.all(
-    files.map(async ({ file, path }) => ({
-      path,
-      content: await file.text()
-    }))
-  )
+  const payloadFiles = await Promise.all(files.map(bundleFile))
   return JSON.stringify({ format: BUNDLE_FORMAT, files: payloadFiles })
 }
 
@@ -174,8 +184,9 @@ export function SkillsFromLocalModal({
 
   /** Ask before replacing, then retry only the picks that collided. */
   const confirmOverwrite = (batch: LocalPick[]) => {
-    const names = batch.map((p) => pickNames[p.uid] ?? p.name).join('\u3001')
+    const names = batch.map((p) => pickNames[p.uid] ?? p.name).join(t.common.listSeparator)
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.skillImport.duplicateTitle,
       content: t.skillImport.duplicateContent.replace('{names}', names),
       okText: t.skillImport.duplicateOk,
@@ -197,6 +208,7 @@ export function SkillsFromLocalModal({
 
   const confirmPathOverwrite = () => {
     modal.confirm({
+      focusable: { autoFocusButton: 'cancel' },
       title: t.skillImport.duplicateTitle,
       content: t.skillImport.pathDuplicateContent,
       okText: t.skillImport.duplicateOk,

@@ -1,4 +1,5 @@
 import { StyleProvider } from '@ant-design/cssinjs'
+import { SkillUpdateChecks } from '~/components/resources/SkillUpdateChecks'
 import { XProvider } from '@ant-design/x'
 import { App as AntdApp } from 'antd'
 import { useEffect } from 'react'
@@ -22,6 +23,7 @@ import {
   api,
   ApiError,
   describeFailure,
+  isNetworkError,
   orThrow,
   registerApiErrorReporter
 } from '~/lib/api'
@@ -90,7 +92,7 @@ export async function loader({ request }: { request: Request }) {
       throw error
     })
   )
-  if (recovery?.required && new URL(request.url).pathname !== '/recovery') {
+  if (recovery?.required && !['/recovery', '/__ms_agent_ready'].includes(new URL(request.url).pathname)) {
     throw redirect('/recovery')
   }
   const cookie = request.headers.get('Cookie') || ''
@@ -265,6 +267,7 @@ function ThemedRoot({ children }: { children: React.ReactNode }) {
           <NProgressHandler />
           <ApiErrorBridge />
           {auth.authenticated ? <ServerEventsBridge /> : null}
+          {auth.authenticated ? <SkillUpdateChecks /> : null}
           {children}
         </AntdApp>
       </XProvider>
@@ -326,9 +329,10 @@ export function ErrorBoundary() {
   // gateway body), which left the headline over an empty paragraph. A 5xx is a
   // server-side fault, so it falls back to the server error, not "check your
   // connection" (the user's network is not the problem).
-  const description =
-    reported ||
-    (status && status >= 500 ? t.errors.server : t.errors.requestFailed)
+  const description = isNetworkError(error)
+    ? t.errors.network
+    : reported ||
+      (status && status >= 500 ? t.errors.server : t.errors.requestFailed)
 
   return (
     <ErrorState

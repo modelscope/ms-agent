@@ -17,6 +17,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from ms_agent.config.config import Config
+from ms_agent.config.secrets import resolve_secret
 from ms_agent.project import SessionManager
 from ms_agent.tui.app import TuiApp
 
@@ -204,7 +205,8 @@ class TestModelLedger:
         assert 'sk-secret-plaintext' not in listed.content
         assert 'key=sk-s****text' in listed.content
         settings = _settings(isolated_home)
-        assert settings['providers']['acme']['api_key'] == 'sk-secret-plaintext'
+        assert 'sk-secret-plaintext' not in json.dumps(settings)
+        assert resolve_secret(settings['providers']['acme']['api_key']) == 'sk-secret-plaintext'
 
     def test_b2_switch_updates_default_model(self, isolated_home,
                                                    work_dir,
@@ -247,7 +249,7 @@ class TestModelLedger:
         run_slash('/model provider key acme sk-new', rt)
         run_slash('/model provider set acme protocol=anthropic', rt)
         entry = _settings(isolated_home)['providers']['acme']
-        assert entry['api_key'] == 'sk-new'
+        assert resolve_secret(entry['api_key']) == 'sk-new'
         assert entry['base_url'] == 'https://example.invalid/v1'
         assert entry['protocol'] == 'anthropic'
         assert entry.get('name') == 'Acme'
@@ -287,7 +289,7 @@ class TestSearchLedger:
         run_slash('/search engine tavily')
         block = _settings(isolated_home)['tools']['web_search']
         assert block['engine'] == 'tavily'
-        assert block['exa_api_key'] == 'sk-test-exa'
+        assert resolve_secret(block['exa_api_key']) == 'sk-test-exa'
         ui = webui.search.get_settings()
         assert ui.provider == 'tavily'
 

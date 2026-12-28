@@ -240,11 +240,13 @@ def main() -> None:
         return
 
     try:
-        from mcp.server.fastmcp import FastMCP
-    except ImportError:
+        import mcp.server
+    except ModuleNotFoundError as exc:
+        if exc.name != 'mcp':
+            raise
         print(
             'ERROR: The "mcp" package is required.  Install it with:\n'
-            "  pip install 'mcp<2'\n",
+            "  pip install 'mcp>=1.12.4,<3'\n",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -252,12 +254,18 @@ def main() -> None:
     registry = create_registry()
     workspace = os.environ.get('MS_AGENT_OUTPUT_DIR', os.getcwd())
 
-    server = FastMCP(
-        'ms-agent-capabilities',
-        port=args.port,
-        instructions=('ms-agent Capability Gateway. Provides deep research, '
-                      'LSP code validation, and advanced file-editing tools.'),
-    )
+    name = 'ms-agent-capabilities'
+    instructions = ('ms-agent Capability Gateway. Provides deep research, '
+                    'LSP code validation, and advanced file-editing tools.')
+    # MCP 2 moved HTTP settings from FastMCP's constructor to run().
+    run_options = {}
+    if hasattr(mcp.server, 'MCPServer'):
+        server = mcp.server.MCPServer(name, instructions=instructions)
+        if args.transport == 'streamable-http':
+            run_options['port'] = args.port
+    else:
+        from mcp.server.fastmcp import FastMCP
+        server = FastMCP(name, instructions=instructions, port=args.port)
 
     for cap in registry.list_all():
         # Parent component descriptors are skipped; their children are
@@ -267,7 +275,7 @@ def main() -> None:
                 server, registry, cap, workspace,
                 protect_stdout=args.transport == 'stdio')
 
-    server.run(transport=args.transport)
+    server.run(transport=args.transport, **run_options)
 
 
 def _build_handler(registry, cap, workspace: str, *, protect_stdout=False):

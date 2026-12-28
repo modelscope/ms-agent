@@ -1,11 +1,10 @@
 import { useMemo } from 'react'
 import { useLoaderData } from 'react-router'
 import { ChatView } from '~/components/chat/ChatView'
-import { ApiError, api, orThrow } from '~/lib/api'
+import { ApiError, api, isNetworkError, orThrow } from '~/lib/api'
 import { historyToAgentMessages } from '~/lib/agentProvider'
-import { metaDict, pageTitle } from '~/lib/pageTitle'
+import { metaDict, pageTitle, sessionTitle } from '~/lib/pageTitle'
 import type { Route } from './+types/project-session'
-import { useMarkSessionRead } from '~/lib/sessionRead'
 
 /** "<session title> · <project> · <brand>" — falls back to the generic
  * "session" label when the turn hasn't been titled yet. */
@@ -15,7 +14,7 @@ export function meta({ loaderData, matches }: Route.MetaArgs) {
     {
       title: pageTitle(
         t,
-        loaderData?.session?.title || t.pageTitle.session,
+        sessionTitle(t, loaderData?.session),
         loaderData?.project?.name
       )
     }
@@ -57,10 +56,6 @@ export async function loader({ params }: Route.LoaderArgs) {
     sessionExecutionLocked: session?.execution_mode_locked,
     sessionModelId: session?.model_id || '',
     sessionReasoningEfforts: session?.reasoning_efforts,
-    // Whether a background turn's result is still unacknowledged — opening this
-    // page is the acknowledgement, so the flag is only carried here to decide
-    // whether that write (and its sidebar repaint) is needed at all.
-    sessionUnread: !!session?.unread,
     messages,
     plan,
     artifacts,
@@ -68,23 +63,36 @@ export async function loader({ params }: Route.LoaderArgs) {
   }
 }
 
+let loaded: Awaited<ReturnType<typeof loader>> | undefined
+
+export async function clientLoader({ request, params, serverLoader }: Route.ClientLoaderArgs) {
+  try {
+    const data = await serverLoader()
+    if (!request.signal.aborted) loaded = data
+    return data
+  } catch (error) {
+    if (loaded?.sessionId === params.sessionId && loaded?.project.id === params.projectId
+      && !request.signal.aborted && isNetworkError(error)) return loaded
+    throw error
+  }
+}
+
+clientLoader.hydrate = true as const
+
 export default function ProjectSessionPage() {
   const {
     project,
+    session,
     sessionId,
     sessionModelId,
     sessionExecutionMode,
     sessionExecutionLocked,
     sessionReasoningEfforts,
-    sessionUnread,
     messages,
     plan,
     artifacts,
     running
   } = useLoaderData<typeof loader>()
-  // Reading the conversation is what clears its "finished while you were away"
-  // dot in the sidebar.
-  useMarkSessionRead(sessionId, sessionUnread)
   const initialMessages = useMemo(
     () => historyToAgentMessages(messages),
     [messages]
@@ -98,6 +106,7 @@ export default function ProjectSessionPage() {
       initialReasoningEfforts={sessionReasoningEfforts}
       project={project}
       sessionId={sessionId}
+      unread={!!session?.unread}
       initialMessages={initialMessages}
       initialPlan={plan}
       initialArtifacts={artifacts}

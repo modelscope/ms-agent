@@ -36,6 +36,7 @@ class MemoryDocUpdate(BaseModel):
     # Empty is allowed here (unlike an item): clearing the document is how the
     # user wipes file-backend memory.
     content: str = ""
+    expected_content: str | None = None
 
 
 # ── vector backend health surface ──────────────────────────────────────────

@@ -792,29 +792,9 @@ class FileSystemTool(ToolBase):
         return out
 
     def _images_reach_the_model(self) -> bool:
-        """Whether an image this tool returns can actually be seen.
-
-        The tool and the transport must not disagree about this. The transport
-        drops a tool result's images when the switch is off (see
-        ``multimodal.openai_tool_media_message``), so a tool that always said
-        "attached as an image" was, in exactly that case, telling the model
-        something no layer would make true — and the model then answered as if
-        it had looked.
-
-        Reads the same per-model switch the transports resolve from, and fails
-        CLOSED: an unusual config that hides the flag makes the tool describe a
-        file it cannot show, which is recoverable, rather than promise a picture
-        that never arrives, which is not.
-        """
-        llm = getattr(self._config, 'llm', None) if self._config else None
-        if llm is None:
-            return False
-        from ms_agent.llm.vision import _as_bool
-        for name in ('supports_vision', 'vision_supported'):
-            value = getattr(llm, name, None)
-            if value is not None:
-                return _as_bool(value)
-        return False
+        """Use the transport's explicit switch and catalog fallback."""
+        from ms_agent.llm.vision import resolve_supports_vision
+        return resolve_supports_vision(self._config)
 
     async def read_file(self,
                         paths: Optional[List[str]] = None,
@@ -886,16 +866,24 @@ class FileSystemTool(ToolBase):
                     size = os.path.getsize(target_path_real)
                     if self._images_reach_the_model():
                         image_refs.append({
-                            'type': 'image',
-                            'path': path,
-                            'media_type': media_type,
-                            'label': f'Image: {os.path.basename(path)}',
+                            'type':
+                            'image',
+                            'path':
+                            path,
+                            'media_type':
+                            media_type,
+                            'label':
+                            f'Image: {os.path.basename(path)}',
                         })
                         results[path] = {
-                            'type': 'image',
-                            'media_type': media_type,
-                            'bytes': size,
-                            'shown_as_image': True,
+                            'type':
+                            'image',
+                            'media_type':
+                            media_type,
+                            'bytes':
+                            size,
+                            'shown_as_image':
+                            True,
                             'message':
                             (f'This {media_type} image ({size} bytes) is '
                              'attached below as an image. Read it from the '
@@ -908,16 +896,19 @@ class FileSystemTool(ToolBase):
                         # pictures it never received. Producing no attachment
                         # also saves encoding bytes nobody will look at.
                         results[path] = {
-                            'type': 'image',
-                            'media_type': media_type,
-                            'bytes': size,
-                            'shown_as_image': False,
+                            'type':
+                            'image',
+                            'media_type':
+                            media_type,
+                            'bytes':
+                            size,
+                            'shown_as_image':
+                            False,
                             'message':
-                            ('Image understanding is off for the current '
-                             'model, so this file cannot enter the '
-                             'conversation as an image and cannot be read as '
-                             'text either. Do not guess or infer its '
-                             'contents.'),
+                            ('No pixels were attached. Image input is disabled '
+                             'or unavailable for the current model configuration. '
+                             'Do not infer the switch setting or image contents.'
+                             ),
                         }
                     continue
 

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import httpx
 import inspect
 import json
+import openai
 from copy import deepcopy
 from dataclasses import replace
 from omegaconf import DictConfig, OmegaConf
@@ -14,9 +14,11 @@ from typing import Any, Dict, Generator, Iterable, List, Optional
 from ms_agent.llm import LLM, multimodal
 from ms_agent.llm.cost import (merge_usage, normalize_usage, response_usage,
                                set_response_usage, update_openai_usage)
-from ms_agent.llm.io import interrupt_stream
+from ms_agent.llm.io import (OwnedResponse, create_owned_response,
+                             create_owned_stream, interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
                                    create_with_thinking_fallback)
+from ms_agent.llm.transport.http_client import httpx_for_sdk
 from ms_agent.llm.utils import Message, Tool, ToolCall, normalize_finish_reason
 from ms_agent.llm.vision import create_with_vision_fallback
 from ms_agent.llm.vision import delivery_reason as vision_delivery_reason
@@ -25,6 +27,7 @@ from ms_agent.utils import (MAX_CONTINUE_RUNS, assert_package_exist,
 from ms_agent.utils.constants import get_service_config
 
 logger = get_logger()
+httpx = httpx_for_sdk(openai)
 
 
 class _DashScopeResponsesTransport(httpx.HTTPTransport):
@@ -76,7 +79,6 @@ class OpenAI(LLM):
     ):
         super().__init__(config)
         assert_package_exist('openai')
-        import openai
         self.model: str = config.llm.model
         self.provider_id = config.llm.get('service') or ''
         limit = getattr(config.llm, 'max_continue_runs', None)
@@ -92,6 +94,8 @@ class OpenAI(LLM):
                 'OPENAI_BASE_URL') or get_service_config('openai').base_url
         api_key = api_key or getattr(config.llm, 'openai_api_key',
                                      None) or os.environ.get('OPENAI_API_KEY')
+        from ms_agent.config.secrets import resolve_secret
+        api_key = resolve_secret(api_key, config=config)
 
         # Bound the network call so a dead/misconfigured endpoint fails fast
         # instead of hanging the caller indefinitely (openai's default is a
@@ -250,7 +254,10 @@ class OpenAI(LLM):
             tools = None
         return tools
 
-    @retry(max_attempts=LLM.retry_count, delay=3.0)
+    @retry(
+        max_attempts=LLM.retry_count,
+        delay=3.0,
+        cancellation_owner=lambda self: self)
     def generate(self,
                  messages: List[Message],
                  tools: Optional[List[Tool]] = None,
@@ -296,18 +303,21 @@ class OpenAI(LLM):
             for key, value in args.items()
             if key in parameters or key in THINKING_PARAM_KEYS
         }
-        completion = self._call_llm(messages, self.format_tools(tools), **args)
+        formatted_tools = self.format_tools(tools)
+        completion = self._call_llm(messages, formatted_tools, **args)
 
         # None inherits the configured total-call limit. Both 0 and 1
         # permit only the initial request; internal counters must not be negative.
         limit = self.max_continue_runs if max_continue_runs is None else max_continue_runs
         max_continue_runs = max(1, int(limit))
         if stream:
-            return self._stream_continue_generate(messages, completion, tools,
+            return self._stream_continue_generate(messages, completion,
+                                                  formatted_tools,
                                                   max_continue_runs - 1,
                                                   **args)
         else:
-            return self._continue_generate(messages, completion, tools,
+            return self._continue_generate(messages, completion,
+                                           formatted_tools,
                                            max_continue_runs - 1, **args)
 
     def _images_allowed(self) -> bool:
@@ -334,10 +344,13 @@ class OpenAI(LLM):
     def _track_stream(self, stream):
         # Retain the HTTP stream, not the lazy thinking/vision wrapper: closing
         # an unstarted or currently executing generator cannot close its socket.
-        self._active_stream = stream
-        return stream
+        self._active_stream = OwnedResponse(stream)
+        return self._active_stream
 
     def interrupt(self) -> None:
+        cancelled = getattr(self, '_request_cancel', None)
+        if cancelled is not None:
+            cancelled.set()
         stream = getattr(self, '_active_stream', None)
         interrupt_stream(stream)
         if getattr(self, '_active_stream', None) is stream:
@@ -381,9 +394,21 @@ class OpenAI(LLM):
             if isinstance(m, dict))
 
         def create(messages, **params):
-            result = self.client.chat.completions.create(
-                model=self.model, messages=messages, tools=tools, **params)
-            return self._track_stream(result) if is_streaming else result
+            resource = self.client.chat.completions
+            if is_streaming:
+                return self._track_stream(
+                    resource.create(
+                        model=self.model,
+                        messages=messages,
+                        tools=tools,
+                        **params))
+            return create_owned_response(
+                resource,
+                self,
+                model=self.model,
+                messages=messages,
+                tools=tools,
+                **params)
 
         return create_with_vision_fallback(
             lambda messages, **kw: create_with_thinking_fallback(
@@ -992,8 +1017,12 @@ class OpenAI(LLM):
         # used to lower the knob (`apply_effort`) without owning the repair, so
         # the refusal reached the caller raw.
         response = create_with_thinking_fallback(
-            lambda **kw: self._responses_client.responses.create(
-                model=self.model, input=input_items, **kw),
+            lambda **kw: create_owned_response(
+                self._responses_client.responses,
+                self,
+                model=self.model,
+                input=input_items,
+                **kw),
             self._responses_client,
             self.model,
             logger,
@@ -1048,9 +1077,12 @@ class OpenAI(LLM):
             kwargs['tools'] = resp_tools
 
         stream = create_with_thinking_fallback(
-            lambda **kw: self._track_stream(
-                self._responses_client.responses.create(
-                    model=self.model, input=input_items, **kw)),
+            lambda **kw: create_owned_stream(
+                self._responses_client.responses,
+                self,
+                model=self.model,
+                input=input_items,
+                **kw),
             self._responses_client,
             self.model,
             logger,
@@ -1065,7 +1097,7 @@ class OpenAI(LLM):
         )
         streamed_text = ''
         final_response = None
-        response_error_msg = ''
+        response_failed = False
         reasoning_parts: List[str] = []
 
         for event in stream:
@@ -1099,10 +1131,7 @@ class OpenAI(LLM):
                 final_response = getattr(event, 'response', None)
 
             elif event_type == 'response.failed':
-                failed_response = getattr(event, 'response', None)
-                failed_error = getattr(failed_response, 'error', None)
-                response_error_msg = getattr(failed_error, 'message',
-                                             '') or str(failed_error)
+                response_failed = True
 
         if final_response:
             if not reasoning_parts:
@@ -1125,10 +1154,9 @@ class OpenAI(LLM):
                 getattr(final_response, 'usage', None),
                 model=getattr(self, 'model', ''))
             yield current_message
-        elif response_error_msg:
-            logger.error(f'Responses API failed: {response_error_msg}')
-            raise RuntimeError(
-                f'Responses API call failed: {response_error_msg}')
+        elif response_failed:
+            # Provider error bodies may echo credentials or request data.
+            raise RuntimeError('Responses API call failed')
 
     def _format_input_message(self,
                               messages: List[Message]) -> List[Dict[str, Any]]:

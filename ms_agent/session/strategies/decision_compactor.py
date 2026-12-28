@@ -8,13 +8,16 @@ from copy import deepcopy
 from ms_agent.config.decision import DEFAULTS
 from ms_agent.decision.evidence import call_parts, digest, evidence, text
 from ms_agent.decision.types import DecisionError, DecisionRequest
+from ms_agent.llm import token_budget
 from ms_agent.llm.multimodal import has_image_blocks
 from ms_agent.session.context_assembler import ContextBudgetExceeded
-from .tool_pruner import _estimate_total_tokens, invalidate_usage
+from .tool_pruner import begin_compaction, invalidate_usage
 
 
 def count_tokens(messages, extra=0):
-    return _estimate_total_tokens(messages, extra)
+    if isinstance(extra, dict):
+        return token_budget.estimate_request(messages, extra)
+    return token_budget.estimate_total_tokens(messages, extra)
 
 
 def groups(messages):
@@ -62,11 +65,13 @@ class DecisionContextCompactor:
             'input_limit', int(config.get('context_limit', 128000))
             - int(config.get('reserved_buffer', 20000))))
         self.last_result = 'not_needed'
-        extra = int(config.get('tool_tokens', config.get('extra_tokens', 0)))
+        extra = dict(config)
+        extra.setdefault('tool_tokens', config.get('extra_tokens', 0))
         before = count_tokens(visible, extra)
         target, trigger = int(usable * options['target_ratio']), int(
             usable * options['trigger_ratio'])
-        trigger = min(trigger, config.get('compression_threshold', trigger))
+        if config.get('compression_threshold') is not None:
+            trigger = min(trigger, config['compression_threshold'])
         target = min(target, int(
             trigger * options['target_ratio'] / options['trigger_ratio']))
         if usable <= 0:
@@ -76,7 +81,8 @@ class DecisionContextCompactor:
             k: config.get(k) for k in (
                 'input_limit', 'context_limit', 'reserved_buffer',
                 'compression_threshold', 'tool_tokens', 'extra_tokens',
-                'model', 'summary_max_tokens', 'summary_max_calls')
+                'model', 'summary_max_tokens', 'summary_max_calls',
+                'single_digits', 'injected_tokens', 'request_key')
         })
         if getattr(self, '_budget_key', None) != budget_key:
             self._attempt, self._last_size = None, 0
@@ -95,6 +101,7 @@ class DecisionContextCompactor:
         if self._attempt and before < usable and before < self._last_size + int(
                 usable * .05) and not force:
             return visible, None
+        begin_compaction(config)
         self._attempt, self._last_size = fingerprint, before
         snapshot = evidence(all_msgs)
         chunks = groups(visible)
