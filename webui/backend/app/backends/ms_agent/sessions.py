@@ -5,14 +5,19 @@ import hashlib
 import json
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from urllib.parse import quote
 
 from app.backends.errors import NotFound, Conflict
 from app.backends.ms_agent import sidecar
 from app.backends.ms_agent.common import (
-    autoname_session,
+    _first_user_title,
+    _is_default_name,
+    _title_from_text,
     find_session,
     pm,
     resolve_project,
@@ -44,40 +49,96 @@ def list_sessions(project_id: str | None = None) -> list[Session]:
     else:
         projects = manager.list()
 
-    # Pair each session with its SessionManager: the live preview reads the
-    # session log, and after the sort the (project, session) association is gone.
-    pairs: list[tuple] = []
+    pairs = []
     for proj in projects:
         sm = sm_for(proj)
-        for s in sm.list():
-            # backfill a display title for still-default sessions that have history
-            pairs.append((sm, autoname_session(proj, s)))
+        pairs.extend((sm, session) for session in sm.list())
     pairs.sort(key=lambda p: p[1].updated_at, reverse=True)
-    out: list[Session] = []
-    for sm, s in pairs:
-        schema = _with_status(session_to_schema(s), sm.get_session_log(s))
-        # Preview = the user's LAST message, read live from the log, not the
-        # sidecar snapshot (which only ever held the FIRST message, and only for
-        # sessions started via the project-page first-message path). Falls back
-        # to the snapshot when the log has no readable user text yet.
-        preview = _last_user_preview(sm, s)
-        if preview:
-            schema.preview = preview
-        out.append(schema)
-    return out
+    metadata = sidecar.section("sessions") if pairs else {}
+    # Don't let a scan larger than the cache evict the most recent sessions.
+    return [
+        _session_summary(sm, session, backfill_title=True,
+                         meta=metadata.get(session.id) or {}, cache=index < _RECENT_HISTORY)
+        for index, (sm, session) in enumerate(pairs)
+    ]
 
 
-def _with_status(schema: Session, log) -> Session:
+@dataclass(frozen=True)
+class _HistorySummary:
+    title: str = ""
+    preview: str = ""
+    pending: bool = False
+
+
+# Concurrent sidebar requests should share a cold read. Limit both locks and
+# cache entries, and retain only the short display fields, never entire logs.
+_history_locks = [Lock() for _ in range(32)]
+_RECENT_HISTORY = 8192
+
+
+@lru_cache(maxsize=_RECENT_HISTORY + 1024)  # room for changed and individually opened logs
+def _cached_history(path: Path, fingerprint: tuple[int, ...]) -> _HistorySummary:
+    return _read_history(path)
+
+
+def _read_history(path: Path) -> _HistorySummary:
+    from ms_agent.session.input_controller import SessionInputController
+    from ms_agent.session.replay import context_messages, read_records
+
+    with path.open("rb") as stream:
+        records = read_records(stream)
+        if not any("seq" in row for row in records):
+            # A pre-journal transcript can still supply a display title.
+            stream.seek(0)
+            return _HistorySummary(title=_first_user_title(stream))
+
+    first = next((row["content"] for row in records
+                  if row.get("role") == "user" and row.get("content")), "")
+    try:
+        preview = _last_user_preview(context_messages(records, start=0))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # A damaged context event must not hide the session or its queue.
+        preview = ""
+    try:
+        pending = bool(SessionInputController.pending_from_records(records))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        # A malformed scheduling event should not break the entire sidebar.
+        pending = False
+    return _HistorySummary(_title_from_text(_message_text(first)), preview, pending)
+
+
+def _history_summary(path: Path, *, cache: bool) -> _HistorySummary:
+    # Also notice appends and atomic replacements made by the CLI or TUI.
+    with _history_locks[hash(path) % len(_history_locks)]:
+        try:
+            if not cache:
+                return _read_history(path)
+            stat = path.stat()
+            return _cached_history(path, (stat.st_dev, stat.st_ino, stat.st_size,
+                                          stat.st_mtime_ns, stat.st_ctime_ns))
+        except OSError:
+            # New, concurrently deleted or unreadable log. Keep the sidecar.
+            return _HistorySummary()
+
+
+def _session_summary(sm, session, *, backfill_title: bool = False,
+                     meta: dict | None = None, cache: bool = True) -> Session:
     from app.backends.ms_agent import conversations
     from app.backends.ms_agent.runtime import registry
-    from ms_agent.session.input_controller import SessionInputController
 
+    schema = session_to_schema(session, meta=meta)
+    history = _history_summary(sm.sessions_dir / session.id / f"{session.session_key}.jsonl", cache=cache)
+    if backfill_title and _is_default_name(schema.title) and history.title:
+        schema.title = history.title
+    if history.preview:
+        schema.preview = history.preview
+    # Running, waiting and live admissions can change without a disk write.
     schema.running = registry.is_running(schema.id)
     schema.waiting_status = registry.waiting_status(schema.id)
     conversation = conversations.conversations.get(schema.id)
     if conversation is not None:
         schema.pending_status = conversations.pending_status(conversation.state())
-    elif SessionInputController.persisted_pending(log):
+    elif history.pending:
         # Recovered admissions wait for explicit resume; reading must not recover them.
         schema.pending_status = 'paused'
     return schema
@@ -120,11 +181,7 @@ def get_session(sid: str) -> Session:
     if not found:
         raise NotFound("Conversation not found.")
     _project, session, sm = found
-    schema = _with_status(session_to_schema(session), sm.get_session_log(session))
-    preview = _last_user_preview(sm, session)
-    if preview:
-        schema.preview = preview
-    return schema
+    return _session_summary(sm, session)
 
 
 def _history_step(
@@ -516,7 +573,7 @@ def _split_attached(content: str) -> tuple[str, list[str]]:
     return text, paths
 
 
-def _last_user_preview(sm, session) -> str:
+def _last_user_preview(rows: list[dict]) -> str:
     """First line of the LAST user message in the session log — the recent-
     conversations subtitle. Read live so it tracks the newest thing the user
     typed and grows with the conversation (the sidecar snapshot only held the
@@ -524,10 +581,6 @@ def _last_user_preview(sm, session) -> str:
     attached-files block so the subtitle shows the typed text, not machinery,
     and skips a trailing attachment-only turn (no typed text) so it falls back
     to the last thing actually said; "" when there is no user text yet."""
-    try:
-        rows = sm.get_session_log(session).get_all_messages()
-    except Exception:  # a preview must never break the list
-        return ""
     for msg in reversed(rows):
         if msg.get("role") != "user" or not msg.get("content"):
             continue

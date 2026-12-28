@@ -92,7 +92,7 @@ export async function loader({ request }: { request: Request }) {
       throw error
     })
   )
-  if (recovery?.required && new URL(request.url).pathname !== '/recovery') {
+  if (recovery?.required && !['/recovery', '/__ms_agent_ready'].includes(new URL(request.url).pathname)) {
     throw redirect('/recovery')
   }
   const cookie = request.headers.get('Cookie') || ''

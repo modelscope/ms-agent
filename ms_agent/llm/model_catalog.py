@@ -2,6 +2,7 @@
 """Lazy, offline models.dev metadata with validated provenance and exact provider identities."""
 from __future__ import annotations
 
+import asyncio
 import copy
 import gzip
 import hashlib
@@ -11,6 +12,7 @@ import math
 import re
 import threading
 import warnings
+import zlib
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -680,30 +682,51 @@ def compatible_providers() -> list[dict]:
 
 async def download(timeout: float = 8) -> bytes:
     """Bound total request time and compressed/decompressed sizes; no redirects."""
-    import aiohttp
+    import httpx
 
-    async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=timeout),
-            auto_decompress=False) as client:
-        async with client.get(
-                SOURCE,
-                allow_redirects=False,
-                headers={
-                    'User-Agent': 'MS-Agent-model-catalog/1.0',
-                    'Accept': 'application/json',
-                    'Accept-Encoding': 'gzip'
-                }) as response:
-            if response.status != 200 or str(response.url) != SOURCE:
-                raise ValueError('Unexpected models.dev response')
-            wire = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                wire.extend(chunk)
-                if len(wire) > MAX_SNAPSHOT_BYTES:
-                    raise ValueError('Compressed catalog exceeds size limit')
-            encoding = response.headers.get('Content-Encoding', '').lower()
+    async def fetch():
+        # HTTPX supplies certifi roots on Python installations without a system
+        # CA bundle, and honors explicit SSL_CERT_FILE/DIR and proxy settings.
+        # Keep verification enabled; never retry with an unverified connection.
+        try:
+            client = httpx.AsyncClient(
+                timeout=timeout, follow_redirects=False, trust_env=True)
+        except OSError as error:
+            # Fail closed if HTTPX cannot load the configured trust store.
+            import ssl
+            raise ssl.SSLError(
+                'Cannot load catalog CA certificates') from error
+        except (ValueError, httpx.InvalidURL) as error:
+            raise httpx.ProxyError('Invalid proxy configuration') from error
+        async with client:
+            async with client.stream(
+                    'GET',
+                    SOURCE,
+                    headers={
+                        'User-Agent': 'MS-Agent-model-catalog/1.0',
+                        'Accept': 'application/json',
+                        'Accept-Encoding': 'gzip'
+                    }) as response:
+                response.raise_for_status()
+                if response.status_code != 200 or str(response.url) != SOURCE:
+                    raise ValueError('Unexpected models.dev response')
+                wire = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(wire) + len(chunk) > MAX_SNAPSHOT_BYTES:
+                        raise ValueError(
+                            'Compressed catalog exceeds size limit')
+                    wire.extend(chunk)
+                return wire, response.headers.get('Content-Encoding',
+                                                  '').strip().lower()
+
+    # HTTPX read timeouts apply per chunk, so also enforce a total deadline.
+    wire, encoding = await asyncio.wait_for(fetch(), timeout=timeout)
     if encoding == 'gzip':
-        with gzip.GzipFile(fileobj=io.BytesIO(wire)) as stream:
-            raw = stream.read(MAX_SNAPSHOT_BYTES + 1)
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(wire)) as stream:
+                raw = stream.read(MAX_SNAPSHOT_BYTES + 1)
+        except (OSError, EOFError, zlib.error) as error:
+            raise ValueError('Invalid compressed catalog') from error
     elif encoding in ('', 'identity'):
         raw = bytes(wire)
     else:

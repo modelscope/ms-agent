@@ -224,6 +224,67 @@ def test_readiness_rejects_html_masquerading_as_css(monkeypatch):
         thread.join()
 
 
+@pytest.mark.parametrize("body, ok", [
+    (b'<link href="/style.css">login', False),
+    (b'<span data-ms-agent-ready="true"></span>', False),
+    (b'<link href="/style.css"><span data-ms-agent-ready="true"></span>', True),
+])
+def test_page_probe_requires_rendered_marker_and_stylesheet(monkeypatch, body, ok):
+    from email.message import Message
+    from io import BytesIO
+
+    url = "http://127.0.0.1:8000/__ms_agent_ready"
+
+    def open_probe(request, timeout):
+        assert 0 < timeout <= 0.5
+        assert request.get_header("Cookie") == "fixture"
+        response = BytesIO(body)
+        response.status = 200
+        response.headers = Message()
+        response.headers["Content-Type"] = "text/html; charset=utf-8"
+        return response
+
+    monkeypatch.setattr(launcher._LOOPBACK_OPENER, "open", open_probe)
+
+    def probe():
+        launcher._wait_for_http(url, [], time.monotonic() + 0.5, kind="page",
+                                expected="/style.css", headers={"Cookie": "fixture"})
+
+    if ok:
+        probe()
+    else:
+        with pytest.raises(launcher.LaunchError, match="unexpected page response"):
+            probe()
+
+
+def test_page_probe_never_follows_a_redirect_to_the_workspace():
+    requests = []
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(302 if self.path != "/" else 200)
+            self.send_header("Location", "/")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Redirect) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with pytest.raises(launcher.LaunchError, match="302"):
+                launcher._wait_for_http(
+                    f"http://127.0.0.1:{server.server_port}/__ms_agent_ready",
+                    [], time.monotonic() + 0.2, kind="page", expected="/style.css",
+                )
+        finally:
+            server.shutdown()
+            thread.join()
+    assert requests and "/" not in requests
+
+
 def test_child_failure_is_not_reported_as_readiness_timeout():
     child = subprocess.Popen([sys.executable, "-c", "raise SystemExit(7)"])
     child.wait(timeout=5)

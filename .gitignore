@@ -30,7 +30,10 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
-*output*
+# Generated data directories, not source files such as output_handler.py.
+output/
+outputs/
+output_video/
 /package
 /temp
 **/tmp/

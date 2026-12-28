@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import ssl
 import tempfile
 import threading
 import time
@@ -95,6 +96,40 @@ def status() -> dict:
 
 async def download(timeout: float = 8) -> bytes:
     return await catalog.download(timeout)
+
+
+def _failure(error: Exception) -> dict:
+    """Expose actionable categories without leaking URLs or proxy credentials."""
+    import httpx
+
+    cause = error
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, ssl.SSLError):
+            code = 'certificate'
+            break
+        cause = cause.__cause__ or cause.__context__
+    else:
+        timeout_types = (TimeoutError, asyncio.TimeoutError,
+                         httpx.TimeoutException)
+        if isinstance(error, timeout_types):
+            code = 'timeout'
+        elif isinstance(error, httpx.HTTPStatusError):
+            code = 'http'
+        elif isinstance(error, httpx.RequestError):
+            code = 'network'
+        elif isinstance(error, OSError):
+            code = 'storage'
+        elif isinstance(error, (ValueError, TypeError, RecursionError)):
+            code = 'invalid_data'
+        else:
+            code = 'unknown'
+    return {
+        'result': 'failed',
+        'error_type': type(error).__name__,
+        'error_code': code
+    }
 
 
 def _cache_versions(root: Path, current: str,
@@ -223,10 +258,7 @@ async def update(*, force: bool = False, timeout: float = 8) -> dict:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                result = {
-                    'result': 'failed',
-                    'error_type': type(error).__name__
-                }
+                result = _failure(error)
             atomic_write_json(
                 cache_dir() / 'state.json',
                 dict(result, checked_at=time.time()),
@@ -235,7 +267,7 @@ async def update(*, force: bool = False, timeout: float = 8) -> dict:
     except TimeoutError:
         return {'result': 'busy'}
     except OSError as error:
-        return {'result': 'failed', 'error_type': type(error).__name__}
+        return _failure(error)
     finally:
         _UPDATE_LOCK.release()
 

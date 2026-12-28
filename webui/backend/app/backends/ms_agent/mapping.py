@@ -94,12 +94,13 @@ def project_to_schema(project) -> ProjectSchema:
     )
 
 
-def session_to_schema(session) -> SessionSchema:
+def session_to_schema(session, *, meta: dict | None = None) -> SessionSchema:
     from app.backends.ms_agent.config import restored_effort
     from app.backends.ms_agent.session_models import selection
 
-    key = selection(session)
-    meta = sidecar.get("sessions", session.id, {}) or {}
+    if meta is None:
+        meta = sidecar.get("sessions", session.id, {}) or {}
+    key = selection(session, legacy=meta)
     return SessionSchema(
         id=session.id,
         title=session.name,
