@@ -67,7 +67,7 @@ function ResultIcon({ children }: { children: ReactNode }) {
 }
 
 export function CompactionStatus({ meta }: { meta: Record<string, unknown> }) {
-  const { t: { context } } = useT()
+  const { t: { context, decisionMode } } = useT()
   const { host, stopping } = useContext(ProgressTarget)
   const status = meta.status
   const entering = useEntrance(status === 'blocked' ? meta.started_at_ms : undefined)
@@ -80,8 +80,12 @@ export function CompactionStatus({ meta }: { meta: Record<string, unknown> }) {
   const reason = meta.reason === 'fixed_context' || meta.reason === 'disabled' || meta.reason === 'summary_overflow'
     ? meta.reason : blocked ? 'window_exceeded' : 'summary_failed'
   const detail = blocked && meta.trigger === 'manual' ? context.reason.manual_blocked : context.reason[reason]
+  const strategy = meta.strategy === 'decision_selection' ? decisionMode.selectedEvidence
+    : meta.strategy === 'llm_summary' ? decisionMode.goalSummary : undefined
   const title = cancelled ? context.status.cancelled
-    : meta.memory_status === 'failed' ? context.memoryFailed : context.status.completed
+    : meta.memory_status === 'failed' ? context.memoryFailed : (strategy ?? context.status.completed)
+  const estimate = strategy && !cancelled && typeof meta.before_tokens === 'number' && typeof meta.after_tokens === 'number'
+    ? decisionMode.estimate.replace('{before}', String(meta.before_tokens)).replace('{after}', String(meta.after_tokens)) : null
 
   return (
     <div role="status" className="msa-compact-result flex w-full items-center gap-1.5 text-sm leading-5 text-msa-text-3">
@@ -107,7 +111,9 @@ export function CompactionStatus({ meta }: { meta: Record<string, unknown> }) {
                 ? <InterruptedIcon aria-hidden="true" className="size-5" />
                 : <CompactIcon aria-hidden="true" className="size-4" />}
             </ResultIcon>
-            <span className={cancelled ? undefined : 'text-center'}>{title}</span>
+            <span className={cancelled ? undefined : 'text-center'}>{title}
+              {estimate && <span className="ml-2 inline-block whitespace-nowrap text-xs tabular-nums">{estimate}</span>}
+            </span>
           </span>
           {!cancelled && <span aria-hidden="true" className="ml-1.5 h-px min-w-4 flex-1 bg-msa-line-1" />}
         </>

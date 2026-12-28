@@ -2712,6 +2712,7 @@ class LLMAgent(Agent):
                 if self._event_sink is not None:
                     self._event_sink.emit(
                         ContextCompacted(
+                            strategy=events[-1].get('strategy', ''),
                             before_tokens=operation['before_tokens'],
                             after_tokens=operation['after_tokens'],
                             operation_id=operation['id'],

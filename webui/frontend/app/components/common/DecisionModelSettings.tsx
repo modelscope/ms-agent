@@ -1,5 +1,6 @@
 import { App, Button, Input, Select } from 'antd'
 import { useState } from 'react'
+import { Link } from 'react-router'
 import { MsaSwitch } from '~/components/common/MsaSwitch'
 import { api } from '~/lib/api'
 import { useT } from '~/lib/i18n'
@@ -41,12 +42,12 @@ export function DecisionModelSettings({ settings }: { settings: AgentSettings })
         setLatency(result.elapsed_ms)
         return
       }
-      await api.putAgentSettings({
-        decision_provider_id: provider,
-        decision_protocol: protocol,
-        decision_model: model.trim(),
-        decision_tools_enabled: values.decision_tools_enabled ?? false
-      })
+      // Keep independent changes made in a second settings tab. The server
+      // resolves omitted fields from its current profile.
+      const changes = { ...draft }
+      if (model.trim() !== settings.decision_model) changes.decision_model = model.trim()
+      if (!settings.decision_provider_id) changes.decision_provider_id = provider
+      await api.putAgentSettings(changes)
       void message.success(labels.saved)
       await refresh()
       setDraft({})
@@ -59,6 +60,7 @@ export function DecisionModelSettings({ settings }: { settings: AgentSettings })
       <h2 className="text-base font-semibold text-msa-text-1">{labels.settingsTitle}</h2>
       <p className="mt-1 text-sm text-msa-text-3">{labels.settingsDescription}</p>
     </div>
+    {!enabled.length && <Link to="/settings/models" className="text-sm text-msa-text-brand1">{labels.noProviders}</Link>}
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       <label className="flex min-w-0 flex-col gap-1.5 text-sm text-msa-text-2">
         {labels.provider}
@@ -93,7 +95,7 @@ export function DecisionModelSettings({ settings }: { settings: AgentSettings })
         ariaLabel={labels.semanticTools} onChange={value => patch({ decision_tools_enabled: value })} />
     </div>
     <div className="flex flex-wrap items-center gap-3">
-      <Button type="primary" disabled={!ready || pending === 'test'} loading={pending === 'save'}
+      <Button type="primary" disabled={!ready || !Object.keys(draft).length || pending === 'test'} loading={pending === 'save'}
         onClick={() => { void submit('save').catch(() => {}) }}>{labels.save}</Button>
       <Button disabled={!ready || pending === 'save'} loading={pending === 'test'}
         onClick={() => { void submit('test').catch(() => {}) }}>{labels.test}</Button>

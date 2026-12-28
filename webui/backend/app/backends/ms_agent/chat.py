@@ -416,7 +416,7 @@ def is_placeholder_content(row: dict) -> bool:
 # MCP" instead of "call tool" (meta.source below).
 _BUILTIN_SERVERS = {
     "todo_list", "task_control", "file_system", "skills", "code_executor",
-    "web_search", "unified_memory", "agent_tools",
+    "web_search", "unified_memory", "agent_tools", "semantic", "context",
 }
 
 
@@ -570,6 +570,8 @@ def _context_compaction_meta(payload: dict) -> dict | None:
     if payload.get("error") or payload.get("is_error") or payload.get("success") is False:
         return None
     meta: dict = {"kind": "context_compaction"}
+    if payload.get("strategy") in ("decision_selection", "llm_summary"):
+        meta["strategy"] = payload["strategy"]
     before = payload.get("before_tokens", payload.get("tokens_before"))
     after = payload.get("after_tokens", payload.get("tokens_after"))
     if type(before) is int and before > 0 and type(after) is int and after >= 0:

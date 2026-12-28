@@ -280,6 +280,7 @@ class ContextCompacted(AgentEvent):
     operation_id: str = ''
     trigger: str = 'auto'
     memory_status: str = 'skipped'
+    strategy: str = ''
 
 
 @dataclass(frozen=True)

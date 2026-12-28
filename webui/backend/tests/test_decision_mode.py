@@ -197,3 +197,27 @@ def test_protocol_is_explicit_and_frozen(client, protocol):
     assert manager.get(sid).execution_profile['protocol'] == protocol
     assert client.post('/api/agent-settings/decision/test', json={
         'provider': 'fixture', 'model': 'bad', 'protocol': 'chat'}).status_code == 422
+
+
+@pytest.mark.parametrize("strategy", ["decision_selection", "llm_summary", "summary_compactor", "other"])
+def test_live_and_replayed_compaction_explain_only_recognized_decision_paths(strategy):
+    from app.backends.ms_agent.chat import _TurnMapper, _context_compaction_meta
+    live = _TurnMapper().map({
+        "type": "context_compacted", "before_tokens": 14000,
+        "after_tokens": 6000, "strategy": strategy,
+    })[0].meta
+    logged = _context_compaction_meta({
+        "_type": "compaction_event", "tokens_before": 14000,
+        "tokens_after": 6000, "strategy": strategy,
+    })
+    assert logged == live
+    assert live.get("strategy") == (strategy if strategy in ("decision_selection", "llm_summary") else None)
+
+
+@pytest.mark.parametrize("name, source", [
+    ("semantic---select_materials", "tool"), ("semantic---semantic_find", "tool"),
+    ("context---context_read", "tool"), ("vendor---select_materials", "mcp"),
+])
+def test_semantic_tool_authorization_identifies_the_right_source(name, source):
+    from app.backends.ms_agent.chat import _tool_source
+    assert _tool_source(name) == source
