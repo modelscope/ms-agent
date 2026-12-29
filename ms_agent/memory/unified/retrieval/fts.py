@@ -115,22 +115,23 @@ class FTSRetriever:
 
     def index_session(self, session_key: str, messages: List[Dict]) -> int:
         """(Re-)index all messages from a session JSONL file."""
-        conn = self._get_conn()
-        conn.execute('DELETE FROM session_messages WHERE session_key = ?',
-                     (session_key, ))
         count = 0
-        for msg in messages:
-            if msg.get('_type') == 'metadata':
-                continue
-            role = msg.get('role', '')
-            content = msg.get('content', '')
-            if not content or not isinstance(content, str):
-                continue
-            conn.execute(
-                'INSERT INTO session_messages (content, session_key, role) '
-                'VALUES (?, ?, ?)', (content, session_key, role))
-            count += 1
-        conn.commit()
+        # Roll back the deletion and the FTS triggers together if any
+        # replacement row fails, before another session uses the connection.
+        with self._get_conn() as conn:
+            conn.execute('DELETE FROM session_messages WHERE session_key = ?',
+                         (session_key, ))
+            for msg in messages:
+                if msg.get('_type') == 'metadata':
+                    continue
+                role = msg.get('role', '')
+                content = msg.get('content', '')
+                if not content or not isinstance(content, str):
+                    continue
+                conn.execute(
+                    'INSERT INTO session_messages (content, session_key, role) '
+                    'VALUES (?, ?, ?)', (content, session_key, role))
+                count += 1
         return count
 
     def index_sessions_dir(self) -> int:
