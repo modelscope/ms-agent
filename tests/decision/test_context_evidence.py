@@ -10,7 +10,7 @@ from ms_agent.agent.llm_agent import LLMAgent
 from ms_agent.decision.evidence import evidence
 from ms_agent.session.context_assembler import ContextAssembler
 from ms_agent.session.strategies.decision_compactor import (
-    DecisionContextCompactor, count_tokens)
+    DecisionContextCompactor, count_tokens, valid_protocol)
 from ms_agent.tools.context_read import ContextReadTool
 from test_decision import Judge, Summarizer, log_fixture
 
@@ -194,4 +194,116 @@ def test_summary_preserves_an_addressable_original_only_after_screening(tmp_path
         assert json.loads(result)['content'] == source['content']
         assert count_tokens(visible) < size
         assert 'withdrawn' not in json.dumps(event)
+    asyncio.run(run())
+
+
+def _lookup_log(tmp_path, goal, *, duplicate=False):
+    log = many_results(tmp_path, stop=5)
+    for i in range(5, 12):
+        log.append({
+            'role': 'assistant', 'content': '',
+            'tool_calls': [{'id': f't{i}', 'tool_name': 'read', 'arguments': '{}'}],
+        })
+        body = 'ticket,owner,units\n' + ''.join(
+            f'{i * 2000 + j},worker-{i},{j}\n' for j in range(1200))
+        if duplicate and i == 7:
+            body += '10042,conflict,700\n'
+        log.append({'role': 'tool', 'content': body, 'tool_call_id': f't{i}'})
+    log.append({'role': 'user', 'content': goal})
+    return log
+
+
+class LookupJudge(Judge):
+
+    async def decide(self, request, **kwargs):
+        self.p = int('sufficient' in request.questions)
+        return await super().decide(request, **kwargs)
+
+
+def test_archive_lookup_keeps_offsets_recent_results_and_recovery(tmp_path):
+    async def run():
+        log = _lookup_log(tmp_path, 'Check units for tickets 10042 and 16123.')
+        judge = LookupJudge()
+        summary, assembler = assemble(log, judge)
+        originals = {r['tool_call_id']: r for r in log.records() if r.get('role') == 'tool'}
+        await assembler.aassemble()
+        visible = log.get_visible_messages()
+        assert valid_protocol(visible) and not summary.calls
+        assert len(judge.calls) == 2
+        assert 'worker-5' not in json.dumps(judge.calls[0].state)
+        assert 'worker-11' not in json.dumps(judge.calls[1].state)
+        saved = {r['tool_call_id']: r for r in visible if r.get('role') == 'tool'}
+        assert saved['t10']['content'] == originals['t10']['content']
+        assert saved['t11']['content'] == originals['t11']['content']
+        view = saved['t5']['content']
+        assert '10042,worker-5,42' in view and '10043,' not in view
+        assert '16123,worker-8,123' in saved['t8']['content']
+        data = json.loads(view.split('\n', 1)[1])
+        assert data['fields'][0]['units'] == '42'
+        offset, line = data['offset_and_text'][-1]
+        assert originals['t5']['content'].startswith(line, offset)
+        ref = f"ctx:{originals['t5']['seq']}:t5"
+        assert ref in view
+        page = await ContextReadTool(OmegaConf.create({}), log).call_tool(
+            'context', tool_name='context_read',
+            tool_args={'ref': ref, 'offset': offset, 'limit': 100})
+        assert '10043,worker-5,43' in json.loads(page)['content']
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('goal,duplicate', [
+    ('Average units across the archive including 10042.', False),
+    ('Look up 10042 and 99999.', False),
+    ('Look up 10042.', True),
+    ('Find all call sites referencing ID 10042.', False),
+])
+def test_uncertain_keys_use_original_screening(tmp_path, goal, duplicate):
+    async def run():
+        log = _lookup_log(tmp_path, goal, duplicate=duplicate)
+        judge = LookupJudge()
+        _, assembler = assemble(log, judge)
+        await assembler.aassemble()
+        assert judge.calls and all('outputs' in r.state for r in judge.calls)
+        assert valid_protocol(log.get_visible_messages())
+
+    asyncio.run(run())
+
+
+def test_archive_lookup_rejection_shares_normal_request_cap(tmp_path):
+    async def run():
+        log = _lookup_log(tmp_path, 'Show units for 10042 and 16123.')
+        judge = Judge(p=0)
+        _, assembler = assemble(log, judge, max_decision_requests=3)
+        await assembler.aassemble()
+        assert len(judge.calls) == 3
+        assert 'outputs' in judge.calls[-1].state
+        assert not any('offset_and_text' in r.get('content', '')
+                       for r in log.get_visible_messages())
+
+    asyncio.run(run())
+
+
+def test_symbol_lookup_preserves_the_definition_and_following_notes(tmp_path):
+    async def run():
+        log = log_fixture(tmp_path, size=25000)
+        note = 'class Config.DEFAULT_TIMEOUT\n\n    Default is 42 seconds.'
+        for i in range(5):
+            log.append({
+                'role': 'assistant', 'content': '',
+                'tool_calls': [{'id': f'd{i}', 'tool_name': 'read', 'arguments': '{}'}],
+            })
+            body = 'unrelated text\n' * 1000
+            if i == 1:
+                body += note
+            log.append({'role': 'tool', 'content': body, 'tool_call_id': f'd{i}'})
+        log.append({'role': 'user', 'content': 'What does Config.DEFAULT_TIMEOUT default to?'})
+        _, assembler = assemble(log, LookupJudge())
+        await assembler.aassemble()
+        result = next(r for r in log.get_visible_messages()
+                      if r.get('tool_call_id') == 'd1')
+        assert result['decision_preview']
+        data = json.loads(result['content'].split('\n', 1)[1])
+        assert any(note in span for _, span in data['offset_and_text'])
+
     asyncio.run(run())

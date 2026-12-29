@@ -146,13 +146,18 @@ The result is `supported`, `contradicted`, or `review`. Treat obscured, loading 
 
 The budget covers visible messages, tool definitions, reasoning fields and estimated image input. Without a reliable tokenizer, a conservative estimate is used and checked again before main-model generation. Below the trigger, no decision request is made.
 
-The trigger ratio uses the full context window. Compression starts at the earliest of that threshold, the session threshold and the hard input limit after the output reserve. With an 18,000-token window, 4,096 reserved for output and both ratios at 85%, the trigger is 13,904 tokens.
+The trigger ratio uses the full context window. Compression starts at the earliest of that threshold, the session threshold and the hard input limit after the output reserve. With a 256,000-token window, 4,096 reserved for output and both ratios at 85%, the trigger is 217,600 tokens.
 
 - Preserve system instructions, user requirements, the latest two complete tool groups, unresolved explicit failures, images and signed messages.
-- Evaluate the complete contents of other tool outputs. Replace an output with a short preview and source reference only when its full-content retention score is at most 0.05.
+- For a new request that looks up specific IDs or code symbols in a large collection of previous tool results, first consider the excerpts described below.
+- Regular screening evaluates the complete contents of other tool outputs. Replace an output with a short preview and source reference only when its full-content retention score is at most 0.05.
 - If that candidate meets the target budget, commit it without summarization.
 - Keep outputs without valid decisions intact. If the resulting window is still too large, summarize the original material with the current task objective as a separate data field. The default budget allows up to four summary calls.
 - Commit one transaction only when the candidate reduces context, preserves valid tool exchanges and still matches its source revision. If protected input cannot fit the hard limit, stop explicitly instead of repeatedly compressing the same snapshot or discarding required evidence.
+
+**Looking up specific historical records.** Suppose a previous turn collected several reports and the user now wants the quantities for records 10042 and 16123. MS-Agent searches the first column locally and keeps matching rows, character offsets and source references. For simple CSV records it also labels values with column names. Code symbol lookups retain nearby text. The agent can use `context_read` to retrieve other details later.
+
+The excerpt check runs only before the first tool call of a new request, with at least 100,000 characters of replaceable historical output and a projected context within 65% of the target budget. The decision model first judges the scope of the task alone, then checks the excerpts for sufficient evidence. Both calls share the existing screening request and timeout budgets. Missing required IDs, duplicate numeric keys, cross-record analysis or uncertainty lead back to regular screening or summarization. Excerpts can omit information and cannot establish completeness for aggregate calculations or exhaustive searches.
 
 When the budget permits, previews of repetitive numeric logs list every line outside the dominant pattern first, followed by its first and last samples. They include line numbers and character offsets. The folded rows match the samples except for digits. For example, a correction between hundreds of heartbeat records can stay visible. Read the original to verify an individual measurement, compute counts or check completeness.
 

@@ -11,6 +11,7 @@ from ms_agent.decision.batch import DecisionBatchRunner
 from ms_agent.decision.evidence import call_parts, digest, evidence, text
 from ms_agent.decision.excerpts import (original_page, repetitive_excerpt,
                                         source_lines)
+from ms_agent.decision.lookup import lookup_view, verify_lookup
 from ms_agent.decision.types import DecisionError, DecisionRequest
 from ms_agent.llm import token_budget
 from ms_agent.llm.context_budget import compression_trigger
@@ -304,6 +305,29 @@ class DecisionContextCompactor:
 
     async def _select(self, visible, chunks, protected, snapshot, target,
                       extra, originals, pages, selected):
+        # A fresh question can turn a large, journaled archive into a few
+        # specific lookups. Check this cheaper candidate before sending full
+        # outputs to the judge. Leave room for normal screening on abstention.
+        cap = self.options['max_decision_requests']
+        if self.log and not pages and cap >= 3:
+            proposal = lookup_view(chunks, protected, snapshot, originals)
+            if proposal:
+                previews, request = proposal
+                candidate = deepcopy(visible)
+                invalidate_usage(candidate)
+                for row in candidate:
+                    seq = source_seq(row)
+                    if row.get('role') == 'tool' and seq in previews:
+                        row.update(content=previews[seq], origin_seq=seq,
+                                   decision_preview=True)
+                if count_tokens(candidate, extra) <= target * .65:
+                    accepted, used = await verify_lookup(
+                        self.client, request,
+                        self.options['decision_timeout_seconds'], self.emit)
+                    cap -= used
+                    if accepted:
+                        return candidate
+
         entries, previews = [], {}
         for i, group in enumerate(chunks):
             if i in protected:
@@ -355,7 +379,6 @@ class DecisionContextCompactor:
         # document bundle the extra input then grows quadratically. Isolate
         # large outputs and cap concurrent requests. Respect explicit older
         # request limits by using small groups instead of ignoring that limit.
-        cap = self.options['max_decision_requests']
         per_call = (len(entries) + cap - 1) // cap
         if len(entries) == 2:
             per_call = 2
