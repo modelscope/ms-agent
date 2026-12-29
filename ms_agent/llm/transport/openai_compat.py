@@ -30,7 +30,8 @@ from ms_agent.llm.credentials import normalize_openai_base_url
 from ms_agent.llm.io import (OwnedResponse, create_owned_response,
                              interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
-                                   create_with_thinking_fallback)
+                                   create_with_thinking_fallback,
+                                   deepseek_tool_messages, endpoint_family)
 from ms_agent.llm.transport.base import Transport
 from ms_agent.llm.utils import Message, Tool, ToolCall, normalize_finish_reason
 from ms_agent.llm.vision import create_with_vision_fallback
@@ -183,8 +184,11 @@ class OpenAICompatTransport(Transport):
             } for tool in tools]
         return None
 
-    def _format_input_message(self,
-                              messages: List[Message]) -> List[Dict[str, Any]]:
+    def _format_input_message(
+            self,
+            messages: List[Message],
+            *,
+            replay_reasoning: bool = False) -> List[Dict[str, Any]]:
         add_cache_control = self._prefix_cache_provider is not None
 
         cache_indice = None
@@ -269,6 +273,10 @@ class OpenAICompatTransport(Transport):
                     else:
                         formatted_message[key] = value
             formatted_message['content'] = content
+            reasoning = message.get('reasoning_content')
+            if (replay_reasoning and reasoning
+                    and formatted_message.get('role') == 'assistant'):
+                formatted_message['reasoning_content'] = reasoning
 
             # A tool-call-only assistant turn has no text: send the canonical
             # ``content: null`` (not an empty string) so gateways that validate
@@ -467,7 +475,6 @@ class OpenAICompatTransport(Transport):
                   messages: List[Message],
                   tools: Optional[List[Dict]] = None,
                   **kwargs) -> Any:
-        messages = self._format_input_message(messages)
         is_streaming = kwargs.get('stream', False)
         stream_options_config = self.args.get('stream_options', {})
         if is_streaming and stream_options_config.get('include_usage', True):
@@ -476,11 +483,20 @@ class OpenAICompatTransport(Transport):
         # differently, so lower it here — as late as possible, when the base_url
         # that decides the spelling is known. Thinking is also per-model and a
         # refusal is a hard 400. Both live in llm/thinking.py.
+        base_url = str(getattr(self.client, 'base_url', ''))
+        provider_id = getattr(self, 'provider_id', '')
         kwargs = apply_effort(
             kwargs,
-            base_url=str(getattr(self.client, 'base_url', '')),
-            provider_id=getattr(self, 'provider_id', ''),
+            base_url=base_url,
+            provider_id=provider_id,
             model=self.model)
+        deepseek_tools = tools and endpoint_family(
+            base_url, provider_id=provider_id) == 'deepseek'
+        if deepseek_tools:
+            messages = self._format_input_message(
+                messages, replay_reasoning=True)
+        else:
+            messages = self._format_input_message(messages)
 
         # Images are the other per-model hard-400: a text-only model rejects the
         # whole request rather than ignoring the image blocks, which would make
@@ -494,6 +510,8 @@ class OpenAICompatTransport(Transport):
             if isinstance(m, dict))
 
         def create(messages, **params):
+            if deepseek_tools:
+                messages = deepseek_tool_messages(messages, params)
             resource = self.client.chat.completions
             result = (
                 resource.create(

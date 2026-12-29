@@ -177,12 +177,13 @@ def _controls(body):
     return {k: v for k, v in body.items() if k in T.THINKING_PARAM_KEYS}
 
 
-def _engine(protocol, legacy, provider='provider', model='m', fail_first=False):
+def _engine(protocol, legacy, provider='provider', model='m', first_error=None):
     """Real vendor SDK serialization against an in-process HTTP mock only."""
     import anthropic
     import openai
     from ms_agent.llm.transport.http_client import httpx_for_sdk
     from ms_agent.llm.anthropic_llm import Anthropic
+    from ms_agent.llm.deepseek_llm import DeepSeek
     from ms_agent.llm.openai_llm import OpenAI
     from ms_agent.llm.transport.anthropic_messages import AnthropicMessagesTransport
     from ms_agent.llm.transport.openai_compat import OpenAICompatTransport
@@ -192,10 +193,10 @@ def _engine(protocol, legacy, provider='provider', model='m', fail_first=False):
 
     def send(request):
         calls.append(json.loads(request.content))
-        if fail_first and len(calls) == 1:
+        if first_error and len(calls) == 1:
             return httpx.Response(400, json={'error': {
                 'type': 'invalid_request_error',
-                'message': 'unsupported output_config.effort'}})
+                'message': first_error}})
         if request.url.path.endswith('/responses'):
             return httpx.Response(200, json={
                 'id': 'resp-1', 'object': 'response', 'created_at': 1,
@@ -221,6 +222,8 @@ def _engine(protocol, legacy, provider='provider', model='m', fail_first=False):
                                      http_client=http_client)
     else:
         cls = OpenAI if legacy else OpenAICompatTransport
+        if legacy and provider == 'deepseek':
+            cls = DeepSeek
         client = openai.OpenAI(api_key='test', base_url='https://proxy.test/v1',
                                http_client=http_client)
     llm = cls.__new__(cls)
@@ -235,9 +238,64 @@ def _engine(protocol, legacy, provider='provider', model='m', fail_first=False):
     llm.continue_gen_mode = None
     llm._continue_flag = 'partial'
     llm._active_stream = None
-    llm._format_input_message = lambda messages: [
-        {'role': message.role, 'content': message.content} for message in messages]
+    if protocol == 'anthropic':
+        llm._format_input_message = lambda messages: [
+            {'role': message.role, 'content': message.content} for message in messages]
+    else:
+        llm._prefix_cache_enabled = False
+        llm._prefix_cache_provider = None
     return llm, calls
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('provider,with_tools,options,replay', [
+    ('deepseek', True, {}, True),
+    ('deepseek', False, {}, False),
+    ('deepseek', True, {'extra_body': {'thinking': {'type': 'disabled'}}}, False),
+    ('openai', True, {}, False),
+])
+def test_deepseek_replays_assistant_reasoning_with_tools(catalog, legacy, provider,
+                                                         with_tools, options, replay):
+    llm, calls = _engine('openai', legacy, provider)
+    messages = [
+        Message(role='assistant', content='hello', reasoning_content='earlier'),
+        Message(role='user', content='check', reasoning_content='ignored'),
+        Message(role='assistant', reasoning_content=' plan\n', tool_calls=[
+            dict(id='c1', type='function', tool_name='check', arguments='{}')]),
+        Message(role='tool', tool_call_id='c1', content='ok', reasoning_content='ignored'),
+    ]
+    tools = [dict(tool_name='check', description='Check', parameters={'type': 'object'})]
+    try:
+        llm.generate(messages, tools=tools if with_tools else None, **options)
+    finally:
+        llm.client.close()
+    sent = calls[0]['messages']
+    expected = ['earlier', ' plan\n'] if replay else []
+    assert [m['reasoning_content'] for m in sent if 'reasoning_content' in m] == expected
+    assert sent[2]['content'] is None
+    assert sent[2]['tool_calls'][0]['id'] == sent[3]['tool_call_id'] == 'c1'
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+@pytest.mark.parametrize('mode,error,expected', [
+    ('enabled', 'unsupported thinking', ['plan', None, None]),
+    ('disabled', 'thinking is mandatory', [None, 'plan', 'plan']),
+])
+def test_deepseek_replay_tracks_thinking_retry_and_cache(
+        catalog, monkeypatch, legacy, mode, error, expected):
+    monkeypatch.setattr(T, 'MODELS_REFUSING_THINKING', set())
+    monkeypatch.setattr(T, 'MODELS_REQUIRING_THINKING', set())
+    llm, calls = _engine('openai', legacy, 'deepseek', first_error=error)
+    history = [Message(role='assistant', content='hello', reasoning_content='plan'),
+               Message(role='user', content='check')]
+    tools = [dict(tool_name='check', description='Check', parameters={'type': 'object'})]
+    try:
+        for _ in range(2):  # 400 and retry, then the cached decision
+            llm.generate(history, tools=tools, extra_body={'thinking': {'type': mode}})
+    finally:
+        llm.client.close()
+    assert [c['messages'][0].get('reasoning_content') for c in calls] == expected
+    assert history[0].reasoning_content == 'plan'
 
 
 @pytest.mark.parametrize('legacy', [False, True])
@@ -493,7 +551,8 @@ def test_legacy_responses_request_preserves_raw_and_no_opinion(catalog):
 @pytest.mark.parametrize('legacy', [False, True])
 def test_anthropic_real_sdk_400_retry_uses_native_disabled(catalog, legacy):
     catalog[0]['anthropic', 'm'] = _meta([_effort('low', 'high')])
-    llm, calls = _engine('anthropic', legacy, 'anthropic', fail_first=True)
+    llm, calls = _engine('anthropic', legacy, 'anthropic',
+                         first_error='unsupported output_config.effort')
     T.MODELS_REFUSING_THINKING.clear()
     try:
         llm.generate([Message(role='user', content='hello')], reasoning_effort='high')

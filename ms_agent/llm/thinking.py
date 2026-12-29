@@ -891,6 +891,23 @@ def asks_to_disable(kwargs: Dict[str, Any]) -> bool:
     return kwargs.get(EFFORT_KEY) in ('none', 'off')
 
 
+def deepseek_tool_messages(messages: list, kwargs: Dict[str, Any]) -> list:
+    """DeepSeek needs all assistant reasoning on thinking tool requests.
+
+    Check each attempt, since a thinking retry can change the mode. Keep
+    the original messages intact for a later thinking or vision retry.
+    """
+    if not asks_to_disable(kwargs):
+        return messages
+    cleaned = []
+    for message in messages:
+        if 'reasoning_content' in message:
+            message = dict(message)
+            message.pop('reasoning_content')
+        cleaned.append(message)
+    return cleaned
+
+
 def strip_thinking(kwargs: Dict[str, Any]) -> Dict[str, Any]:
     """``kwargs`` with every thinking parameter REMOVED, saying nothing at all.
 

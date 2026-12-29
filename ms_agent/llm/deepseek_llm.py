@@ -7,7 +7,7 @@ from ms_agent.llm.utils import Message, Tool
 
 
 class DeepSeek(OpenAI):
-    input_msg = {'role', 'content', 'tool_calls', 'prefix'}
+    input_msg = {'role', 'content', 'tool_calls', 'tool_call_id', 'prefix'}
 
     def __init__(self, config: DictConfig):
         super().__init__(

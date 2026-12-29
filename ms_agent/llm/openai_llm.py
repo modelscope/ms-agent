@@ -17,7 +17,8 @@ from ms_agent.llm.cost import (merge_usage, normalize_usage, response_usage,
 from ms_agent.llm.io import (OwnedResponse, create_owned_response,
                              create_owned_stream, interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
-                                   create_with_thinking_fallback)
+                                   create_with_thinking_fallback,
+                                   deepseek_tool_messages, endpoint_family)
 from ms_agent.llm.transport.http_client import httpx_for_sdk
 from ms_agent.llm.utils import Message, Tool, ToolCall, normalize_finish_reason
 from ms_agent.llm.vision import create_with_vision_fallback
@@ -370,8 +371,6 @@ class OpenAI(LLM):
         Returns:
             Any: Raw output from the OpenAI chat completion API.
         """
-        messages = self._format_input_message(messages)
-
         is_streaming = kwargs.get('stream', False)
         stream_options_config = self.args.get('stream_options', {})
         # For streaming responses, we should request usage statistics by default,
@@ -379,11 +378,20 @@ class OpenAI(LLM):
         if is_streaming and stream_options_config.get('include_usage', True):
             kwargs.setdefault('stream_options', {})['include_usage'] = True
 
+        base_url = str(getattr(self.client, 'base_url', ''))
+        provider_id = getattr(self, 'provider_id', '')
         kwargs = apply_effort(
             kwargs,
-            base_url=str(getattr(self.client, 'base_url', '')),
-            provider_id=getattr(self, 'provider_id', ''),
+            base_url=base_url,
+            provider_id=provider_id,
             model=self.model)
+        deepseek_tools = tools and endpoint_family(
+            base_url, provider_id=provider_id) == 'deepseek'
+        if deepseek_tools:
+            messages = self._format_input_message(
+                messages, replay_reasoning=True)
+        else:
+            messages = self._format_input_message(messages)
 
         # Thinking is per-model and a refusal is a hard 400 (see llm/thinking.py).
         # Image content is a per-model hard 400 on text-only models; retry once
@@ -394,6 +402,8 @@ class OpenAI(LLM):
             if isinstance(m, dict))
 
         def create(messages, **params):
+            if deepseek_tools:
+                messages = deepseek_tool_messages(messages, params)
             resource = self.client.chat.completions
             if is_streaming:
                 return self._track_stream(
@@ -1158,12 +1168,16 @@ class OpenAI(LLM):
             # Provider error bodies may echo credentials or request data.
             raise RuntimeError('Responses API call failed')
 
-    def _format_input_message(self,
-                              messages: List[Message]) -> List[Dict[str, Any]]:
+    def _format_input_message(
+            self,
+            messages: List[Message],
+            *,
+            replay_reasoning: bool = False) -> List[Dict[str, Any]]:
         """Converts a list of Message objects into the format expected by the OpenAI API.
 
         Args:
             messages (`List[Message]`): List of Message objects.
+            replay_reasoning: Preserve assistant reasoning for DeepSeek tool requests.
 
         Returns:
             List[Dict[str, Any]]: List of dictionaries compatible with OpenAI's input format.
@@ -1253,6 +1267,10 @@ class OpenAI(LLM):
             # Always use the transformed content to support features like prefix caching
             # The content variable has been processed by _to_structured_content() if needed
             formatted_message['content'] = content
+            reasoning = message.get('reasoning_content')
+            if (replay_reasoning and reasoning
+                    and formatted_message.get('role') == 'assistant'):
+                formatted_message['reasoning_content'] = reasoning
 
             # A tool-call-only assistant turn has no text: send the canonical
             # ``content: null`` (not an empty string) so gateways that validate
