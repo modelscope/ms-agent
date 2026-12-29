@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional
 from ms_agent.config.env import Env
 from ms_agent.tools.search.arxiv import ArxivSearch
 from ms_agent.tools.search.exa import ExaSearch
+from ms_agent.tools.search.firecrawl import FirecrawlSearch
 from ms_agent.tools.search.search_base import SearchEngineType
 from ms_agent.tools.search.serpapi import SerpApiSearch
 from ms_agent.utils.logger import get_logger
@@ -22,8 +23,9 @@ def set_search_env_overrides(env_overrides: Optional[Dict[str, str]]) -> None:
 
     Expected keys (all optional):
       - 'EXA_API_KEY'
+      - 'FIRECRAWL_API_KEY'
       - 'SERPAPI_API_KEY'
-      - SEARCH_ENGINE_OVERRIDE_ENV (e.g. 'exa' / 'serpapi' / 'arxiv')
+      - SEARCH_ENGINE_OVERRIDE_ENV (e.g. 'exa' / 'firecrawl' / 'serpapi' / 'arxiv')
     """
     if not env_overrides:
         if hasattr(_search_env_local, 'overrides'):
@@ -134,6 +136,7 @@ def get_web_search_tool(config_file: str):
                        or (os.getenv(SEARCH_ENGINE_OVERRIDE_ENV, '')
                            or '')).strip().lower()
     if engine_override and engine_override in (SearchEngineType.EXA.value,
+                                               SearchEngineType.FIRECRAWL.value,
                                                SearchEngineType.SERPAPI.value,
                                                SearchEngineType.ARXIV.value):
         search_config['engine'] = engine_override
@@ -143,11 +146,16 @@ def get_web_search_tool(config_file: str):
     # Per-request API key overrides (thread-local) take precedence
     override_exa_key = local_env.get('EXA_API_KEY')
     override_serp_key = local_env.get('SERPAPI_API_KEY')
+    override_firecrawl_key = local_env.get('FIRECRAWL_API_KEY')
 
     if engine_name == SearchEngineType.EXA.value:
         return ExaSearch(
             api_key=override_exa_key or search_config.get(
                 'exa_api_key', os.getenv('EXA_API_KEY', None)))
+    elif engine_name == SearchEngineType.FIRECRAWL.value:
+        return FirecrawlSearch(
+            api_key=override_firecrawl_key or search_config.get(
+                'firecrawl_api_key', os.getenv('FIRECRAWL_API_KEY', None)))
     elif engine_name == SearchEngineType.SERPAPI.value:
         return SerpApiSearch(
             api_key=override_serp_key or search_config.get(

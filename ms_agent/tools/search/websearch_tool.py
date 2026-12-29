@@ -291,6 +291,9 @@ def get_search_engine_class(engine_type: str) -> Type[SearchEngine]:
     elif engine_type == 'tavily':
         from ms_agent.tools.search.tavily import TavilySearch
         return TavilySearch
+    elif engine_type == 'firecrawl':
+        from ms_agent.tools.search.firecrawl import FirecrawlSearch
+        return FirecrawlSearch
     else:
         logger.warning(
             f"Unknown search engine '{engine_type}', falling back to arxiv")
@@ -336,6 +339,12 @@ def get_search_engine(engine_type: str,
         from ms_agent.tools.search.tavily import TavilySearch
         return TavilySearch(
             api_key=api_key or os.getenv('TAVILY_API_KEY'),
+            request_timeout=float(kwargs.get('request_timeout', 120.0)),
+        )
+    elif engine_type == 'firecrawl':
+        from ms_agent.tools.search.firecrawl import FirecrawlSearch
+        return FirecrawlSearch(
+            api_key=api_key or os.getenv('FIRECRAWL_API_KEY'),
             request_timeout=float(kwargs.get('request_timeout', 120.0)),
         )
     else:
@@ -395,7 +404,7 @@ class WebSearchTool(ToolBase):
     SERVER_NAME = 'web_search'
 
     # Registry of supported search engines
-    SUPPORTED_ENGINES = ('exa', 'serpapi', 'arxiv', 'tavily')
+    SUPPORTED_ENGINES = ('exa', 'serpapi', 'arxiv', 'tavily', 'firecrawl')
 
     # Process-wide (class-level) usage tracking for summarization calls.
     # This is intentionally separate from LLMAgent usage totals.
@@ -511,6 +520,9 @@ class WebSearchTool(ToolBase):
             'tavily': (getattr(tool_cfg, 'tavily_api_key', None)
                        or os.getenv('TAVILY_API_KEY'))
             if tool_cfg else os.getenv('TAVILY_API_KEY'),
+            'firecrawl': (getattr(tool_cfg, 'firecrawl_api_key', None)
+                          or os.getenv('FIRECRAWL_API_KEY'))
+            if tool_cfg else os.getenv('FIRECRAWL_API_KEY'),
         }
 
         # Tavily search defaults from optional `tavily:` sub-block in YAML
@@ -531,6 +543,9 @@ class WebSearchTool(ToolBase):
 
         self._tavily_request_timeout = float(
             getattr(tool_cfg, 'tavily_request_timeout', 120.0)
+            or 120.0) if tool_cfg else 120.0
+        self._firecrawl_request_timeout = float(
+            getattr(tool_cfg, 'firecrawl_request_timeout', 120.0)
             or 120.0) if tool_cfg else 120.0
 
         # SerpApi provider (google, bing, baidu)
@@ -790,6 +805,11 @@ class WebSearchTool(ToolBase):
                     self._engines[engine_type] = engine_cls(
                         api_key=api_key,
                         request_timeout=self._tavily_request_timeout,
+                    )
+                elif engine_type == 'firecrawl':
+                    self._engines[engine_type] = engine_cls(
+                        api_key=api_key,
+                        request_timeout=self._firecrawl_request_timeout,
                     )
                 else:  # arxiv
                     self._engines[engine_type] = engine_cls()
@@ -1656,3 +1676,7 @@ class WebSearchTool(ToolBase):
     async def tavily_search(self, **kwargs) -> str:
         """Search using Tavily engine."""
         return await self._execute_search('tavily', kwargs)
+
+    async def firecrawl_search(self, **kwargs) -> str:
+        """Search using Firecrawl engine."""
+        return await self._execute_search('firecrawl', kwargs)
