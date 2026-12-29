@@ -7,12 +7,31 @@ read-modify-write still has to lock.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import tempfile
+import time
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Callable, TypeVar, Union
+
+_T = TypeVar('_T')
+
+
+def retry_file_access(operation: Callable[[], _T]) -> _T:
+    """Retry a single open or replace during brief Windows sharing conflicts."""
+    # Allow up to 255 ms of backoff, then surface a persistent failure.
+    for attempt in range(8):
+        try:
+            return operation()
+        except PermissionError as error:
+            # os.replace reports a Win32 error, but open may only set errno.
+            if os.name != 'nt' or error.errno != errno.EACCES or getattr(
+                    error, 'winerror', None) not in (None, 5, 32):
+                raise
+            time.sleep(0.001 * (2**attempt))
+    return operation()
 
 
 def atomic_write_bytes(path: Union[str, Path], data: bytes) -> None:
@@ -24,7 +43,7 @@ def atomic_write_bytes(path: Union[str, Path], data: bytes) -> None:
     try:
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
-        os.replace(tmp, path)
+        retry_file_access(lambda: os.replace(tmp, path))
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp)
@@ -54,7 +73,7 @@ def atomic_write_text(path: Union[str, Path],
                 f.flush()
                 os.fsync(f.fileno())
         # replace(), not rename(): rename() fails on Windows if path exists.
-        os.replace(tmp, path)
+        retry_file_access(lambda: os.replace(tmp, path))
     except BaseException:
         with suppress(OSError):
             os.unlink(tmp)

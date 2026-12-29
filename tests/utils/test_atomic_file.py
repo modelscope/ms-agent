@@ -1,10 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Atomic whole-file writes: no torn content, no lost rename, no leftovers."""
 import json
+import os
 import threading
 
 import pytest
 from ms_agent.utils.atomic_file import atomic_write_json, atomic_write_text
+from ms_agent.utils.json_store import read_json
 
 
 def test_replaces_existing_content(tmp_path):
@@ -42,6 +44,16 @@ def test_a_failed_write_leaves_neither_a_temp_file_nor_damage(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ['a.json']
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='Windows open file sharing')
+def test_persistent_sharing_error_preserves_target(tmp_path):
+    path = tmp_path / 'shared.json'
+    path.write_bytes(b'{}')
+    with path.open('rb'), pytest.raises(PermissionError):
+        atomic_write_json(path, {'new': True})
+    assert path.read_bytes() == b'{}'
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_concurrent_writers_neither_fail_nor_corrupt(tmp_path):
     # Payloads are large so a torn write would span many buffer writes.
     path = tmp_path / 'shared.json'
@@ -59,7 +71,7 @@ def test_concurrent_writers_neither_fail_nor_corrupt(tmp_path):
         for _ in range(20):
             try:
                 atomic_write_json(path, payloads[i])
-                got = json.loads(path.read_text(encoding='utf-8'))
+                got = read_json(path)
                 assert got in payloads.values(), 'mixed content'
                 with lock:
                     reads += 1
