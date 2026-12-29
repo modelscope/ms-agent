@@ -1091,10 +1091,11 @@ class MarkdownConverter:
                                     for cell in table_line.split('|')
                                 ]
 
-                                # Remove empty cells at start/end (from leading/trailing |)
-                                while cells and not cells[0]:
+                                # Only the outer delimiters are optional. Adjacent
+                                # pipes can represent empty data cells.
+                                if table_line.startswith('|'):
                                     cells.pop(0)
-                                while cells and not cells[-1]:
+                                if table_line.endswith('|'):
                                     cells.pop()
 
                                 # Skip empty rows
