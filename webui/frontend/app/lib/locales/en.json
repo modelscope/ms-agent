@@ -1,4 +1,16 @@
 {
+  "slash": {
+    "commands": "Commands",
+    "skills": "Skills",
+    "branch": "Branch from the latest reply",
+    "context": "View context usage",
+    "compact": "Compress this conversation’s context",
+    "new": "Start a new chat in this project",
+    "needsSession": "Open an existing chat first",
+    "noReply": "The latest reply cannot be branched",
+    "standalone": "Enter the command on its own, without text, skills or files",
+    "run": "Run command"
+  },
   "followUp": {
     "title": "Conversation behavior",
     "queue": "Queue",

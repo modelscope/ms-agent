@@ -1,4 +1,5 @@
 import type { AgentPart } from '~/lib/agentProvider'
+import type { ChatMessageItem } from './MessageList'
 
 export type TextPart = Extract<AgentPart, { kind: 'text' }>
 
@@ -25,6 +26,16 @@ export function isCompaction(part: AgentPart): part is StepPart {
 
 export function isAutoCompactionStop(part: AgentPart): boolean {
   return isCompaction(part) && part.step.meta.trigger === 'auto' && part.step.meta.status === 'cancelled'
+}
+
+/** /branch must not silently fall back to an older reply after an interruption. */
+export function latestForkPoint(items: readonly ChatMessageItem[]): number | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const { message, status } = items[i]
+    if (message.role !== 'assistant') continue
+    if (status === 'loading' || status === 'updating' || isTurnInterrupted(message.parts ?? [])) return
+    return message.forkAfterSeq
+  }
 }
 
 // A failed automatic attempt is terminal only if the agent did not continue.

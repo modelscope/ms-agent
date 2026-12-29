@@ -6,7 +6,7 @@ import { TaskPlan } from '~/components/messages/TaskPlan'
 import { AuthConfirmStepCard } from '~/components/messages/steps/AuthConfirmStepCard'
 import { TerminalStepCard } from '~/components/messages/steps/TerminalStepCard'
 import { ToolCallStepCard } from '~/components/messages/steps/ToolCallStepCard'
-import { splitTurn } from '~/components/messages/turnSplit'
+import { latestForkPoint, splitTurn } from '~/components/messages/turnSplit'
 import { conversationWaitingStatus, initialChatState, reduceConversation } from '~/lib/sessionChat'
 import { LangProvider } from '~/lib/i18n'
 import type { Lang } from '~/lib/i18n'
@@ -38,6 +38,17 @@ const tasks: AgentTask[] = [
 const history: HistoryMessage = { role: 'assistant', content: 'partial narration', parts: [
   { kind: 'tasks', tasks }, { kind: 'text', text: 'partial narration' }, { kind: 'interrupted' }
 ] }
+
+it('limits /branch to the latest reply and never falls back after an interruption', () => {
+  const first = { id: 'first', status: 'success', message: {
+    role: 'assistant' as const, content: 'done', forkAfterSeq: 7
+  } }
+  const last = { ...first, id: 'last', message: { ...first.message, forkAfterSeq: 12 } }
+  expect(latestForkPoint([first, last])).toBe(12)
+  expect(latestForkPoint([first, { ...last, status: 'updating' }])).toBeUndefined()
+  const stopped = { ...last, message: { ...last.message, parts: [{ kind: 'interrupted' as const }] } }
+  expect(latestForkPoint([first, stopped])).toBeUndefined()
+})
 
 function render(lang: Lang, child: React.ReactNode) {
   return renderToStaticMarkup(createElement(LangProvider, { initialLang: lang, children: child }))

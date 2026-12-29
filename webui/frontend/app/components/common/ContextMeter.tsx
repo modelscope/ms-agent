@@ -1,4 +1,4 @@
-import { type ReactElement, useCallback, useEffect, useRef, useState } from 'react'
+import { type ReactElement, type Ref, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react'
 import { App, Popover, Tooltip } from 'antd'
 import { IconButton } from './IconButton'
 import { MsaButton } from './MsaButton'
@@ -39,8 +39,15 @@ function DisabledHint({ reason, children }: { reason?: string; children: ReactEl
   )
 }
 
+export interface ContextMeterHandle {
+  open: () => void
+  compact: (report: (error: Error) => void) => Promise<boolean>
+}
+
 /** Only a completed protocol response supplies the total. */
-export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBusy, onComplete, onActivityChange, onError }: {
+export function ContextMeter({ ref, sessionId, loading, stopping, selectionKey, onBusy, onComplete, onActivityChange, onError, onCompactReason }: {
+  ref?: Ref<ContextMeterHandle>
+  onCompactReason?: (reason?: string) => void
   sessionId: string
   loading: boolean
   stopping: boolean
@@ -57,6 +64,7 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   const [tooltipOpen, setTooltipOpen] = useState(false)
   const [state, setState] = useState<ContextStatus | null>(null)
   const [sending, setSending] = useState(false)
+  const submitting = useRef(false)
   const previousSelection = useRef(selectionKey)
   const previousStopping = useRef(stopping)
   const observedBusy = useRef(false)
@@ -68,7 +76,8 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
     const generation = epoch.current
     const sequence = ++request.current
     const next = await api.getContext(sessionId, { silent: true, fresh })
-    if (generation !== epoch.current || sequence !== request.current) return
+    if (generation !== epoch.current || sequence !== request.current || submitting.current) return
+    setSending(false)
     // Compaction's intermediate requests are not the finished conversation window.
     setState(current => (loading || next.busy) && !next.snapshot?.reported_usage && current?.snapshot?.reported_usage
       ? { ...next, snapshot: current.snapshot, can_compact: false } : next)
@@ -122,25 +131,40 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   const used = usage ? usage.input + usage.output : null
   const percent = used != null && snapshot?.context_limit ? Math.floor(used * 1000 / snapshot.context_limit) / 10 : null
   const fill = Math.min(100, percent ?? 0)
-  const compact = async () => {
-    setSending(true)
-    onBusy(true)
-    try {
-      await api.compactContext(sessionId, { silent: true })
-      observedBusy.current = true
-      await refresh(true)
-    } catch (error) {
-      onBusy(false)
-      onError(contextActionError(error, t))
-      if (error instanceof ApiError && error.status === 409) void refresh(true).catch(() => {})
-    } finally {
-      setSending(false)
-    }
-  }
   const reason = state?.compact_reason
   const disabledReason = busy ? (stopping ? labels.stopping : labels.running)
     : loading ? labels.disabled.busy
     : !state?.can_compact ? labels.disabled[reason ?? 'unavailable'] : undefined
+  useEffect(() => { onCompactReason?.(disabledReason) }, [disabledReason, onCompactReason])
+  const compact = async (report: (error: Error) => void = onError) => {
+    if (disabledReason || submitting.current) return false
+    const generation = epoch.current
+    submitting.current = true
+    setSending(true)
+    onBusy(true)
+    try {
+      await api.compactContext(sessionId, { silent: true })
+      if (generation !== epoch.current) return true
+      observedBusy.current = true
+      return true
+    } catch (error) {
+      if (generation !== epoch.current) return false
+      setSending(false)
+      onBusy(false)
+      report(contextActionError(error, t))
+      return false
+    } finally {
+      submitting.current = false
+      // Keep polling until we have a snapshot, even if the first GET fails.
+      if (generation === epoch.current) void refresh(true).catch(() => {})
+    }
+  }
+  const changeOpen = (value: boolean) => {
+    setOpen(value)
+    setTooltipOpen(false)
+    if (value) void refresh(true).catch(() => {})
+  }
+  useImperativeHandle(ref, () => ({ open: () => changeOpen(true), compact }))
   const parts = categories.flatMap(([key, color]) => {
     const count = snapshot?.estimated_breakdown?.[key]
     return count && count > 0 ? [{ key, count, color }] : []
@@ -148,11 +172,7 @@ export function ContextMeter({ sessionId, loading, stopping, selectionKey, onBus
   const showParts = parts.length > 1 && parts.reduce((sum, p) => sum + p.count, 0) === used
   return (
     <Popover trigger="click" placement="top" open={open}
-      onOpenChange={(value) => {
-        setOpen(value)
-        setTooltipOpen(false)
-        if (value) void refresh(true).catch(() => {})
-      }}
+      onOpenChange={changeOpen}
       classNames={{ container: 'rounded-lg! p-4!' }}
       content={<div className="flex w-[260px] max-w-[calc(100vw-64px)] flex-col gap-2 text-msa-text-1">
         <div className="flex items-center justify-between text-xs font-semibold">

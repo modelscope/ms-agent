@@ -4,10 +4,12 @@ import { draftFromMessage, draftParts, failedDraftKey, loadFailedDraft, recoverF
   saveComposerDraft, storeFailedDraft, takeComposerDraft, transferComposerDraft, type ComposerDraft } from '~/lib/composerDraft'
 import { useAuth } from '~/lib/auth'
 import { PendingInputs } from '~/components/chat/PendingInputs'
+import { useForkReply } from '~/components/messages/ForkActions'
+import { matchCommand, slashCompletion, slashSuggestions, standaloneCommand, type SlashCommand } from '~/lib/slashCommands'
 import type { PendingInput } from '~/lib/sessionChat'
 import { App, Button, Dropdown, Tooltip, Typography } from 'antd'
 import type { MenuProps } from 'antd'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useRevalidator, useRouteLoaderData } from 'react-router'
 import type { loader as appLoader } from '~/layouts/app'
 import { taskStatusIcon } from '~/components/messages/TaskPlan'
@@ -44,7 +46,7 @@ import { ModelSelector } from './ModelSelector'
 import { McpSelector } from './McpSelector'
 import { SkillSelector } from './SkillSelector'
 import './Composer.css'
-import { ContextMeter, contextActionError, type ContextActivity } from './ContextMeter'
+import { ContextMeter, contextActionError, type ContextActivity, type ContextMeterHandle } from './ContextMeter'
 import CaretDownIcon from '~/assets/icons/chevron-down.svg?react'
 import AddIcon from '~/assets/icons/add.svg?react'
 import FolderIcon from '~/assets/icons/folder.svg?react'
@@ -101,6 +103,7 @@ interface ComposerProps {
   focusOnMount?: boolean
 
   sessionId?: string | null
+  forkAfterSeq?: number
   onContextComplete?: () => void
   onContextActivityChange?: (activity: ContextActivity) => void
   modelSelection?: SessionModelSelection
@@ -152,7 +155,7 @@ function SuggestionDesc({ text }: { text: string }) {
           const el = ref.current
           if (el) setClipped(el.scrollWidth > el.clientWidth)
         }}
-        className="min-w-0 flex-1 truncate text-xs text-msa-text-3"
+        className="min-w-0 flex-1 truncate text-xs text-msa-text-2"
       >
         {text}
       </span>
@@ -166,6 +169,7 @@ export function Composer({
   focusOnMount,
 
   sessionId,
+  forkAfterSeq,
   onContextComplete,
   onContextActivityChange,
   modelSelection: providedSelection,
@@ -191,6 +195,9 @@ export function Composer({
   const [contextBusy, setContextBusy] = useState(false)
   const [contextStopping, setContextStopping] = useState(false)
   const loading = chatLoading || contextBusy || contextStopping
+  const meter = useRef<ContextMeterHandle>(null)
+  const [compactReason, setCompactReason] = useState<string>()
+  const { fork, pending: forking } = useForkReply(sessionId, forkAfterSeq)
   const stopContext = async () => {
     if (!sessionId || contextStopping) return
     setContextStopping(true)
@@ -411,6 +418,7 @@ export function Composer({
   const skillSuggestions = useMemo(
     () =>
       mergedSkills.map((s) => ({
+        kind: 'skill' as const,
         id: s.id,
         name: s.name,
         value: `/${s.name}`,
@@ -511,20 +519,42 @@ export function Composer({
 
   // ---- Slash-command suggestion panel ----
   const [suggestOpen, setSuggestOpen] = useState(false)
-  const [suggestIndex, setSuggestIndex] = useState(0)
+  // A highlighted default is not an explicit choice. Mouse and keyboard
+  // selection must agree when a skill shares a name with a command.
+  const [selection, setSelection] = useState<number | null>(null)
+  const suggestIndex = selection ?? 0
   const suggestOpenRef = useRef(false)
+  const command = matchCommand(draft)
+  const hasExtras = files.length > 0 || pickedSkills.length > 0
+  const disabledReason = (name: SlashCommand) => {
+    if (!sessionId || !effectiveProjectId) return t.slash.needsSession
+    if (name === 'compact') return compactReason
+    if (name === 'branch') {
+      if (loading || forking) return t.context.disabled.busy
+      if (forkAfterSeq == null) return t.slash.noReply
+    }
+  }
 
-  const filteredSuggestions = useMemo(() => {
-    if (!suggestOpen) return []
-    const slashIdx = draft.lastIndexOf('/')
-    if (slashIdx < 0) return skillSuggestions
-    const query = draft.slice(slashIdx + 1).toLowerCase()
-    return skillSuggestions.filter((s) => s.value.toLowerCase().includes(query))
-  }, [suggestOpen, draft, skillSuggestions])
+  const filteredSuggestions = useMemo(
+    () => suggestOpen ? slashSuggestions(draft, skillSuggestions, !!sessionId && !hasExtras) : [],
+    [suggestOpen, draft, skillSuggestions, sessionId, hasExtras]
+  )
+  const suggestionId = useId()
+  useEffect(() => {
+    const editor = senderRef.current?.inputElement
+    if (!editor || !filteredSuggestions.length) return
+    editor.setAttribute('aria-controls', suggestionId)
+    editor.setAttribute('aria-activedescendant', `${suggestionId}-${suggestIndex}`)
+    return () => {
+      if (editor.getAttribute('aria-controls') !== suggestionId) return
+      editor.removeAttribute('aria-controls')
+      editor.removeAttribute('aria-activedescendant')
+    }
+  }, [filteredSuggestions.length, suggestIndex, suggestionId])
 
   const openSuggestions = useCallback(() => {
     setSuggestOpen(true)
-    setSuggestIndex(0)
+    setSelection(null)
     suggestOpenRef.current = true
   }, [])
 
@@ -572,12 +602,20 @@ export function Composer({
   // previous set can point past its end (Enter would then pick nothing). Snap
   // the selection — and the scroll position — back to the top.
   useEffect(() => {
-    setSuggestIndex(0)
+    setSelection(null)
     if (suggestListRef.current) suggestListRef.current.scrollTop = 0
   }, [filteredSuggestions])
 
   const selectSuggestion = useCallback(
-    (item: { id: string; name: string; value: string }) => {
+    (item: typeof filteredSuggestions[number]) => {
+      if (item.kind === 'command') {
+        // A command suggestion always owns the entire plain-text draft.
+        restoreSenderSlots([{ type: 'text', value: item.label }])
+        setDraft(item.label)
+        senderRef.current?.focus({ cursor: 'end' })
+        closeSuggestions()
+        return
+      }
       // Replace the trailing `/query` the user was typing with an inline tag
       // pill, in place (Sender is permanently in slot mode — no remount, the
       // rest of the draft is untouched). Each insertion gets a unique slot
@@ -605,32 +643,28 @@ export function Composer({
       ])
       closeSuggestions()
     },
-    [draft, closeSuggestions]
+    [draft, closeSuggestions, restoreSenderSlots]
   )
 
   const handleSuggestionKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
-      if (!suggestOpenRef.current || filteredSuggestions.length === 0) return
+      if (!suggestOpenRef.current || !filteredSuggestions.length || e.shiftKey || e.metaKey || e.altKey || e.ctrlKey) return
       switch (e.key) {
         case 'ArrowDown':
+        case 'ArrowUp': {
           e.preventDefault()
           suggestKeyNavRef.current = true
-          setSuggestIndex((i) => (i + 1) % filteredSuggestions.length)
+          const step = e.key === 'ArrowDown' ? 1 : -1
+          const count = filteredSuggestions.length
+          setSelection(i => ((i ?? 0) + step + count) % count)
           break
-        case 'ArrowUp':
-          e.preventDefault()
-          suggestKeyNavRef.current = true
-          setSuggestIndex(
-            (i) =>
-              (i - 1 + filteredSuggestions.length) % filteredSuggestions.length
-          )
-          break
+        }
         case 'Enter': {
-          const picked = filteredSuggestions[suggestIndex]
+          const picked = slashCompletion(filteredSuggestions, selection, command)
           if (!picked) return
           e.preventDefault()
           e.stopPropagation()
-          selectSuggestion(picked)
+          if (!e.repeat) selectSuggestion(picked)
           break
         }
         case 'Escape':
@@ -639,7 +673,7 @@ export function Composer({
           break
       }
     },
-    [filteredSuggestions, suggestIndex, selectSuggestion, closeSuggestions]
+    [filteredSuggestions, selection, selectSuggestion, closeSuggestions, command]
   )
 
   // Changing project remounts the sender. Restore its slots only after the
@@ -807,6 +841,7 @@ export function Composer({
   const modelControlsBusy = loading || preparing || modelSelectionDisabled || modelSaving
   const hasImageFile = files.some((f) => (f.type ?? '').startsWith('image'))
   const modelMissing =
+    !command &&
     models !== null &&
     settings !== null &&
     (!models.some((m) => m.id === settings.default_model_id) ||
@@ -884,8 +919,52 @@ export function Composer({
     }
   }
 
+  const clearDraft = () => {
+    const empty: ComposerDraft = { text: '', slots: [], skills: [], files: [] }
+    applyDraft(empty)
+    const key = draftKey ?? sessionId
+    if (key) saveComposerDraft(key, empty)
+    if (recoveryStorage) storeFailedDraft(recoveryStorage, effectiveProjectId)
+    closeSuggestions()
+  }
+
+  const runCommand = async (name: SlashCommand, value: string) => {
+    closeSuggestions()
+    const reason = standaloneCommand(value, hasExtras) ? disabledReason(name) : t.slash.standalone
+    if (reason) {
+      void message.info(reason)
+      return
+    }
+    const snapshot = draftSnapshot.current
+    const scope = submissionScope.current
+    const isCurrent = () => modelsMounted.current && submissionScope.current === scope
+    const consume = () => {
+      if (isCurrent() && snapshot === draftSnapshot.current) clearDraft()
+    }
+    switch (name) {
+      case 'new':
+        consume()
+        await navigate(`/projects/${encodeURIComponent(effectiveProjectId!)}/new`, { state: { focusComposer: true } })
+        break
+      case 'branch':
+        await fork(consume)
+        break
+      case 'context':
+        consume()
+        meter.current?.open()
+        break
+      case 'compact':
+        if (await meter.current?.compact(error => {
+          if (isCurrent()) void message.error(error.message)
+        })) consume()
+        break
+    }
+  }
+
   const handleSubmit = async (value: string) => {
     if (submitting.current || modelWritePending.current) return
+    const action = matchCommand(value)
+    if (action) return runCommand(action, value)
     const text = value.trim()
     if (hasUploading) return
     if (files.some(file => file.status === 'error')) {
@@ -937,16 +1016,7 @@ export function Composer({
       }
     }
     submitting.current = true
-    setDraft('')
-    setFiles([])
-    setPickedSkills([])
-    setDraftDelivery(undefined)
-    senderRef.current?.clear()
-    const emptyDraft: ComposerDraft = { text: '', slots: [], skills: [], files: [] }
-    draftSnapshot.current = emptyDraft
-    if (originalKey) saveComposerDraft(originalKey, emptyDraft)
-    if (recoveryStorage) storeFailedDraft(recoveryStorage, effectiveProjectId)
-    closeSuggestions()
+    clearDraft()
     submitting.current = false
     const recoveryKey = () => originalKey === originalScope.initialKey && originalScope.conversation?.sessionId &&
       originalScope.conversation.projectId === originalScope.projectId
@@ -1297,7 +1367,6 @@ export function Composer({
             {isMaxFiles ? t.home.maxFilesReached : t.home.workspaceDropHint}
           </div>}
           {/* Sender (textarea) with slash-command suggestion */}
-          {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions */}
           <FileMentionPicker key={`${draftKey ?? sessionId}:${effectiveProjectId}`}
             senderRef={senderRef} projectId={effectiveProjectId}
             disabled={!attachable || preparing} atLimit={isMaxFiles}
@@ -1307,34 +1376,57 @@ export function Composer({
             }}
             onOpen={closeSuggestions} onPickWorkspace={entry => pickWorkspaceFiles([entry])}
             onPickExternal={kind => (kind === 'file' ? fileInputRef : folderInputRef).current?.click()}>
-          <div onKeyDown={handleSuggestionKeyDown}>
+          <div>
             <Dropdown
               open={suggestOpen && filteredSuggestions.length > 0}
               placement="top"
               popupRender={() => (
                 <div
                   ref={suggestListRef}
-                  className="max-h-52 w-fit max-w-[min(420px,80cqw)] overflow-y-auto rounded-2xl border border-msa-line-1 bg-msa-bg-1 p-2 shadow-msa-m"
+                  id={suggestionId}
+                  role="listbox"
+                  aria-label={t.slash.commands + ' / ' + t.slash.skills}
+                  className="max-h-72 w-fit max-w-[min(420px,80cqw)] overflow-y-auto overscroll-contain rounded-2xl border border-msa-line-1 bg-msa-bg-1 p-2 shadow-msa-m"
                 >
-                  {filteredSuggestions.map((item, idx) => (
-                    <div
-                      key={item.value}
-                      ref={idx === suggestIndex ? activeSuggestRef : undefined}
-                      className={`flex cursor-pointer items-baseline gap-2 rounded-md px-3 py-2 text-sm transition-colors ${
-                        idx === suggestIndex
-                          ? 'bg-msa-fill-4 text-msa-text-brand1'
-                          : 'text-msa-text-1 hover:bg-msa-fill-4 hover:text-msa-text-brand1'
-                      }`}
-                      onMouseEnter={() => setSuggestIndex(idx)}
-                      onMouseDown={(e) => {
-                        e.preventDefault()
-                        selectSuggestion(item)
-                      }}
-                    >
-                      <span className="shrink-0 font-medium">{item.label}</span>
-                      {item.desc && <SuggestionDesc text={item.desc} />}
-                    </div>
-                  ))}
+                  {filteredSuggestions.map((item, idx) => {
+                    const reason = item.kind === 'command' && disabledReason(item.name)
+                    const groupStart = item.kind !== filteredSuggestions[idx - 1]?.kind
+                    return (
+                      <div key={item.kind === 'skill' ? item.id : item.label}>
+                        {groupStart && filteredSuggestions[0].kind === 'command' && (
+                          <div className={`px-3 py-1 text-xs font-medium text-msa-text-2 ${idx ? 'mt-1 border-t border-msa-line-1 pt-2' : ''}`}>
+                            {item.kind === 'skill' ? t.slash.skills : t.slash.commands}
+                          </div>
+                        )}
+                        <div
+                          id={`${suggestionId}-${idx}`}
+                          role="option"
+                          aria-selected={idx === suggestIndex}
+                          ref={idx === suggestIndex ? activeSuggestRef : undefined}
+                          className={`flex cursor-pointer items-baseline gap-2 rounded-lg px-3 py-2 text-sm transition-colors ${
+                            idx === suggestIndex
+                              ? 'bg-msa-fill-4 text-msa-text-brand1'
+                              : 'text-msa-text-1 hover:bg-msa-fill-4 hover:text-msa-text-brand1'
+                          }`}
+                          onMouseMove={() => { if (idx !== selection) setSelection(idx) }}
+                          onMouseDown={(event) => {
+                            event.preventDefault()
+                            selectSuggestion(item)
+                          }}
+                        >
+                          <span className={`max-w-[60%] truncate font-medium ${reason ? 'text-msa-text-3' : ''}`}>{item.label}</span>
+                          {item.kind === 'command' ? (
+                            <>
+                              {item.alias && <span className="shrink-0 text-xs text-msa-text-3">{item.alias}</span>}
+                              <span className="min-w-0 flex-1 text-xs whitespace-normal text-msa-text-2">
+                                {reason || t.slash[item.name]}
+                              </span>
+                            </>
+                          ) : item.desc && <SuggestionDesc text={item.desc} />}
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
               )}
             >
@@ -1360,7 +1452,7 @@ export function Composer({
                     })
                     setFiles(prev => syncWorkspaceFiles(prev, slotCfg ?? []))
                     onType?.()
-                    if (v === '/' || v.endsWith(' /')) {
+                    if (/(?:^|\s)\/$/.test(v)) {
                       openSuggestions()
                     } else if (!v.includes('/')) {
                       closeSuggestions()
@@ -1373,14 +1465,10 @@ export function Composer({
                   // text/plain, so styles never enter the editable area.)
                   onPasteFile={addFiles}
                   onKeyDown={(e) => {
-                    // Suggestion open: let Enter pick a suggestion instead.
-                    if (
-                      suggestOpenRef.current &&
-                      filteredSuggestions.length > 0
-                    )
-                      return
-                    // Skip while IME composing.
-                    if (e.nativeEvent.isComposing) return
+                    // Handle suggestions before Sender's own Enter handler.
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return false
+                    handleSuggestionKeyDown(e)
+                    if (e.defaultPrevented) return false
                     // Empty input + attachments: Backspace removes the last
                     // attachment instead of doing nothing.
                     if (e.key === 'Backspace' && backspaceRemovesFile) {
@@ -1396,7 +1484,7 @@ export function Composer({
                       !e.altKey
                     ) {
                       e.preventDefault()
-                      if (preparing) return false
+                      if (preparing || e.repeat) return false
                       handleSubmit(draft)
                       return false
                     }
@@ -1585,7 +1673,8 @@ export function Composer({
                       {/* Right: attach + send */}
                       <div ref={toolbarActionsRef} className="flex shrink-0 items-center gap-2">
                         {sessionId && <>
-                          <ContextMeter key={sessionId} sessionId={sessionId} loading={chatLoading}
+                          <ContextMeter ref={meter} onCompactReason={setCompactReason}
+                            key={sessionId} sessionId={sessionId} loading={chatLoading}
                             stopping={contextStopping}
                             selectionKey={`${modelSelection.modelId}:${modelSelection.reasoningEfforts[modelSelection.modelId]}`}
                             onBusy={setContextBusy} onComplete={onContextComplete}
@@ -1631,7 +1720,7 @@ export function Composer({
                               ? t.home.stop
                               : modelMissing
                                 ? t.home.modelRequired
-                                : t.home.send
+                                : command ? t.slash.run : t.home.send
                           }
                         >
                           {(
@@ -1644,7 +1733,7 @@ export function Composer({
                               }}
                             >
                               <IconButton
-                                aria-label={showStop ? t.home.stop : t.home.send}
+                                aria-label={showStop ? t.home.stop : command ? t.slash.run : t.home.send}
                                 className="disabled:pointer-events-none"
                                 variant="primary"
                                 icon={showStop

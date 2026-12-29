@@ -316,6 +316,7 @@ export function ChatView({
         onProjectChange={isNewChat ? ctx.setProjectOverride : undefined}
         thinking={ctx.thinking}
         pendingInputs={ctx.pendingInputs}
+        forkAfterSeq={ctx.forkAfterSeq}
         onInputPromoted={ctx.onInputPromoted}
         turnId={ctx.turnId}
         onOpenFile={openWorkspaceFile}
