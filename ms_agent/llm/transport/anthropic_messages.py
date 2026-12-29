@@ -23,7 +23,7 @@ from ms_agent.llm.io import (OpenedStream, OwnedResponse,
                              create_owned_response, interrupt_stream)
 from ms_agent.llm.thinking import (THINKING_PARAM_KEYS, apply_effort,
                                    create_with_thinking_fallback)
-from ms_agent.llm.transport.base import Transport
+from ms_agent.llm.transport.base import Transport, unclaimed_tool_ids
 from ms_agent.llm.utils import Message, Tool, ToolCall, normalize_finish_reason
 from ms_agent.llm.vision import create_with_vision_fallback
 from ms_agent.llm.vision import delivery_reason as vision_delivery_reason
@@ -171,7 +171,7 @@ class AnthropicMessagesTransport(Transport):
         # multimodal.image_index.
         numbering: Dict[str, int] = {}
         deliveries: List[multimodal.ImageDelivery] = []
-        for msg in messages:
+        for idx, msg in enumerate(messages):
             content = []
             # Replay the assistant's thinking block (first, before text/tool_use)
             # with its signature. In thinking mode the provider rejects a tool
@@ -232,6 +232,8 @@ class AnthropicMessagesTransport(Transport):
                         'input':
                         self._as_tool_input(tool_call.get('arguments'))
                     })
+                pending_tool_ids = unclaimed_tool_ids(
+                    messages, idx + 1, pending_tool_ids)
             if msg.role == 'tool':
                 tool_use_id = msg.tool_call_id or (pending_tool_ids.pop(0)
                                                    if pending_tool_ids else '')
