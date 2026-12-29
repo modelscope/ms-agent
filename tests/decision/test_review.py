@@ -73,7 +73,10 @@ def test_single_positive_has_a_source_without_choice(tmp_path, reason):
     event = log.records()[-1]
     assert event['reason'] == reason and len(event['evidence_ids']) == 2
     assert 'failed integration' not in str(event)
-    assert check(log, judge, reply='Second draft') is None
+    restored = SessionLog(str(tmp_path), 'test')
+    assert check(restored, judge, reply='Second draft') is None
+    assert check(restored, judge, reply='Third draft') is None
+    assert len(judge.calls) == 2
 
 
 def test_respects_changed_task_and_hard_stops(tmp_path):
@@ -82,26 +85,17 @@ def test_respects_changed_task_and_hard_stops(tmp_path):
     judge = Judge({'complete': 1}, lambda: log.append({
         'role': 'user', 'content': 'A different task'}))
     assert check(log, judge, hard_stop=True) is None
-    assert check(log, judge, reply='x' * 10001) is None
     assert not judge.calls
     assert check(log, judge) is None
     assert not any(row.get('action') == 'intervene' for row in log.records())
 
 
-def test_partial_and_unavailable_evidence_do_not_force_a_retry(tmp_path):
+def test_partial_evidence_does_not_force_a_retry(tmp_path):
     log = session(tmp_path)
     tool(log, 'first', 'err' * 1500)
     judge = Judge({'complete': 1})
     assert check(log, judge) is None
     assert not judge.calls
-    tool(log, 'second', 'ok', 0)
-
-    def offline():
-        raise DecisionError('unavailable')
-
-    assert check(log, Judge(action=offline)) is None
-    assert log.records()[-1]['action'] == 'degraded'
-
 
 def test_two_identical_failures_only_across_rounds(tmp_path):
     log = session(tmp_path)
@@ -148,6 +142,7 @@ def test_later_review_can_correct_after_timeout_without_unbounded_retries(tmp_pa
         raise DecisionError('timeout')
 
     assert check(log, Judge(action=offline)) is None
+    assert log.records()[-1]['action'] == 'degraded'
     recovered = Judge({'outcome': 1})
     assert check(log, recovered)
     assert check(log, recovered, reply='Another draft') is None

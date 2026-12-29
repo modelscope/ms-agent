@@ -1,5 +1,4 @@
 """Context pressure may remove a view of evidence, never its journal source."""
-import asyncio
 import json
 
 import pytest
@@ -11,7 +10,7 @@ from ms_agent.session.session_log import SessionLog
 from ms_agent.session.strategies.decision_compactor import (
     DecisionContextCompactor, count_tokens, protect_reads, valid_protocol)
 from ms_agent.tools.context_read import ContextReadTool
-from test_decision import Judge, Summarizer, log_fixture
+from test_decision import Judge, Summarizer, append_tool, log_fixture
 
 
 def telemetry():
@@ -66,74 +65,63 @@ def test_readback_must_match_call_address_and_unchanged_original_exactly():
     assert original_page(row, args, {}) is None
 
 
-def pair(log, name, call_id, args, result):
-    log.append({'role': 'assistant', 'content': '', 'tool_calls': [{
-        'id': call_id, 'tool_name': name, 'arguments': json.dumps(args)
-    }]})
-    log.append({'role': 'tool', 'tool_call_id': call_id,
-                'content': result, 'name': name})
-
-
 @pytest.mark.parametrize('corrupt', [True, False])
-def test_readback_pages_keep_latest_and_never_create_reference_chains(tmp_path, corrupt):
-    async def run():
-        log = log_fixture(tmp_path, size=9000)
-        original = next(r for r in log.records() if r.get('tool_call_id') == 'c0')
-        ref = f"ctx:{original['seq']}:c0"
-        tool = ContextReadTool(OmegaConf.create({}), log)
-        last = None
-        for n in range(8):
-            args = {'ref': ref, 'offset': n * 1000, 'limit': 3500}
-            last = await tool.call_tool('context', tool_name='context_read', tool_args=args)
-            if n == 0 and corrupt:
-                last = last.replace('UNIQUE_SOURCE_0', 'UNVERIFIED')
-            pair(log, 'context---context_read', f'page{n}', args, last)
-        judge = Judge(p=0)
-        strat = DecisionContextCompactor(Summarizer(), log=log, client=judge)
-        pinned = [row for row in log.get_visible_messages()
-                  if row.get('role') in ('system', 'user')
-                  or str(row.get('tool_call_id', '')).startswith('page')]
-        size = count_tokens(pinned)
-        await ContextAssembler(log, [strat], {
-            'input_limit': size, 'compression_threshold': size - 1
-        }).aassemble()
-        rows = log.get_visible_messages()
-        assert valid_protocol(rows)
-        out = {r['tool_call_id']: r for r in rows if r['role'] == 'tool'}
-        assert out['page7']['content'] == last
-        assert not out['page6'].get('decision_preview')
-        assert f'{ref}, offset=1000, limit=3500' in out['page1']['content']
-        assert out['page1']['decision_preview']
-        if corrupt:
-            assert 'UNVERIFIED' in out['page0']['content']
-            assert not out['page0'].get('decision_preview')
-        else:
-            assert f'{ref}, offset=0, limit=3500' in out['page0']['content']
-        replay = SessionLog(str(tmp_path), session_key='test')
-        page = await ContextReadTool(OmegaConf.create({}), replay).call_tool(
-            'context', tool_name='context_read',
-            tool_args={'ref': ref, 'offset': 1000, 'limit': 3500})
-        assert json.loads(page)['content'] == original['content'][1000:4500]
-
-    asyncio.run(run())
+@pytest.mark.asyncio
+async def test_readback_pages_keep_latest_and_never_create_reference_chains(tmp_path, corrupt):
+    log = log_fixture(tmp_path, size=9000)
+    original = next(r for r in log.records() if r.get('tool_call_id') == 'c0')
+    ref = f"ctx:{original['seq']}:c0"
+    tool = ContextReadTool(OmegaConf.create({}), log)
+    last = None
+    for n in range(8):
+        args = {'ref': ref, 'offset': n * 1000, 'limit': 3500}
+        last = await tool.call_tool('context', tool_name='context_read', tool_args=args)
+        if n == 0 and corrupt:
+            last = last.replace('UNIQUE_SOURCE_0', 'UNVERIFIED')
+        append_tool(log, f'page{n}', last, name='context---context_read', args=args)
+    judge = Judge(p=0)
+    strat = DecisionContextCompactor(Summarizer(), log=log, client=judge)
+    pinned = [row for row in log.get_visible_messages()
+              if row.get('role') in ('system', 'user')
+              or str(row.get('tool_call_id', '')).startswith('page')]
+    size = count_tokens(pinned)
+    await ContextAssembler(log, [strat], {
+        'input_limit': size, 'compression_threshold': size - 1
+    }).aassemble()
+    rows = log.get_visible_messages()
+    assert valid_protocol(rows)
+    out = {r['tool_call_id']: r for r in rows if r['role'] == 'tool'}
+    assert out['page7']['content'] == last
+    assert not out['page6'].get('decision_preview')
+    assert f'{ref}, offset=1000, limit=3500' in out['page1']['content']
+    assert out['page1']['decision_preview']
+    if corrupt:
+        assert 'UNVERIFIED' in out['page0']['content']
+        assert not out['page0'].get('decision_preview')
+    else:
+        assert f'{ref}, offset=0, limit=3500' in out['page0']['content']
+    replay = SessionLog(str(tmp_path), session_key='test')
+    page = await ContextReadTool(OmegaConf.create({}), replay).call_tool(
+        'context', tool_name='context_read',
+        tool_args={'ref': ref, 'offset': 1000, 'limit': 3500})
+    assert json.loads(page)['content'] == original['content'][1000:4500]
 
 
-def test_selection_keeps_verbatim_exceptions_only_for_collapsed_sources(tmp_path):
-    async def run():
-        log = log_fixture(tmp_path, size=8000)
-        for n in range(6):
-            pair(log, 'read', 'log' + str(n), {}, telemetry())
-        size = count_tokens(log.get_visible_messages())
-        strat = DecisionContextCompactor(Summarizer(), log=log, client=Judge(p=0))
-        await ContextAssembler(log, [strat], {
-            'input_limit': size + 100, 'compression_threshold': size - 1
-        }).aassemble()
-        rows = {r['tool_call_id']: r for r in log.get_visible_messages() if r['role'] == 'tool'}
-        assert rows['log0']['decision_preview']
-        assert 'Owner changed to Bea.' in rows['log0']['content']
-        assert rows['log5']['content'] == telemetry()
-        assert 'worker-39 ' in next(r['content'] for r in log.records() if r.get('tool_call_id') == 'log0')
-    asyncio.run(run())
+@pytest.mark.asyncio
+async def test_selection_keeps_verbatim_exceptions_only_for_collapsed_sources(tmp_path):
+    log = log_fixture(tmp_path, size=8000)
+    for n in range(6):
+        append_tool(log, f'log{n}', telemetry())
+    size = count_tokens(log.get_visible_messages())
+    strat = DecisionContextCompactor(Summarizer(), log=log, client=Judge(p=0))
+    await ContextAssembler(log, [strat], {
+        'input_limit': size + 100, 'compression_threshold': size - 1
+    }).aassemble()
+    rows = {r['tool_call_id']: r for r in log.get_visible_messages() if r['role'] == 'tool'}
+    assert rows['log0']['decision_preview']
+    assert 'Owner changed to Bea.' in rows['log0']['content']
+    assert rows['log5']['content'] == telemetry()
+    assert 'worker-39 ' in next(r['content'] for r in log.records() if r.get('tool_call_id') == 'log0')
 
 
 def test_soft_pressure_does_not_recursively_compress_recovered_pages():

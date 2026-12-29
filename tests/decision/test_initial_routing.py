@@ -1,5 +1,4 @@
-import asyncio
-
+import pytest
 from omegaconf import OmegaConf
 
 from ms_agent.decision.policy import ROUTING_DEFAULTS
@@ -24,7 +23,8 @@ class Judge:
                                 'judge', {'input_tokens': 10})
 
 
-def fixture(tmp_path, monkeypatch):
+@pytest.fixture
+def route(tmp_path, monkeypatch):
     monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
     config = OmegaConf.create({'llm': {'service': 'test-provider', 'model': 'default',
         'base_url': 'https://example.invalid/v1', 'api_key': 'fixture-only'},
@@ -35,111 +35,55 @@ def fixture(tmp_path, monkeypatch):
     return config, log, options
 
 
-def test_once_then_restore_without_reclassification(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        judge = Judge()
-        router = InitialModelRouter(judge, options, log)
-        selected = await router.choose(config, [Message(role='user', content='Find the config')])
-        assert selected.llm.model == 'economy'
-        assert 'reasoning_effort' not in selected.generation_config
-        log.append({'role': 'assistant', 'content': 'Done'})
-        restored = await router.choose(config, [Message(role='user', content='Continue')])
-        assert restored.llm.model == 'economy' and judge.calls == 1
-        assert 'fixture-only' not in str(log.get_metadata())
-    asyncio.run(run())
+@pytest.mark.asyncio
+async def test_rich_text_choice_survives_a_long_followup(route):
+    config, log, options = route
+    judge = Judge()
+    router = InitialModelRouter(judge, options, log)
+    request = Message(role='user', content=[{'type': 'text', 'text': 'Find X'}])
+    selected = await router.choose(config, [request])
+    assert selected.llm.model == 'economy'
+    assert selected.llm.supports_vision is False
+    assert 'reasoning_effort' not in selected.generation_config
+    log.append({'role': 'assistant', 'content': 'Done'})
+    restored = await router.choose(config, [Message(role='user', content='x' * 100000)])
+    assert restored.llm.model == 'economy' and judge.calls == 1
+    assert 'fixture-only' not in str(log.get_metadata())
 
 
-def test_uncertain_or_unavailable_retains_default(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        judge = Judge(probability=.6)
-        router = InitialModelRouter(judge, options, log)
-        assert await router.choose(config, [Message(role='user', content='Investigate')]) is config
-        assert log.get_metadata()['initial_model_route']['selected']['model'] == 'default'
-    asyncio.run(run())
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['uncertain', 'unavailable', 'cancelled'])
+async def test_default_is_pinned_after_inconclusive_selection(route, reason):
+    config, log, options = route
+    judge = Judge(probability=.6 if reason == 'uncertain' else .99, error=reason == 'unavailable')
+    router = InitialModelRouter(judge, options, log)
+    for task in ('Find X', 'Continue'):
+        request = Message(role='user', content=task)
+        assert await router.choose(config, [request], is_current=lambda: reason != 'cancelled') is config
+    assert log.initial_model_route['selected']['model'] == 'default'
+    assert judge.calls == 1
 
 
-def test_failed_judgment_is_not_retried_on_followup(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        judge = Judge(error=True)
-        router = InitialModelRouter(judge, options, log)
-        for _ in range(2):
-            assert await router.choose(config, [Message(role='user', content='Find X')]) is config
-        assert judge.calls == 1
-    asyncio.run(run())
+@pytest.mark.asyncio
+@pytest.mark.parametrize('options_patch', [{'supports_tools': False}, {'context_limit': 1200}])
+async def test_incompatible_candidate_skips_decision_call(route, options_patch):
+    config, log, options = route
+    judge = Judge()
+    router = InitialModelRouter(judge, {**options, **options_patch}, log)
+    assert await router.choose(config, [Message(role='user', content='x' * 1000)]) is config
+    assert not judge.calls
 
 
-def test_unknown_capabilities_and_existing_conversations_do_not_route(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        options['supports_tools'] = False
-        judge = Judge()
-        router = InitialModelRouter(judge, options, log)
-        assert await router.choose(config, [Message(role='user', content='Find X')]) is config
-        assert judge.calls == 0
-    asyncio.run(run())
-
-
-def test_manual_selection_wins_while_judgment_is_pending(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        judge = Judge(callback=lambda: log.set_metadata_field('initial_model_route', {'manual': True}))
-        router = InitialModelRouter(judge, options, log)
-        assert await router.choose(config, [Message(role='user', content='Find X')]) is config
-        assert log.get_metadata()['initial_model_route']['manual']
-    asyncio.run(run())
-
-
-def test_cancelled_or_stale_selection_is_never_applied(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        router = InitialModelRouter(Judge(), options, log)
-        assert await router.choose(config, [Message(role='user', content='Find X')],
-                                   is_current=lambda: False) is config
-        assert log.get_metadata()['initial_model_route']['selected']['model'] == 'default'
-    asyncio.run(run())
-
-
-def test_too_small_candidate_does_not_trigger_extra_compaction(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        options['context_limit'] = 1200
-        judge = Judge()
-        router = InitialModelRouter(judge, options, log)
-        assert await router.choose(config, [Message(role='user', content='x' * 1000)]) is config
-        assert judge.calls == 0
-    asyncio.run(run())
-
-
-def test_pinned_candidate_stays_selected_when_followup_grows(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        judge = Judge()
-        router = InitialModelRouter(judge, options, log)
-        await router.choose(config, [Message(role='user', content='Find X')])
-        restored = await router.choose(config, [Message(role='user', content='x' * 100000)])
-        assert restored.llm.model == 'economy'
-        assert judge.calls == 1
-    asyncio.run(run())
-
-
-def test_external_manual_selection_survives_cached_metadata_updates(tmp_path, monkeypatch):
-    config, log, options = fixture(tmp_path, monkeypatch)
+@pytest.mark.asyncio
+async def test_external_manual_choice_wins_while_decision_is_pending(route, tmp_path):
+    config, log, options = route
     other = SessionLog(session_dir=str(tmp_path / 'session'), session_key='test')
-    other.commit_initial_model_route({'manual': True})
-    log.set_metadata_field('last_consolidated', 3)
+
+    def select():
+        other.commit_initial_model_route({'manual': True})
+        log.set_metadata_field('last_consolidated', 3)
+
+    router = InitialModelRouter(Judge(callback=select), options, log)
+    assert await router.choose(config, [Message(role='user', content='Find X')]) is config
     assert log.initial_model_route == {'manual': True}
     assert not log.commit_initial_model_route({'selected': {'model': 'economy'}})
-
-
-def test_rich_text_is_not_mistaken_for_an_image(tmp_path, monkeypatch):
-    async def run():
-        config, log, options = fixture(tmp_path, monkeypatch)
-        judge = Judge()
-        selected = await InitialModelRouter(judge, options, log).choose(config, [
-            Message(role='user', content=[{'type': 'text', 'text': 'Find X'}])])
-        assert selected.llm.model == 'economy' and judge.calls == 1
-        assert selected.llm.supports_vision is False
-    asyncio.run(run())

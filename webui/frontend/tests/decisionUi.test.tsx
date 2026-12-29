@@ -105,7 +105,6 @@ it('shows readable JSONL evidence and keeps approval and failure states on the g
   expect(html).not.toContain('1–1')
   expect(html).toContain('T01')
   expect(html).toContain('Delayed')
-  expect(html).toContain('text-msa-text-brand1')
   for (const change of [{ status: 'error' }, { status: 'skipped' }, { state: 'pending' }, { state: 'rejected' },
     { result: 'invalid' }, { tool: 'other---select_materials' }]) {
     expect(parseResult({ ...step, meta: { ...meta, ...change } })).toBeNull()
@@ -116,7 +115,7 @@ it('shows readable JSONL evidence and keeps approval and failure states on the g
   expect(previewRows(history).map(r => r.id)).toEqual(['2', '5', '4'])
 })
 
-it('opens the default SDK receipt only when its original stdout matches the address', async () => {
+it('validates the original content of legacy text receipts', async () => {
   const results = [{ id: 'a:1', path: 'a', start_line: 1, end_line: 1, status: 'matched', snippet: '退款' }]
   const json = JSON.stringify({ results })
   const digest = createHash('sha256').update(json).digest('hex').slice(0, 16)

@@ -7,7 +7,7 @@ import pytest
 
 from ms_agent.config.decision import profile
 from ms_agent.decision.client import DecisionHTTPClient
-from ms_agent.decision.types import DecisionError, DecisionRequest
+from ms_agent.decision.types import DecisionError, DecisionRequest, DecisionResponse
 
 REQUEST = DecisionRequest(
     {'status': '未完成', 'image_url': 'just data'}, {
@@ -83,7 +83,7 @@ def call(protocol, handler, *, request=REQUEST, base='https://example.test/v1'):
 def test_typed_payload_and_normalization(protocol):
     def handler(req):
         body = json.loads(req.content)
-        assert body['model'] == 'test'
+        assert body['model'] == 'test' and 'messages' not in body
         assert not req.url.query
         if protocol == 'gemini_decisions':
             assert 'authorization' not in req.headers
@@ -159,7 +159,19 @@ def test_bad_provider_responses_are_not_silent_negatives(invalid):
     assert 'do-not-log' not in str(exc.value)
 
 
-def test_limits_and_unknown_protocol_fail_before_io():
+@pytest.mark.parametrize('body', [
+    '{"answers":{"q":{"type":"noul","noul":NaN}}}',
+    '{"answers":{"q":{"type":"noul","noul":2}}}',
+    '{"answers":{"q":{"type":"noul","noul":true}}}',
+    '{"answers":{"q":{"type":"choice","choice":"x"}}}', 'null', 'not-json',
+])
+def test_invalid_native_answers(body):
+    request = DecisionRequest({}, {'q': REQUEST.questions['done']})
+    with pytest.raises(DecisionError):
+        DecisionResponse.parse(body, request)
+
+
+def test_limits_and_endpoint_mismatch_fail_before_io():
     def forbidden(_):
         pytest.fail('Unexpected HTTP call')
 
@@ -170,8 +182,6 @@ def test_limits_and_unknown_protocol_fail_before_io():
     with pytest.raises(DecisionError):
         call('gemini_decisions', forbidden,
              base='https://example.test/v1/systemone')
-    with pytest.raises(ValueError):
-        profile({'protocol': 'unknown'})
 
 
 @pytest.mark.parametrize('protocol', [

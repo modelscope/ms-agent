@@ -28,7 +28,7 @@ def client(tmp_path, monkeypatch):
 def test_config_select_lock_restore_and_fork(client):
     assert client.patch('/api/agent-settings', json={'default_execution_mode': 'decision'}).status_code == 400
     response = client.patch('/api/agent-settings', json={
-        'decision_provider_id': 'fixture', 'decision_model': 'decision-model-preview'})
+        'decision_provider_id': 'fixture', 'decision_model': 'decision-model'})
     assert response.status_code == 200 and response.json()['data']['decision_available']
     standard = client.post('/api/sessions', json={'title': 'Standard'}).json()['data']
     selected = client.patch(f"/api/sessions/{standard['id']}/execution-mode", json={'execution_mode': 'decision'})
@@ -36,7 +36,7 @@ def test_config_select_lock_restore_and_fork(client):
     assert client.get('/api/agent-settings').json()['data']['default_execution_mode'] == 'decision'
     project, session, manager = common.find_session(standard['id'])
     locked, snapshot = session_models.prepare(project, session)
-    assert locked.execution_profile['model'] == 'decision-model-preview'
+    assert locked.execution_profile['model'] == 'decision-model'
     assert 'secret-fixture-key' not in str(locked.execution_profile)
     assert snapshot.settings['execution']['mode'] == 'decision'
     endpoint = f'/api/sessions/{session.id}'
@@ -138,7 +138,7 @@ def test_review_live_and_replay_show_only_public_fields(client):
 
 
 def test_first_start_races_selection_without_partial_profile(client):
-    DecisionSettings(common.home()).update(decision={'provider': 'fixture', 'model': 'decision-model-preview'})
+    DecisionSettings(common.home()).update(decision={'provider': 'fixture', 'model': 'decision-model'})
     source = client.post('/api/sessions', json={'title': 'New'}).json()['data']
     _, session, manager = common.find_session(source['id'])
     gate = Barrier(2)
@@ -161,19 +161,18 @@ def test_first_start_races_selection_without_partial_profile(client):
 
 def test_explicit_probe_closes_client_without_saving(client, monkeypatch):
     from ms_agent.decision.types import DecisionResponse
-    calls = []
-    class Probe:
-        async def decide(self, request, **kwargs):
-            calls.append('decide')
-            return DecisionResponse({'valid': {'type': 'noul', 'noul': 1}}, elapsed_ms=4)
-        async def aclose(self):
-            calls.append('closed')
-    monkeypatch.setattr(DecisionSettings, 'client', lambda *_: Probe())
+    from unittest.mock import AsyncMock
+    probe = AsyncMock()
+    probe.decide.return_value = DecisionResponse({'valid': {'type': 'noul', 'noul': 1}})
+    monkeypatch.setattr(DecisionSettings, 'client', lambda *_: probe)
     before = (Path(common.home()) / 'settings.json').read_bytes()
-    result = client.post('/api/agent-settings/decision/test', json={'provider': 'fixture', 'model': 'decision-model-preview'})
+    result = client.post('/api/agent-settings/decision/test', json={'provider': 'fixture', 'model': 'decision-model'})
     assert result.status_code == 200 and result.json()['data']['ok']
-    assert calls == ['decide', 'closed']
+    probe.decide.assert_awaited_once()
+    probe.aclose.assert_awaited_once()
     assert (Path(common.home()) / 'settings.json').read_bytes() == before
+    assert client.post('/api/agent-settings/decision/test', json={
+        'provider': 'fixture', 'model': 'bad', 'protocol': 'chat'}).status_code == 422
 
 
 @pytest.mark.parametrize('protocol', ['openai_decisions', 'gemini_decisions'])
@@ -187,8 +186,6 @@ def test_protocol_is_explicit_and_frozen(client, protocol):
     session_models.prepare(project, session)
     assert client.patch('/api/agent-settings', json={'decision_protocol': 'systemone'}).status_code == 200
     assert manager.get(sid).execution_profile['protocol'] == protocol
-    assert client.post('/api/agent-settings/decision/test', json={
-        'provider': 'fixture', 'model': 'bad', 'protocol': 'chat'}).status_code == 422
 
 
 @pytest.mark.parametrize("strategy", ["decision_selection", "llm_summary", "summary_compactor", "other"])
@@ -212,5 +209,6 @@ def test_live_and_replayed_compaction_explain_only_recognized_decision_paths(str
     ("context---context_read", "tool"), ("vendor---select_materials", "mcp"),
 ])
 def test_semantic_tool_authorization_identifies_the_right_source(name, source):
-    from app.backends.ms_agent.chat import _tool_source
-    assert _tool_source(name) == source
+    from app.backends.ms_agent.chat import _TurnMapper
+    step, = _TurnMapper().map({'type': 'permission_request', 'tool_name': name, 'call_id': '1'})
+    assert step.meta['source'] == source and step.meta['state'] == 'pending'
