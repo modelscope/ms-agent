@@ -59,7 +59,7 @@
 
 - 🚀 **2026年12月29日：发布 MS-Agent v1.7.1，主要更新内容如下：**
   - **WebUI 优化**：提升启动稳定性和会话列表加载速度，改进任务状态展示与消息队列交互。
-  - **上下文管理**：优化连续工具调用时的上下文预算计算，支持单轮对话内多次自动压缩。
+  - **上下文管理**：优化上下文预算计算与自动压缩策略，提升复杂长程任务的执行稳定性。
 
 - 🚀 **2026年11月26日：发布 MS-Agent v1.7.0 —— 全面升级多端工作台与可定制 Agent Harness，让复杂长程任务更可控、更易扩展。** 现已同步发布 [PyPI 安装包](https://pypi.org/project/ms-agent/1.7.0/) 与 Docker 镜像，也可在 [魔搭 Agent 实验场](https://www.modelscope.cn/agents/playground) 在线体验（[Release Notes](https://github.com/modelscope/ms-agent/releases/tag/v1.7.0)）：
   - **全新 WebUI 工作台与终端 TUI**：重构浏览器工作台（`ms-agent ui`）并推出默认终端界面（`ms-agent`），与 SDK 共享统一运行时底座，围绕本地项目支持全过程任务观测、运行中动态干预与交互决策、多路径会话分支探索及工作区文件协同。[WebUI 指南](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/webui.md) · [TUI 指南](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/zh/user-guide/tui.md)
