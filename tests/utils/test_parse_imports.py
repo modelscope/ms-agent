@@ -570,6 +570,17 @@ class TestJavaScriptPathAlias(unittest.TestCase):
         full_path = os.path.join(self.temp_dir, imports[0].source_file)
         self.assertTrue(os.path.exists(full_path))
 
+    def test_most_specific_alias_wins(self):
+        import json
+        paths = {'@/*': ['src/*'], '@/api/*': ['generated/*']}
+        config = Path(self.temp_dir, 'tsconfig.json')
+        config.write_text(json.dumps({'compilerOptions': {'paths': paths}}))
+        target = Path(self.temp_dir, 'generated', 'user.ts')
+        target.parent.mkdir()
+        target.touch()
+        imports = parse_imports(self.app_file, "import { getUser } from '@/api/user'", self.temp_dir)
+        self.assertEqual(Path(self.temp_dir, imports[0].source_file), target)
+
 
 class TestJavaExternalPackageFiltering(unittest.TestCase):
     """Test that Java external packages are filtered out"""
