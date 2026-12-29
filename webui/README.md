@@ -17,7 +17,7 @@ follow a task and continue the conversation. [中文说明](README_ZH.md)
 
 ## Quick start
 
-Install MS-Agent 1.7.0 from PyPI and start the WebUI with the following steps. For development, see [Run from source and develop](#run-from-source-and-develop).
+Install MS-Agent 1.7.1 from PyPI and start the WebUI with the following steps. For development, see [Run from source and develop](#run-from-source-and-develop).
 
 ### 1. Prepare the environment
 
