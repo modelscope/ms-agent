@@ -44,7 +44,8 @@ async def test_compact_receipt_preserves_items_outside_output_budget(tmp_path):
 
 def test_json_artifact_cannot_escape_through_symlink(tmp_path):
     from ms_agent.utils.artifact_manager import ArtifactManager
-    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
     (workspace / '.ms_agent').symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(ValueError):
         ArtifactManager(workspace).store_json({'source': 'private'})

@@ -123,3 +123,37 @@ async def test_summary_does_not_treat_old_usage_as_protected_input_size(tmp_path
     assert meta and meta['strategy'] == 'llm_summary'
     assert count_tokens(result) < 5500
     assert rows[-2]['prompt_tokens'] == 100000
+
+
+@pytest.mark.asyncio
+async def test_agent_registers_only_enabled_tools_and_matching_guidance(tmp_path, monkeypatch):
+    from ms_agent.agent.llm_agent import LLMAgent
+    from ms_agent.config.decision import profile
+
+    monkeypatch.setenv('MS_AGENT_HOME', str(tmp_path / 'home'))
+    config = OmegaConf.create({
+        'llm': {'service': 'openai', 'model': 'fixture', 'api_key': 'fixture',
+                'base_url': 'https://example.invalid/v1', 'use_provider_router': True},
+        'output_dir': str(tmp_path / 'workspace'),
+        'tools': {'file_system': {'mcp': False},
+                  'semantic': {'mcp': False, 'include': ['select_materials']}},
+        'execution': {'mode': 'decision'},
+        'decision': profile({'provider': 'fixture', 'model': 'judge',
+                             'base_url': 'https://example.invalid/v1',
+                             'policy_version': 'v2'}),
+    })
+    agent = LLMAgent(config)
+    agent.prepare_llm()
+    agent.prepare_runtime()
+    try:
+        await agent.prepare_tools()
+        agent._init_session_log()
+        await agent._prepare_decision()
+        names = [t['tool_name'] for t in await agent.tool_manager.get_tools()]
+        prompt = (await agent.create_messages('Check the reports'))[0].content
+        assert 'semantic---select_materials' in names
+        assert 'semantic---semantic_find' not in names
+        assert 'semantic---select_materials' in prompt
+        assert 'semantic---semantic_find' not in prompt
+    finally:
+        await agent.cleanup_tools()

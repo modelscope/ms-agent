@@ -11,6 +11,7 @@ from app.backends.ms_agent import common, model_link, session_models
 from app.core.settings import settings
 from ms_agent.config.decision import DecisionSettings
 from ms_agent.config.model_settings import ModelSettingsManager
+from ms_agent.project.session import ExecutionModeLocked
 
 
 @pytest.fixture
@@ -141,19 +142,23 @@ def test_first_start_races_selection_without_partial_profile(client):
     DecisionSettings(common.home()).update(decision={'provider': 'fixture', 'model': 'decision-model'})
     source = client.post('/api/sessions', json={'title': 'New'}).json()['data']
     _, session, manager = common.find_session(source['id'])
-    gate = Barrier(2)
+    gate = Barrier(2, timeout=5)
+
     def select():
         gate.wait()
         try:
             return manager.set_execution_mode(session.id, 'decision')
-        except ValueError:
+        except ExecutionModeLocked:
             return None
+
     def start():
         gate.wait()
         return manager.prepare_execution(session.id)
+
     with ThreadPoolExecutor(2) as pool:
         a, b = pool.submit(select), pool.submit(start)
-        a.result(); b.result()
+        a.result()
+        b.result()
     final = manager.get(session.id)
     assert final.execution_mode_locked_at
     assert (final.execution_profile is not None) == (final.execution_mode == 'decision')
