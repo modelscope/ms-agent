@@ -36,7 +36,9 @@ def _git(args: list[str],
         env=env,
         cwd=work_tree,
         capture_output=True,
-        text=True,
+        # Git for Windows writes UTF-8 even when Python's locale is CP936.
+        encoding='utf-8',
+        errors='replace',
         check=check,
     )
 
@@ -148,9 +150,15 @@ def take_snapshot(output_dir: str,
 
         # Truncate message to keep commit subject readable
         subject = message.strip().replace('\n', ' ')[:120]
-        result = _git(['commit', '--no-verify', '-m', subject],
-                      work_tree=output_dir,
-                      git_dir=git_dir)
+        result = _git(
+            [
+                '-c', 'i18n.commitEncoding=UTF-8', 'commit', '--no-verify',
+                '-m', subject
+            ],
+            work_tree=output_dir,
+            git_dir=git_dir,
+        )
+
 
         commit_hash = None
         for line in result.stdout.splitlines():
@@ -190,7 +198,7 @@ def list_snapshots(output_dir: str) -> list[dict]:
         return []
     try:
         result = _git(
-            ['log', '--pretty=format:%h\t%ai\t%s'],
+            ['log', '--encoding=UTF-8', '--pretty=format:%h\t%ai\t%s'],
             work_tree=output_dir,
             git_dir=git_dir,
             check=False,
