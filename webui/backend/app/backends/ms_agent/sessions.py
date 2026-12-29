@@ -834,9 +834,8 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
         if row.get('decision_feedback') or row.get('context_summary'):
             continue
         if row.get('_type') == 'decision_event':
-            if row.get('action') in ('intervene', 'degraded', 'selected') and row.get('reason') != 'selection_pending':
+            if row.get('action') in ('intervene', 'degraded'):
                 parts.append(SessionPart(kind='step', step=SessionStep(kind='decision', meta={
-                    'selected_model': (row.get('selected') or {}).get('model', ''),
                     **{key: row.get(key, '') for key in ('phase', 'action', 'reason', 'evidence_id')}})))
             continue
         if row.get("_source") == "compaction":

@@ -1,5 +1,4 @@
 """Decision modes share the SDK session transaction and never leak credentials."""
-from dataclasses import replace
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -69,80 +68,41 @@ def test_legacy_history_is_locked_and_chat_cannot_override(client):
         _resolve_or_create(ChatRequest(session_id=session.id, execution_mode='decision'))
 
 
-def test_routing_history_and_actual_model_survive_reload(client):
-    from app.backends.ms_agent.mapping import encode_model_id
-
-    client.patch('/api/agent-settings', json={
-        'decision_provider_id': 'fixture', 'decision_model': 'decision-model-preview',
-        'decision_routing_enabled': True,
-        'decision_economy_model_id': encode_model_id('fixture', 'chat'),
-        'decision_economy_context_limit': 64000,
-        'decision_economy_supports_tools': True,
-    })
-    source = client.post('/api/sessions', json={
-        'title': 'Routing', 'execution_mode': 'decision'}).json()['data']
-    project, session, manager = common.find_session(source['id'])
-    session, snapshot = session_models.prepare(project, session)
-    assert not session.execution_profile['routing']['enabled']
-    assert not snapshot.settings['decision']['routing']['enabled']
-    # Simulate a session already locked by an older version with a fixed route.
-    historical = DecisionSettings(common.home()).snapshot()
-    assert historical['routing']['enabled']
-    session = replace(session, execution_profile=historical)
-    manager._save_meta(session)
-    log = manager.get_session_log(session)
-    selected = {'provider': session.model_provider, 'model': session.model}
-    log.commit_initial_model_route({'requested': selected, 'selected': selected})
-    log.append({'role': 'user', 'content': 'Find it'})
-    for reason in ('selection_pending', 'initial_selection'):
-        log.record_decision({'phase': 'routing', 'action': 'selected',
-                             'reason': reason, 'selected': selected})
-    log.append({'role': 'assistant', 'content': 'Found it'})
-    endpoint = f'/api/sessions/{session.id}'
-    restored = client.get(endpoint).json()['data']
-    assert restored['routed_model_id'] == encode_model_id(**{
-        'provider_id': selected['provider'], 'name': selected['model']})
-    history = client.get(endpoint + '/messages').json()['data']
-    decisions = [p['step'] for m in history for p in m.get('parts', [])
-                 if p['kind'] == 'step' and p['step']['kind'] == 'decision']
-    assert len(decisions) == 1
-    assert decisions[0]['meta']['selected_model'] == selected['model']
-    manager.mark_model_manual(session)
-    assert client.get(endpoint).json()['data']['routed_model_id'] is None
+def test_partial_decision_settings_and_clear_provider(client):
+    url = '/api/agent-settings'
+    assert client.get(url).json()['data']['decision_tools_enabled']
+    saved = client.put(url, json={'decision_provider_id': 'fixture'})
+    assert saved.json()['data']['decision_model'] == 'decision-model'
+    assert 'secret-fixture-key' not in saved.text
+    cfg = DecisionSettings(common.home()).snapshot()
+    assert cfg['policy_version'] == 'v2' and cfg['retrieval']['enabled']
+    client.put(url, json={'default_execution_mode': 'decision'})
+    client.put(url, json={'decision_tools_enabled': False})
+    cleared = client.put(url, json={'decision_provider_id': None}).json()['data']
+    assert not cleared['decision_available']
+    assert cleared['default_execution_mode'] == 'standard'
+    client.put(url, json={'decision_model': 'custom'})
+    restored = client.put(url, json={'decision_provider_id': 'fixture'}).json()['data']
+    assert restored['decision_model'] == 'custom'
+    assert restored['decision_available'] and not restored['decision_tools_enabled']
 
 
-def test_v2_tools_and_explicit_candidate_capabilities_round_trip(client):
-    from app.backends.ms_agent.mapping import encode_model_id
-    response = client.patch('/api/agent-settings', json={
-        'decision_provider_id': 'fixture', 'decision_model': 'decision-model-preview',
-        'decision_tools_enabled': True, 'decision_routing_enabled': True,
-        'decision_economy_model_id': encode_model_id('fixture', 'chat'),
-        'decision_economy_context_limit': 64000,
-        'decision_economy_supports_tools': True,
-        'decision_economy_description': 'Bounded lookups with original citations',
-    })
-    assert response.status_code == 200
-    data = response.json()['data']
-    assert data['decision_tools_enabled'] and data['decision_routing_enabled']
-    assert data['decision_economy_context_limit'] == 64000
-    assert 'secret-fixture-key' not in response.text
-    source = client.post('/api/sessions', json={'title': 'V2', 'execution_mode': 'decision'}).json()['data']
-    _, session, manager = common.find_session(source['id'])
-    manager.prepare_execution(session.id)
-    assert manager.get(session.id).execution_profile['policy_version'] == 'v2'
-    assert client.patch('/api/agent-settings', json={
-        'decision_economy_context_limit': -1}).status_code == 422
-    client.patch('/api/agent-settings', json={'decision_economy_model_id': None})
-    assert not client.get('/api/agent-settings').json()['data']['decision_routing_enabled']
-
-
-def test_explicit_new_chat_model_choice_disables_initial_route(client):
-    from app.backends.ms_agent.chat import _resolve_or_create
-    from app.schemas.chat import ChatRequest
-    from app.backends.ms_agent.mapping import encode_model_id
-    project, session = _resolve_or_create(ChatRequest(
-        model_id=encode_model_id('fixture', 'chat'), model_selection_manual=True))
-    assert common.sm_for(project).get_session_log(session).initial_model_route['manual']
+def test_review_live_and_replay_show_only_public_fields(client):
+    from app.backends.ms_agent.chat import _TurnMapper
+    session = client.post('/api/sessions', json={'title': 'Review'}).json()['data']
+    _, current, manager = common.find_session(session['id'])
+    log = manager.get_session_log(current)
+    event = dict(phase='finish', action='intervene', reason='outcome',
+                 evidence_id='item-1', private_note='do not display')
+    log.append({'role': 'user', 'content': 'Check'})
+    log.record_decision(event)
+    log.append({'role': 'assistant', 'content': 'Checked'})
+    messages = client.get(f"/api/sessions/{current.id}/messages").json()['data']
+    history = [p['step']['meta'] for m in messages for p in m.get('parts', [])
+               if p['kind'] == 'step' and p['step']['kind'] == 'decision']
+    live = _TurnMapper().map({'type': 'decision_activity', **event})[0].meta
+    assert history == [{k: event[k] for k in ('phase', 'action', 'reason', 'evidence_id')}]
+    assert live == {'kind': 'decision', **history[0]}
 
 
 def test_first_start_races_selection_without_partial_profile(client):

@@ -7,7 +7,7 @@
 ## 在 WebUI 中启用
 
 1. 在“设置 → 模型”中配置供应商和凭据。例如，百炼北京地域的兼容接口为 `https://dashscope.aliyuncs.com/compatible-mode/v1`。
-2. 在“设置 → 个性化 → 决策模型”中选择该供应商，填写 `decision-model` 并保存。“测试连接”会发起一次很小的付费请求；保存和切换模式本身不调用模型。
+2. 在“设置 → 个性化 → 决策模型”中选择该供应商，填写 `decision-model`。选择后自动保存，模型名在失焦或按回车时保存。清空供应商会将新对话默认模式恢复为标准模式。
 3. 新建会话，在输入框上方选择“决策模式”，再发送消息。聊天模型仍单独选择；不要把决策模型设为聊天模型。
 
 显式选择模式会更新后续新会话的默认值。每个会话在首次执行被服务端接受后锁定模式和策略配置，即使随后取消或服务报错，也需要新建会话才能换模式。恢复旧会话不会改变全局默认值，分支继承来源会话的模式和配置。密钥轮换使用供应商当前凭据，不把密钥写进执行配置快照。
@@ -52,13 +52,13 @@ compaction:
   reserved_buffer: 20000
 ```
 
-模型目录中的容量、显式上下文配置和生成输出上限共同决定输入预算。`reserved_buffer` 是兼容旧配置的压缩触发参数，不是输出预留量。决策模式的目标可以收紧预算，不能扩大预算。直接 SDK/YAML 的模式由显式配置决定；WebUI 的会话锁由 SDK `SessionManager.prepare_execution()` 维护。TUI 使用所选会话的模式，并在启动决策会话时固定其配置。
+模型目录中的容量、显式上下文配置和生成输出上限共同决定输入预算。`reserved_buffer` 是兼容旧配置的压缩触发参数，不是输出预留量。决策模式的目标可以收紧预算，不能扩大预算。直接 SDK/YAML 的模式由显式配置决定；WebUI 的会话锁由 SDK `SessionManager.prepare_execution()` 维护。TUI 和 CLI 不继承 WebUI 的决策模式默认值。TUI 恢复决策会话时按标准模式运行，保留原会话配置。
 
 `DecisionSettings` 校验配置而不试探服务。决策模式需要保留会话日志；禁用日志会明确报错。若关闭上下文压缩，生命周期监督仍可单独运行。
 
 ## 语义工具（v2）
 
-新建会话前，可在决策模型设置中启用两个语义工具。它们会把候选材料发送给配置的决策供应商，仅在本地文件工具可用时注册，沿用工作区范围、忽略规则和读取权限。
+在 WebUI 中首次配置决策模型时，默认启用两个语义工具，可在同一设置区关闭。SDK 的 v1 策略不启用这两个工具。它们会把候选材料发送给配置的决策供应商，仅在本地文件工具可用时注册，沿用工作区范围、忽略规则和读取权限。
 
 - `semantic_find(query, path, keywords?, format?, ids?, max_results?)`：不知道实现或证据在哪里时，用行为描述找候选。例如“在哪里限制请求正文大小”。已知精确符号时继续使用 grep。
 - `select_materials(source, instruction, labels?, format?, ids?)`：对已知材料集合做语义筛选或分类。例如把 CI 日志分成基础设施、断言、配置和依赖问题。精确匹配、计数和日期比较继续使用脚本。
@@ -114,7 +114,7 @@ compaction:
 | `openai_decisions` | [OpenAI](https://developers.openai.com/api/docs/guides/decisions) `gpt-6-luna` | `/decisions` | 将状态放进 `input_json`。把是非题转换为 `predicate`，评分最多 10 级。 |
 | `gemini_decisions` | [Gemini](https://ai.google.dev/gemini-api/docs/decisions) `gemini-decision-2` | `/decisions` | 在 `input` 中传递序列化的 JSON。使用 `x-goog-api-key`，官方地址前缀为 `https://generativelanguage.googleapis.com/v1beta`。 |
 
-百炼正式版已做真实文本和图片调用。其他供应商按公开协议测试了模拟响应，实际可用性取决于模型与账号，可先用“测试连接”验证文本请求。拒答、缺项或不合法的概率会触发降级，不能当成否定判断。
+百炼正式版已做真实文本和图片调用。其他供应商按公开协议测试了模拟响应，实际可用性取决于模型与账号，可通过 `POST /api/agent-settings/decision/test` 发起一次小额付费验证。拒答、缺项或不合法的概率会触发降级，不能当成否定判断。
 
 下面是 System One 的实际请求结构。
 

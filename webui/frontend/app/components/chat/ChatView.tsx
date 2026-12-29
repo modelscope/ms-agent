@@ -362,7 +362,7 @@ export function ChatView({
           />
         )}
       </div>
-      {detailStep && <StepDetailRail step={detailStep} onClose={closeRail} clip={animating} />}
+      {detailStep && <StepDetailRail step={detailStep} onOpenFile={openWorkspaceFile} onClose={closeRail} clip={animating} />}
     </>
   )
 
@@ -454,7 +454,7 @@ export function ChatView({
                 shape="round"
                 icon={<CollectionIcon className="h-5 w-5" />}
                 onClick={toggleRail}
-                className="absolute text-[13px] right-3 top-3 z-10 !rounded-full !border-msa-line-1 !bg-msa-bg-1 !text-msa-text-1 hover:!bg-msa-fill-2 shadow-none"
+                className="shrink-0 self-end max-xl:mt-3 max-xl:mr-3 xl:absolute text-[13px] right-3 top-3 z-10 !rounded-full !border-msa-line-1 !bg-msa-bg-1 !text-msa-text-1 hover:!bg-msa-fill-2 shadow-none"
                 classNames={{
                   icon: 'flex items-center justify-center leading-none'
                 }}

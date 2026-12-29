@@ -7,7 +7,7 @@ This is intended for tasks with substantial tool output and verification work. W
 ## Enable it in WebUI
 
 1. Configure a provider and its credentials in **Settings → Models**. The Bailian Beijing endpoint is `https://dashscope.aliyuncs.com/compatible-mode/v1`.
-2. In **Settings → Personalization → Decision model**, select that provider, enter `decision-model`, and save. **Test connection** makes one small paid request; saving or selecting a mode does not call the model.
+2. In **Settings → Personalization → Decision model**, select that provider and enter `decision-model`. Selections save automatically. Press Enter or leave the field to save the model name. Clearing the provider resets new chats to Standard.
 3. Create a conversation and choose **Decision** above the composer before sending. Select the main chat model separately; a decision model is not a chat model.
 
 An explicit selection updates the default for future conversations. Each conversation locks its mode and policy when the server accepts its first execution, including runs that later fail or are cancelled. Create a new conversation to change modes. Restoring history does not change the global default; branches inherit their source profile. Credential rotation uses the provider's current key without copying it into the execution profile.
@@ -52,13 +52,13 @@ compaction:
   reserved_buffer: 20000
 ```
 
-Model catalog limits, explicit context settings and the generation output limit determine the shared input budget. `reserved_buffer` is a legacy compression trigger, not the output reserve. The decision target can tighten this budget but cannot enlarge it. Direct SDK/YAML use takes its mode from explicit configuration. WebUI uses the SDK's `SessionManager.prepare_execution()` for session locking. TUI uses the selected session's mode and freezes its decision profile when starting that session.
+Model catalog limits, explicit context settings and the generation output limit determine the shared input budget. `reserved_buffer` is a legacy compression trigger, not the output reserve. The decision target can tighten this budget but cannot enlarge it. Direct SDK/YAML use takes its mode from explicit configuration. WebUI uses the SDK's `SessionManager.prepare_execution()` for session locking. The TUI and CLI ignore the WebUI mode default. The TUI resumes a decision chat in standard mode without changing its saved profile.
 
 `DecisionSettings` validates configuration without probing the service. Decision mode requires session logging and reports an error if it is disabled. Supervision can operate independently when context compaction is disabled.
 
 ## Semantic tools (v2)
 
-Enable both semantic tools in decision settings before creating a conversation. Candidate material is sent to the configured decision provider. The tools are registered only with a local filesystem backend and honor workspace boundaries, ignore rules and read permissions.
+The WebUI enables both semantic tools by default on first setup. You can disable them in decision settings. The SDK v1 policy leaves them off. Candidate material is sent to the configured decision provider. The tools are registered only with a local filesystem backend and honor workspace boundaries, ignore rules and read permissions.
 
 - `semantic_find(query, path, keywords?, format?, ids?, max_results?)` locates code or evidence from a behavior description, such as “where is request body size limited?” Use grep for known exact symbols.
 - `select_materials(source, instruction, labels?, format?, ids?)` filters or classifies a known collection, such as CI logs grouped into infrastructure, assertion, configuration and dependency failures. Use scripts for exact matches, arithmetic and dates.
@@ -114,7 +114,7 @@ Select a provider and protocol in WebUI or set `decision.protocol` in the SDK. E
 | `openai_decisions` | [OpenAI](https://developers.openai.com/api/docs/guides/decisions) `gpt-6-luna` | `/decisions` | Send `input_json`, translate yes/no questions to `predicate` and use up to 10 score levels. |
 | `gemini_decisions` | [Gemini](https://ai.google.dev/gemini-api/docs/decisions) `gemini-decision-2` | `/decisions` | Serialize JSON into `input` and send `x-goog-api-key`. The official base is `https://generativelanguage.googleapis.com/v1beta`. |
 
-Bailian has been tested live with text and images. The other providers have mock tests against their published schemas. Use **Test connection** to check that your account accepts text decisions. A refusal, missing answer or invalid probability triggers fallback.
+Bailian has been tested live with text and images. The other providers have mock tests against their published schemas. Use `POST /api/agent-settings/decision/test` for a small paid connection check. A refusal, missing answer or invalid probability triggers fallback.
 
 A native System One request looks like this.
 

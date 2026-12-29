@@ -38,8 +38,6 @@ export interface Project {
 export type ExecutionMode = 'standard' | 'decision'
 
 export interface Session {
-  routed_model?: string | null
-  routed_model_id?: string | null
   execution_mode?: ExecutionMode
   execution_mode_locked?: boolean
   id: string
@@ -516,12 +514,6 @@ export interface AgentSettings {
   decision_protocol?: DecisionProtocol
   decision_available?: boolean
   decision_tools_enabled?: boolean | null
-  decision_routing_enabled?: boolean | null
-  decision_economy_model_id?: string | null
-  decision_economy_context_limit?: number | null
-  decision_economy_supports_tools?: boolean | null
-  decision_economy_description?: string | null
-  decision_routing_threshold?: number | null
   follow_up_behavior?: 'queue' | 'steer'
   default_provider_id: string | null
   default_model_id: string | null

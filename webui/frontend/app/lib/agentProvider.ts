@@ -112,7 +112,6 @@ export interface AgentInput {
   session_id?: string | null;
   model_id?: string;
   reasoning_effort?: ReasoningEffort;
-  model_selection_manual?: boolean;
   project_id?: string | null;
   /** The CURRENT turn's user message. Conversation context is NOT sent — the
    * backend's ms-agent SessionLog (on disk) is the source of truth. */
@@ -300,7 +299,6 @@ export class AgentChatProvider extends AbstractChatProvider<
       model_id: requestParams.model_id,
       execution_mode: requestParams.execution_mode,
       reasoning_effort: requestParams.reasoning_effort,
-      model_selection_manual: requestParams.model_selection_manual,
       project_id: requestParams.project_id ?? null,
       message: requestParams.message ?? { role: "user", content: "" },
     };

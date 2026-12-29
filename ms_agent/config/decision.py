@@ -145,14 +145,20 @@ class DecisionSettings:
             deepcopy(data.get('decision') or {})
         }
 
-    def update(self, *, default_execution_mode=None, decision=None):
+    def update(self, *, default_execution_mode=None, decision=None,
+               allow_unconfigured=False):
         from functools import partial
         from ms_agent.config.secrets import write_managed_config
         writer = partial(write_managed_config, home=self.path.parent)
         with json_transaction(self.path, writer=writer) as data:
             if decision is not None:
                 candidate = profile(decision)
-                self.snapshot(data=data, value=candidate)
+                if allow_unconfigured and not candidate.get('provider'):
+                    # WebUI may save individual fields before picking a provider.
+                    # Never leave new sessions pinned to an unusable profile.
+                    data['default_execution_mode'] = 'standard'
+                else:
+                    self.snapshot(data=data, value=candidate)
                 data['decision'] = candidate
             if default_execution_mode is not None:
                 mode(default_execution_mode)

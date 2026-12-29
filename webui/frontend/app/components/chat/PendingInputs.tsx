@@ -108,14 +108,12 @@ export function PendingInputs({
   const displayedInputs =
     dragPreview?.source === inputs ? dragPreview.items : inputs
   const listRef = useRef<HTMLDivElement>(null)
-  const contentRef = useRef<HTMLDivElement>(null)
   const rowPositions = useRef(new Map<string, number>())
   const reorderable =
     inputs.length > 1 && !pendingInputs.some((item) => !item.revision)
   useLayoutEffect(
     function animateLayout() {
       const list = listRef.current
-      const content = contentRef.current
       const reducedMotion = window.matchMedia(
         '(prefers-reduced-motion: reduce)'
       ).matches
@@ -137,12 +135,8 @@ export function PendingInputs({
         }
       }
       rowPositions.current = nextPositions
-      if (list && content) {
-        list.style.height = `${Math.min(
-          content.offsetHeight,
-          parseFloat(getComputedStyle(list).maxHeight)
-        )}px`
-      }
+      // CSS max-height caps the list. Its natural height must follow wrapping
+      // when the workspace opens or the viewport changes without a new input.
       if (
         disabled ||
         !reorderable ||
@@ -320,7 +314,7 @@ export function PendingInputs({
         role="list"
         className={`pi-list overflow-y-auto overscroll-contain ${compact ? 'max-h-[150px]' : 'max-h-[180px]'}`}
       >
-        <div ref={contentRef} className="relative flex flex-col gap-1.5">
+        <div className="relative flex flex-col gap-1.5">
           {visibleInputs.map((item, index) => {
             return (
               <div

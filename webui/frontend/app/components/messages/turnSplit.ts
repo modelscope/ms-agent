@@ -59,7 +59,12 @@ export function splitTurn(source: AgentPart[], streaming: boolean): TurnSplit {
 
   const interrupted = isTurnInterrupted(parts)
   let summaryIdx = parts.length - 1
-  while (summaryIdx >= 0 && isCompaction(parts[summaryIdx])) summaryIdx--
+  // A finish check can be emitted after the last text (e.g. a fallback).
+  while (summaryIdx >= 0) {
+    const part = parts[summaryIdx]
+    if (!(part.kind === 'step' && part.step.kind === 'decision') && !isCompaction(part)) break
+    summaryIdx--
+  }
   const last = parts[summaryIdx]
   const summary = !interrupted && last?.kind === 'text' && last.text ? last : null
   const processParts: AgentPart[] = []

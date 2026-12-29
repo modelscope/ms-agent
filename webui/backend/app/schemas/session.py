@@ -7,8 +7,6 @@ from app.schemas.model import ReasoningEffort
 
 
 class Session(BaseModel):
-    routed_model: str | None = None
-    routed_model_id: str | None = None
     id: str
     title: str
     project_id: str | None = None

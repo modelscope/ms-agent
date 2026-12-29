@@ -103,7 +103,7 @@ Configure a provider, protocol and model under **Settings â†’ Personalization â†
 
 Decision mode selects tool outputs when needed while keeping originals recoverable, and reviews evidence when execution looks repetitive or the agent is about to finish. Insufficient selection falls back to an LLM summary. Chat models and tool permissions remain separate. Benefits depend on the task and model; this experimental feature does not guarantee better speed or accuracy. See [SDK configuration, execution boundaries and validation](../docs/en/core/decision-mode.md).
 
-Enable **semantic location and material selection** together in the same settings panel. Both tools return original evidence and explicit uncertain or unprocessed items. You choose the chat model. Existing conversations keep their saved policy.
+Changes save automatically. **Semantic search and material selection** are enabled by default on first setup and send candidates to the decision provider when called. You can disable both in the same panel. Both tools return original evidence and explicit uncertain or unprocessed items. You choose the chat model. Existing conversations keep their saved policy.
 
 Optional SDK strategies add compact classification receipts, staged code search and chronological handoff evidence. They remain opt-in; see [tool revision settings](../docs/en/core/decision-mode.md#optional-tool-revisions). Tool cards show the original judgment, while the agent's final deliverable includes any subsequent corrections.
 

@@ -1151,6 +1151,9 @@ def _build_agent(project, session, *, event_sink, input_source, mcp_config=None,
             selected["protocol"] = llm["protocol"]
         OmegaConf.update(cfg, "llm", selected, merge=False)
     cfg = _apply_webui_defaults(cfg)
+    # A WebUI chat always uses the model selected in the composer.
+    if OmegaConf.select(cfg, 'decision.routing.enabled'):
+        cfg.decision.routing.enabled = False
     cfg._managed_credentials = True
     cfg = _apply_webui_memory(cfg, project)
     # Restricted-by-default permission; the project sidecar's explicit

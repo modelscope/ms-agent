@@ -97,13 +97,10 @@ def project_to_schema(project) -> ProjectSchema:
 def session_to_schema(session, *, meta: dict | None = None) -> SessionSchema:
     from app.backends.ms_agent.config import restored_effort
     from app.backends.ms_agent.session_models import selection
-    from app.backends.ms_agent import common
 
     if meta is None:
         meta = sidecar.get("sessions", session.id, {}) or {}
     key = selection(session, legacy=meta)
-    project = common.pm().get(session.project_id) if getattr(session, 'execution_mode', 'standard') == 'decision' else None
-    routed = common.sm_for(project).routed_model_selection(session) if project else None
     return SessionSchema(
         id=session.id,
         title=session.name,
@@ -113,8 +110,6 @@ def session_to_schema(session, *, meta: dict | None = None) -> SessionSchema:
         unread=bool(meta.get("unread", False)),
         category=meta.get("category", ""),
         model_id=encode_model_id(*key) if key else "",
-        routed_model=routed['model'] if routed else None,
-        routed_model_id=encode_model_id(routed['provider'], routed['model']) if routed else None,
         execution_mode=getattr(session, 'execution_mode', 'standard'),
         execution_mode_locked=bool(getattr(session, 'execution_mode_locked_at', None)),
         reasoning_efforts={encode_model_id(provider, model): restored_effort(provider, model, effort)

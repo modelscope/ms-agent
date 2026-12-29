@@ -11,6 +11,8 @@ import type { AgentStep } from '~/lib/agentProvider'
 import type { OnOpenStep, OnOpenFile } from './types'
 import { TerminalStepCard } from './steps/TerminalStepCard'
 import { ToolCallStepCard } from './steps/ToolCallStepCard'
+import { DecisionCheckStepCard } from './steps/DecisionCheckStepCard'
+import { semanticTool } from './steps/semanticResult'
 import { SemanticStepCard } from './steps/SemanticStepCard'
 import { ArtifactStepCard } from './steps/ArtifactStepCard'
 import { StepCardShell, StepInProgressRow } from './steps/StepCardShell'
@@ -168,9 +170,8 @@ export function StepCard({
   const open = () => onOpenStep?.(step)
   const running = meta.status === 'running'
 
-  if (step.kind === 'tool_call' && /^(?:semantic---)?(semantic_find|select_materials)$/.test(String(meta.tool ?? meta.name ?? ''))
-      && meta.state !== 'pending' && meta.status !== 'error' && meta.status !== 'skipped') {
-    return <SemanticStepCard step={step} onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
+  if (semanticTool(step)) {
+    return <SemanticStepCard step={step} isLast={isLast} onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
   }
 
   if (meta.status === 'skipped') {
@@ -188,21 +189,8 @@ export function StepCard({
   }
 
   switch (step.kind) {
-    case 'decision': {
-      const d = t.decisionMode
-      const reasons = new Map<string, string>([
-        ['stale', d.verifyStale], ['repeat', d.verifyRepeat],
-        ['outcome', d.verifyOutcome], ['complete', d.verifyComplete],
-        ['blocker', d.verifyBlocker], ['violation', d.verifyCondition],
-      ])
-      const detail = meta.action === 'selected' ? `${d.selectedModel} · ${String(meta.selected_model ?? '')}`
-        : meta.action === 'degraded' ? d.degraded : meta.action === 'compacted' ? d.compacted
-          : reasons.get(String(meta.reason)) ?? d.intervened
-      return <StepCardShell icon={<MemoryIcon className="h-4 w-4" />}>
-        {detail}
-      </StepCardShell>
-    }
-
+    case 'decision':
+      return <DecisionCheckStepCard step={step} isLast={isLast} />
     case 'context_compaction':
       return <CompactionStatus meta={meta} />
     case 'terminal':

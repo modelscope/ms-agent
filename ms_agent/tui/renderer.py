@@ -418,21 +418,8 @@ class RichEventSink:
         detail = ''
         if ev.before_tokens and ev.after_tokens:
             detail = f' {ev.before_tokens}→{ev.after_tokens} tok'
-        if ev.strategy == 'llm_summary' and ev.source_lines > 0:
-            detail += f' · original lines retained ({ev.source_lines})'
         self._print(
             f'[{self.theme.notice_info}]· context compacted{detail} ·[/]')
-
-    def _on_decision_activity(self, ev) -> None:
-        if ev.action == 'selected':
-            from rich.text import Text
-            self._print(Text(f'· Initial model: {ev.selected_model} ·', style='dim'))
-        elif ev.action == 'intervene':
-            self._print('[dim]· checking execution evidence ·[/]')
-        elif ev.action == 'degraded':
-            self._print(
-                '[dim]· decision service unavailable; continuing with standard handling ·[/]'
-            )
 
     def _on_notice(self, ev) -> None:
         if ev.level == 'info':

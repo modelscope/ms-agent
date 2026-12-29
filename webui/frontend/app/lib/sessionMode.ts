@@ -9,8 +9,6 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
   const [locked, setLocked] = useState(initialLocked)
   const [available, setAvailable] = useState(initialAvailable)
   const [saving, setSaving] = useState(false)
-  const [routedModel, setRoutedModel] = useState<string | null>(null)
-  const [routedModelId, setRoutedModelId] = useState<string | null>(null)
   const selected = useRef(initial)
   const explicit = useRef(false)
   const revision = useRef(0)
@@ -25,8 +23,6 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
     setAvailable(!!settings.decision_available)
     if (version !== revision.current || inFlight.current > 0) return
     if (session) {
-      setRoutedModel(session.routed_model ?? null)
-      setRoutedModelId(session.routed_model_id ?? null)
       setLocked(!!session.execution_mode_locked)
       selected.current = session.execution_mode ?? 'standard'
       setMode(selected.current)
@@ -69,14 +65,18 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
         setMode(next)
       }
       channel.current?.postMessage(sessionId)
-    }).catch(async error => {
-      explicit.current = false
+    }).catch(error => {
+      if (revision.current === version) explicit.current = false
       throw error
     }).finally(() => {
       inFlight.current -= 1
       if (revision.current === version) {
         setSaving(false)
-        void refresh().catch(() => {})
+        // A failed save rejects submissions already waiting on it. Once the
+        // server value has been restored, later submissions may proceed again.
+        void refresh().then(() => {
+          if (revision.current === version) pending.current = Promise.resolve()
+        }).catch(() => {})
       }
     })
     pending.current = operation
@@ -88,6 +88,6 @@ export function useSessionMode(sessionId: string | null, initial: ExecutionMode,
     do { operation = pending.current; await operation } while (operation !== pending.current)
     return selected.current
   }
-  return { mode, locked, available, saving, routedModel, routedModelId, select, ready }
+  return { mode, locked, available, saving, select, ready }
 }
 export type SessionModeSelection = ReturnType<typeof useSessionMode>

@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 MemoryBackend = Literal["file", "vector"]
@@ -30,12 +30,6 @@ class AgentSettings(BaseModel):
     decision_protocol: DecisionProtocol = "systemone"
     decision_available: bool = False
     decision_tools_enabled: bool | None = None
-    decision_routing_enabled: bool | None = None
-    decision_economy_model_id: str | None = None
-    decision_economy_context_limit: int | None = Field(default=None, ge=0, le=2_000_000)
-    decision_economy_supports_tools: bool | None = None
-    decision_economy_description: str | None = Field(default=None, max_length=2000)
-    decision_routing_threshold: float | None = Field(default=None, ge=0.5, le=1)
 
     follow_up_behavior: Literal['queue', 'steer'] | None = None
     default_provider_id: str | None = None

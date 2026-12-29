@@ -60,16 +60,7 @@ def get_settings() -> AgentSettings:
         decision_model=selection['decision'].get('model'),
         decision_protocol=selection['decision'].get('protocol', 'systemone'),
         decision_available=available,
-        decision_tools_enabled=bool(selection['decision'].get('retrieval', {}).get('enabled')),
-        decision_routing_enabled=bool(selection['decision'].get('routing', {}).get('enabled')),
-        decision_economy_context_limit=selection['decision'].get('routing', {}).get('context_limit', 0),
-        decision_economy_supports_tools=selection['decision'].get('routing', {}).get('supports_tools', False),
-        decision_economy_description=selection['decision'].get('routing', {}).get('economy_description'),
-        decision_routing_threshold=selection['decision'].get('routing', {}).get('threshold', 0.75),
-        decision_economy_model_id=(encode_model_id(
-            selection['decision']['routing']['economy_provider'],
-            selection['decision']['routing']['economy_model'])
-            if selection['decision'].get('routing', {}).get('economy_model') else None),
+        decision_tools_enabled=bool(selection['decision'].get('retrieval', {}).get('enabled', True)),
         follow_up_behavior=InteractionSettings(home()).get(),
         default_provider_id=provider,
         default_model_id=default_model_id,
@@ -111,10 +102,7 @@ def update_settings(body: AgentSettings) -> AgentSettings:
         from ms_agent.config.decision import DecisionSettings
         decisions = DecisionSettings(home())
         decision_keys = ('decision_provider_id', 'decision_model', 'decision_protocol',
-                         'decision_tools_enabled', 'decision_routing_enabled',
-                         'decision_economy_model_id', 'decision_economy_context_limit',
-                         'decision_economy_supports_tools', 'decision_economy_description',
-                         'decision_routing_threshold')
+                         'decision_tools_enabled')
         if any(key in patch for key in ('default_execution_mode', *decision_keys)):
             cfg = decisions.get()['decision']
             if 'decision_provider_id' in patch:
@@ -124,37 +112,20 @@ def update_settings(body: AgentSettings) -> AgentSettings:
                 cfg['model'] = patch['decision_model']
             if 'decision_protocol' in patch:
                 cfg['protocol'] = patch['decision_protocol']
-            if any(key in patch for key in decision_keys[3:]):
+            if any(key in patch for key in decision_keys):
+                if not cfg.get('model'):
+                    cfg['model'] = {'openai_decisions': 'gpt-6-luna',
+                                    'gemini_decisions': 'gemini-decision-2'}.get(
+                                        cfg.get('protocol'), 'decision-model')
+                retrieval = cfg.setdefault('retrieval', {})
+                retrieval.setdefault('enabled', True)
                 cfg['policy_version'] = 'v2'
                 if patch.get('decision_tools_enabled') is not None:
-                    cfg.setdefault('retrieval', {})['enabled'] = patch['decision_tools_enabled']
-                if patch.get('decision_routing_enabled') is not None:
-                    cfg.setdefault('routing', {})['enabled'] = patch['decision_routing_enabled']
-                if 'decision_economy_model_id' in patch:
-                    routing = cfg.setdefault('routing', {})
-                    if patch['decision_economy_model_id']:
-                        try:
-                            eco_provider, eco_model = decode_model_id(patch['decision_economy_model_id'])
-                            from app.backends.ms_agent.session_models import validate_selection
-                            validate_selection(eco_provider, eco_model)
-                        except (ValueError, TypeError):
-                            raise BadRequest('Invalid economy model selection.') from None
-                        if (routing.get('economy_provider'), routing.get('economy_model')) != (eco_provider, eco_model):
-                            routing.update(context_limit=0, supports_tools=False, supports_images=False)
-                        routing.update(economy_provider=eco_provider, economy_model=eco_model)
-                    else:
-                        routing.update(economy_provider='', economy_model='', enabled=False)
-                for field, option in (
-                    ('decision_economy_context_limit', 'context_limit'),
-                    ('decision_economy_supports_tools', 'supports_tools'),
-                    ('decision_economy_description', 'economy_description'),
-                    ('decision_routing_threshold', 'threshold'),
-                ):
-                    if patch.get(field) is not None:
-                        cfg.setdefault('routing', {})[option] = patch[field]
+                    retrieval['enabled'] = patch['decision_tools_enabled']
             try:
                 decisions.update(default_execution_mode=patch.get('default_execution_mode'),
-                                 decision=cfg if any(k in patch for k in decision_keys) else None)
+                                 decision=cfg if any(k in patch for k in decision_keys) else None,
+                                 allow_unconfigured=True)
             except ValueError as exc:
                 raise BadRequest(str(exc)) from None
         if 'follow_up_behavior' in patch:

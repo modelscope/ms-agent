@@ -5,7 +5,6 @@ import type { InputReceipt, ConversationState } from './sessionChat'
 import { redirectIfSignedOut, type AuthStatus } from './auth'
 import type {
   AgentSettings,
-  DecisionProtocol,
   CatalogStatus,
   ContextStatus,
   Artifact,
@@ -935,10 +934,6 @@ export const api = {
   retryVision: (id: string) =>
     json<Model>(`/api/models/${pid(id)}/vision/retry`, { method: 'POST' }),
 
-  testDecisionConnection: (provider: string, model: string, protocol: DecisionProtocol = 'systemone') =>
-    json<{ ok: boolean; elapsed_ms: number }>('/api/agent-settings/decision/test', {
-      method: 'POST', body: JSON.stringify({ provider, model, protocol })
-    }),
   getAgentSettings: (opts?: ApiCallOpts) => json<AgentSettings>('/api/agent-settings', undefined, opts),
   putAgentSettings: (body: Partial<AgentSettings>, opts?: ApiCallOpts) =>
     enqueueApiWrite('agent-settings', () => json<AgentSettings>('/api/agent-settings', {

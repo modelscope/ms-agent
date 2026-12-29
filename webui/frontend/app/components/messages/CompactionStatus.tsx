@@ -18,10 +18,10 @@ function Progress({ stopping }: { stopping: boolean }) {
   const { t } = useT()
   return (
     <div role="status" className="flex items-center gap-1.5 py-3 text-sm font-medium text-msa-text-3">
-      <span aria-hidden="true" className={`flex size-5 shrink-0 items-center justify-center ${stopping ? '' : 'msa-agent-working'}`}>
+      <span aria-hidden="true" className={`flex size-5 shrink-0 items-center justify-center ${stopping ? '' : 'msa-compact-pulse'}`}>
         <TaskIcon className="size-5" />
       </span>
-      {stopping ? t.context.stopping : t.context.running}
+      {stopping ? t.context.stopping : <span className="msa-compact-shimmer">{t.context.running}</span>}
     </div>
   )
 }
@@ -80,15 +80,9 @@ export function CompactionStatus({ meta }: { meta: Record<string, unknown> }) {
   const reason = meta.reason === 'fixed_context' || meta.reason === 'disabled' || meta.reason === 'summary_overflow'
     ? meta.reason : blocked ? 'window_exceeded' : 'summary_failed'
   const detail = blocked && meta.trigger === 'manual' ? context.reason.manual_blocked : context.reason[reason]
-  const lines = meta.source_lines
-  const summary = typeof lines === 'number' && Number.isSafeInteger(lines) && lines > 0
-    ? decisionMode.summaryWithSources.replace('{count}', String(lines)) : decisionMode.goalSummary
-  const strategy = meta.strategy === 'decision_selection' ? decisionMode.selectedEvidence
-    : meta.strategy === 'llm_summary' ? summary : undefined
-  const title = cancelled ? context.status.cancelled
-    : meta.memory_status === 'failed' ? context.memoryFailed : (strategy ?? context.status.completed)
-  const estimate = strategy && !cancelled && typeof meta.before_tokens === 'number' && typeof meta.after_tokens === 'number'
-    ? decisionMode.estimate.replace('{before}', String(meta.before_tokens)).replace('{after}', String(meta.after_tokens)) : null
+  const refined = !cancelled && !failed && meta.memory_status !== 'failed' && meta.strategy === 'decision_selection'
+  const title = cancelled ? context.status.cancelled : meta.memory_status === 'failed' ? context.memoryFailed
+    : refined ? decisionMode.refined : context.status.completed
 
   return (
     <div role="status" className="msa-compact-result flex w-full items-center gap-1.5 text-sm leading-5 text-msa-text-3">
@@ -108,16 +102,16 @@ export function CompactionStatus({ meta }: { meta: Record<string, unknown> }) {
       ) : (
         <>
           {!cancelled && <span aria-hidden="true" className="mr-1.5 h-px min-w-4 flex-1 bg-msa-line-1" />}
-          <span className="flex min-w-0 items-center gap-1.5">
-            <ResultIcon>
-              {cancelled
-                ? <InterruptedIcon aria-hidden="true" className="size-5" />
-                : <CompactIcon aria-hidden="true" className="size-4" />}
-            </ResultIcon>
-            <span className={cancelled ? undefined : 'text-center'}>{title}
-              {estimate && <span className="ml-2 inline-block whitespace-nowrap text-xs tabular-nums">{estimate}</span>}
+          <Tooltip title={refined ? decisionMode.selectedEvidence : null} trigger={['hover', 'focus']}>
+            <span tabIndex={refined ? 0 : undefined} className="flex min-w-0 items-center gap-1.5">
+              <ResultIcon>
+                {cancelled
+                  ? <InterruptedIcon aria-hidden="true" className="size-5" />
+                  : <CompactIcon aria-hidden="true" className={refined ? 'size-4 text-msa-text-brand1' : 'size-4'} />}
+              </ResultIcon>
+              <span className={cancelled ? undefined : 'text-center'}>{title}</span>
             </span>
-          </span>
+          </Tooltip>
           {!cancelled && <span aria-hidden="true" className="ml-1.5 h-px min-w-4 flex-1 bg-msa-line-1" />}
         </>
       )}

@@ -390,6 +390,8 @@ class TuiApp:
         OmegaConf.update(config, 'session_log.enabled', True, merge=True)
         # Interactive lifecycle regardless of stdin detection.
         OmegaConf.update(config, 'interactive', True, merge=True)
+        # Resuming a WebUI conversation must not activate its decision service.
+        OmegaConf.update(config, 'execution.mode', 'standard', merge=True)
         # Same as WebUI: data-driven provider layer (credentials + protocol).
         OmegaConf.update(config, 'llm.use_provider_router', True, merge=True)
         # max_chat_round bounds autonomous *steps*; under route A the counter
@@ -612,12 +614,6 @@ class TuiApp:
         OmegaConf.update(cfg, 'session_log.dir', sess_dir, merge=True)
         OmegaConf.update(
             cfg, 'session_log.session_key', session.session_key, merge=True)
-        OmegaConf.update(
-            cfg, 'execution.mode', session.execution_mode, merge=True)
-        if session.execution_mode == 'decision':
-            session = self._sm.prepare_execution(session.id)
-            OmegaConf.update(
-                cfg, 'decision', session.execution_profile, merge=False)
         # Same as WebUI: plan files live beside the session log, not a
         # project-shared workspace plan.json. mcp:false is required so
         # ToolManager does not treat todo_list as an MCP server.
@@ -670,7 +666,8 @@ class TuiApp:
     def _open_conversation(self):
         """Create a session stamped with the current global default."""
         provider, model = self._default_binding()
-        return self._sm.create(model=model, model_provider=provider)
+        return self._sm.create(
+            model=model, model_provider=provider, execution_mode='standard')
 
     def _bind_live_model(self, provider: str | None, model: str | None) -> None:
         """Point the live agent at a conversation's model.

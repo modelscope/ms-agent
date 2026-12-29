@@ -55,7 +55,7 @@ export interface ChatComposerCtx {
 interface ChatPanelProps {
   sessionId: string | null
   prepareExecutionMode?: () => Promise<'standard' | 'decision'>
-  prepareModel?: () => Promise<{ modelId: string; reasoningEffort?: ReasoningEffort; manual?: boolean }>
+  prepareModel?: () => Promise<{ modelId: string; reasoningEffort?: ReasoningEffort }>
   projectId: string | null
   onProjectChange?: (projectId: string | null) => void
   /**
@@ -263,12 +263,11 @@ export function ChatPanel({
     // Session model controls already persist selection. Steer never overrides
     // the active task's model; queued inputs keep their admission-time choice.
     const executionMode = await prepareExecutionMode?.()
-    const selection = sid ? undefined : modelId ? { modelId, reasoningEffort, manual: undefined } : await prepareModel?.()
+    const selection = sid ? undefined : modelId ? { modelId, reasoningEffort } : await prepareModel?.()
     const receipt = await chat.submit({
       session_id: sid, project_id: projectId, delivery,
       execution_mode: sid ? undefined : executionMode,
       model_id: selection?.modelId, reasoning_effort: selection?.reasoningEffort,
-      model_selection_manual: selection?.manual,
       message: { role: 'user', content: segments?.length ? segments : text, files }
     })
     const sessionStarted = !sid && scope.announcedSession !== receipt.session_id

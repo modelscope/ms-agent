@@ -1,3 +1,7 @@
+import { Tooltip } from 'antd'
+import { SemanticDetail } from './steps/SemanticDetail'
+import { parseResult, semanticArgs } from './steps/semanticResult'
+import type { OnOpenFile } from './types'
 import type { ReactNode } from 'react'
 import { IconButton } from '~/components/common/IconButton'
 import { useT } from '~/lib/i18n'
@@ -382,16 +386,20 @@ function StepDetailBody({ step, t }: { step: AgentStep; t: Dict }) {
 export function StepDetailRail({
   step,
   onClose,
+  onOpenFile,
   clip = false
 }: {
   step: AgentStep
   onClose: () => void
+  onOpenFile?: OnOpenFile
   /** Clip the scrollable body (overflow hidden) while the rail is animating, so
    * its content doesn't reflow or flash a scrollbar mid-transition. */
   clip?: boolean
 }) {
   const { t } = useT()
-  const title = titleFor(step, t)
+  const result = parseResult(step)
+  const title = !result ? titleFor(step, t) : result.tool === 'semantic_find' ? t.decisionMode.semanticFind
+    : result.mode === 'history' || semanticArgs(step).history ? t.decisionMode.history : t.decisionMode.selectMaterials
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -403,12 +411,10 @@ export function StepDetailRail({
         >
           {title}
         </h3>
-        <IconButton
-          icon={<CloseIcon className="h-5 w-5" />}
-          variant="tonal"
-          size="sm"
-          onClick={onClose}
-        />
+        <Tooltip title={t.decisionMode.closeDetails} trigger={['hover', 'focus']}>
+          <IconButton icon={<CloseIcon className="h-5 w-5" />} aria-label={t.decisionMode.closeDetails}
+            variant="tonal" size="sm" onClick={onClose} />
+        </Tooltip>
       </div>
 
       {/* Body */}
@@ -416,7 +422,8 @@ export function StepDetailRail({
         className={`min-h-0 flex-1 p-5 ${clip ? 'overflow-hidden' : 'overflow-y-auto'}`}
       >
         <div className="flex flex-col gap-5">
-          <StepDetailBody step={step} t={t} />
+          {result ? <SemanticDetail step={step} result={result} onOpenFile={onOpenFile} />
+            : <StepDetailBody step={step} t={t} />}
         </div>
       </div>
     </div>

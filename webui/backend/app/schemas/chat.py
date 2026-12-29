@@ -62,7 +62,6 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    model_selection_manual: bool = False
     execution_mode: Literal["standard", "decision"] | None = None
     input_id: str | None = Field(default=None, min_length=1, max_length=128)
     expected_turn_id: str | None = None

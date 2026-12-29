@@ -170,7 +170,6 @@ def change(project, session_id: str, model_id: str):
         efforts = _remember_effort(current, (provider, model), model_link._load(), sidecar._load())
         current = manager.update(session_id, model_provider=provider, model=model,
                                  reasoning_efforts=efforts)
-        manager.mark_model_manual(current)
         model_link.set_active_model(provider, model)
         return current
 

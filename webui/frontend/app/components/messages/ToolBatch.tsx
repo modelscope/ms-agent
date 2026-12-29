@@ -43,9 +43,9 @@ export function ToolBatch({
 
   return (
     <div>
-      <div
+      <button type="button" aria-expanded={expanded}
         onClick={() => setExpanded((v) => !v)}
-        className="flex cursor-pointer items-center gap-1.5 text-sm font-medium text-msa-text-2"
+        className="flex cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-sm font-medium text-msa-text-2"
       >
         <TodoIcon className="h-5 w-5 shrink-0" />
         <span>{t.chat.useTools.replace('{n}', String(steps.length))}</span>
@@ -54,8 +54,8 @@ export function ToolBatch({
             expanded ? 'rotate-180' : ''
           }`}
         />
-      </div>
-      <div
+      </button>
+      <div inert={!expanded}
         className={`grid duration-200 ease-in-out ${
           animating ? 'transition-[grid-template-rows]' : ''
         }`}
