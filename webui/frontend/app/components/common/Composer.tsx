@@ -1,3 +1,5 @@
+import { ExecutionModeSelector } from './ExecutionModeSelector'
+import type { SessionModeSelection } from '~/lib/sessionMode'
 import { draftFromMessage, draftParts, failedDraftKey, loadFailedDraft, recoverFailedDraft, registerComposer,
   saveComposerDraft, storeFailedDraft, takeComposerDraft, transferComposerDraft, type ComposerDraft } from '~/lib/composerDraft'
 import { useAuth } from '~/lib/auth'
@@ -102,6 +104,7 @@ interface ComposerProps {
   onContextComplete?: () => void
   onContextActivityChange?: (activity: ContextActivity) => void
   modelSelection?: SessionModelSelection
+  modeSelection?: SessionModeSelection
   modelSelectionDisabled?: boolean
   onError: (error: unknown, source?: 'submit') => void
   onSubmit: (
@@ -166,6 +169,7 @@ export function Composer({
   onContextComplete,
   onContextActivityChange,
   modelSelection: providedSelection,
+  modeSelection,
   modelSelectionDisabled = false,
   onError,
   onSubmit,
@@ -330,12 +334,13 @@ export function Composer({
     !providedSelection
   )
   const modelSelection = providedSelection ?? draftSelection
+  const displayedModelId = modelSelection.modelId
   const selectedProvider =
-    models?.find((m) => m.id === modelSelection.modelId)?.provider_id ?? null
+    models?.find((m) => m.id === displayedModelId)?.provider_id ?? null
   const settings = globalSettings
     ? {
         ...globalSettings,
-        default_model_id: modelSelection.modelId,
+        default_model_id: displayedModelId,
         default_provider_id: selectedProvider
       }
     : null
@@ -1251,20 +1256,12 @@ export function Composer({
           </div>
         )}
 
-        <PendingInputs sessionId={sessionId ?? null} inputs={pendingInputs} turnId={turnId}
-          compact={!!thinking} disabled={preparing || hasUploading} promoteDisabled={contextBusy || contextStopping}
-          onEdit={editPendingInput} onPromoted={onInputPromoted} onError={onError} />
-
-        <div className="relative">
-        {/* Card-style composer container */}
-        <div ref={composerCardRef} data-workspace-drop-project={attachable && !preparing ? effectiveProjectId : undefined}
-          className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
-          {workspaceDragging && <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-3xl border-2 border-dashed border-msa-text-brand1 bg-msa-bg-1/90 px-5 text-sm text-msa-text-brand1">
-            {isMaxFiles ? t.home.maxFilesReached : t.home.workspaceDropHint}
-          </div>}
-          {/* Project picker (top-right, outside card flow) */}
+        {/* PendingInputs uses a negative margin to join the card. Keep the
+            mode row above that pair, including while the queue animates. */}
+        {(modeSelection || hasProjectPicker) && <div className={`flex min-w-0 items-center justify-end gap-2 ${thinking ? '' : 'mb-2'}`}>
+          {modeSelection && <ExecutionModeSelector selection={modeSelection} disabled={loading} />}
           {hasProjectPicker && projectMenuItems && (
-            <div className="absolute -top-8 right-0">
+            <div className="min-w-0">
               <Dropdown
                 menu={{ items: projectMenuItems }}
                 trigger={['click']}
@@ -1273,7 +1270,7 @@ export function Composer({
                 <Button
                   size="small"
                   type="text"
-                  className="!max-w-[240px] !text-xs !text-msa-text-3"
+                  className="!max-w-[min(240px,100%)] !text-xs !text-msa-text-3"
                   title={pickerLabel}
                 >
                   <span className="min-w-0 truncate">{pickerLabel}</span>
@@ -1286,7 +1283,19 @@ export function Composer({
               </Dropdown>
             </div>
           )}
+        </div>}
 
+        <PendingInputs sessionId={sessionId ?? null} inputs={pendingInputs} turnId={turnId}
+          compact={!!thinking} disabled={preparing || hasUploading} promoteDisabled={contextBusy || contextStopping}
+          onEdit={editPendingInput} onPromoted={onInputPromoted} onError={onError} />
+
+        <div className="relative">
+        {/* Card-style composer container */}
+        <div ref={composerCardRef} data-workspace-drop-project={attachable && !preparing ? effectiveProjectId : undefined}
+          className="composer-card relative flex flex-col rounded-3xl border border-msa-line-1 bg-msa-bg-1 p-5 shadow-msa-m">
+          {workspaceDragging && <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-3xl border-2 border-dashed border-msa-text-brand1 bg-msa-bg-1/90 px-5 text-sm text-msa-text-brand1">
+            {isMaxFiles ? t.home.maxFilesReached : t.home.workspaceDropHint}
+          </div>}
           {/* Sender (textarea) with slash-command suggestion */}
           {/* eslint-disable-next-line jsx-a11y/no-static-element-interactions */}
           <FileMentionPicker key={`${draftKey ?? sessionId}:${effectiveProjectId}`}

@@ -68,6 +68,7 @@ class _HistorySummary:
     title: str = ""
     preview: str = ""
     pending: bool = False
+    has_execution: bool = False
 
 
 # Concurrent sidebar requests should share a cold read. Limit both locks and
@@ -84,13 +85,15 @@ def _cached_history(path: Path, fingerprint: tuple[int, ...]) -> _HistorySummary
 def _read_history(path: Path) -> _HistorySummary:
     from ms_agent.session.input_controller import SessionInputController
     from ms_agent.session.replay import context_messages, read_records
+    from ms_agent.project.session import SessionManager
 
     with path.open("rb") as stream:
         records = read_records(stream)
         if not any("seq" in row for row in records):
             # A pre-journal transcript can still supply a display title.
             stream.seek(0)
-            return _HistorySummary(title=_first_user_title(stream))
+            title = _first_user_title(stream)
+            return _HistorySummary(title=title, has_execution=bool(title))
 
     first = next((row["content"] for row in records
                   if row.get("role") == "user" and row.get("content")), "")
@@ -104,7 +107,8 @@ def _read_history(path: Path) -> _HistorySummary:
     except (KeyError, TypeError, ValueError, AttributeError):
         # A malformed scheduling event should not break the entire sidebar.
         pending = False
-    return _HistorySummary(_title_from_text(_message_text(first)), preview, pending)
+    return _HistorySummary(_title_from_text(_message_text(first)), preview, pending,
+                           SessionManager.has_execution_history(records))
 
 
 def _history_summary(path: Path, *, cache: bool) -> _HistorySummary:
@@ -128,6 +132,8 @@ def _session_summary(sm, session, *, backfill_title: bool = False,
 
     schema = session_to_schema(session, meta=meta)
     history = _history_summary(sm.sessions_dir / session.id / f"{session.session_key}.jsonl", cache=cache)
+    if history.has_execution:
+        schema.execution_mode_locked = True
     if backfill_title and _is_default_name(schema.title) and history.title:
         schema.title = history.title
     if history.preview:
@@ -152,8 +158,12 @@ def create_session(body: SessionCreate) -> Session:
             None)  # unknown id -> default (mock is lenient)
     from app.backends.ms_agent import session_models
 
-    session = session_models.create(project, name=body.title, model_id=body.model_id,
-                                    reasoning_effort=body.reasoning_effort)
+    try:
+        session = session_models.create(project, name=body.title, model_id=body.model_id,
+                                        execution_mode=body.execution_mode, reasoning_effort=body.reasoning_effort)
+    except ValueError as exc:
+        from app.backends.errors import BadRequest
+        raise BadRequest(str(exc)) from None
     if body.preview:
         sidecar.merge("sessions", session.id, {"preview": body.preview})
     return session_to_schema(session)
@@ -444,6 +454,9 @@ def list_messages(sid: str) -> list[SessionMessage]:
         log = sm.get_session_log(session)
         rows = log.get_all_messages()
         for record in log.records():
+            if record.get('_type') == 'decision_event':
+                extra.append(record)
+                continue
             if record.get('_type') == 'context_operation':
                 # Manual boundaries time a committed step. No-ops stay hidden.
                 status = record.get('status')
@@ -818,6 +831,13 @@ def _reconstruct(rows: list[dict], project=None) -> list[SessionMessage]:
     compaction_parts: dict[str, SessionPart] = {}
     manual_starts: dict[str, str] = {}
     for row in rows:
+        if row.get('decision_feedback') or row.get('context_summary'):
+            continue
+        if row.get('_type') == 'decision_event':
+            if row.get('action') in ('intervene', 'degraded'):
+                parts.append(SessionPart(kind='step', step=SessionStep(kind='decision', meta={
+                    **{key: row.get(key, '') for key in ('phase', 'action', 'reason', 'evidence_id')}})))
+            continue
         if row.get("_source") == "compaction":
             # Compacted-view re-appends duplicate earlier rows for the LLM
             # window only; replaying them would double the timeline.
@@ -1431,6 +1451,21 @@ def update_session_model(sid: str, model_id: str) -> dict:
     with manager.transaction_lock(), settings_lock():
         saved = session_models.change(project, sid, model_id)
         return {"session": session_to_schema(saved), "settings": agent_settings.get_settings()}
+
+
+def update_execution_mode(sid: str, value: str) -> Session:
+    from ms_agent.project.session import ExecutionModeLocked
+    from app.backends.errors import BadRequest
+    found = find_session(sid)
+    if not found:
+        raise NotFound("Conversation not found.")
+    _, _, manager = found
+    try:
+        return session_to_schema(manager.set_execution_mode(sid, value))
+    except ExecutionModeLocked:
+        raise Conflict("execution_mode_locked") from None
+    except ValueError as exc:
+        raise BadRequest(str(exc)) from None
 
 
 def update_session_thinking(sid: str, model_id: str, effort: str) -> Session:

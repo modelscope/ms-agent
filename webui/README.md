@@ -97,6 +97,15 @@ To upgrade, stop the service and run `python -m pip install -U "ms-agent[webui]"
 
 For further guidance, see the [WebUI guide](../docs/en/user-guide/webui.md), [model settings](../docs/en/user-guide/model-settings.md), and [skills and MCP](../docs/en/user-guide/skills-mcp.md). If a request fails, see [Troubleshooting](../docs/en/user-guide/troubleshooting.md).
 
+## Decision mode (experimental)
+
+Decision mode uses a second model to cross-check tool results. If a draft says all tests passed but the log shows failures, MS-Agent can ask the chat model to check again. As the context window fills up, the decision model also helps choose which tool outputs to keep in full. Your chat model and tool permissions stay the same.
+
+1. Go to **Settings → Personalization → Decision model**. Choose an enabled provider and a protocol, then enter the model name. For Bailian, choose **System One** and enter `decision-model`.
+2. Start a new chat and select **Decision** above the composer. WebUI remembers your choice for future chats. Once a chat starts, open a new one to change modes.
+
+The decision provider may receive task instructions, tool output and draft replies. Semantic tools are on by default at first setup and can also send content from local files. Turning them off still allows decision calls for execution checks and compaction. See [Decision mode](../docs/en/core/decision-mode.md).
+
 ## Add input during a task
 
 Keep typing, attaching files or selecting skills while the agent works. New

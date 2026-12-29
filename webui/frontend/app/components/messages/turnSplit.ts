@@ -33,7 +33,8 @@ export function isTurnInterrupted(parts: AgentPart[]): boolean {
   if (parts.some(p => p.kind === 'interrupted')) return true
   for (let i = parts.length - 1; i >= 0; i--) {
     const part = parts[i]
-    if (part.kind === 'error' || part.kind === 'notice') continue
+    if (part.kind === 'error' || part.kind === 'notice' ||
+      (part.kind === 'step' && part.step.kind === 'decision')) continue
     if (!isCompaction(part)) return false
     const { trigger, status } = part.step.meta
     if (trigger === 'manual') continue
@@ -59,7 +60,12 @@ export function splitTurn(source: AgentPart[], streaming: boolean): TurnSplit {
 
   const interrupted = isTurnInterrupted(parts)
   let summaryIdx = parts.length - 1
-  while (summaryIdx >= 0 && isCompaction(parts[summaryIdx])) summaryIdx--
+  // A finish check can be emitted after the last text (e.g. a fallback).
+  while (summaryIdx >= 0) {
+    const part = parts[summaryIdx]
+    if (!(part.kind === 'step' && part.step.kind === 'decision') && !isCompaction(part)) break
+    summaryIdx--
+  }
   const last = parts[summaryIdx]
   const summary = !interrupted && last?.kind === 'text' && last.text ? last : null
   const processParts: AgentPart[] = []

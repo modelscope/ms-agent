@@ -16,6 +16,26 @@ def _ps():
     return PersonalizationSettings(global_dir=home())
 
 
+async def test_decision_connection(provider: str, model: str, protocol: str = 'systemone') -> dict:
+    """Explicit, tiny paid probe; never changes defaults or session profiles."""
+    from app.backends.errors import BadRequest
+    from ms_agent.config.decision import DecisionSettings
+    from ms_agent.decision.types import DecisionError, DecisionRequest
+    client = None
+    try:
+        settings = DecisionSettings(home())
+        cfg = settings.snapshot(value={'provider': provider, 'model': model, 'protocol': protocol})
+        client = settings.client(cfg)
+        response = await client.decide(DecisionRequest(
+            {'value': 2}, {'valid': {'type': 'noul', 'instructions': 'Is value equal to two?'}}), timeout=5)
+        return {'ok': True, 'elapsed_ms': round(response.elapsed_ms), 'model': response.model or model}
+    except (ValueError, DecisionError) as exc:
+        raise BadRequest(str(exc)) from None
+    finally:
+        if client is not None:
+            await client.aclose()
+
+
 def get_settings() -> AgentSettings:
     # default_model_id is a base64 Model.id (provider+name), matching /api/models
     # so the frontend can highlight the selected model.
@@ -26,7 +46,25 @@ def get_settings() -> AgentSettings:
     backend = cfg.memory_backend if cfg.memory_backend in ("file", "vector") else "file"
     mem_cfg = sidecar.get("agent_settings", "memory_models", {}) or {}
     embed_mode = mem_cfg.get("embed_mode")
+    from ms_agent.config.decision import DecisionSettings
+    decisions = DecisionSettings(home())
+    selection = decisions.get()
+    decision = selection['decision']
+    try:
+        decisions.snapshot()
+        available = True
+    except ValueError:
+        available = False
     return AgentSettings(
+        default_execution_mode=selection['default_execution_mode'],
+        decision_provider_id=decision.get('provider'),
+        decision_model=decision.get('model'),
+        decision_protocol=decision.get('protocol', 'systemone'),
+        decision_available=available,
+        # Only an empty WebUI profile defaults to enabled. Existing SDK v1
+        # profiles have no retrieval section and must remain opt-in.
+        decision_tools_enabled=not decision or (
+            decision.get('policy_version') == 'v2' and decision.get('retrieval', {}).get('enabled', True)),
         follow_up_behavior=InteractionSettings(home()).get(),
         default_provider_id=provider,
         default_model_id=default_model_id,
@@ -65,6 +103,36 @@ def update_settings(body: AgentSettings) -> AgentSettings:
         if key in _NULL_MEANS_UNCHANGED and patch[key] is None:
             del patch[key]
     with settings_lock():
+        from ms_agent.config.decision import DecisionSettings
+        decisions = DecisionSettings(home())
+        decision_keys = ('decision_provider_id', 'decision_model', 'decision_protocol',
+                         'decision_tools_enabled')
+        if any(key in patch for key in ('default_execution_mode', *decision_keys)):
+            cfg = decisions.get()['decision']
+            first_setup = not cfg
+            if 'decision_provider_id' in patch:
+                cfg['provider'] = patch['decision_provider_id']
+                cfg.pop('base_url', None)
+            if 'decision_model' in patch:
+                cfg['model'] = patch['decision_model']
+            if 'decision_protocol' in patch:
+                cfg['protocol'] = patch['decision_protocol']
+            if any(key in patch for key in decision_keys):
+                if not cfg.get('model'):
+                    cfg['model'] = {'openai_decisions': 'gpt-6-luna',
+                                    'gemini_decisions': 'gemini-decision-2'}.get(
+                                        cfg.get('protocol'), 'decision-model')
+                enabled = patch.get('decision_tools_enabled')
+                if first_setup or enabled is not None:
+                    cfg['policy_version'] = 'v2'
+                    cfg.setdefault('retrieval', {})['enabled'] = (
+                        True if enabled is None else enabled)
+            try:
+                decisions.update(default_execution_mode=patch.get('default_execution_mode'),
+                                 decision=cfg if any(k in patch for k in decision_keys) else None,
+                                 allow_unconfigured=True)
+            except ValueError as exc:
+                raise BadRequest(str(exc)) from None
         if 'follow_up_behavior' in patch:
             InteractionSettings(home()).update(patch['follow_up_behavior'])
         if "default_model_id" in patch:

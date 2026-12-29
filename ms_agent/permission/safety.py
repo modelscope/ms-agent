@@ -79,7 +79,10 @@ class SafetyGuard:
                     action='allow', reason='All read paths validated')
             return self._check_file_path(path, 'read')
 
-        if tool_name.endswith('---grep') or tool_name.endswith('---glob'):
+        if tool_name.endswith('---select_materials'):
+            return self._check_file_path(tool_args.get('source', ''), 'read')
+        if (tool_name.endswith('---grep') or tool_name.endswith('---glob')
+                or tool_name.endswith('---semantic_find')):
             return self._check_file_path(tool_args.get('path', '.'), 'read')
 
         # 3. No rule matched → allow

@@ -1,3 +1,4 @@
+import { DecisionModelSettings } from '~/components/common/DecisionModelSettings'
 import { App, Input, Radio } from 'antd'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
@@ -50,6 +51,7 @@ export default function PersonalizationSettings() {
   const profileBaseline = useRef(initial.profile)
   const [profile, setProfile] = useState<Profile | null>(initial.profile)
   const [settings, setSettings] = useState<AgentSettings | null>(settingsResource.items)
+  const confirmedSettings = useRef(initial.agentSettings)
   const settingsVersion = useRef(0)
   const pendingWrites = useRef(0)
   const profilePending = useRef({ agent_calls_user: false, description: false })
@@ -92,7 +94,10 @@ export default function PersonalizationSettings() {
   useOnProjectSettingsChanged(loadInstruction, ['instructions'], 'global')
   useOnProjectSettingsChanged(loadProfile, ['profile'], 'global')
   useEffect(() => {
-    if (!pendingWrites.current && settingsResource.items) setSettings(settingsResource.items)
+    if (!pendingWrites.current && settingsResource.items) {
+      confirmedSettings.current = settingsResource.items
+      setSettings(settingsResource.items)
+    }
   }, [settingsResource.items])
 
   const saveInstruction = async () => {
@@ -180,12 +185,16 @@ export default function PersonalizationSettings() {
     const write = api.putAgentSettings(patch)
     try {
       const next = await write
+      confirmedSettings.current = next
       if (version === settingsVersion.current) setSettings(next)
     } catch {
       // API errors surface via the global toast (see root ApiErrorBridge).
       if (version === settingsVersion.current) {
-        const next = await api.getAgentSettings({ fresh: true })
-        if (version === settingsVersion.current) setSettings(next)
+        const next = await api.getAgentSettings({ fresh: true }).catch(() => confirmedSettings.current)
+        if (version === settingsVersion.current) {
+          confirmedSettings.current = next
+          setSettings(next)
+        }
       }
     } finally {
       pendingWrites.current--
@@ -332,6 +341,8 @@ export default function PersonalizationSettings() {
           )}
         </div>
       </section>
+
+      {settings && <DecisionModelSettings settings={settings} onChange={updateSettings} />}
     </div>
   )
 }

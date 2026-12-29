@@ -110,6 +110,8 @@ def session_to_schema(session, *, meta: dict | None = None) -> SessionSchema:
         unread=bool(meta.get("unread", False)),
         category=meta.get("category", ""),
         model_id=encode_model_id(*key) if key else "",
+        execution_mode=getattr(session, 'execution_mode', 'standard'),
+        execution_mode_locked=bool(getattr(session, 'execution_mode_locked_at', None)),
         reasoning_efforts={encode_model_id(provider, model): restored_effort(provider, model, effort)
                            for provider, models in getattr(session, 'reasoning_efforts', {}).items()
                            for model, effort in models.items()},

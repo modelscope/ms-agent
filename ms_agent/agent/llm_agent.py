@@ -287,6 +287,12 @@ class LLMAgent(Agent):
         self.runtime: Optional[Runtime] = None
         self.session_log: Optional[SessionLog] = None
         self.context_assembler: Optional[ContextAssembler] = None
+        self._decision_client = None
+        # A run-scoped factory lets embedded hosts inject a typed provider
+        # without putting its credentials in session data or global settings.
+        self._decision_client_factory = kwargs.get('decision_client_factory')
+        self._decision_supervisor = None
+        self._hint_tools = set()
         self.context_operation: Optional[Dict[str, Any]] = None
         self.max_chat_round: int = 0
         self.load_cache = kwargs.get('load_cache', False)
@@ -304,6 +310,7 @@ class LLMAgent(Agent):
         # Conditional system-prompt segment; set by _register_memory_tool once
         # the memory tool actually registered (never mutates config.prompt).
         self._memory_guidance = ''
+        self._semantic_guidance = ''
         self._rollback_messages: Optional[List[Message]] = None
 
         # Skill runtime (initialized in prepare_skills)
@@ -534,6 +541,8 @@ class LLMAgent(Agent):
 
         if self._memory_guidance:
             content += '\n\n' + self._memory_guidance
+        if getattr(self, '_semantic_guidance', ''):
+            content += '\n\n' + self._semantic_guidance
 
         if self._skill_injector:
             # Through the runtime when present: in update_notice mode it pins
@@ -873,12 +882,69 @@ class LLMAgent(Agent):
     async def on_tool_call(self, messages: List[Message]):
         await self.loop_callback('on_tool_call', messages)
 
-    async def after_tool_call(self, messages: List[Message]):
+    async def after_tool_call(self, messages: List[Message], **kwargs):
         if await self._consume_steering(messages):
             await self.loop_callback('after_tool_call', messages)
             return
         assistant = messages[-1]
         would_stop = assistant.role == 'assistant' and not assistant.tool_calls
+        supervisor = getattr(self, '_decision_supervisor', None)
+        rule_feedback = False
+        if supervisor is not None:
+            from ms_agent.callbacks.repetition_guard import RepetitionGuardCallback
+            from ms_agent.decision.evidence import evidence
+            snapshot = evidence(self.session_log.records())
+            for callback in self.callbacks:
+                if not isinstance(callback, RepetitionGuardCallback):
+                    continue
+                prior = [
+                    r for r in self.session_log.records()
+                    if r.get('_type') == 'decision_event' and r.get('task_id')
+                    == snapshot.task_id and r.get('phase') == 'process'
+                    and r.get('action') == 'intervene'
+                ]
+                if getattr(callback, '_decision_task',
+                           None) != snapshot.task_id:
+                    callback._warnings_given = sum(
+                        r.get('reason') == 'repetition_rule' for r in prior)
+                    callback._warned_keys.clear()
+                    callback._decision_task = snapshot.task_id
+                callback._decision_evaluated = True
+                if would_stop or (
+                        len(prior) >= supervisor.options['max_reflections']
+                        and callback._warnings_given < callback.max_warnings):
+                    continue
+                start = next(
+                    (i for i in range(len(messages) - 1, -1, -1)
+                     if messages[i].role == 'user'
+                     and not getattr(messages[i], '_decision_feedback', False)
+                     and not getattr(messages[i], '_context_summary', False)),
+                    0)
+                current_task = messages[start:]
+                count = len(current_task)
+                await callback.after_tool_call(self.runtime, current_task)
+                if len(current_task) > count:
+                    rule_feedback = True
+                    for msg in current_task[count:]:
+                        msg._decision_feedback = True
+                    messages.extend(current_task[count:])
+                    self.session_log.record_decision({
+                        'task_id':
+                        snapshot.task_id,
+                        'phase':
+                        'process',
+                        'action':
+                        'stopped' if self.runtime.should_stop else 'intervene',
+                        'reason':
+                        'repetition_rule',
+                        'tool_count':
+                        len(snapshot.tools),
+                        'tool_round_count':
+                        snapshot.tool_round_count
+                    })
+            if rule_feedback:
+                await self.loop_callback('after_tool_call', messages)
+                return
 
         hook_runtime = getattr(self, '_hook_runtime', None)
         if would_stop and hook_runtime is not None and not hook_runtime.is_empty:
@@ -895,12 +961,33 @@ class LLMAgent(Agent):
             )
             if stop.action in ('block', 'deny'):
                 append_stop_blocking_feedback(messages, stop.reason)
+                messages[-1]._decision_feedback = True
                 self.runtime.should_stop = False
                 self.runtime.stop_hook_active = True
                 await self.loop_callback('after_tool_call', messages)
                 return
             apply_hook_result_to_messages(messages, stop, hook_event='Stop')
 
+        if supervisor is not None:
+            feedback = await supervisor.check(
+                finishing=would_stop,
+                visible_messages=messages,
+                reply=assistant.content
+                if isinstance(assistant.content, str) else '',
+                hard_stop=self.runtime.should_stop
+                or self.runtime.round >= self.max_chat_round)
+            # A correction arriving during review takes precedence over
+            # feedback computed from the earlier task state.
+            if await self._consume_steering(messages):
+                await self.loop_callback('after_tool_call', messages)
+                return
+            if feedback:
+                message = Message(role='user', content=feedback)
+                message._decision_feedback = True
+                messages.append(message)
+                self.runtime.should_stop = False
+                await self.loop_callback('after_tool_call', messages)
+                return
         if would_stop:
             # Stop hooks can await arbitrary work. Recheck after that await,
             # then close admission synchronously with the final decision.
@@ -910,7 +997,7 @@ class LLMAgent(Agent):
             controller = getattr(self, '_input_controller', None)
             if controller is not None:
                 controller.finish()
-                await self.add_memory(messages, add_type='add_after_step')
+            await self.add_memory(messages, add_type='add_after_step', **kwargs)
             self.runtime.should_stop = True
             if self.session_log is not None:
                 self.session_log.record_turn_checkpoint(
@@ -1001,6 +1088,10 @@ class LLMAgent(Agent):
             messages (List[Message]): Current message history.
         """
         for callback in self.callbacks:
+            if point == 'after_tool_call' and getattr(
+                    callback, '_decision_evaluated', False):
+                callback._decision_evaluated = False
+                continue
             await getattr(callback, point)(self.runtime, messages)
 
     async def parallel_tool_call(self,
@@ -1368,6 +1459,9 @@ class LLMAgent(Agent):
                     exc_info=True)
         if self.mcp_runtime is not None:
             await _quiet(self.mcp_runtime.stop(), 'mcp_runtime.stop')
+        if getattr(self, '_decision_client', None) is not None:
+            await _quiet(self._decision_client.aclose(), 'decision client')
+
         if self.tool_manager is not None:
             await _quiet(self.tool_manager.cleanup(), 'tool_manager.cleanup')
         # Drain scheduled memory ingestion so a teardown right after the last
@@ -2169,6 +2263,9 @@ class LLMAgent(Agent):
 
     def _checkpoint_state(self) -> dict:
         state = {'active_model': self.session_log.active_model}
+        route = self.session_log.initial_model_route
+        if route:
+            state['initial_model_route'] = route
         for name in ('prompt_surface', 'skill_surface'):
             try:
                 state[name] = json.loads(
@@ -2176,6 +2273,186 @@ class LLMAgent(Agent):
             except (OSError, ValueError):
                 pass
         return state
+
+    async def _prepare_decision(self):
+        from ms_agent.config.decision import DecisionSettings, profile
+        from ms_agent.project.paths import global_home
+        from ms_agent.tools.context_read import ContextReadTool
+        self._hint_tools = set()
+        self._semantic_guidance = ''
+        if self.session_log is None:
+            if getattr(
+                    getattr(self.config, 'execution', None), 'mode',
+                    'standard') == 'decision':
+                raise ValueError('Decision mode requires session logging')
+            return
+        # Original-history reads also serve standard summaries, keeping the
+        # tool schema stable across execution modes.
+        tool = ContextReadTool(self.config, self.session_log)
+        self.tool_manager.register_tool(tool)
+        await self.tool_manager.index_extra_tool(tool)
+        if getattr(
+                getattr(self.config, 'execution', None), 'mode',
+                'standard') != 'decision':
+            return
+        from ms_agent.decision.service import ManagedDecisionClient
+        from ms_agent.decision.supervisor import DecisionSupervisor
+        from ms_agent.session.strategies.decision_compactor import DecisionContextCompactor
+        settings = DecisionSettings(global_home())
+        raw = getattr(self.config, 'decision', None)
+        cfg = profile(
+            OmegaConf.to_container(raw, resolve=True) if raw else settings.
+            snapshot())
+        factory = getattr(self, '_decision_client_factory', None)
+        if factory is None:
+            if not cfg.get('base_url'):
+                cfg = settings.snapshot(value=cfg)
+            factory = lambda: settings.client(cfg)
+        self._decision_client = ManagedDecisionClient(factory)
+        self._decision_profile = cfg
+        self._initial_router = None
+        self._initial_route_checked = False
+        if cfg.get('routing', {}).get('enabled'):
+            from ms_agent.decision.routing import InitialModelRouter
+            self._initial_router = InitialModelRouter(
+                self._decision_client, cfg['routing'], self.session_log,
+                emit=self._emit_decision, usage=self._record_semantic_usage)
+        if cfg.get('retrieval', {}).get('enabled'):
+            from ms_agent.tools.filesystem_tool import FileSystemTool
+            from ms_agent.tools.semantic import SemanticTools
+            # Only expose local reads where the ordinary local filesystem
+            # backend is available; never reinterpret sandbox paths on host.
+            if any(isinstance(t, FileSystemTool)
+                   for t in self.tool_manager.extra_tools):
+                semantic = SemanticTools(
+                    self.config, self._decision_client, options=cfg['retrieval'],
+                    safety=self.tool_manager._safety_guard,
+                    permissions=self.tool_manager._permission_enforcer,
+                    emit=self._record_semantic_usage)
+                self.tool_manager.register_tool(semantic)
+                await self.tool_manager.index_extra_tool(semantic)
+                from ms_agent.tools.semantic import semantic_guidance
+                schemas = await semantic.get_tools()
+                names = {t['tool_name'].split('---')[-1]
+                         for group in schemas.values() for t in group}
+                self._semantic_guidance = semantic_guidance(names, cfg['retrieval'])
+                if cfg['retrieval'].get('task_hint'):
+                    self._hint_tools = names
+        self._decision_supervisor = DecisionSupervisor(
+            self._decision_client,
+            cfg['supervision'],
+            self.session_log,
+            self._emit_decision,
+            is_current=lambda: getattr(self, '_rollback_messages', None) is
+            None and not self.runtime.should_stop)
+        if self.context_assembler is not None and self.context_assembler.strategies:
+            # Decision mode never falls back to age/position pruning, even
+            # when a legacy config explicitly listed that strategy.
+            self.context_assembler.strategies = [
+                DecisionContextCompactor(
+                    self.llm,
+                    client=self._decision_client
+                    if cfg['context']['enabled'] else None,
+                    options=cfg['context'],
+                    log=self.session_log,
+                    emit=self._emit_decision)
+            ]
+
+    async def _attach_semantic_hint(self, messages):
+        """Attach once, before persisting an accepted user turn, never on steer."""
+        tools = getattr(self, '_hint_tools', None)
+        if (not tools or not messages or self.runtime.should_stop
+                or getattr(self, '_rollback_messages', None) is not None):
+            return
+        last = messages[-1]
+        if (last.role != 'user' or not isinstance(last.content, str)
+                or getattr(last, 'delivery', None) == 'steer'
+                or getattr(last, '_decision_feedback', False)
+                or getattr(last, '_context_summary', False)
+                or '[Available tools]' in last.content):
+            return
+        from ms_agent.decision.hints import suggest_tool
+        original = last.content
+        query = workspace_files.REMINDER_BLOCK_RE.sub('', original).strip()
+        hint = await suggest_tool(query, tools, self._decision_client,
+                                  self._record_semantic_usage)
+        if (hint and messages and messages[-1] is last and last.content == original
+                and not self.runtime.should_stop
+                and getattr(self, '_rollback_messages', None) is None):
+            last.content += ('\n\n<system-reminder>[Available tools] ' + hint
+                             + '</system-reminder>')
+
+    def _record_semantic_usage(self, payload):
+        # Decision requests need their own identity, not the active generation
+        # model's usage scope. Raw materials never enter the usage journal.
+        if self.session_log is not None:
+            from uuid import uuid4
+            from ms_agent.llm.cost import normalize_usage, estimate_cost
+            usage = payload.get('usage', {})
+            normalized = normalize_usage({
+                'prompt_tokens': usage.get('input_tokens'),
+                'completion_tokens': usage.get('output_tokens', 0)})
+            cfg = getattr(self, '_decision_profile', None) or {}
+            entry = {'record_id': uuid4().hex,
+                     'model': payload.get('model') or cfg.get('model', ''),
+                     'protocol': cfg.get('protocol', 'systemone'),
+                     'usage': normalized,
+                     'raw_usage': usage, 'usage_available': 'input_tokens' in usage,
+                     'usage_status': 'complete' if 'input_tokens' in usage else 'unknown',
+                     'cost': estimate_cost(None, normalized),
+                     'operation': payload.get('phase', 'retrieval')}
+            self.session_log.record_usage(entry)
+
+    async def _apply_initial_model_route(self, messages):
+        router = getattr(self, '_initial_router', None)
+        if router is None or getattr(self, '_initial_route_checked', False):
+            return
+        from ms_agent.llm.runtime_token import llm_runtime_token
+        token = llm_runtime_token(self.config)
+        selected = await router.choose(
+            self.config, messages, tools=await self.tool_manager.get_tools(),
+            is_current=lambda: not self.runtime.should_stop
+            and token == llm_runtime_token(self.config))
+        self._initial_route_checked = True
+        if selected is not self.config:
+            # Construct before changing live configuration. A bad candidate
+            # must not leave the default client paired with another model ID.
+            try:
+                rebuilt = LLM.from_config(selected)
+            except Exception:
+                from ms_agent.decision.routing import identity
+                router._save(identity(self.config), identity(self.config),
+                             'candidate_initialization_failed')
+                return
+            self.config.llm = selected.llm
+            self.config.generation_config = selected.generation_config
+            rebuilt.config = self.config
+            self.llm = rebuilt
+            self._llm_fp = llm_runtime_token(self.config)
+            self.runtime.llm = self.llm
+            self._bind_memory_llm()
+            if self.context_assembler:
+                for strategy in self.context_assembler.strategies:
+                    if hasattr(strategy, 'llm'):
+                        strategy.llm = self.llm
+
+    def _emit_decision(self, payload):
+        from ms_agent.ui.events import DecisionActivity
+        # Retrieval and routing already report usage directly to the journal.
+        if (payload.get('phase') in ('finish', 'process', 'context')
+                and 'usage' in payload):
+            self._record_semantic_usage(payload)
+        if self._event_sink is not None:
+            self._event_sink.emit(
+                DecisionActivity(
+                    selected_model=(payload.get('selected') or {}).get('model', ''),
+                    **{
+                        key: payload[key]
+                        for key in ('phase', 'action', 'reason', 'evidence_id',
+                                    'elapsed_ms') if key in payload
+                    }))
+        if payload.get('phase') == 'context' and self.session_log is not None:
+            self.session_log.record_decision(payload)
 
     def _init_session_log(self) -> None:
         """Create SessionLog and ContextAssembler if session logging is enabled.
@@ -2190,8 +2467,7 @@ class LLMAgent(Agent):
               session_key: my-session  # default: random session_<hex>
               # Token budget passed to the ContextAssembler:
               context_limit: 128000    # max tokens kept in the live window
-              reserved_buffer: 20000   # headroom left for the next response
-              prune_protect: 40000     # recent tokens never tool-pruned
+              reserved_buffer: 20000   # legacy compression trigger buffer
 
             # Non-destructive context compaction (rebuilt every loop round).
             compaction:
@@ -2366,9 +2642,22 @@ class LLMAgent(Agent):
         # Explicit manual requests can summarize even if automatic upkeep is off.
         original_strategies = assembler.strategies
         if force:
-            assembler.strategies = [SummaryCompactor(self.llm)]
+            from ms_agent.session.strategies.decision_compactor import DecisionContextCompactor
+            if getattr(getattr(self.config, 'execution', None), 'mode',
+                       'standard') == 'decision':
+                strategy = next((s for s in original_strategies if isinstance(
+                    s, DecisionContextCompactor)), None)
+                if strategy is None:
+                    raw = getattr(getattr(self.config, 'decision', None),
+                                  'context', None)
+                    strategy = DecisionContextCompactor(
+                        self.llm, log=self.session_log,
+                        options=OmegaConf.to_container(raw) if raw else None)
+                assembler.strategies = [strategy]
+            else:
+                assembler.strategies = [SummaryCompactor(self.llm)]
         for strategy in assembler.strategies:
-            if isinstance(strategy, SummaryCompactor):
+            if hasattr(strategy, 'llm'):
                 strategy.llm = self.llm
         operation = {
             'id': config['operation_id'],
@@ -2398,7 +2687,9 @@ class LLMAgent(Agent):
             from ms_agent.llm.cost import usage_scope
             with usage_scope(self.session_log.record_usage, self.config,
                              'compaction'):
-                messages = await assembler.assemble_async()
+                messages = await assembler.assemble_async(
+                    is_current=lambda: getattr(self, '_rollback_messages', None)
+                    is None and (force or not self.runtime.should_stop))
             events = [
                 e for e in self.session_log.get_compaction_events()
                 if e.get('operation_id') == operation['id']
@@ -2421,6 +2712,8 @@ class LLMAgent(Agent):
                 if self._event_sink is not None:
                     self._event_sink.emit(
                         ContextCompacted(
+                            strategy=events[-1].get('strategy', ''),
+                            source_lines=events[-1].get('source_lines', 0),
                             before_tokens=operation['before_tokens'],
                             after_tokens=operation['after_tokens'],
                             operation_id=operation['id'],
@@ -2778,6 +3071,8 @@ class LLMAgent(Agent):
         hook_runtime = getattr(self, '_hook_runtime', None)
         if (hook_runtime is not None and not hook_runtime.is_empty and messages
                 and messages[-1].role == 'user' and self.runtime.round > 0
+                and not getattr(messages[-1], '_decision_feedback', False)
+                and not getattr(messages[-1], '_context_summary', False)
                 and getattr(self, '_input_controller', None) is None):
             prompt_text = extract_latest_user_prompt(messages)
             submit = await hook_runtime.run_user_prompt_submit(prompt_text)
@@ -3354,6 +3649,10 @@ class LLMAgent(Agent):
             return await self._add_memory(messages, add_type, **kwargs)
 
     async def _add_memory(self, messages: List[Message], add_type, **kwargs):
+        messages = [
+            m for m in messages
+            if not getattr(m, '_decision_feedback', False)
+        ]
         if hasattr(self.config, 'memory') and self.config.memory:
             for tool, (_, memory_config) in zip(self.memory_tools,
                                                 self.config.memory.items()):
@@ -3467,6 +3766,10 @@ class LLMAgent(Agent):
             d['reasoning_duration'] = msg._reasoning_duration
         if getattr(msg, '_duration_ms', None) is not None:
             d['duration_ms'] = msg._duration_ms
+        for key in ('decision_feedback', 'context_summary', 'origin_seq'):
+            value = getattr(msg, '_' + key, None)
+            if value is not None:
+                d[key] = value
         if getattr(msg, 'is_error', False):
             d['is_error'] = True
         prompt_tokens = int(getattr(msg, 'prompt_tokens', 0) or 0)
@@ -3630,6 +3933,7 @@ class LLMAgent(Agent):
             await self.prepare_rag()
             await self.prepare_knowledge_search()
             self._init_session_log()
+            await self._prepare_decision()
             self.runtime.tag = self.tag
 
             self.task_manager = TaskManager()
@@ -3748,6 +4052,7 @@ class LLMAgent(Agent):
                     apply_hook_result_to_messages(
                         messages, submit, hook_event='UserPromptSubmit')
 
+                await self._attach_semantic_hint(messages)
                 await self.do_rag(messages)
                 commit_skills = self._attach_skill_update_notice(messages)
                 # Durable recall attach BEFORE seeding: the block becomes part
@@ -3773,6 +4078,18 @@ class LLMAgent(Agent):
             resume_waiting = bool(restored_from_log and messages
                                   and messages[-1].role == 'assistant'
                                   and not messages[-1].tool_calls)
+            if resume_waiting and getattr(self, '_decision_supervisor',
+                                          None) is not None:
+                originals = [
+                    r for r in self.session_log.records()
+                    if r.get('role') and r.get('_source') != 'compaction'
+                ]
+                last = originals[-1] if originals else {}
+                resume_waiting = bool(
+                    last.get('interrupted') or last.get('errored') or any(
+                        r.get('_type') == 'turn_checkpoint'
+                        and r.get('assistant_seq') == last.get('seq')
+                        for r in self.session_log.records()))
             for message in messages:
                 if message.role != 'system':
                     self.log_output('[' + message.role + ']:')
@@ -3788,6 +4105,7 @@ class LLMAgent(Agent):
                         messages, len(messages))
                     if self.runtime.should_stop:
                         break
+                await self._apply_initial_model_route(messages)
                 # Rebuild context view from SessionLog (non-destructive
                 # compression). This is the canonical history for the round, so
                 # it must run before the per-round augmentations below.
@@ -3913,35 +4231,18 @@ class LLMAgent(Agent):
                         self.session_log.set_metadata_field(
                             'pending_context', None)
 
-                # Ingest memory here — before after_tool_call, which blocks on
-                # the next prompt in interactive mode (running afterwards made
-                # 'add_after_step' mean "after the *next* step": round N was
-                # only ingested once round N+1 arrived, a single-round session
-                # never at all, and the ingested list already carried the next
-                # user turn). Only on a CLOSING round — an assistant reply with
-                # no tool calls, i.e. the turn is complete. Tool rounds are
-                # intermediate state, not durable conversational truth, and
-                # ingesting every round made memory cost O(rounds x history):
-                # a 4-round tool-calling answer paid ~4 extraction-LLM calls
-                # where one covers it (the closing ingest sees the whole turn).
-                if (getattr(self, '_input_controller', None) is None
-                        and not resume_waiting and messages
-                        and messages[-1].role == 'assistant'
-                        and not messages[-1].tool_calls):
-                    await self.add_memory(
-                        messages, add_type='add_after_step', **kwargs)
-
                 if resume_waiting:
                     self.runtime.should_stop = True
                     await self.loop_callback('after_tool_call', messages)
                 else:
-                    await self.after_tool_call(messages)
+                    await self.after_tool_call(messages, **kwargs)
                     steering_added = (
                         len(messages) > step_end_len
                         and getattr(messages[-1], '_input_prepared', False))
                     if (self._on_user_turn is not None
                             and len(messages) > step_end_len
-                            and not steering_added):
+                            and not steering_added
+                            and not getattr(messages[-1], '_decision_feedback', False)):
                         await self._on_user_turn(messages)
                     # Drop happened on this line. Hold before the line is logged,
                     # so a missing key matches a session that never had one.
@@ -3958,13 +4259,15 @@ class LLMAgent(Agent):
                 commit_surface = None
                 commit_model = None
                 commit_skills = None
-                if (len(messages) > step_end_len and
-                        not getattr(messages[-1], '_input_prepared', False)):
+                if (len(messages) > step_end_len
+                        and not getattr(messages[-1], '_decision_feedback', False)
+                        and not getattr(messages[-1], '_input_prepared', False)):
                     self._prepare_controlled_input(messages)
                     commit_skills = self._attach_skill_update_notice(messages)
                     commit_surface = self._attach_prompt_update_notice(
                         messages)
                     commit_model = self._attach_model_switch_notice(messages)
+                    await self._attach_semantic_hint(messages)
                     await self._attach_memory_recall(messages)
                 self.runtime.round += 1
 

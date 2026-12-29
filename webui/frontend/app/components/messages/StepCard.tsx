@@ -11,6 +11,9 @@ import type { AgentStep } from '~/lib/agentProvider'
 import type { OnOpenStep, OnOpenFile } from './types'
 import { TerminalStepCard } from './steps/TerminalStepCard'
 import { ToolCallStepCard } from './steps/ToolCallStepCard'
+import { DecisionCheckStepCard } from './steps/DecisionCheckStepCard'
+import { semanticTool } from './steps/semanticResult'
+import { SemanticStepCard } from './steps/SemanticStepCard'
 import { ArtifactStepCard } from './steps/ArtifactStepCard'
 import { StepCardShell, StepInProgressRow } from './steps/StepCardShell'
 import { AuthConfirmStepCard } from './steps/AuthConfirmStepCard'
@@ -167,6 +170,10 @@ export function StepCard({
   const open = () => onOpenStep?.(step)
   const running = meta.status === 'running'
 
+  if (semanticTool(step)) {
+    return <SemanticStepCard step={step} isLast={isLast} onOpenStep={onOpenStep} onOpenFile={onOpenFile} />
+  }
+
   if (meta.status === 'skipped') {
     return (
       <StepCardShell
@@ -182,6 +189,8 @@ export function StepCard({
   }
 
   switch (step.kind) {
+    case 'decision':
+      return <DecisionCheckStepCard step={step} isLast={isLast} />
     case 'context_compaction':
       return <CompactionStatus meta={meta} />
     case 'terminal':

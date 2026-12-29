@@ -448,6 +448,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body)
     }),
+  updateSessionExecutionMode: (id: string, mode: 'standard' | 'decision') =>
+    json<Session>(`/api/sessions/${pid(id)}/execution-mode`, {
+      method: 'PATCH', body: JSON.stringify({ execution_mode: mode })
+    }),
   updateSessionThinking: (id: string, modelId: string, effort: ReasoningEffort, opts?: ApiCallOpts) =>
     json<Session>(`/api/sessions/${pid(id)}/thinking`, {
       method: 'PATCH', body: JSON.stringify({ model_id: modelId, reasoning_effort: effort })

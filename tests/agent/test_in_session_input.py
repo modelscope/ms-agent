@@ -73,6 +73,32 @@ async def test_steer_during_stop_hook_keeps_same_task_open(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_steer_during_decision_review_supersedes_old_feedback(tmp_path):
+    agent, controller, send = await agent_for(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def review(**kwargs):
+        entered.set()
+        await release.wait()
+        return 'Feedback on the old objective'
+
+    agent.callbacks = []
+    agent.max_chat_round = 10
+    agent._decision_supervisor = SimpleNamespace(check=review)
+    rows = [Message(role='assistant', content='old final')]
+    turn = controller.active_turn
+    task = asyncio.create_task(agent.after_tool_call(rows))
+    await entered.wait()
+    await send('Corrected objective')
+    release.set()
+    await task
+    assert rows[-1].content == 'Corrected objective'
+    assert not getattr(rows[-1], '_decision_feedback', False)
+    assert controller.active_turn == turn and not agent.runtime.should_stop
+    agent.add_memory.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('promote', [False, True])
 async def test_steer_skips_declared_but_unstarted_calls_with_balanced_results(tmp_path, promote):
     agent, c, send = await agent_for(tmp_path)
@@ -301,7 +327,7 @@ def configure_run_loop(agent):
     for name in ['register_callback_from_config', 'prepare_llm', 'prepare_runtime',
                  '_release_skill_usage', '_init_session_log', '_schedule_add_memory_after_task']:
         setattr(agent, name, Mock())
-    for name in ['_acquire_skill_usage', 'prepare_tools', 'prepare_skills', 'load_memory',
+    for name in ['_acquire_skill_usage', 'prepare_tools', 'prepare_skills', 'load_memory', '_prepare_decision',
                  'prepare_rag', 'prepare_knowledge_search', 'update_context_snapshot',
                  '_hold_turn_until_llm_ready', 'on_task_end', 'cleanup_tools']:
         setattr(agent, name, AsyncMock())

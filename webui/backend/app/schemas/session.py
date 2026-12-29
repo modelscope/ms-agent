@@ -1,3 +1,4 @@
+from typing import Literal
 from datetime import datetime
 from typing import Literal
 
@@ -28,6 +29,8 @@ class Session(BaseModel):
     category: str = ""
     # This conversation's selection, independent of the new-chat default.
     model_id: str = ""
+    execution_mode: Literal["standard", "decision"] = "standard"
+    execution_mode_locked: bool = False
     reasoning_efforts: dict[str, str] = Field(default_factory=dict)
 
 
@@ -50,7 +53,12 @@ class SessionCreate(BaseModel):
     project_id: str | None = None
     preview: str = ""
     model_id: str | None = None
+    execution_mode: Literal["standard", "decision"] | None = None
     reasoning_effort: ReasoningEffort | None = None
+
+
+class SessionExecutionModeUpdate(BaseModel):
+    execution_mode: Literal["standard", "decision"]
 
 
 class SessionModelUpdate(BaseModel):

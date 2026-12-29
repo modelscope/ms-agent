@@ -1,3 +1,4 @@
+import { useSessionMode } from '~/lib/sessionMode'
 import { Button } from 'antd'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useLocation } from 'react-router'
@@ -33,6 +34,8 @@ interface Props {
   sessionId: string | null
   unread?: boolean
   initialModelId?: string
+  initialExecutionMode?: 'standard' | 'decision'
+  initialExecutionLocked?: boolean
   initialReasoningEfforts?: Record<string, ReasoningEffort>
   autoSubmitInputs?: AgentInput[]
   /** History messages to seed the chat with (existing-session detail mode). */
@@ -51,6 +54,8 @@ export function ChatView({
   sessionId,
   unread = false,
   initialModelId,
+  initialExecutionMode,
+  initialExecutionLocked,
   initialReasoningEfforts,
   autoSubmitInputs,
   initialMessages,
@@ -115,6 +120,12 @@ export function ChatView({
       ? (initialModelId ?? '')
       : (firstInput?.model_id ?? (agentSettings ?? appData?.agentSettings)?.default_model_id ?? ''),
     true, initialEfforts
+  )
+  const modeSelection = useSessionMode(
+    activeSessionId,
+    sessionId ? (initialExecutionMode ?? 'standard') : (appData?.agentSettings.default_execution_mode ?? 'standard'),
+    initialExecutionLocked ?? false,
+    !!appData?.agentSettings.decision_available
   )
   const isNewChat = activeSessionId === null
   const showWorkspace = activeProject !== null
@@ -294,6 +305,7 @@ export function ChatView({
         onContextComplete={ctx.refreshMessages}
         onContextActivityChange={ctx.onContextActivityChange}
         modelSelection={modelSelection}
+        modeSelection={modeSelection}
         modelSelectionDisabled={isNewChat && ctx.loading}
         project={activeProject}
         onSubmit={ctx.submit}
@@ -320,6 +332,7 @@ export function ChatView({
       key={sessionId ?? 'new'}
       sessionId={sessionId}
       prepareModel={modelSelection.readySelection}
+      prepareExecutionMode={modeSelection.ready}
       projectId={projectId}
       newDraftKey={newDraftKey}
       onProjectChange={setPickedProjectId}
@@ -349,7 +362,7 @@ export function ChatView({
           />
         )}
       </div>
-      {detailStep && <StepDetailRail step={detailStep} onClose={closeRail} clip={animating} />}
+      {detailStep && <StepDetailRail step={detailStep} onOpenFile={openWorkspaceFile} onClose={closeRail} clip={animating} />}
     </>
   )
 
@@ -441,7 +454,7 @@ export function ChatView({
                 shape="round"
                 icon={<CollectionIcon className="h-5 w-5" />}
                 onClick={toggleRail}
-                className="absolute text-[13px] right-3 top-3 z-10 !rounded-full !border-msa-line-1 !bg-msa-bg-1 !text-msa-text-1 hover:!bg-msa-fill-2 shadow-none"
+                className="shrink-0 self-end max-xl:mt-3 max-xl:mr-3 xl:absolute text-[13px] right-3 top-3 z-10 !rounded-full !border-msa-line-1 !bg-msa-bg-1 !text-msa-text-1 hover:!bg-msa-fill-2 shadow-none"
                 classNames={{
                   icon: 'flex items-center justify-center leading-none'
                 }}

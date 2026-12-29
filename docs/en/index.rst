@@ -94,6 +94,7 @@ MCP connections, or workflows as needed.
    core/skills
    core/sessions
    core/context
+   core/decision-mode
    core/memory
    core/prompts
    core/personalization

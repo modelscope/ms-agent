@@ -14,7 +14,23 @@ MemoryBackend = Literal["file", "vector"]
 MemoryEmbedMode = Literal["provider", "local"]
 
 
+DecisionProtocol = Literal["systemone", "openai_decisions", "gemini_decisions"]
+
+
+class DecisionConnectionTest(BaseModel):
+    protocol: DecisionProtocol = "systemone"
+    provider: str
+    model: str
+
+
 class AgentSettings(BaseModel):
+    default_execution_mode: Literal["standard", "decision"] = "standard"
+    decision_provider_id: str | None = None
+    decision_model: str | None = None
+    decision_protocol: DecisionProtocol = "systemone"
+    decision_available: bool = False
+    decision_tools_enabled: bool | None = None
+
     follow_up_behavior: Literal['queue', 'steer'] | None = None
     default_provider_id: str | None = None
     default_model_id: str | None = None

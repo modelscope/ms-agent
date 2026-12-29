@@ -217,6 +217,9 @@ def _resolve_or_create(req: ChatRequest):
         found = find_session(req.session_id)
         if found:
             project, session, _sm = found
+            if req.execution_mode is not None and req.execution_mode != session.execution_mode:
+                from app.backends.errors import Conflict
+                raise Conflict('The conversation mode cannot be overridden by a chat request.')
             _touch_session(project, session.id)
             return project, session
         from app.backends.errors import NotFound
@@ -245,6 +248,7 @@ def _resolve_or_create(req: ChatRequest):
                           req.message.files[0].name if req.message and req.message.files else '')
     session = session_models.create(project, name=_title_from_text(first_text),
                                     model_id=req.model_id, reasoning_effort=req.reasoning_effort,
+                                    execution_mode=req.execution_mode,
                                     request_id=req.input_id)
     return project, session
 
@@ -410,7 +414,7 @@ def is_placeholder_content(row: dict) -> bool:
 # MCP" instead of "call tool" (meta.source below).
 _BUILTIN_SERVERS = {
     "todo_list", "task_control", "file_system", "skills", "code_executor",
-    "web_search", "unified_memory", "agent_tools",
+    "web_search", "unified_memory", "agent_tools", "semantic", "context",
 }
 
 
@@ -564,6 +568,11 @@ def _context_compaction_meta(payload: dict) -> dict | None:
     if payload.get("error") or payload.get("is_error") or payload.get("success") is False:
         return None
     meta: dict = {"kind": "context_compaction"}
+    if payload.get("strategy") in ("decision_selection", "llm_summary"):
+        meta["strategy"] = payload["strategy"]
+    lines = payload.get("source_lines")
+    if meta.get("strategy") == "llm_summary" and type(lines) is int and lines > 0:
+        meta["source_lines"] = lines
     before = payload.get("before_tokens", payload.get("tokens_before"))
     after = payload.get("after_tokens", payload.get("tokens_after"))
     if type(before) is int and before > 0 and type(after) is int and after >= 0:
@@ -706,6 +715,12 @@ class _TurnMapper:
                 "index": int(payload.get("index") or 0),
                 "arguments_len": int(payload.get("arguments_len") or 0),
             })]
+        if t == "decision_activity":
+            if payload.get('action') not in ('intervene', 'degraded'):
+                return []
+            return [ChatChunk(type="step", meta={"kind": "decision", **{
+                key: payload.get(key, '') for key in ('phase', 'action', 'reason', 'evidence_id')
+            }})]
         if t == "image_delivered":
             # What actually happened to one attached image on this request.
             # Until this existed the fact was knowable only inside the transport

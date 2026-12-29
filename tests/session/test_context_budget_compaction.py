@@ -342,7 +342,7 @@ async def test_agent_exposes_compaction_activity_until_terminal_status(tmp_path,
     assembler = NS(strategies=[], config={})
     agent.context_assembler = assembler
 
-    async def assemble():
+    async def assemble(*, is_current=None):
         assert agent.context_operation['status'] == 'running'
         assert agent.context_operation['trigger'] == 'auto'
         if outcome == 'completed':

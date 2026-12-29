@@ -19,3 +19,25 @@
 @keyframes msa-compact-in {
   from { opacity: 0; }
 }
+
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  .msa-compact-pulse {
+    color: var(--msa-text-brand1);
+    animation: msa-compact-breathe 1.7s ease-in-out infinite;
+  }
+
+  .msa-compact-shimmer {
+    background: linear-gradient(110deg, var(--msa-text-2) 35%, var(--msa-text-brand1), var(--msa-text-2) 65%) 100% / 240% 100%;
+    background-clip: text;
+    color: transparent;
+    animation: msa-compact-sweep 2.4s ease-in-out infinite;
+  }
+}
+
+@keyframes msa-compact-breathe {
+  50% { opacity: 0.55; }
+}
+
+@keyframes msa-compact-sweep {
+  to { background-position: 0%; }
+}

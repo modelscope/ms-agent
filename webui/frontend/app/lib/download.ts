@@ -35,7 +35,7 @@ const basename = (path: string): string => path.split('/').pop() || path
 /** Trigger a browser download of an in-memory Blob (revoking the URL after).
  * A blob URL is same-origin and never hits the network, so unlike a raw
  * endpoint URL it raises no credentials question (see the file header). */
-function saveBlob(blob: Blob, filename: string): void {
+export function saveBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url

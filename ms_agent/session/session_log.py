@@ -44,6 +44,19 @@ from ms_agent.utils.atomic_file import atomic_write_json
 from ms_agent.utils.file_lock import file_lock
 
 
+def source_seq(row):
+    """First concrete journal address. Imported rows can carry null origins.
+
+    Zero is a valid sequence. New entries get their own address and compacted
+    copies continue to reference the original, including across older logs.
+    """
+    for key in ('_origin_seq', 'origin_seq', 'seq'):
+        value = row.get(key)
+        if type(value) is int and value >= 0:
+            return value
+    return None
+
+
 class SessionLog:
     """Append-only JSONL session log — the source of truth for message history."""
 
@@ -92,6 +105,14 @@ class SessionLog:
     def append_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
         """Append multiple messages.  Returns list of seq numbers."""
         return [self.append(m) for m in messages]
+
+    def record_decision(self, event: Dict[str, Any]) -> None:
+        """Append diagnostic/state data without feeding it back to the model."""
+        self._append_line({
+            **event, '_type': 'decision_event',
+            'seq': self._next_seq(),
+            'timestamp': datetime.now(timezone.utc).isoformat()
+        })
 
     def record_input_event(self, event: Dict[str, Any]) -> None:
         """Scheduling metadata, deliberately excluded from model context."""
@@ -415,7 +436,7 @@ class SessionLog:
 
     def pause_context(self, identity: str) -> None:
         """Bind a retry to real conversation rows, independent of view copies."""
-        tail = max((m.get('_origin_seq', m['seq'])
+        tail = max((source_seq(m)
                     for m in self.get_visible_messages()
                     if not m.get('context_summary')),
                    default=-1)
@@ -435,7 +456,7 @@ class SessionLog:
         if not pending or pending.get('status') != 'resuming':
             return
         advanced = any(
-            m.get('_origin_seq', m['seq']) > pending['tail_seq'] and
+            source_seq(m) > pending['tail_seq'] and
             not m.get('context_summary') and not m.get('content_placeholder')
             for m in self.get_all_messages())
         self.set_metadata_field(
@@ -451,14 +472,14 @@ class SessionLog:
         tail = pending['tail_seq']
         if any(
                 m.get('role') == 'user' and not m.get('context_summary')
-                and m.get('_origin_seq', m['seq']) > tail for m in rows):
+                and source_seq(m) > tail for m in rows):
             raise ValueError(
                 'The paused request was superseded by a newer message')
         seals = [
-            m.get('_origin_seq', m['seq']) for m in rows
+            source_seq(m) for m in rows
             if (m.get('errored') or
                 (m.get('interrupted') and m.get('content_placeholder')))
-            and m.get('_origin_seq', m['seq']) > tail
+            and source_seq(m) > tail
         ]
         self._append_line({
             '_type': 'context_resume',
@@ -664,7 +685,7 @@ class SessionLog:
         return {
             **{
                 key: meta[key]
-                for key in ('context_snapshot', 'pending_context') if key in meta
+                for key in ('context_snapshot', 'pending_context', 'initial_model_route') if key in meta
             },
             'session_key': self.session_key,
             'created_at': meta.get('created_at', ''),
@@ -680,6 +701,20 @@ class SessionLog:
     def set_metadata_field(self, key: str, value: Any) -> None:
         """Update a single metadata field (e.g. title, status)."""
         self._update_meta(key, value)
+
+    @property
+    def initial_model_route(self) -> dict:
+        return self._read_meta().get('initial_model_route') or {}
+
+    def commit_initial_model_route(self, value: dict) -> bool:
+        """A manual selection wins over an in-flight automatic result."""
+        with file_lock(self._meta_path):
+            meta = self._read_meta()
+            if (meta.get('initial_model_route') or {}).get('manual') and not value.get('manual'):
+                return False
+            meta['initial_model_route'] = value
+            self._write_meta(meta)
+        return True
 
     # ------------------------------------------------------------------
     # Cache management

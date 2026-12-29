@@ -93,6 +93,7 @@ MS-Agent 文档
    core/skills
    core/sessions
    core/context
+   core/decision-mode
    core/memory
    core/prompts
    core/personalization

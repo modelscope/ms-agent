@@ -21,6 +21,10 @@ def _extract_content(tool_name: str, tool_args: dict[str, Any]) -> str | None:
         val = tool_args.get('command')
     elif tool_name.endswith(f'{TOOL_SPLITER}write_file'):
         val = tool_args.get('path')
+    elif tool_name.endswith(f'{TOOL_SPLITER}select_materials'):
+        val = tool_args.get('source')
+    elif tool_name.endswith(f'{TOOL_SPLITER}semantic_find'):
+        val = tool_args.get('path', '.')
     elif tool_name.endswith(f'{TOOL_SPLITER}read_file'):
         val = tool_args.get('path')
     elif tool_name.endswith(f'{TOOL_SPLITER}edit_file'):

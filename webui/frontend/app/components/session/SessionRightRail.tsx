@@ -274,6 +274,17 @@ export function SessionRightRail({
 }: Props) {
   const { t } = useT()
   const { message, modal } = App.useApp()
+  // A narrow drawer cannot fit both the file tree and a readable editor.
+  const rail = useRef<HTMLDivElement>(null)
+  const [orientation, setOrientation] = useState<'vertical' | 'horizontal'>('horizontal')
+  useEffect(() => {
+    if (!rail.current) return
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width) setOrientation(entry.contentRect.width < 440 ? 'vertical' : 'horizontal')
+    })
+    observer.observe(rail.current)
+    return () => observer.disconnect()
+  }, [])
   const scopeRef = useRef({ projectId: project.id })
   if (scopeRef.current.projectId !== project.id)
     scopeRef.current = { projectId: project.id }
@@ -1393,7 +1404,7 @@ export function SessionRightRail({
   }, [selectedFile, dirty, saving, draft])
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div ref={rail} className="flex h-full min-h-0 flex-col">
       {/* Hidden file inputs (see `pickUpload` for how they learn their target
           folder) */}
       <input
@@ -1467,8 +1478,8 @@ export function SessionRightRail({
           />
         </div>
       ) : (
-        /* Tree + editor side by side, with a draggable splitter between them */
-        <Splitter className="min-h-0 flex-1">
+        /* Re-measure the splitter on axis changes. Editor drafts live in the rail. */
+        <Splitter key={orientation} orientation={orientation} className="min-h-0 flex-1">
           {/* Left: file tree + footer */}
           <Splitter.Panel defaultSize={230} min={180} max="60%">
             <div className="flex h-full min-h-0 flex-col">

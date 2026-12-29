@@ -106,6 +106,36 @@ def test_new_conversation_uses_default_not_the_live_model(tmp_path, monkeypatch)
     assert ModelSettingsManager(home).get_default_model() == 'openai/new-model'
 
 
+def test_decision_default_and_resume_stay_standard_in_tui(tmp_path, monkeypatch):
+    from ms_agent.config.decision import DecisionSettings
+    from ms_agent.config.model_settings import ModelSettingsManager
+
+    home = tmp_path / 'home'
+    work = tmp_path / 'repo'
+    work.mkdir()
+    monkeypatch.setenv('MS_AGENT_HOME', str(home))
+    ModelSettingsManager(home).add_provider(
+        'fixture', api_key='test', base_url='https://example.invalid/v1', models=['chat'])
+    settings = DecisionSettings(home)
+    settings.update(default_execution_mode='decision',
+                    decision={'provider': 'fixture', 'model': 'decision-model'})
+    app = TuiApp.__new__(TuiApp)
+    app._project = app._open_project(str(work))
+    app._sm = SessionManager(app._project)
+    app.state = TuiState(model='chat', perm='auto', work_dir=str(work))
+    config = OmegaConf.create({'llm': {'service': 'fixture', 'model': 'chat'}})
+    app.agent = SimpleNamespace(config=app._prepare_config(config, 'auto', str(work)))
+    fresh = app._open_conversation()
+    assert fresh.execution_mode == 'standard'
+    session = app._sm.create(model='chat', model_provider='fixture')
+    locked = app._sm.prepare_execution(session.id)
+    app._sm.get_session_log(locked).record_decision({'action': 'intervene'})
+    app._apply_session(locked, resume=True)
+    assert app.agent.load_cache and app.agent.config.execution.mode == 'standard'
+    assert app._sm.get(session.id).execution_mode == 'decision'
+    assert settings.get()['default_execution_mode'] == 'decision'
+
+
 def test_apply_session_restores_model_without_changing_default(
         tmp_path, monkeypatch):
     from ms_agent.config.model_settings import ModelSettingsManager

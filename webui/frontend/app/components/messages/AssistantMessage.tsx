@@ -38,8 +38,8 @@ function groupParts(parts: AgentPart[]): RenderGroup[] {
   const groups: RenderGroup[] = []
   parts.forEach((part, i) => {
     if (part.kind === 'step') {
-      if (part.step.kind === 'context_compaction') {
-        // Upkeep is a plain notice, never a tool accordion or tool count.
+      if (part.step.kind === 'context_compaction' || part.step.kind === 'decision') {
+        // Neither compaction nor a check counts as a tool invocation.
         groups.push({ kind: 'single', part, endIdx: i })
         return
       }
@@ -193,7 +193,7 @@ export function AssistantMessage({
       }
       const part = g.part
       if (part.kind === 'step') {
-        return <StepCard key={key} step={part.step} />
+        return <StepCard key={key} step={part.step} onOpenStep={onOpenStep} onOpenFile={onOpenFile} isLast={isLast} />
       }
       if (part.kind === 'thought') {
         return (

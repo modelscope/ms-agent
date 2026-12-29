@@ -99,6 +99,7 @@ class SessionManager:
                name: str = '',
                model: str | None = None,
                model_provider: str | None = None,
+               execution_mode: str | None = None,
                reasoning_efforts: dict | None = None,
                request_id: str | None = None) -> Session:
         self.initialize()
@@ -108,6 +109,11 @@ class SessionManager:
             existing = self.get(session_id)
             if existing is not None:
                 return existing
+        from ms_agent.config.decision import DecisionSettings, mode
+        decision_settings = DecisionSettings(self._base)
+        execution_mode = mode(execution_mode or decision_settings.get()['default_execution_mode'])
+        if execution_mode == 'decision':
+            decision_settings.snapshot()
         session_key = f'session_{session_id}'
         session = Session(
             id=session_id,
@@ -117,9 +123,77 @@ class SessionManager:
             model_provider=model_provider,
             reasoning_efforts=reasoning_efforts or {},
             session_key=session_key,
+            execution_mode=execution_mode,
         )
         self._save_meta(session)
         return session
+
+    def execution_locked(self, session: Session) -> bool:
+        if session.execution_mode_locked_at:
+            return True
+        path = self._sessions_dir / session.id / f'{session.session_key}.jsonl'
+        if not path.exists():
+            return False
+        from ms_agent.session.replay import read_records
+        return self.has_execution_history(read_records(path))
+
+    @staticmethod
+    def has_execution_history(records) -> bool:
+        """Legacy sessions lack a lock timestamp. Reuse an existing journal read."""
+        return any(r.get('role') and r.get('_source') != 'compaction'
+                   for r in records)
+
+    @locked(lambda self, *args, **kwargs: self._projects_root)
+    def set_execution_mode(self, session_id: str, value: str) -> Session:
+        from ms_agent.config.decision import DecisionSettings, mode
+        value = mode(value)
+        current = self.get(session_id)
+        if current is None:
+            raise ValueError('Conversation not found')
+        if self.execution_locked(current):
+            if current.execution_mode != value:
+                raise ExecutionModeLocked('execution_mode_locked')
+            return current
+        settings = DecisionSettings(self._base)
+        from ms_agent.utils.file_lock import file_lock
+        with file_lock(settings.path):
+            if value == 'decision':
+                settings.snapshot()
+            updated = replace(
+                current, execution_mode=value, updated_at=_now_iso())
+            self._save_meta(updated)
+            try:
+                settings.update(default_execution_mode=value)
+            except Exception:
+                self._save_meta(current)
+                raise
+        return updated
+
+    @locked(lambda self, *args, **kwargs: self._projects_root)
+    def prepare_execution(self, session_id: str) -> Session:
+        """Freeze an execution profile before work starts; never update defaults."""
+        from ms_agent.config.decision import DecisionSettings
+        current = self.get(session_id)
+        if current is None:
+            raise ValueError('Conversation not found')
+        if current.execution_mode_locked_at:
+            if current.execution_profile_version != 1:
+                raise ValueError('Unsupported execution profile version')
+            return current
+        cfg = DecisionSettings(self._base).snapshot(
+        ) if current.execution_mode == 'decision' else None
+        # Never apply a saved experimental route to a new conversation.
+        # Already locked sessions above retain their original model selection.
+        if cfg and cfg.get('routing', {}).get('enabled'):
+            from ms_agent.config.decision import profile
+            cfg['routing']['enabled'] = False
+            cfg = profile(cfg)
+        updated = replace(
+            current,
+            execution_mode_locked_at=_now_iso(),
+            execution_profile=cfg)
+        self._save_meta(updated)
+        return updated
 
     def fork(self,
              session_id: str,
@@ -145,10 +219,17 @@ class SessionManager:
             return None
         if 'status' in data and isinstance(data['status'], str):
             data['status'] = SessionStatus(data['status'])
-        return Session(**{
+        session = Session(**{
             k: v
             for k, v in data.items() if k in Session.__dataclass_fields__
         })
+        # An empty WebUI draft may receive its first messages through the
+        # standard-only terminal. Neither restore nor fork may attach today's
+        # provider to that history when no decision profile was frozen.
+        if (session.execution_mode == 'decision' and not session.execution_profile
+                and self.execution_locked(session)):
+            return replace(session, execution_mode='standard', execution_profile=None)
+        return session
 
     def list(self) -> list[Session]:
         sessions: list[Session] = []
@@ -166,13 +247,9 @@ class SessionManager:
                 try:
                     if 'status' in data and isinstance(data['status'], str):
                         data['status'] = SessionStatus(data['status'])
-                    sessions.append(
-                        Session(
-                            **{
-                                k: v
-                                for k, v in data.items()
-                                if k in Session.__dataclass_fields__
-                            }))
+                    session = self.get(entry.name)
+                    if session is not None:
+                        sessions.append(session)
                 except (TypeError, KeyError, ValueError):
                     pass
         sessions.sort(key=lambda s: s.created_at, reverse=True)
@@ -191,9 +268,12 @@ class SessionManager:
         old = self.get(session_id)
         if old is None:
             raise ValueError(f'Session {session_id} not found')
-        kwargs[
-            'updated_at'] = old.updated_at if preserve_updated_at else _now_iso(
+        if any(key.startswith('execution_') for key in kwargs):
+            raise ValueError(
+                'Use set_execution_mode or prepare_execution to change execution settings'
             )
+        kwargs['updated_at'] = (
+            old.updated_at if preserve_updated_at else _now_iso())
         if 'status' in kwargs and isinstance(kwargs['status'], str):
             kwargs['status'] = SessionStatus(kwargs['status'])
         new = replace(old, **kwargs)
@@ -222,6 +302,24 @@ class SessionManager:
         session_dir = self._sessions_dir / session_id
         if session_dir.exists():
             shutil.rmtree(session_dir)
+
+    def mark_model_manual(self, session: Session) -> None:
+        """An explicit model choice overrides a pending/restored initial route."""
+        log = self.get_session_log(session)
+        log.commit_initial_model_route({**log.initial_model_route, 'manual': True})
+
+    def routed_model_selection(self, session: Session) -> dict | None:
+        """Display the fixed routing result without changing the user's default."""
+        if not (session.execution_profile or {}).get('routing', {}).get('enabled'):
+            return None
+        route = self.get_session_log(session).initial_model_route
+        requested = {'provider': session.model_provider, 'model': session.model}
+        if route.get('manual') or route.get('requested') != requested:
+            return None
+        if route.get('reason') == 'selection_pending':
+            return None
+        selected = route.get('selected') or {}
+        return selected if selected.get('provider') and selected.get('model') else None
 
     def get_session_log(self, session: Session) -> 'SessionLog':
         """Get a SessionLog instance for message read/write.
@@ -253,6 +351,10 @@ class SessionManager:
         data.update(asdict(session))
         data['status'] = session.status.value
         store.write(data)
+
+
+class ExecutionModeLocked(ValueError):
+    pass
 
 
 def persist_logged_session_model(config, model: str,
