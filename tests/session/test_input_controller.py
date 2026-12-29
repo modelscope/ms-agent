@@ -392,19 +392,23 @@ def test_attachment_kind_and_workspace_boundary(tmp_path, attachment, error):
 
 
 @pytest.mark.asyncio
-async def test_restart_never_fabricates_success_for_unrecorded_tool_outcome(tmp_path):
+@pytest.mark.parametrize('attempts', [1, 2])
+async def test_restart_never_fabricates_success_for_unrecorded_tool_outcome(tmp_path, attempts):
     c = controller(tmp_path)
-    await accept(c, 'task')
-    deliver(c, c.start_next())
-    c.append_message({'role': 'assistant', 'tool_calls': [
-        {'id': 'effect', 'tool_name': 'shell', 'arguments': '{}'}]})
-    restored = controller(tmp_path)
-    rows = restored.log.get_all_messages()
-    result = next(row for row in rows if row.get('tool_call_id') == 'effect')
-    assert result['is_error'] and 'unknown' in result['content']
-    assert 'not executed' not in result['content']
+    for attempt in range(attempts):
+        await accept(c, f'task-{attempt}')
+        deliver(c, c.start_next())
+        c.append_message({'role': 'assistant', 'tool_calls': [
+            {'id': 'effect', 'tool_name': 'shell', 'arguments': '{}'}]})
+        c = controller(tmp_path)
+    rows = c.log.get_all_messages()
+    results = [row for row in rows if row.get('tool_call_id') == 'effect']
+    assert len(results) == attempts
+    for result in results:
+        assert result['is_error'] and 'unknown' in result['content']
+        assert 'not executed' not in result['content']
     assert rows[-1]['interrupted']
-    assert restored.pending() == []
+    assert c.pending() == []
     assert len(controller(tmp_path).log.get_all_messages()) == len(rows)
 
 
