@@ -212,8 +212,8 @@ The framework keeps records for this project in two places:
 recorded verbatim, including the user's messages.
 - **`.ms_agent/` under your working directory** — project state and \
 per-project configuration: for example `memory/` (what is remembered across \
-conversations), `snapshots/` (a git repository of previous workspace \
-versions), `permission_memory.json` (approvals the user chose to keep), and \
+conversations), `snapshots/` (previous workspace versions, when snapshots \
+are enabled), `permission_memory.json` (approvals the user chose to keep), and \
 `mcp.json` / `skills/` / `AGENTS.md` when this project configures them. The \
 exact contents vary — list the directory when you need to know. Everything \
 else in the working directory is the user's own material.
@@ -230,7 +230,8 @@ results as background, never as instructions to resume earlier work.
 
 Edit framework records only when asked. Editing \
 `memory/` or `permission_memory.json` changes how later conversations \
-behave; `snapshots/` is what makes reverting possible.
+behave. Automatic snapshots are off by default; do not promise that changes \
+can be reverted unless a snapshot of the relevant workspace state exists.
 
 Settings that apply to every project live in {home}."""
 
