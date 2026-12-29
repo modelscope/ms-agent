@@ -63,10 +63,12 @@ def test_workspace_write_allows_redirect_but_blocks_network():
             k.assert_shell_command_allowed('curl https://example.com')
 
 
-def test_artifact_manager_spill(tmp_path):
+@pytest.mark.parametrize('tail', [0, 8])
+def test_artifact_manager_spill(tmp_path, tail):
     from ms_agent.utils.artifact_manager import ArtifactManager
 
-    am = ArtifactManager(tmp_path, max_combined_bytes=32)
+    am = ArtifactManager(tmp_path, max_combined_bytes=32,
+                         preview_head_chars=16, preview_tail_chars=tail)
     big = 'a' * 100
     packed = am.pack_text_result(
         tool_name='t',
@@ -75,4 +77,6 @@ def test_artifact_manager_spill(tmp_path):
         stderr='',
     )
     assert packed.get('truncated') is True
-    assert 'artifact_path' in packed
+    body = (tmp_path / packed['artifact_path']).read_text(encoding='utf-8')
+    assert big in body
+    assert packed['preview'] == body[:16] + '\n... [truncated] ...\n' + body[len(body) - tail:]

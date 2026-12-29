@@ -174,4 +174,5 @@ class ArtifactManager:
 def _make_preview(text: str, head: int, tail: int) -> str:
     if len(text) <= head + tail:
         return text
-    return (text[:head] + '\n... [truncated] ...\n' + text[-tail:])
+    suffix = text[-tail:] if tail else ''
+    return text[:head] + '\n... [truncated] ...\n' + suffix
