@@ -7,7 +7,8 @@ before the same failure surfaces. Transient faults must keep retrying.
 import asyncio
 
 import pytest
-from ms_agent.utils import async_retry, is_retryable_error
+from ms_agent.llm.retry import smart_retry
+from ms_agent.utils import async_retry, is_retryable_error, retry
 from ms_agent.utils.llm_utils import exception_summary, http_status_of
 
 
@@ -87,6 +88,31 @@ def test_unrecoverable_error_uses_exactly_one_attempt():
     # delay=10.0 would make a retrying implementation take >=10s; one attempt
     # also proves no backoff was slept.
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('provider_retry', [
+    retry(max_attempts=2, delay=0),
+    smart_retry(max_attempts=2, base_delay=0),
+])
+@pytest.mark.parametrize('code, expected', [('insufficient_quota', 1),
+                                            ('rate_limit_exceeded', 4)])
+def test_provider_and_agent_retries_for_429(provider_retry, code, expected):
+    error = _ApiError('Too many requests', 429)
+    error.code = code
+    calls = 0
+
+    @provider_retry
+    def generate():
+        nonlocal calls
+        calls += 1
+        raise error
+
+    @async_retry(max_attempts=2, delay=0, retry_if=is_retryable_error)
+    async def step():
+        yield generate()
+
+    _run(step)
+    assert calls == expected
 
 
 def test_transient_error_still_exhausts_attempts():

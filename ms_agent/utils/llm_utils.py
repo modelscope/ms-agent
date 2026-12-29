@@ -65,6 +65,12 @@ def exception_summary(exc: BaseException) -> str:
     return f'{type(exc).__name__}: {exc}'
 
 
+def is_insufficient_quota(exc: BaseException) -> bool:
+    """OpenAI-compatible endpoints also use 429 for exhausted credit."""
+    return (getattr(exc, 'code', None) == 'insufficient_quota'
+            and http_status_of(exc) == 429)
+
+
 def is_retryable_error(exc: BaseException) -> bool:
     """Whether resending the same request could plausibly succeed.
 
@@ -73,6 +79,8 @@ def is_retryable_error(exc: BaseException) -> bool:
     fails fast — previously a hard 400 (bad payload, content filter, missing
     field) burned all five attempts plus 15s of backoff before surfacing.
     """
+    if is_insufficient_quota(exc):
+        return False
     status = http_status_of(exc)
     if status is None:
         return True
@@ -170,6 +178,8 @@ def retry(max_attempts: int = 3,
                         raise
                     except exceptions as e:
                         raise_if_cancelled(cancelled, owner)
+                        if is_insufficient_quota(e):
+                            raise
                         detail = exception_summary(e)
                         last_exception = e
                         if attempt < max_attempts:
