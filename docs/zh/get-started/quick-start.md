@@ -1,6 +1,6 @@
 # 快速开始
 
-本页介绍 MS-Agent 1.7.0 的 PyPI 安装与首次使用，选择 WebUI 或终端路径即可。Python 应用开发者可先完成终端安装，再阅读 [Python SDK](python-sdk.md)。
+本页介绍 MS-Agent 1.7.1 的 PyPI 安装与首次使用，选择 WebUI 或终端路径即可。Python 应用开发者可先完成终端安装，再阅读 [Python SDK](python-sdk.md)。
 
 ## 选择入口与环境
 
@@ -116,7 +116,7 @@ ms-agent ui
 
 ## 升级已有安装
 
-停止服务，激活原来的 Python 环境，再次执行 `python -m pip install -U "ms-agent[webui]"`。仅使用终端或 SDK 时，执行 `python -m pip install -U ms-agent`。这两条命令也可将 1.7.0 候选版升级到正式版。升级时保留应用数据和凭据主密钥，详见[密钥保存与恢复](../user-guide/credentials.md)。
+停止服务，备份应用数据和凭据主密钥（详见[密钥保存与恢复](../user-guide/credentials.md)）。激活原来的 Python 环境，再次执行 `python -m pip install -U "ms-agent[webui]"`。仅使用终端或 SDK 时，执行 `python -m pip install -U ms-agent`。
 
 (extras)=
 ## 按需增加依赖

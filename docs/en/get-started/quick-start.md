@@ -1,6 +1,6 @@
 # Quick start
 
-Install MS-Agent 1.7.0 from PyPI using either the WebUI or terminal path below. Python application developers can finish terminal installation and continue with the [Python SDK](python-sdk.md).
+Install MS-Agent 1.7.1 from PyPI using either the WebUI or terminal path below. Python application developers can finish terminal installation and continue with the [Python SDK](python-sdk.md).
 
 ## Choose an interface
 
@@ -116,7 +116,7 @@ Use `ms-agent tui` for the TUI, and restore any API key environment variables ne
 
 ## Upgrade an existing installation
 
-Stop the service, activate its Python environment, and run `python -m pip install -U "ms-agent[webui]"` again. For a terminal/SDK-only environment, use `python -m pip install -U ms-agent`. These commands also upgrade a 1.7.0 release candidate to the stable release. Keep your application data and credential master key; see [credential storage and recovery](../user-guide/credentials.md).
+Stop the service and back up your application data and credential master key. See [credential storage and recovery](../user-guide/credentials.md). Activate the original Python environment and run `python -m pip install -U "ms-agent[webui]"` again. For a terminal/SDK-only environment, use `python -m pip install -U ms-agent`.
 
 (extras)=
 ## Add dependencies when needed
