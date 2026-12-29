@@ -108,7 +108,7 @@ class TestPythonProjectFileImports(unittest.TestCase):
         imports = parse_imports(self.test_file, content, self.temp_dir)
         self.assertEqual(len(imports), 1)
         self.assertIn('settings', imports[0].imported_items)
-        self.assertEqual(imports[0].source_file, 'config/__init__.py')
+        self.assertEqual(Path(imports[0].source_file).as_posix(), 'config/__init__.py')
 
     def test_relative_import_another_package(self):
         """Test that relative imports with .. are kept"""
