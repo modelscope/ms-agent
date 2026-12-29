@@ -1,34 +1,32 @@
 # Decision mode (experimental)
 
-Decision mode helps with long tasks that produce large tool outputs or require repeated verification. The main model plans the work, calls tools and writes the reply. At specific points, MS-Agent asks a separate decision model focused questions and uses its scores or choices to decide what to do next.
+Decision mode uses a separate model to check for stalled work, verify claims against tool results and decide which outputs to keep as the context window fills up. The chat model still calls tools and writes the reply. Existing tool permissions still apply.
 
-| Situation | How Decision mode helps |
-| --- | --- |
-| The draft says all tests passed, but the latest run shows failures. | Compare the draft with tool results and prompt the main model to investigate a clear contradiction. |
-| After reading several large reports, you need to check two orders. | When context is nearly full, try keeping the matching lines and source references. Fall back to screening or summarization if the evidence is insufficient. |
-| You need to locate a request size limit or group support tickets by cause. | The main model can use semantic tools to locate code or screen records. Expand a tool card to inspect the results and sources. |
+For example, an agent might run the tests successfully, then edit the code again. If the draft reply says the latest version passed, MS-Agent can use the order of those events to ask the chat model to check again.
 
-The decision model cannot run commands or grant tool permissions. Short conversations usually need no decision calls. Extra judgments, reads, summaries and changes in prefix cache reuse can affect cost and latency.
+Short conversations usually need no decision calls. On longer tasks, extra calls, summaries and reads can affect latency and prefix cache reuse. To compare modes, use the same task and chat model and record accuracy, elapsed time and cost separately.
 
-## Enable it in WebUI
+## Enable Decision mode in WebUI
 
-1. In **Settings → Models**, configure and enable a provider with a decision endpoint.
-2. In **Settings → Personalization → Decision model**, choose the provider, protocol and model. For example, select **System One** and enter `decision-model` for Bailian. Selections save automatically. Press Enter or leave the field to save the model name.
-3. Start a new chat and select **Decision** above the composer before sending a message. Choose the chat model separately in the composer.
+1. In **Settings → Models**, [configure a provider](../user-guide/model-settings.md) that offers a decision endpoint.
+2. Open **Settings → Personalization → Decision model**. Select the provider and protocol, then enter the model name and press Enter. For Bailian, choose **System One** and enter `decision-model`.
+3. Start a new chat and select **Decision** above the composer before sending your first message. Use the model selector in the composer to choose the chat model.
 
-An explicit mode selection becomes the default for new chats. Clearing the decision provider resets the default to Standard. The server locks the mode and policy when it accepts the first execution, even if that run later fails or is cancelled. Start a new chat to change modes. Restoring history leaves the default unchanged. Forks inherit the saved policy of their source conversation.
+WebUI remembers your choice for new chats. Opening a past chat leaves this default unchanged. Clearing the decision provider resets the default to **Standard**.
 
-The session profile stores the provider address and model configuration. Credentials stay in provider settings. You can rotate keys at the same address. If you change the address, old sessions cannot send the new key to the old address. Start a new chat to use the new address.
+The server locks the mode and decision settings when it accepts the first run, even if the run fails or you cancel it. Forks inherit the original chat's settings. To switch modes, start a new chat.
 
-### What goes to the decision provider
+### What the decision provider receives
 
-Execution checks may send the task, tool arguments, result excerpts and a draft reply. Context screening may send complete candidate tool outputs. Semantic tools also send search criteria, source identifiers and candidate content. **Disabling semantic tools still allows decision calls for review and context screening.** Choose Standard if the decision provider must not receive task data.
+MS-Agent may send task instructions, tool arguments, tool results and draft replies to the decision provider. During compaction, a request can include a tool's entire output.
 
-The built-in decision client checks outgoing text for recognizable credentials. Semantic tools also exclude common credential files and skip a file if its contents appear to contain a secret. These checks cannot detect all sensitive data, especially in images. Sanitize inputs first. Session logs and workspace result files may contain source text.
+WebUI enables semantic tools on first setup. These tools also send queries, file paths and candidate content. Turning off **Enable semantic search and material selection** still allows calls for execution checks and compaction. **Choose Standard if you cannot share task data with the decision provider.**
+
+The built-in client blocks text requests when it detects credentials. Semantic tools exclude common credential files and skip files that appear to contain secrets. Remove sensitive information from your inputs, especially images. Session logs and result files in the workspace can retain source text.
 
 ## SDK configuration
 
-Configure a provider through WebUI or `ModelSettingsManager`. Replace `my-provider` with its ID in `MS_AGENT_HOME/settings.json`. For an agent constructed through the SDK, merge the following into the existing YAML and keep the current `llm` configuration.
+Configure a provider in WebUI or through `ModelSettingsManager`. Add the following to your agent's YAML file, replacing `my-provider` with the provider ID in `MS_AGENT_HOME/settings.json`. Keep your existing `llm` settings and make sure session logging is enabled (`session_log.enabled: true`).
 
 ```yaml
 execution:
@@ -38,68 +36,108 @@ decision:
   model: decision-model
   protocol: systemone
   policy_version: v2
-  retrieval:
-    enabled: true
-    search_candidates: 48
-    max_candidates: 128
-    concurrency: 8
-    budget_seconds: 45
-  context:
-    enabled: true
-    trigger_ratio: 0.85
-    target_ratio: 0.65
-    keep_probability_max: 0.05
-  supervision:
-    enabled: true
-    intervention_threshold: 0.95
-session_log:
-  enabled: true
-compaction:
-  enabled: true
 ```
 
-- Decision mode requires session logging. Set `compaction.enabled: false` to turn off automatic compaction while keeping execution checks. Setting only `decision.context.enabled: false` disables decision-based screening. Summarization remains available when compaction is enabled.
-- WebUI enables both semantic tools on first setup. You can disable them in the same panel. The SDK defaults to `v1` when no policy version is specified. This version does not accept `retrieval` settings. Editing the model name on an existing v1 profile leaves semantic tools off.
-- The CLI and TUI ignore the WebUI mode default. The TUI runs a resumed decision chat in Standard mode and preserves its saved profile. If the first turn of an empty chat runs in the TUI before a profile is saved, restores and forks use Standard.
+Policy `v2` enables execution checks, context screening and semantic tools by default. If you omit `policy_version`, the SDK uses `v1`, which supports only the first two features. Changing the model name does not upgrade the policy.
 
-## Semantic tools (v2)
+You can turn off individual features.
 
-Both tools require the local filesystem tool and respect workspace boundaries and read permissions. Directory discovery requires `rg` (ripgrep) and follows its ignore rules. For a file named explicitly, the tools check its path, permissions and contents directly. Do not rely on `.gitignore` to protect confidential files.
+- `decision.retrieval.enabled: false` disables semantic tools (v2 only).
+- `decision.supervision.enabled: false` disables execution checks.
+- `decision.context.enabled: false` skips screening and goes straight to summarization during automatic compaction.
+- `compaction.enabled: false` disables automatic compaction. You can still compact a conversation manually.
 
-- **Locate code or evidence.** When the location is unknown, the main model can call `semantic_find(query="Where is request body size limited?", path="src")`. It ranks candidates by paths and keywords, then checks the relevance of passages. Prefer grep for exact symbols.
-- **Screen a known collection.** The model can call `select_materials(source="tickets.jsonl", instruction="Find tickets still awaiting a refund")`. Supply `labels` to classify items. Use scripts for date comparisons and exact counts.
+The CLI and TUI ignore the WebUI default. The TUI runs a resumed chat in Standard mode without changing its saved decision settings. If the first turn runs in the TUI before the chat has saved any decision settings, that chat and its forks resume in Standard mode.
 
-The model can use either tool alone or pass source-qualified IDs from one tool to the other's `ids` field with the same source and format. When using `format="history"` with role-headed Markdown or one JSONL record per turn, check later corrections, retractions and the user's original words.
+## Execution checks
 
-By default, search evaluates up to 48 candidates and selection up to 128 items. The `max_candidates` limit also applies to search. The judgment phase of each tool call allows up to eight concurrent requests within a shared 45-second budget. Binary scores of at least 0.65 count as matches, scores below 0.10 count as non-matches and intermediate scores require review. In classification, `matched` means a label was assigned. Items without a valid judgment may be marked `unprocessed`.
+MS-Agent only checks tasks that use tools. When it asks the chat model to verify a claim or reconsider an action, it includes references to tool results or short excerpts.
 
-Open the tool details to inspect sources, line ranges and judgments. Large results are stored as JSON under `.ms_agent/artifacts/semantic/` in the workspace and linked through `artifact_path`. Older text receipts need Web Crypto for verification. If verification is unavailable, only the preview is shown. Complete coverage applies to the enumerated candidates. Other implementations may still exist elsewhere in the repository.
+**During execution**, two consecutive rounds with the same failure can trigger a check. So can three rounds with the same action, identical results or consecutive errors. Parallel calls count as one round. By default, MS-Agent runs up to six checks per task and sends up to two reminders at least three rounds apart.
 
-### Optional tool strategies
+**Before replying**, MS-Agent asks the decision model whether the draft contradicts tool results, claims that unfinished work is complete or cites a check that predates a later edit. MS-Agent skips this check if there is too little evidence or the draft exceeds 10,000 characters. By default, it checks up to two drafts per task and can request one correction.
 
-Each option under `decision.retrieval` defaults to `legacy` and can be enabled independently.
+At least one issue must score at or above `decision.supervision.intervention_threshold` (default 0.95) to trigger a reminder. A timeout (two seconds by default) counts against the check limit only. MS-Agent discards stale results if you cancel the task or change the instructions.
 
-| Option | Value | Behavior |
-| --- | --- | --- |
-| `selection_delivery` | `compact` | Show pending items first and save groups, assignments and sources in a full JSON result. |
-| `search_strategy` | `cascade` | Evaluate filenames, short excerpts and full candidate windows in stages as needed. Verify small sets directly. |
-| `history_strategy` | `constraints` | Order evidence chronologically and flag user instructions that may change earlier requirements. Use `format="history"` and `topics` to check several questions independently. |
+## Context compaction
 
-With `compact`, the result file can include `record_groups` using original IDs when a single JSONL or NDJSON file has unique nonempty string IDs and no records are missing or pending review. WebUI offers a download only when it receives complete groups and verifies their consistency. Groups reflect the tool's judgment at the time of the call. The main model may correct the classification later.
+Compaction changes what the chat model sees on its next call. The full tool output stays in the session log. The chat model can use `context---context_read` with a reference of the form `ctx:<original sequence>:<tool call ID>` to read up to 8,000 characters per page.
 
-The separate `task_hint: true` option lets the decision model suggest a tool when the user names one relative directory or JSONL file. It may send the current request to the decision provider. Hints are off by default and do not read files in advance or change permissions.
+### When compaction starts
 
-## Input and output
+By default, MS-Agent attempts automatic compaction at 85% of the context window. For a 256,000-token window, that is 217,600 tokens. A lower session threshold or a smaller input budget after reserving output space takes precedence. See [Context management](context.md) for the calculation.
 
-`DecisionHTTPClient` encodes a `DecisionRequest` for the selected protocol and maps answers back to a `DecisionResponse` by question ID. The table describes the adapters in MS-Agent. Check your provider's endpoint, model and account access. Identical path suffixes can require different payloads.
+`decision.context.trigger_ratio` controls when to start. `decision.context.target_ratio` sets the target size after compaction, normally 65% of the available input budget. An earlier session threshold can also lower the target.
 
-| `decision.protocol` | Path suffix | Request format |
-| --- | --- | --- |
-| `systemone` | `/systemone` | Send `state` and `questions` directly with Bearer authentication. |
-| `openai_decisions` | `/decisions` | Use Bearer authentication, send state in `input_json`, map yes/no questions to `predicate` and allow up to 10 score levels. |
-| `gemini_decisions` | `/decisions` | Use `x-goog-api-key` and serialize JSON into `input` for text requests. |
+### When the chat model generates a summary
 
-For example, a System One request can check a test result.
+MS-Agent keeps system instructions, user requirements, the two most recent rounds of tool calls, unresolved errors, images and signed messages. The decision model evaluates which of the remaining tool outputs the chat model still needs in full.
+
+If an output's retention score is at or below `decision.context.keep_probability_max` (default 0.05), MS-Agent replaces it with a preview and a source reference. For example, if a log contains hundreds of heartbeat entries in the same numeric format and one error, the preview shows the error first, followed by the first and last heartbeat entries. If a judgment fails, that output stays intact during screening.
+
+If the result fits the target, MS-Agent skips summarization. Otherwise the chat model summarizes the original material with the current task in mind, using up to four calls by default. If the input still exceeds its limit after all eligible outputs have been checked, the summary may include a few lines from the original sources. Manual compaction goes straight to summarization.
+
+### Looking up records by ID or symbol
+
+If you need the quantities for two orders in reports the agent has already read, MS-Agent can look up the order IDs locally and ask the decision model whether the matching rows answer the question. It falls back to regular screening if an ID is missing, appears more than once or occurs in another record, or if the request requires a calculation across the table.
+
+MS-Agent only tries this before the first tool call of a new turn. At least 100,000 characters of older output must be eligible for replacement, and the estimated context with excerpts must fit within 65% of the compaction target. Excerpt checks and screening share one five-second deadline by default, with at most 12 requests and up to five in flight.
+
+### Failed or cancelled compaction
+
+MS-Agent uses the new context only if it is shorter, tool calls still match their results and the conversation has not changed in the meantime. Cancelling compaction leaves the previous context intact. If memory extraction fails, MS-Agent can retry it during a later compaction.
+
+Pages retrieved from the log normally stay visible. If the input limit leaves no room for even a minimal summary, MS-Agent can verify the source of an older page and fold it again. If the protected content still exceeds the input limit, the task stops and reports the reason.
+
+## Semantic search and material selection
+
+The choice of tool depends on whether you already know which records to examine.
+
+- `semantic_find` locates code or documents by description. For example, set `path` to `src` and ask where the application limits request body size. The tool ranks passages by file path and keywords, then checks their relevance. Use grep when you know the function name.
+- `select_materials` checks each record in a collection. For example, set `source` to `tickets.jsonl` and `instruction` to “Find tickets still awaiting a refund.” Supply `labels` to classify tickets by refund reason. Use a script for exact counts or date comparisons.
+
+Both tools require the local filesystem tool and respect workspace boundaries and read permissions. Directory searches use ripgrep (`rg`) and its ignore rules. If you specify a file directly, MS-Agent checks the path, permissions and contents. Do not rely on `.gitignore` for access control.
+
+### Inspect results
+
+Expand the tool card and select **View details** or **View all** to check the source file and line numbers. For large results, `artifact_path` points to the full JSON file under `.ms_agent/artifacts/semantic/` in the workspace. Older text results require Web Crypto for verification. If the browser cannot verify a file, WebUI shows only the preview.
+
+| Status | Default interpretation |
+| --- | --- |
+| `matched` | The score is at least 0.65. For classification, the tool assigned a label. |
+| `not_matched` | The score is below 0.10. |
+| `uncertain` | The score is at least 0.10 but below 0.65, or the record was truncated. Review the source. |
+| `unprocessed` | The tool could not evaluate the item, for example because a request timed out or the item limit was reached. |
+
+A `coverage` value of `complete` applies only to the candidates the tool found. By default, `semantic_find` evaluates up to 48 passages and `select_materials` evaluates up to 128 records.
+
+Adjust the limits under `decision.retrieval`. Search uses the lower of `search_candidates` and `max_candidates`. Selection uses `max_candidates`. By default, each tool call allows up to eight concurrent decision requests (`concurrency`) within 45 seconds (`budget_seconds`).
+
+To investigate refund delays, the agent can first use `select_materials` to find the refund tickets, then search just those tickets with `semantic_find`. Pass the record IDs (such as `tickets.jsonl:T01`) in the `ids` argument. Both calls must use the same source and format.
+
+Use `format="history"` for Markdown transcripts with speaker headings or JSONL files with one message per line. Before relying on an earlier instruction, check whether the user later changed or withdrew it.
+
+### Optional strategies
+
+The following options under `decision.retrieval` default to `legacy`.
+
+- `search_strategy: cascade` narrows large searches using filenames and short excerpts before checking full passages.
+- `history_strategy: constraints` lists user instructions in chronological order and flags possible changes. Use `format="history"` and `topics` to check several questions independently.
+- `selection_delivery: compact` shows items awaiting review first and saves groups, assignments and sources in the JSON file.
+
+With `compact`, the tool can return original IDs by group in `record_groups`. The input must be one JSONL or NDJSON file with a unique, nonempty string `id` for each record. WebUI shows **Download grouped IDs** only for a nonempty result that passes consistency checks and has no missing or pending records. The download reflects that tool call. Later corrections by the chat model are separate.
+
+`task_hint` is off by default. If you enable it and name one relative directory or JSONL file, MS-Agent may send the current request to the decision model for a tool recommendation. This step does not read files or change permissions.
+
+## Decision APIs
+
+`DecisionHTTPClient` encodes a `DecisionRequest` according to `decision.protocol` and maps answers to a `DecisionResponse` by question ID. The OpenAI and Gemini adapters use the same path suffix but differ in authentication and request format.
+
+- `systemone` sends `state` and `questions` to `/systemone` with a Bearer token.
+- `openai_decisions` sends requests to `/decisions` with a Bearer token. The adapter puts the state in `input_json`, converts yes/no questions to `predicate` and supports up to 10 score levels.
+- `gemini_decisions` sends requests to `/decisions` with the `x-goog-api-key` header. Text requests carry a serialized JSON string in `input`.
+
+In this simplified System One request, `state` holds the test process exit code. The caller names the question `passed` in `questions`.
 
 ```json
 {
@@ -111,37 +149,33 @@ For example, a System One request can check a test result.
 }
 ```
 
-An answer of `answers.passed = {"type":"noul","noul":0.01}` gives a low score to the claim that the test passed. A `choice` answer includes an option and its distribution. A `score` answer includes a distribution over ordered levels and an expected score. These scores have not been calibrated by this project. A refusal, missing answer or invalid score makes the judgment unavailable.
+The response field `answers.passed` corresponds to `questions.passed`. For example, `{"type":"noul","noul":0.01}` gives a low score to the claim that the test passed. This score is uncalibrated. It does not measure the fraction of tests that passed.
 
-For services that support images, pass one PNG of up to 4 MiB as bytes in `DecisionRequest(image_png=...)`. The SDK does not capture the screen or operate the UI. Check the image for sensitive content before sending it.
+A `choice` answer includes an option and a probability distribution. A `score` answer includes the distribution over levels and the expected score. The client treats refusals, missing answers and invalid scores as unavailable judgments.
 
-## Context reduction
+For providers that support images, pass the bytes of a single PNG up to 4 MiB in the `image_png` field of `DecisionRequest`. The SDK does not capture the screen or operate the UI.
 
-Automatic compaction starts when input reaches the lowest of three thresholds. MS-Agent compares the full window multiplied by `trigger_ratio` with the session threshold and the input limit after reserving output. With a 256,000-token window, 4,096 tokens reserved for output and both ratios at 85%, the trigger is 217,600 tokens. Below that threshold, automatic compaction is skipped. Execution checks and semantic tools can still run.
+## Check the connection
 
-1. **Protect essential content.** Keep system instructions, user requirements, the latest two tool groups, unresolved explicit failures, images and signed messages.
-2. **Try source excerpts.** Before the first tool call of a new request for specific IDs or symbols, MS-Agent can locate original passages in older tool output. This requires at least 100,000 characters of replaceable history and an estimated window after extraction no larger than 65% of the target budget. The decision model checks the scope, then the evidence. Missing IDs, duplicate numeric keys, mentions in other records or cross-record calculations lead back to regular screening.
-3. **Screen tool results.** Evaluate eligible outputs in full. By default, replace an output with a preview and reference only when its retention score is at most 0.05. Repetitive log previews prioritize lines outside the dominant pattern, then show the first and last samples. Outputs without a valid judgment remain intact at this stage.
-4. **Summarize as needed.** Skip summarization if the result fits the target budget. Otherwise, the main model summarizes the original material with the current objective, using up to four calls by default. If complete screening still leaves the input at its hard limit, the summary can include a few source lines. Manual compaction goes directly to summarization.
-5. **Commit or stop.** Save the smaller window only if tool exchanges remain valid and the source has not changed. Report a blocked operation if protected content cannot fit. Cancellation keeps the previous window. Failed memory extraction can be retried after a successful compaction.
+Send a `POST` request to `/api/agent-settings/decision/test` on the WebUI backend. Substitute your provider ID, model and protocol in the request body.
 
-Excerpt checks and screening share a default limit of 12 requests with up to five in flight under one five-second deadline. The original log remains available. The main model can use `context---context_read` with `ctx:<original sequence>:<tool call ID>` to recover up to 8,000 characters per page. Recovered pages normally stay visible. Older verified pages may be folded again only when the hard limit leaves no room for a minimum summary.
+```json
+{
+  "provider": "my-provider",
+  "model": "decision-model",
+  "protocol": "systemone"
+}
+```
 
-## Execution review
+This makes one live call with the saved credentials and may incur a charge. It leaves the defaults unchanged. A response with `data.ok` set to `true` means the provider returned a valid answer to the probe.
 
-**During execution**, two independent rounds with the same failure or three rounds with repeated actions, identical results or consecutive errors can trigger review. Parallel calls do not count as consecutive retries.
+If only existing chats fail, check whether the provider address changed. Chats store the address and model settings. The key stays in provider settings. You can rotate the key at the same address. If the address changes, start a new chat. MS-Agent will not send the new key to the old address.
 
-**Before delivery**, MS-Agent compares the draft with ordered tool evidence to check for contradictions, premature completion claims and verification that predates a later change. Review is skipped when there are no tool records, evidence is insufficient or the draft exceeds 10,000 characters. A correction refers to the original evidence and can include short excerpts missing from the current window.
+## Offline tests
 
-Each task defaults to at most six process checks, two finish checks, two process reminders and one finish correction. Process reminders are separated by at least three tool groups. Each check times out after two seconds by default. A timeout consumes a check attempt while leaving the correction available. Cancellation or a change in the task prevents stale judgments from affecting the new task.
-
-## Validation and limits
-
-Run the offline tests from the repository root with test dependencies installed.
+Install the test dependencies and run these commands from the repository root.
 
 ```bash
 python -m pytest -q tests/decision/
 uv run --project webui/backend pytest -q webui/backend/tests/test_decision_mode.py
 ```
-
-To check a configured provider, send `POST /api/agent-settings/decision/test` to the WebUI backend with `{"provider":"my-provider","model":"decision-model","protocol":"systemone"}`. Substitute your provider ID, model and protocol. The request uses saved credentials, may incur charges and leaves defaults unchanged. It checks whether one request returns a valid response. To compare modes, hold the task, main model and cache conditions constant and record accuracy, total latency and cost separately.

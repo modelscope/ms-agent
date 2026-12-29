@@ -99,14 +99,12 @@ For further guidance, see the [WebUI guide](../docs/en/user-guide/webui.md), [mo
 
 ## Decision mode (experimental)
 
-Decision mode helps with long tasks that produce large tool outputs or require repeated checks. The main model continues to run the task. A separate decision model screens context, checks for repeated actions and reviews drafts against tool results. If screening cannot meet the target budget, the main model attempts a summary.
+Decision mode uses a second model to cross-check tool results. If a draft says all tests passed but the log shows failures, MS-Agent can ask the chat model to check again. As the context window fills up, the decision model also helps choose which tool outputs to keep in full. Your chat model and tool permissions stay the same.
 
-1. Enable a provider in **Settings → Models**. In **Settings → Personalization → Decision model**, choose the provider, protocol and model. For example, use **System One** and `decision-model` for Bailian.
-2. Start a new chat and choose **Decision** above the composer. Your selection becomes the default for new chats. After execution starts, the mode is locked. Start a new chat to change it.
+1. Go to **Settings → Personalization → Decision model**. Choose an enabled provider and a protocol, then enter the model name. For Bailian, choose **System One** and enter `decision-model`.
+2. Start a new chat and select **Decision** above the composer. WebUI remembers your choice for future chats. Once a chat starts, open a new one to change modes.
 
-WebUI enables semantic search and material selection on first setup. These tools **send candidates to the decision provider** when called. Even with both tools disabled, review and context screening may send task instructions, draft replies and tool results. Check that you can share this material with the provider.
-
-Existing permission checks still apply. Results depend on the task and models. See [Decision mode configuration, data sharing and validation](../docs/en/core/decision-mode.md).
+The decision provider may receive task instructions, tool output and draft replies. Semantic tools are on by default at first setup and can also send content from local files. Turning them off still allows decision calls for execution checks and compaction. See [Decision mode](../docs/en/core/decision-mode.md).
 
 ## Add input during a task
 
