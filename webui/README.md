@@ -99,13 +99,14 @@ For further guidance, see the [WebUI guide](../docs/en/user-guide/webui.md), [mo
 
 ## Decision mode (experimental)
 
-Configure a provider, protocol and model under **Settings → Personalization → Decision model**, for example Bailian `decision-model`. Select **Decision** above the composer before the first message. The mode locks when execution starts. An explicit selection becomes the new-chat default; restoring an existing conversation does not change that default.
+Decision mode helps with long tasks that produce large tool outputs or require repeated checks. The main model continues to run the task. A separate decision model screens context, checks for repeated actions and reviews drafts against tool results. If screening cannot meet the target budget, the main model attempts a summary.
 
-Decision mode selects tool outputs when needed while keeping originals recoverable, and reviews evidence when execution looks repetitive or the agent is about to finish. Insufficient selection falls back to an LLM summary. Chat models and tool permissions remain separate. Benefits depend on the task and model; this experimental feature does not guarantee better speed or accuracy. See [SDK configuration, execution boundaries and validation](../docs/en/core/decision-mode.md).
+1. Enable a provider in **Settings → Models**. In **Settings → Personalization → Decision model**, choose the provider, protocol and model. For example, use **System One** and `decision-model` for Bailian.
+2. Start a new chat and choose **Decision** above the composer. Your selection becomes the default for new chats. After execution starts, the mode is locked. Start a new chat to change it.
 
-Changes save automatically. **Semantic search and material selection** are enabled by default on first setup and send candidates to the decision provider when called. You can disable both in the same panel. Both tools return original evidence and explicit uncertain or unprocessed items. You choose the chat model. Existing conversations keep their saved policy.
+WebUI enables semantic search and material selection on first setup. These tools **send candidates to the decision provider** when called. Even with both tools disabled, review and context screening may send task instructions, draft replies and tool results. Check that you can share this material with the provider.
 
-Optional SDK strategies add compact classification receipts, staged code search and chronological handoff evidence. They remain opt-in; see [tool revision settings](../docs/en/core/decision-mode.md#optional-tool-revisions). Tool cards show the original judgment, while the agent's final deliverable includes any subsequent corrections.
+Existing permission checks still apply. Results depend on the task and models. See [Decision mode configuration, data sharing and validation](../docs/en/core/decision-mode.md).
 
 ## Add input during a task
 
