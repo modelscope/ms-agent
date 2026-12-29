@@ -57,7 +57,9 @@ For earlier demos and documentation, see [ModelScope-Agent 0.8.0 and earlier](ht
 
 ## 🎉 News
 
-- **MS-Agent v1.7.1** speeds up WebUI startup and browsing long session lists, improves context budgeting after tool calls, and supports both MCP 1.x and 2.x. [Model settings](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/en/user-guide/webui.md#model-capabilities-and-context) now show why a models.dev update failed so you can fix the problem and retry.
+- 🚀 Dec 29, 2026: Release MS-Agent v1.7.1, which includes the following updates:
+  - **WebUI Improvements**: Improved startup reliability, accelerated session list loading, and refined task status indicators and queue controls.
+  - **Context Management**: Improved context budgeting across consecutive tool calls and enabled automatic compaction multiple times per turn.
 
 - 🚀 **Nov 26, 2026: MS-Agent v1.7.0 is released — upgrading the multi-surface workspace and customizable Agent Harness for controllable, extensible long-horizon execution.** Published on [PyPI](https://pypi.org/project/ms-agent/1.7.0/) and Docker, and available to explore online in [ModelScope Agent Playground](https://www.modelscope.cn/agents/playground) ([Release Notes](https://github.com/modelscope/ms-agent/releases/tag/v1.7.0)):
   - **Redesigned WebUI Workspace & Native TUI**: Rebuilt the browser workspace (`ms-agent ui`) and introduced a default terminal interface (`ms-agent`) on one shared SDK runtime, delivering end-to-end execution visibility, mid-run steering and interactive decision-making, multi-branch session exploration, and inline workspace file collaboration for local projects. [WebUI guide](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/en/user-guide/webui.md) · [TUI guide](https://github.com/modelscope/ms-agent/blob/release/1.7/docs/en/user-guide/tui.md)
