@@ -132,7 +132,7 @@ class MemoryConfig:
         # Collect backend-specific sub-trees
         backend_options: Dict[str, Any] = {}
         for bk in ('reme', 'mempalace', 'mem0', 'byterover', 'supermemory',
-                   'file'):
+                   'claude-mem', 'claude_mem', 'file'):
             if bk in raw:
                 backend_options[bk] = raw[bk]
         if backend_options:
