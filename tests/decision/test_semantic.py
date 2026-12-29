@@ -187,3 +187,15 @@ def test_old_profiles_do_not_enable_new_tools():
         profile({'retrieval': {'enabled': True}})
     with pytest.raises(ValueError):
         profile({'policy_version': 'v2', 'retrieval': {'concurrency': True}})
+
+
+def test_default_selection_saves_all_bounded_rows_in_a_json_receipt(tmp_path):
+    path = tmp_path / 'items.jsonl'
+    path.write_text(''.join(json.dumps({'id': str(i), 'text': 'refund'}) + '\n'
+                            for i in range(20)))
+    result = asyncio.run(SemanticTools(cfg(tmp_path), Judge()).select_materials(
+        path.name, 'Does the message request a refund?'))
+    assert len(result['results']) < 20
+    assert result['artifact_format'] == 'json'
+    assert len(json.loads((tmp_path / result['artifact_path']).read_text())['results']) == 20
+    assert not result.get('ready')

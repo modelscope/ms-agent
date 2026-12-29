@@ -175,13 +175,22 @@ class DecisionSettings:
         if not cfg.get('provider') or not cfg.get('model'):
             raise ValueError('Configure a decision provider and model first')
         resolved = resolve_model_settings(data, cfg['provider'], cfg['model'])
-        if not resolved.get('api_key') or not (cfg.get('base_url')
-                                               or resolved.get('base_url')):
+        cfg['base_url'] = self._provider_endpoint(cfg, resolved)
+        return profile(cfg)
+
+    @staticmethod
+    def _provider_endpoint(cfg, resolved):
+        # Keys rotate independently of session snapshots. Never attach a
+        # current key to an old endpoint, even under the same provider ID.
+        endpoint = resolved.get('base_url')
+        if not resolved.get('api_key') or not endpoint:
             raise ValueError(
                 'Configure the decision provider endpoint and credentials first'
             )
-        cfg['base_url'] = cfg.get('base_url') or resolved['base_url']
-        return profile(cfg)
+        if (cfg.get('base_url') and
+                cfg['base_url'].rstrip('/') != endpoint.rstrip('/')):
+            raise ValueError('Decision endpoint differs from the current provider')
+        return endpoint
 
     def client(self, snapshot):
         from ms_agent.config.model_settings import resolve_model_settings
@@ -191,7 +200,7 @@ class DecisionSettings:
         resolved = resolve_model_settings(
             read_json(self.path), cfg['provider'], cfg['model'])
         kwargs = dict(
-            base_url=cfg['base_url'],
+            base_url=self._provider_endpoint(cfg, resolved),
             api_key=resolve_secret(resolved.get('api_key', ''), home=self.path.parent),
             model=cfg['model'])
         if cfg['protocol'] == 'systemone':

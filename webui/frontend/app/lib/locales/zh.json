@@ -900,6 +900,7 @@
     "searching": "筛选中…",
     "matches": "命中 {matched} / {total}",
     "incomplete": "{done}/{total} · 含未完成",
+    "recordCount": "{total} 条记录",
     "classificationReady": "分 {groups} 组 · {total} 条",
     "historyEvidence": "{total} 条 · {pairs} 处可能变更",
     "partialResults": "部分内容待复核或未处理，请查看详情。",

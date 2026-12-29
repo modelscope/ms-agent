@@ -900,6 +900,7 @@
     "searching": "Filtering…",
     "matches": "{matched} of {total} matched",
     "incomplete": "{done}/{total} · Incomplete",
+    "recordCount": "{total} records",
     "classificationReady": "{groups} groups · {total} records",
     "historyEvidence": "{total} records · {pairs} possible changes",
     "partialResults": "Some items need review or were not processed. See details.",

@@ -1,7 +1,6 @@
 """Semantic location and batch selection, available together to the agent."""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections import Counter
@@ -72,8 +71,7 @@ class SemanticTools(ToolBase):
         self.runner = DecisionBatchRunner(
             client, concurrency=self.options['concurrency'],
             timeout=self.options['timeout_seconds'], emit=emit)
-        self.artifacts = ArtifactManager(self.reader.ws.root,
-                                        max_combined_bytes=1)
+        self.artifacts = ArtifactManager(self.reader.ws.root)
 
     @property
     def max_output_chars(self):
@@ -297,14 +295,8 @@ class SemanticTools(ToolBase):
         oversized = len(json.dumps(result, ensure_ascii=False)) > 16000
         if len(rows) > len(visible) or oversized:
             # Persist only references/judgments, not another full source copy.
-            full = json.dumps({'results': rows, 'source': coverage}, ensure_ascii=False)
-            root = self.reader.ws.root
-            if not (root / '.ms_agent' / 'artifacts').resolve().is_relative_to(root):
-                raise ValueError('Artifact path escapes workspace')
-            packed = self.artifacts.pack_text_result(
-                tool_name=tool, call_id=hashlib.sha256(full.encode()).hexdigest()[:16],
-                stdout=full, stderr='')
-            result['artifact_path'] = packed['artifact_path']
+            result.update(self.artifacts.store_json(
+                {'results': rows, 'source': coverage}, namespace='semantic'))
         # Keep the output a valid JSON object even for very long paths/IDs.
         if oversized:
             result.pop('groups', None)

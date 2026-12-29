@@ -49,6 +49,7 @@ def get_settings() -> AgentSettings:
     from ms_agent.config.decision import DecisionSettings
     decisions = DecisionSettings(home())
     selection = decisions.get()
+    decision = selection['decision']
     try:
         decisions.snapshot()
         available = True
@@ -56,11 +57,14 @@ def get_settings() -> AgentSettings:
         available = False
     return AgentSettings(
         default_execution_mode=selection['default_execution_mode'],
-        decision_provider_id=selection['decision'].get('provider'),
-        decision_model=selection['decision'].get('model'),
-        decision_protocol=selection['decision'].get('protocol', 'systemone'),
+        decision_provider_id=decision.get('provider'),
+        decision_model=decision.get('model'),
+        decision_protocol=decision.get('protocol', 'systemone'),
         decision_available=available,
-        decision_tools_enabled=bool(selection['decision'].get('retrieval', {}).get('enabled', True)),
+        # Only an empty WebUI profile defaults to enabled. Existing SDK v1
+        # profiles have no retrieval section and must remain opt-in.
+        decision_tools_enabled=not decision or (
+            decision.get('policy_version') == 'v2' and decision.get('retrieval', {}).get('enabled', True)),
         follow_up_behavior=InteractionSettings(home()).get(),
         default_provider_id=provider,
         default_model_id=default_model_id,
@@ -105,6 +109,7 @@ def update_settings(body: AgentSettings) -> AgentSettings:
                          'decision_tools_enabled')
         if any(key in patch for key in ('default_execution_mode', *decision_keys)):
             cfg = decisions.get()['decision']
+            first_setup = not cfg
             if 'decision_provider_id' in patch:
                 cfg['provider'] = patch['decision_provider_id']
                 cfg.pop('base_url', None)
@@ -117,11 +122,11 @@ def update_settings(body: AgentSettings) -> AgentSettings:
                     cfg['model'] = {'openai_decisions': 'gpt-6-luna',
                                     'gemini_decisions': 'gemini-decision-2'}.get(
                                         cfg.get('protocol'), 'decision-model')
-                retrieval = cfg.setdefault('retrieval', {})
-                retrieval.setdefault('enabled', True)
-                cfg['policy_version'] = 'v2'
-                if patch.get('decision_tools_enabled') is not None:
-                    retrieval['enabled'] = patch['decision_tools_enabled']
+                enabled = patch.get('decision_tools_enabled')
+                if first_setup or enabled is not None:
+                    cfg['policy_version'] = 'v2'
+                    cfg.setdefault('retrieval', {})['enabled'] = (
+                        True if enabled is None else enabled)
             try:
                 decisions.update(default_execution_mode=patch.get('default_execution_mode'),
                                  decision=cfg if any(k in patch for k in decision_keys) else None,

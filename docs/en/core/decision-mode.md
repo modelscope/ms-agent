@@ -10,7 +10,7 @@ This is intended for tasks with substantial tool output and verification work. W
 2. In **Settings → Personalization → Decision model**, select that provider and enter `decision-model`. Selections save automatically. Press Enter or leave the field to save the model name. Clearing the provider resets new chats to Standard.
 3. Create a conversation and choose **Decision** above the composer before sending. Select the main chat model separately; a decision model is not a chat model.
 
-An explicit selection updates the default for future conversations. Each conversation locks its mode and policy when the server accepts its first execution, including runs that later fail or are cancelled. Create a new conversation to change modes. Restoring history does not change the global default; branches inherit their source profile. Credential rotation uses the provider's current key without copying it into the execution profile.
+An explicit selection updates the default for future conversations. Each conversation locks its mode and policy when the server accepts its first execution, including runs that later fail or are cancelled. Create a new conversation to change modes. Restoring history does not change the global default; branches inherit their source profile. The execution profile stores no key. You can rotate keys at the same provider address. If the address changes, old sessions skip decision calls to avoid sending a new key to the old address. Start a new chat to use the new address.
 
 ## SDK configuration
 
@@ -52,20 +52,20 @@ compaction:
   reserved_buffer: 20000
 ```
 
-Model catalog limits, explicit context settings and the generation output limit determine the shared input budget. `reserved_buffer` is a legacy compression trigger, not the output reserve. The decision target can tighten this budget but cannot enlarge it. Direct SDK/YAML use takes its mode from explicit configuration. WebUI uses the SDK's `SessionManager.prepare_execution()` for session locking. The TUI and CLI ignore the WebUI mode default. The TUI resumes a decision chat in standard mode without changing its saved profile.
+Model catalog limits, explicit context settings and the generation output limit determine the shared input budget. `reserved_buffer` is a legacy compression trigger, not the output reserve. The decision target can tighten this budget but cannot enlarge it. Direct SDK/YAML use takes its mode from explicit configuration. WebUI uses the SDK's `SessionManager.prepare_execution()` for session locking. The TUI and CLI ignore the WebUI mode default. The TUI resumes a decision chat in standard mode without changing its frozen profile. If the TUI writes the first turn of an empty chat before a decision profile is frozen, restores and forks use standard mode.
 
 `DecisionSettings` validates configuration without probing the service. Decision mode requires session logging and reports an error if it is disabled. Supervision can operate independently when context compaction is disabled.
 
 ## Semantic tools (v2)
 
-The WebUI enables both semantic tools by default on first setup. You can disable them in decision settings. The SDK v1 policy leaves them off. Candidate material is sent to the configured decision provider. The tools are registered only with a local filesystem backend and honor workspace boundaries, ignore rules and read permissions.
+The WebUI enables both semantic tools by default on first setup. You can disable them in decision settings. Existing SDK v1 profiles keep these tools off until you explicitly enable them. Candidate material is sent to the configured decision provider. The tools are registered only with a local filesystem backend and honor workspace boundaries, ignore rules and read permissions.
 
 - `semantic_find(query, path, keywords?, format?, ids?, max_results?)` locates code or evidence from a behavior description, such as “where is request body size limited?” Use grep for known exact symbols.
 - `select_materials(source, instruction, labels?, format?, ids?)` filters or classifies a known collection, such as CI logs grouped into infrastructure, assertion, configuration and dependency failures. Use scripts for exact matches, arithmetic and dates.
 
 Both tools are available together. Pass original IDs returned by either tool to the other's `ids`, keeping the same source and format. JSONL preserves record boundaries; `format: history` preserves Markdown or JSONL user/assistant turns. Check later corrections and retractions in transcripts: relevance does not establish that a statement remains valid. Summaries are not additional independent evidence.
 
-Results include source paths, original line numbers, content hashes, counts, usage and states such as `matched`, `uncertain` and `unprocessed`. Invalid responses, timeouts, truncation and unprocessed material are never silently treated as irrelevant. Large results are stored under workspace `.ms_agent/artifacts/` and linked through `artifact_path`. UI cards open the original file and result details. Search covers enumerated candidates; it does not prove repository-wide absence.
+Results include source paths, original line numbers, content hashes, counts, usage and states such as `matched`, `uncertain` and `unprocessed`. Invalid responses, timeouts, truncation and unprocessed material are never silently treated as irrelevant. Large results are stored as JSON under workspace `.ms_agent/artifacts/semantic/` and linked through `artifact_path`. To verify older text receipts, use HTTPS or localhost. Unverified receipts show only a preview. UI cards open the original file and result details. Search covers enumerated candidates; it does not prove repository-wide absence.
 
 New conversations use the chat model you select. Existing conversations retain their saved configuration.
 

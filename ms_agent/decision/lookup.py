@@ -52,17 +52,20 @@ def _quotes(sources, goal):
     quotes, numeric = {}, set()
     total = 0
     for ref, body in sources.items():
-        head = body[:280].split('\n', 1)[0]
+        head = body[:2001].split('\n', 1)[0]
         delim = next((ch for ch in ',\t|' if head.count(ch) >= 2), None)
         spans = []
         for match in pattern.finditer(body):
             key = match[0]
+            if delim and len(head) > 2000:
+                return
             if key.isdigit():
-                # Bare numbers are ambiguous outside a leading table key.
+                # A non-key occurrence could be a correction to the same ID.
+                # Abstain rather than silently omitting it from the evidence.
                 if not delim or (match.start() and body[match.start() - 1] != '\n'):
-                    continue
+                    return
                 if not body.startswith(delim, match.end()):
-                    continue
+                    return
                 if key in numeric:
                     return
                 numeric.add(key)
@@ -137,11 +140,18 @@ async def verify_lookup(client, request, timeout, emit):
         })
         return answer.answers
 
-    if (await ask(scope))['broad']['noul'] >= .85:
-        return False, 1
-    verdict = await ask(request)
+    used = 1
+    try:
+        if (await ask(scope))['broad']['noul'] >= .85:
+            return False, used
+        used += 1
+        verdict = await ask(request)
+    except DecisionError:
+        # A per-request failure still consumes its slot. The outer deadline
+        # continues to bound any ordinary screening that follows.
+        return False, used
     return (verdict['scope']['noul'] >= .7
-            and verdict['sufficient']['noul'] >= .8), 2
+            and verdict['sufficient']['noul'] >= .8), used
 
 
 def lookup_view(chunks, protected, snapshot, originals):

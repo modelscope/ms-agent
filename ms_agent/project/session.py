@@ -223,6 +223,12 @@ class SessionManager:
             k: v
             for k, v in data.items() if k in Session.__dataclass_fields__
         })
+        # An empty WebUI draft may receive its first messages through the
+        # standard-only terminal. Neither restore nor fork may attach today's
+        # provider to that history when no decision profile was frozen.
+        if (session.execution_mode == 'decision' and not session.execution_profile
+                and self.execution_locked(session)):
+            return replace(session, execution_mode='standard', execution_profile=None)
         return session
 
     def list(self) -> list[Session]:

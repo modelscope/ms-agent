@@ -65,7 +65,7 @@ export function validRows(rows: unknown): rows is Evidence[] {
     && typeof r.id === 'string' && typeof r.status === 'string'
     && Number.isSafeInteger(r.start_line) && Number.isSafeInteger(r.end_line)
     && r.start_line > 0 && r.end_line >= r.start_line
-    && (r.label == null || typeof r.label === 'string') && (r.snippet == null || typeof r.snippet === 'string'))
+    && (r.label == null || typeof r.label === 'string') && (r.snippet === undefined || typeof r.snippet === 'string'))
 }
 
 export function parseResult(step: AgentStep): Result | null {

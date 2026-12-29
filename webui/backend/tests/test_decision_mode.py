@@ -55,6 +55,27 @@ def test_config_select_lock_restore_and_fork(client):
     assert client.post('/api/sessions', json={'title': 'New'}).json()['data']['execution_mode'] == 'standard'
 
 
+def test_fork_of_terminal_only_history_never_binds_a_new_decision_provider(client):
+    client.put('/api/agent-settings', json={'decision_provider_id': 'fixture'}).raise_for_status()
+    source = client.post('/api/sessions', json={
+        'title': 'Terminal', 'execution_mode': 'decision'}).json()['data']
+    project, session, manager = common.find_session(source['id'])
+    # The TUI can write the first turn before WebUI freezes any profile.
+    log = manager.get_session_log(session)
+    log.append({'role': 'user', 'content': 'Check'})
+    log.append({'role': 'assistant', 'content': 'Verified'})
+    log.record_turn_checkpoint(1)
+    client.put('/api/agent-settings', json={'decision_provider_id': None}).raise_for_status()
+    url = '/api/sessions/' + session.id
+    seq = client.get(url + '/messages').json()['data'][-1]['fork_after_seq']
+    child = client.post(url + '/fork', json={
+        'after_seq': seq, 'request_id': 'terminal-only'}).json()['data']
+    assert child['execution_mode_locked'] and child['execution_mode'] == 'standard'
+    for sid in (session.id, child['id']):
+        _, model = session_models.prepare(project, manager.get(sid))
+        assert model.settings['execution']['mode'] == 'standard'
+
+
 def test_legacy_history_is_locked_and_chat_cannot_override(client):
     from app.backends.ms_agent.chat import _resolve_or_create
     from app.schemas.chat import ChatRequest
@@ -85,6 +106,17 @@ def test_partial_decision_settings_and_clear_provider(client):
     restored = client.put(url, json={'decision_provider_id': 'fixture'}).json()['data']
     assert restored['decision_model'] == 'custom'
     assert restored['decision_available'] and not restored['decision_tools_enabled']
+
+
+def test_editing_an_existing_v1_profile_does_not_enable_uploads(client):
+    settings = DecisionSettings(common.home())
+    settings.update(decision={'provider': 'fixture', 'model': 'original'})
+    url = '/api/agent-settings'
+    assert not client.get(url).json()['data']['decision_tools_enabled']
+    client.put(url, json={'decision_model': 'revised'}).raise_for_status()
+    assert settings.snapshot()['policy_version'] == 'v1'
+    client.put(url, json={'decision_tools_enabled': True}).raise_for_status()
+    assert settings.snapshot()['retrieval']['enabled']
 
 
 def test_review_live_and_replay_show_only_public_fields(client):

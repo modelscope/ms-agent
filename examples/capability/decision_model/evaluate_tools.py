@@ -18,6 +18,8 @@ from ms_agent.tools.semantic import SemanticTools
 def full_rows(result, workspace):
     if result.get('artifact_path'):
         text = (workspace / result['artifact_path']).read_text()
+        if result.get('artifact_format') == 'json':
+            return json.loads(text)['results']
         return json.loads(text.split('=== STDOUT ===\n', 1)[1].split(
             '\n\n=== STDERR ===', 1)[0])['results']
     return result['results']

@@ -327,6 +327,26 @@ def test_connection_uses_decrypted_provider_key_without_copying_to_profile(tmp_p
     assert seen == ['private-test-key']
 
 
+def test_key_rotation_requires_the_same_provider_endpoint(tmp_path, monkeypatch):
+    from ms_agent.config.model_settings import ModelSettingsManager
+
+    settings = settings_fixture(tmp_path)
+    frozen = settings.snapshot()
+    providers = ModelSettingsManager(tmp_path)
+    opened = []
+    monkeypatch.setattr('ms_agent.decision.client.SystemOneClient',
+                        lambda **kw: opened.append((kw['base_url'], kw['api_key'])))
+    providers.patch_provider('fixture', api_key='rotated-test-key')
+    settings.client(frozen)
+    providers.patch_provider('fixture', base_url='https://new.example.test/v1',
+                             api_key='replacement-test-key')
+    with pytest.raises(ValueError, match='endpoint'):
+        settings.client(frozen)
+    settings.client(settings.snapshot())
+    assert opened == [('https://example.test/v1', 'rotated-test-key'),
+                      ('https://new.example.test/v1', 'replacement-test-key')]
+
+
 def test_mode_lock_and_default_isolation(tmp_path):
     settings = settings_fixture(tmp_path)
     manager = SessionManager(

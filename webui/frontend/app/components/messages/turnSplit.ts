@@ -33,7 +33,8 @@ export function isTurnInterrupted(parts: AgentPart[]): boolean {
   if (parts.some(p => p.kind === 'interrupted')) return true
   for (let i = parts.length - 1; i >= 0; i--) {
     const part = parts[i]
-    if (part.kind === 'error' || part.kind === 'notice') continue
+    if (part.kind === 'error' || part.kind === 'notice' ||
+      (part.kind === 'step' && part.step.kind === 'decision')) continue
     if (!isCompaction(part)) return false
     const { trigger, status } = part.step.meta
     if (trigger === 'manual') continue

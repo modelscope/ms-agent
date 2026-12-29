@@ -49,7 +49,9 @@ export function SemanticStepCard({ step, onOpenStep, onOpenFile, isLast }: {
     Object.entries(result?.groups ?? {}).filter(([, ids]) => Array.isArray(ids)).map(([key, ids]) => [key, ids.length])))
   const summary = running ? (args.find ? d.locating : d.searching)
     : (partial ? d.incomplete : result?.mode === 'history' ? d.historyEvidence
-      : result?.mode === 'classification' || result?.results.some(row => row.label) ? d.classificationReady : d.matches)
+      : result?.mode === 'classification' || result?.results.some(row => row.label)
+        ? groups.length ? d.classificationReady : d.recordCount
+        : d.matches)
       .replace('{total}', String(total)).replace('{done}', String(done)).replace('{matched}', String(counts.matched ?? 0))
       .replace('{groups}', String(groups.length)).replace('{pairs}', String(result?.possible_overrides?.length ?? 0))
   const rows = result ? previewRows(result) : []

@@ -8,6 +8,7 @@ from omegaconf import OmegaConf
 
 from ms_agent.agent.llm_agent import LLMAgent
 from ms_agent.decision.evidence import evidence
+from ms_agent.decision.types import DecisionError
 from ms_agent.session.context_assembler import ContextAssembler
 from ms_agent.session.strategies.decision_compactor import (
     DecisionContextCompactor, count_tokens, valid_protocol)
@@ -197,8 +198,8 @@ def test_summary_preserves_an_addressable_original_only_after_screening(tmp_path
     asyncio.run(run())
 
 
-def _lookup_log(tmp_path, goal, *, duplicate=False):
-    log = many_results(tmp_path, stop=5)
+def _lookup_log(tmp_path, goal, *, duplicate=False, extra_line=None):
+    log = many_results(tmp_path, stop=5, extra_line=extra_line)
     for i in range(5, 12):
         log.append({
             'role': 'assistant', 'content': '',
@@ -268,6 +269,34 @@ def test_uncertain_keys_use_original_screening(tmp_path, goal, duplicate):
         assert valid_protocol(log.get_visible_messages())
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('extra_line', [
+    'Correction: ticket 10042 units revised to 99',
+    '2026-01-02,10042,99',
+])
+def test_archive_number_outside_the_key_column_is_ambiguous(tmp_path, extra_line):
+    log = _lookup_log(tmp_path, 'Check units for ticket 10042.', extra_line=extra_line)
+    judge = LookupJudge()
+    _, assembler = assemble(log, judge)
+    asyncio.run(assembler.aassemble())
+    assert judge.calls and all('outputs' in r.state for r in judge.calls)
+
+
+def test_lookup_timeout_leaves_budget_for_screening(tmp_path):
+    class SlowScope(Judge):
+        async def decide(self, request, **kwargs):
+            if 'broad' in request.questions:
+                self.calls.append(request)
+                raise DecisionError('Decision request timed out')
+            return await super().decide(request, **kwargs)
+
+    log = _lookup_log(tmp_path, 'Look up ticket 10042.')
+    judge = SlowScope()
+    _, assembler = assemble(log, judge, max_decision_requests=4)
+    asyncio.run(assembler.aassemble())
+    assert 1 < len(judge.calls) <= 4
+    assert 'outputs' in judge.calls[-1].state
 
 
 def test_archive_lookup_rejection_shares_normal_request_cap(tmp_path):

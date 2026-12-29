@@ -8,7 +8,7 @@ import { pending, semanticArgs, validRows, type Evidence, type Result } from './
 
 // The SDK bounds the inline tool output. Only follow its two known receipt
 // formats, through the workspace API. A receipt never enables ID export.
-async function readReceipt(project: string, path: string) {
+export async function readReceipt(project: string, path: string) {
   const json = /^\.ms_agent\/artifacts\/semantic\/([a-f0-9]{64})\.json$/.exec(path)
   const legacy = /^\.ms_agent\/artifacts\/(?:select_materials|semantic_find)\/([a-f0-9]{16})\/combined-\1\.txt$/.exec(path)
   if (!json && !legacy) return null
@@ -18,7 +18,13 @@ async function readReceipt(project: string, path: string) {
   if (json) {
     if (file.version !== json[1]) return null
   } else if (legacy) {
-    body = body.replace(/^=== STDOUT ===\n/, '').replace(/\n\n=== STDERR ===\n$/, '')
+    // ArtifactManager hashes stdout before wrapping it. The empty stderr
+    // stream has its own trailing newline (and Windows writes CRLF).
+    const header = '=== STDOUT ===\n'
+    const footer = '\n\n=== STDERR ===\n\n'
+    body = body.replaceAll('\r\n', '\n')
+    if (!body.startsWith(header) || !body.endsWith(footer)) return null
+    body = body.slice(header.length, -footer.length)
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body))
     const prefix = Array.from(new Uint8Array(digest, 0, 8), b => b.toString(16).padStart(2, '0')).join('')
     if (prefix !== legacy[1]) return null

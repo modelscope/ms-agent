@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
@@ -5,6 +6,8 @@ import en from '~/lib/locales/en.json'
 import type { SessionModeSelection } from '~/lib/sessionMode'
 
 vi.mock('~/lib/i18n', () => ({ useT: () => ({ t: en }) }))
+vi.mock('~/lib/api', () => ({ api: { getWorkspaceFile: vi.fn() } }))
+vi.mock('~/lib/workspaceFiles', () => ({ useWorkspaceProjectId: () => 'demo' }))
 vi.mock('~/lib/download', () => ({ saveBlob: vi.fn() }))
 vi.mock('~/assets/icons/task-done.svg?react', () => ({ default: () => null }))
 vi.mock('~/assets/icons/chevron-down.svg?react', () => ({ default: () => null }))
@@ -21,6 +24,8 @@ vi.mock('~/components/messages/steps/ToolCallStepCard', () => ({ ToolCallStepCar
 
 import { ExecutionModeSelector } from '~/components/common/ExecutionModeSelector'
 import { CompactionStatus } from '~/components/messages/CompactionStatus'
+import { api } from '~/lib/api'
+import { readReceipt } from '~/components/messages/steps/SemanticDetail'
 import { splitTurn } from '~/components/messages/turnSplit'
 import { deliveryGroups, parseResult, previewRows } from '~/components/messages/steps/semanticResult'
 import { DecisionCheckStepCard } from '~/components/messages/steps/DecisionCheckStepCard'
@@ -105,7 +110,35 @@ it('shows readable JSONL evidence and keeps approval and failure states on the g
     { result: 'invalid' }, { tool: 'other---select_materials' }]) {
     expect(parseResult({ ...step, meta: { ...meta, ...change } })).toBeNull()
   }
+  expect(parseResult({ ...step, meta: { ...meta, result: { ...ready, results: [{ ...row, snippet: null }] } } })).toBeNull()
   const history = { ...ready, mode: 'history', possible_overrides: [{ later_id: '2' }],
     results: [1, 2, 3, 4, 5].map(n => ({ ...row, id: String(n), start_line: n, end_line: n })) }
   expect(previewRows(history).map(r => r.id)).toEqual(['2', '5', '4'])
+})
+
+it('opens the default SDK receipt only when its original stdout matches the address', async () => {
+  const results = [{ id: 'a:1', path: 'a', start_line: 1, end_line: 1, status: 'matched', snippet: '退款' }]
+  const json = JSON.stringify({ results })
+  const digest = createHash('sha256').update(json).digest('hex').slice(0, 16)
+  const path = `.ms_agent/artifacts/select_materials/${digest}/combined-${digest}.txt`
+  const content = `=== STDOUT ===\n${json}\n\n=== STDERR ===\n\n`
+  const get = vi.mocked(api.getWorkspaceFile)
+  const file = { project_id: 'demo', path, content, kind: 'text', size: content.length, updated_at: '' }
+  get.mockResolvedValueOnce(file)
+  expect(await readReceipt('demo', path)).toEqual(results)
+  for (const invalid of [content.replace('退款', 'changed'), content.slice(0, -1) + 'error\n']) {
+    get.mockResolvedValueOnce({ ...file, content: invalid })
+    expect(await readReceipt('demo', path)).toBeNull()
+  }
+})
+
+it.each(['blocked', 'failed', 'cancelled'])('keeps %s compaction visible after a fallback event', status => {
+  const turn = splitTurn([
+    { kind: 'text', text: 'Work in progress' },
+    { kind: 'step', step: { kind: 'context_compaction', meta: { trigger: 'auto', status } } },
+    { kind: 'step', step: { kind: 'decision', meta: { phase: 'context', action: 'degraded' } } },
+  ], false)
+  expect(turn.interrupted).toBe(true)
+  expect(turn.loopDone).toBe(false)
+  expect(turn.summary).toBeNull()
 })
