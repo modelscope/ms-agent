@@ -102,10 +102,12 @@ class TestSkillSource(unittest.TestCase):
 
     def test_modelscope_skill_url(self):
         from ms_agent.skill.sources import parse_skill_source
-        src = parse_skill_source(
-            "https://modelscope.cn/skills/BaiduDrive/baidu-drive")
-        self.assertEqual(src.type.value, "modelscope")
-        self.assertEqual(src.repo_id, "BaiduDrive/baidu-drive")
+        url = "https://modelscope.cn/skills/BaiduDrive/baidu-drive"
+        for suffix in ("", "?utm_source=share", "#readme"):
+            with self.subTest(suffix=suffix):
+                src = parse_skill_source(url + suffix)
+                self.assertEqual(src.type.value, "modelscope")
+                self.assertEqual(src.repo_id, "BaiduDrive/baidu-drive")
 
     def test_modelscope_skill_url_with_files_suffix(self):
         from ms_agent.skill.sources import parse_skill_source
