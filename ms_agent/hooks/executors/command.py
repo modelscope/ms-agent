@@ -126,13 +126,16 @@ class CommandHookExecutor:
                 proc.communicate(input=stdin_data),
                 timeout=handler.timeout,
             )
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             if proc is not None:
                 try:
                     proc.kill()
-                    await proc.wait()
                 except ProcessLookupError:
                     pass
+                # Drain any buffered output so the child can be reaped.
+                await proc.communicate()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             reason = f'Hook timed out after {handler.timeout}s'
             if handler.fail_closed or self._fail_closed:
                 return HookResult(action='deny', reason=reason, exit_code=-1)

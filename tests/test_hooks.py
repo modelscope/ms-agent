@@ -146,6 +146,36 @@ class TestHookExecutor:
         assert env['MS_AGENT_PROJECT_DIR'] == str(tmp_path)
 
     @pytest.mark.asyncio
+    async def test_cancel_reaps_running_command(self, executor, tmp_path, monkeypatch):
+        import sys
+
+        from ms_agent.hooks.registry import HookHandlerConfig
+
+        started = asyncio.get_running_loop().create_future()
+        spawn = asyncio.create_subprocess_exec
+
+        async def track(*args, **kwargs):
+            proc = await spawn(*args, **kwargs)
+            started.set_result(proc)
+            return proc
+
+        monkeypatch.setattr(asyncio, 'create_subprocess_exec', track)
+        command = f'"{Path(sys.executable).as_posix()}" -c "import time; time.sleep(10)"'
+        handler = HookHandlerConfig(type='command', command=command)
+        ctx = HookExecutionContext(session_id='s1', project_path=str(tmp_path))
+        task = asyncio.create_task(executor.execute(handler, {'event': 'PreToolUse'}, ctx))
+        proc = await asyncio.wait_for(started, 5)
+        try:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert proc.returncode is not None
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.communicate()
+
+    @pytest.mark.asyncio
     async def test_pass_script(self, executor, tmp_path):
         script = FIXTURES / 'pass.py'
         os.chmod(script, script.stat().st_mode | stat.S_IEXEC)
