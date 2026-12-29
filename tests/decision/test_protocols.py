@@ -107,7 +107,10 @@ def test_typed_payload_and_normalization(protocol):
                 assert a['type'] == 'predicate' and a['name'] == 'done'
                 assert b['choices'][0] == {'value': 'read', 'description': 'Read'}
                 assert c['levels'][1] == {'label': '1', 'description': 'high'}
-        return httpx.Response(200, json=fixture(protocol))
+        data = fixture(protocol)
+        data['usage']['debug'] = {'request': 'private trace'}
+        data['model'] = {'untrusted': 'private trace'}
+        return httpx.Response(200, json=data)
 
     url = ('https://generativelanguage.googleapis.com/v1beta/openai/'
            if protocol == 'gemini_decisions' else
@@ -118,6 +121,7 @@ def test_typed_payload_and_normalization(protocol):
     assert result.answers['quality']['score'] == .75
     assert result.answers['step']['probabilities']['read'] == .9
     assert result.usage['input_tokens'] == 31
+    assert 'debug' not in result.usage and 'private trace' not in result.model
     assert profile({'protocol': protocol})['protocol'] == protocol
 
 
@@ -169,6 +173,15 @@ def test_invalid_native_answers(body):
     request = DecisionRequest({}, {'q': REQUEST.questions['done']})
     with pytest.raises(DecisionError):
         DecisionResponse.parse(body, request)
+
+
+@pytest.mark.parametrize('value', ['sk-' + '7s5bZXBq' * 4, 'sk-sp-' + 'aB9.' * 12,
+                                   '-----BEGIN ' + 'PRIVATE KEY-----'])
+def test_sensitive_decision_payload_never_reaches_http(value):
+    request = DecisionRequest({'tool_output': value}, REQUEST.questions)
+    with pytest.raises(DecisionError) as exc:
+        call('systemone', lambda _: pytest.fail('Unexpected HTTP call'), request=request)
+    assert value not in str(exc.value)
 
 
 def test_limits_and_endpoint_mismatch_fail_before_io():

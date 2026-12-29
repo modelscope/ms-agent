@@ -44,6 +44,11 @@ def profile(value: dict) -> dict:
         if key in value:
             result[key] = value[key]
     from ms_agent.decision.protocols import PROTOCOLS
+    from ms_agent.decision.types import contains_credential
+    for key in ('provider', 'model', 'base_url'):
+        field = result.get(key)
+        if field is not None and (not isinstance(field, str) or contains_credential(field)):
+            raise ValueError(f'Invalid decision {key}')
     if result['protocol'] not in PROTOCOLS or result['policy_version'] not in ('v1', 'v2'):
         raise ValueError('Unsupported decision protocol or policy version')
     if result.get('base_url'):

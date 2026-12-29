@@ -201,6 +201,7 @@ def test_mode_lock_and_default_isolation(tmp_path, settings):
 @pytest.mark.parametrize('patch', [
     {'context': {'target_ratio': .99}}, {'supervision': {'max_reflections': -1}},
     {'protocol': 'chat'}, {'policy_version': 'v3'}, {'retrieval': {'enabled': True}},
+    {'model': 'sk-' + '5zuyM2Qi' * 4},
     {'policy_version': 'v2', 'retrieval': {'concurrency': True}},
     {'policy_version': 'v2', 'retrieval': {'task_hint': 'no'}},
 ])

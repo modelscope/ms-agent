@@ -3,8 +3,20 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+
+# Dotted token-plan keys and private key blocks complement the SDK's
+# high-confidence free-text checks. Never include the match in an error.
+_CREDENTIAL = re.compile(
+    r'(?<![\w-])sk-sp-[A-Za-z0-9_.-]{16,}|'
+    r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----')
+
+
+def contains_credential(text: str) -> bool:
+    from ms_agent.command.usage import contains_secret
+    return bool(_CREDENTIAL.search(text)) or contains_secret(text)
 
 
 class DecisionError(ValueError):
@@ -54,6 +66,8 @@ class DecisionRequest:
                 'Decision input must be finite JSON data') from None
         if len(encoded) > caps.max_input_chars:
             raise DecisionError('Decision input exceeds the configured limit')
+        if contains_credential(encoded):
+            raise DecisionError('Decision input may contain credentials')
         for key, q in self.questions.items():
             if not isinstance(key, str) or not key or not isinstance(q, dict):
                 raise DecisionError('Invalid decision question')
@@ -161,11 +175,19 @@ class DecisionResponse:
             usage = raw.get('usage', {})
             if not isinstance(usage, dict):
                 raise DecisionError('Invalid decision usage')
-            for key in ('input_tokens', 'output_tokens', 'total_tokens'):
-                if key in usage and (type(usage[key]) is not int
-                                     or usage[key] < 0):
-                    raise DecisionError('Invalid decision token count')
-            return cls(answers, str(raw.get('model', '')), usage, elapsed_ms)
+            # Usage enters the session journal. Exclude provider debug fields.
+            counts = {}
+            for key in ('input_tokens', 'output_tokens', 'total_tokens',
+                        'cached_tokens', 'cache_read_input_tokens',
+                        'cache_creation_input_tokens', 'reasoning_tokens'):
+                if key in usage:
+                    if type(usage[key]) is not int or usage[key] < 0:
+                        raise DecisionError('Invalid decision token count')
+                    counts[key] = usage[key]
+            model = raw.get('model', '')
+            if not isinstance(model, str) or len(model) > 512 or contains_credential(model):
+                model = ''
+            return cls(answers, model, counts, elapsed_ms)
         except DecisionError:
             raise
         except (ValueError, TypeError, KeyError, AttributeError):

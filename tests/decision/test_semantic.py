@@ -82,17 +82,37 @@ async def test_truncated_record_cannot_be_silently_rejected(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_sources_enforce_scope_symlinks_and_sensitive_paths(tmp_path):
+async def test_sources_reject_paths_and_symlinks_outside_the_workspace(tmp_path):
     root = tmp_path / 'workspace'
     root.mkdir()
     secret = tmp_path / 'private.txt'
     secret.write_text('private')
     (root / 'link.txt').symlink_to(secret)
-    (root / '.env').write_text('credential')
     reader = MaterialReader(cfg(root))
-    for path in ('../private.txt', 'link.txt', '.env'):
+    for path in ('../private.txt', 'link.txt'):
         with pytest.raises(ValueError):
             await reader.read(path)
+
+
+@pytest.mark.parametrize('source', ['.env', '.git/config', '.ms_agent/settings.json',
+                                    '.npmrc', '.pypirc', '.git-credentials', 'prod.env'])
+@pytest.mark.asyncio
+async def test_explicit_source_cannot_bypass_private_file_exclusions(tmp_path, source):
+    path = tmp_path / source
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('private')
+    with pytest.raises(ValueError, match='allowed workspace path'):
+        await MaterialReader(cfg(tmp_path)).read(source)
+
+
+@pytest.mark.asyncio
+async def test_credentials_in_plain_text_stay_out_of_candidates_and_receipts(tmp_path):
+    key = 'sk-' + '3a8FzNdB' * 4
+    (tmp_path / 'log.txt').write_text(f'retry with {key}')
+    judge = Judge()
+    result = await SemanticTools(cfg(tmp_path), judge).select_materials('log.txt', 'Find errors')
+    assert not judge.calls and result['coverage'] == 'partial'
+    assert key not in json.dumps(result)
 
 
 @pytest.mark.asyncio

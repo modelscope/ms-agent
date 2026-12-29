@@ -9,12 +9,14 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
+from ms_agent.decision.types import contains_credential
 from ms_agent.tools.filesystem_tool import _is_denied_path
 from ms_agent.utils.workspace_context import WorkspaceContext
 
 _SKIP_PARTS = {'.git', 'node_modules', '.venv', '__pycache__', 'dist', 'build',
                '.ms_agent'}
-_SECRET = re.compile(r'(^\.env($|\.)|\.(pem|key|p12|pfx)$|^id_(rsa|ed25519)|'
+_SECRET = re.compile(r'(^\.(git|ms_agent|git-credentials|gitconfig|npmrc|pypirc|envrc)$|'
+                     r'^\.env($|\.)|\.(env|pem|key|p12|pfx)$|^id_(rsa|ed25519)|'
                      r'^(credentials|secrets)(\.|$))', re.I)
 
 
@@ -55,7 +57,7 @@ class MaterialReader:
     async def allowed(self, path):
         path = path.resolve()
         if (not path.is_relative_to(self.ws.root)
-                or _SECRET.search(path.name)
+                or any(_SECRET.search(part) for part in path.relative_to(self.ws.root).parts)
                 or _is_denied_path(path, self.ws.root, self.ws.deny_globs)):
             return False
         args = {'path': str(path)}
@@ -127,6 +129,11 @@ class MaterialReader:
                 text = data.decode('utf-8')
             except (OSError, UnicodeError):
                 skipped.append({'path': relative, 'reason': 'unreadable_text'})
+                continue
+            # Exclude the whole file before generating snippets or IDs:
+            # an unprocessed record can still be displayed in a tool card.
+            if await asyncio.to_thread(contains_credential, text):
+                skipped.append({'path': relative, 'reason': 'sensitive_content'})
                 continue
             digest = hashlib.sha256(data).hexdigest()
             kind = format
