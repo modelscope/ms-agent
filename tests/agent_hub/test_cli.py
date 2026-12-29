@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from ms_agent.agent_hub._commands import (
+from poly_core.agenthub._commands import (
     available_frameworks,
     build_spec,
     check_framework,
@@ -27,7 +27,7 @@ from ms_agent.agent_hub._commands import (
     resolve_remote,
 )
 from modelscope_hub.agent._api import RemoteFileInfo
-from ms_agent.agent_hub._sync import sha256_content
+from poly_core.agenthub._sync import sha256_content
 
 
 class _RepoStub:
@@ -301,7 +301,7 @@ class _StubClient:
         return {"success": True}
 
     def list_repo_files_detail(self, path, name, revision="master"):
-        from ms_agent.agent_hub._sync import sha256_content
+        from poly_core.agenthub._sync import sha256_content
         shas = type(self).preset_remote_sha
         return [
             RemoteFileInfo(
@@ -355,7 +355,7 @@ class TestUploadCmd(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_full_upload_creates_then_uploads_zip(self):
         rc = cmd_upload(
             framework="qoder", name="reviewer",
@@ -376,7 +376,7 @@ class TestUploadCmd(unittest.TestCase):
         for v in client.uploaded_resources.values():
             self.assertIsInstance(v, bytes)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_private_request_honored_proceeds(self):
         """Server confirms private -> upload proceeds normally."""
         _StubClient.preset_repo_info = {"private": True}
@@ -394,7 +394,7 @@ class TestUploadCmd(unittest.TestCase):
         self.assertEqual(client.created_visibility, ["private"])
         self.assertIsNotNone(client.uploaded_resources)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_private_request_created_public_aborts_before_upload(self):
         """Server ignored private (repo is public) -> abort, nothing uploaded.
 
@@ -417,7 +417,7 @@ class TestUploadCmd(unittest.TestCase):
         self.assertEqual(client.created_visibility, ["private"])
         self.assertIsNone(client.uploaded_resources)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_unverifiable_visibility_proceeds(self):
         """Metadata unreadable -> proceed rather than block a real upload."""
         _StubClient.preset_repo_info = {}  # unknown
@@ -430,7 +430,7 @@ class TestUploadCmd(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIsNotNone(_StubClient.instances[0].uploaded_resources)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_private_request_existing_public_repo_aborts_before_upload(self):
         """Existing public repo + private request -> abort before any upload."""
         _StubClient.preset_repo_info = {"private": False}
@@ -451,11 +451,11 @@ class TestUploadCmd(unittest.TestCase):
         # No content was pushed after the visibility mismatch.
         self.assertIsNone(client.uploaded_resources)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_private_request_existing_public_repo_aborts_even_when_up_to_date(
             self):
         """In-sync remote still aborts: guard runs before the up-to-date early return."""
-        from ms_agent.agent_hub._sync import sha256_content
+        from poly_core.agenthub._sync import sha256_content
         _StubClient.preset_repo_info = {"private": False}
         _StubClient.preset_remote = ["AGENTS.md", "agents/reviewer.md"]
         _StubClient.preset_remote_sha = {
@@ -479,7 +479,7 @@ class TestUploadCmd(unittest.TestCase):
         # No content was pushed despite the remote already being in sync.
         self.assertIsNone(_StubClient.instances[0].uploaded_resources)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_full_upload_prunes_stale_remote_in_scope(self):
         """Mirror semantics: remote files in scope but not local are deleted."""
         # Remote has a stale skill (in scope, no local match) plus a file
@@ -508,7 +508,7 @@ class TestUploadCmd(unittest.TestCase):
         self.assertNotIn("AGENTS.md", client.deleted)
         self.assertNotIn("agents/reviewer.md", client.deleted)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_full_upload_no_prune_when_remote_clean(self):
         """No deletes when remote has nothing beyond the uploaded set."""
         _StubClient.preset_remote = ["AGENTS.md", "agents/reviewer.md"]
@@ -532,7 +532,7 @@ class TestUploadCmd(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_multiple_agents_no_name_fails(self):
         """When --name is not specified and multiple agents exist, should fail."""
         (self.root / "agents" / "coder.md").write_text("coder")
@@ -543,7 +543,7 @@ class TestUploadCmd(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_auto_select_single_agent(self):
         """When only one sub-agent exists, auto-select it without --name."""
         rc = cmd_upload(
@@ -555,7 +555,7 @@ class TestUploadCmd(unittest.TestCase):
         client = _StubClient.instances[0]
         self.assertEqual(client.created[0][1], "qoder-reviewer")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_with_repo_slash(self):
         """--repo with '/' should use the group from repo, not username."""
         rc = cmd_upload(
@@ -569,7 +569,7 @@ class TestUploadCmd(unittest.TestCase):
         self.assertEqual(client.created[0][0], "mygroup")
         self.assertEqual(client.created[0][1], "myrepo")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_repo_defaults_to_name(self):
         """When --repo is omitted, remote repo name derives from --name."""
         rc = cmd_upload(
@@ -582,7 +582,7 @@ class TestUploadCmd(unittest.TestCase):
         self.assertEqual(client.created[0][0], "u")
         self.assertEqual(client.created[0][1], "qoder-reviewer")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_default_visibility_public(self):
         """create_repo defaults to public visibility when not specified."""
         rc = cmd_upload(
@@ -594,7 +594,7 @@ class TestUploadCmd(unittest.TestCase):
         client = _StubClient.instances[0]
         self.assertEqual(client.created_visibility, ["public"])
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_visibility_private_forwarded(self):
         """visibility='private' is threaded through to create_repo."""
         rc = cmd_upload(
@@ -678,7 +678,7 @@ class TestUploadCmd(unittest.TestCase):
             "2026-07-16T18:30:00+08:00")
         self.assertEqual(agent_last_modified({}), "-")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_global_only_no_agents_dir(self):
         """When no agents/ directory exists, upload only shared (global) files."""
         import shutil
@@ -723,14 +723,14 @@ class TestBackupsFilterCmd(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_backups_list_all(self, mock_cache):
         """Without --framework, list all backups."""
         mock_cache.return_value = self.cache_dir
         rc = cmd_recover(list_backups=True)
         self.assertEqual(rc, 0)
 
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_backups_list_filter_by_framework(self, mock_cache):
         """With --framework qoder, only qoder backups appear."""
         mock_cache.return_value = self.cache_dir
@@ -746,7 +746,7 @@ class TestBackupsFilterCmd(unittest.TestCase):
         self.assertNotIn("qwenpaw", output)
         self.assertNotIn("nanobot", output)
 
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_backups_list_filter_by_name(self, mock_cache):
         """With --name reviewer, only matching backups appear."""
         mock_cache.return_value = self.cache_dir
@@ -761,7 +761,7 @@ class TestBackupsFilterCmd(unittest.TestCase):
         self.assertNotIn("qoder_default", output)
         self.assertNotIn("qwenpaw", output)
 
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_backups_list_no_match(self, mock_cache):
         """Filter with nonexistent framework returns 'No backups found'."""
         mock_cache.return_value = self.cache_dir
@@ -773,7 +773,7 @@ class TestBackupsFilterCmd(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("No backups found", buf.getvalue())
 
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_restore_last_filters_by_framework(self, mock_cache):
         """'restore last -f qoder' picks the latest qoder backup."""
         mock_cache.return_value = self.cache_dir
@@ -786,7 +786,7 @@ class TestBackupsFilterCmd(unittest.TestCase):
         # but it should attempt the qoder_reviewer (latest qoder) not qwenpaw.
         self.assertNotIn("no backups found", buf.getvalue().lower())
 
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_restore_last_no_match_fails(self, mock_cache):
         """'restore last -f hermes' with no hermes backups should fail."""
         mock_cache.return_value = self.cache_dir
@@ -842,8 +842,8 @@ class TestRestoreBehaviour(unittest.TestCase):
         return f.read_text() if f.exists() else None
 
     @mock.patch("pathlib.Path.home")
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_restore_single_agent_does_not_wipe_siblings(self, mock_cache, mock_sync_cache, mock_home):
         """P0 regression: restoring a single-agent (default) backup must NOT
         delete or touch sibling agents bot-a / bot-b."""
@@ -865,8 +865,8 @@ class TestRestoreBehaviour(unittest.TestCase):
         self.assertEqual(self._read("bot-b", "SOUL.md"), "# Soul\nbot-b original.\n")
 
     @mock.patch("pathlib.Path.home")
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_restore_removes_extra_files_within_same_agent(self, mock_cache, mock_sync_cache, mock_home):
         """Files present locally but absent from the (same-agent) backup are
         removed -- but only within the restored agent's own directory."""
@@ -886,8 +886,8 @@ class TestRestoreBehaviour(unittest.TestCase):
         self.assertEqual(self._read("bot-a", "PROFILE.md"), "# Profile\nbot-a profile.\n")
 
     @mock.patch("pathlib.Path.home")
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_restore_all_scope_backup_uses_prefixed_paths(self, mock_cache, mock_sync_cache, mock_home):
         """An all-scope backup (name-less filename, agent-prefixed entries)
         restores across every agent directory."""
@@ -911,8 +911,8 @@ class TestRestoreBehaviour(unittest.TestCase):
         self.assertEqual(self._read("bot-b", "SOUL.md"), "# Soul\nbot-b all-restored.\n")
 
     @mock.patch("pathlib.Path.home")
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_pre_restore_backup_has_framework_prefix(self, mock_cache, mock_sync_cache, mock_home):
         """The automatic pre-restore backup must follow the shared naming
         convention ``{fw}_{name}_{date}_{time}.zip`` so ``backups -f <fw>``
@@ -941,13 +941,13 @@ class TestRestoreBehaviour(unittest.TestCase):
             pre[0].name.startswith("qwenpaw_paw_qa_01_"),
             f"pre-restore backup misnamed: {pre[0].name}")
         # and the backups -f filter parses the right framework out of it.
-        from ms_agent.agent_hub._commands import _parse_backup_meta
+        from poly_core.agenthub._commands import _parse_backup_meta
         fw, nm = _parse_backup_meta(pre[0].stem)
         self.assertEqual(fw, "qwenpaw")
 
     @mock.patch("pathlib.Path.home")
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_pre_restore_backup_all_scope_uses_framework_only(self, mock_cache, mock_sync_cache, mock_home):
         """Restoring an all-scope backup names its pre-restore backup
         ``{fw}_{date}_{time}.zip`` (no name segment), matching the all-scope
@@ -966,14 +966,14 @@ class TestRestoreBehaviour(unittest.TestCase):
             if f.stem != "qwenpaw_20260702_170208"
         ]
         self.assertEqual(len(pre), 1)
-        from ms_agent.agent_hub._commands import _parse_backup_meta
+        from poly_core.agenthub._commands import _parse_backup_meta
         fw, nm = _parse_backup_meta(pre[0].stem)
         self.assertEqual(fw, "qwenpaw")
         self.assertEqual(nm, "")
 
     @mock.patch("pathlib.Path.home")
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_restore_untrusted_zip_filtered_and_sanitized(self, mock_cache, mock_sync_cache, mock_home):
         """Regression (BUG-013): restore must apply the same inbound rules as
         download -- spec filtering (no foreign scripts / hidden credential
@@ -1011,7 +1011,7 @@ class TestRestoreBehaviour(unittest.TestCase):
         """Regression (BUG-032): 'ms-agent' contains the '-' delimiter, so
         parsing must anchor on registered framework names (longest first)
         instead of splitting on the first delimiter."""
-        from ms_agent.agent_hub._commands import _parse_backup_meta
+        from poly_core.agenthub._commands import _parse_backup_meta
         cases = {
             "ms-agent-default_20260726_101010": ("ms-agent", "default"),
             "ms-agent_20260726_101010": ("ms-agent", ""),
@@ -1024,7 +1024,7 @@ class TestRestoreBehaviour(unittest.TestCase):
         for stem, expected in cases.items():
             self.assertEqual(_parse_backup_meta(stem), expected, stem)
 
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
     def test_same_second_backups_do_not_overwrite(self, mock_sync_cache):
         """Regression (BUG-031): two backups within the same second must get
         distinct filenames (``-N`` inside the time segment), keeping every
@@ -1032,8 +1032,8 @@ class TestRestoreBehaviour(unittest.TestCase):
         import io
         import zipfile as zf
 
-        from ms_agent.agent_hub._commands import _parse_backup_meta
-        from ms_agent.agent_hub._sync import backup_local
+        from poly_core.agenthub._commands import _parse_backup_meta
+        from poly_core.agenthub._sync import backup_local
         cache = Path(self.tmp.name) / "bk_cache"
         cache.mkdir(exist_ok=True)
         mock_sync_cache.return_value = cache
@@ -1050,8 +1050,8 @@ class TestRestoreBehaviour(unittest.TestCase):
         self.assertEqual(_parse_backup_meta(p2.stem), ("nanobot", "default"))
 
     @mock.patch("pathlib.Path.home")
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._cache.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._cache.cache_dir")
     def test_restore_corrupt_zip_fails_cleanly(self, mock_cache, mock_sync_cache, mock_home):
         """Regression (BUG-019): a corrupt / non-zip backup crashed with a
         raw BadZipFile traceback. It must _fail with a readable message and
@@ -1139,7 +1139,7 @@ class TestDownload(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_writes_files(self):
         rc = cmd_download(
             framework="nanobot", repo="nano",
@@ -1150,7 +1150,7 @@ class TestDownload(unittest.TestCase):
         self.assertEqual((self.out / "SOUL.md").read_text(), "soul")
         self.assertEqual((self.out / "memory" / "MEMORY.md").read_text(), "mem")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_with_conversion(self):
         # nanobot -> hermes: USER.md must land at hermes' memories/USER.md.
         rc = cmd_download(
@@ -1162,7 +1162,7 @@ class TestDownload(unittest.TestCase):
         self.assertTrue((self.out / "memories" / "USER.md").is_file())
         self.assertFalse((self.out / "USER.md").is_file())
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_binary_asset_byte_faithful(self):
         """Regression (BUG-015): downloads went through text mode, so a
         binary asset's non-UTF-8 bytes (PNG magic ``\\x89``) got mangled by
@@ -1188,12 +1188,12 @@ class TestDownload(unittest.TestCase):
         finally:
             _DownloadStub.STORE = orig_store
 
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_existing_skill_not_overwritten(self, mock_sync_cache):
         """Regression (BUG-024): cross-framework convert/download must skip a
         skill the target already has instead of silently overwriting it."""
-        from ms_agent.agent_hub._commands import cmd_convert
+        from poly_core.agenthub._commands import cmd_convert
         cache = Path(self.tmp.name) / "cache"
         cache.mkdir(exist_ok=True)
         mock_sync_cache.return_value = cache
@@ -1232,13 +1232,13 @@ class TestDownload(unittest.TestCase):
             (dl / "skills" / "demo" / "SKILL.md").read_text(),
             "LOCAL VERSION")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_convert_parity_with_local_convert(self):
         """Regression (BUG-020): ``download --target-framework`` must produce
         the SAME file set as a local ``convert`` -- same persona routing for
         file-per-agent targets (folded into the shared AGENTS.md, no
         per-agent file spawned) and no invented target default templates."""
-        from ms_agent.agent_hub._commands import cmd_convert
+        from poly_core.agenthub._commands import cmd_convert
         src = Path(self.tmp.name) / "src"
         src.mkdir()
         for rel, content in _DownloadStub.STORE.items():
@@ -1289,7 +1289,7 @@ class TestDownload(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_with_name_creates_agent(self):
         """Download with --name should write files for that local agent."""
         rc = cmd_download(
@@ -1300,7 +1300,7 @@ class TestDownload(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue((self.out / "SOUL.md").is_file())
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_filters_by_allowlist(self):
         """Files not matching the allowlist patterns should be skipped."""
         orig_store = _DownloadStub.STORE.copy()
@@ -1323,7 +1323,7 @@ class TestDownload(unittest.TestCase):
         finally:
             _DownloadStub.STORE = orig_store
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_repo_with_slash(self):
         """--repo with '/' uses the specified group instead of username."""
         rc = cmd_download(
@@ -1334,7 +1334,7 @@ class TestDownload(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue((self.out / "SOUL.md").is_file())
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _QwenpawAllStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _QwenpawAllStub)
     def test_download_convert_all_root_to_root(self):
         """qwenpaw -> openclaw with --name all: per-agent convert + re-prefix."""
         rc = cmd_download(
@@ -1353,7 +1353,7 @@ class TestDownload(unittest.TestCase):
         self.assertFalse((self.out / "README.md").exists())
         self.assertFalse((self.out / "workspace" / "README.md").exists())
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _QwenpawAllStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _QwenpawAllStub)
     def test_download_convert_all_cross_layout_rejected(self):
         """qwenpaw -> qoder with --name all is cross-layout: must be rejected."""
         rc = cmd_download(
@@ -1363,7 +1363,7 @@ class TestDownload(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _QwenpawAllStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _QwenpawAllStub)
     def test_download_all_same_framework_keeps_prefixed_paths(self):
         """qwenpaw -> qwenpaw with --name all: no convert, agent prefixes kept."""
         rc = cmd_download(
@@ -1380,7 +1380,7 @@ class TestDownload(unittest.TestCase):
 
     # ---- named-agent download from an all-layout repo (bug regression) ----
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _HermesAllStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _HermesAllStub)
     def test_download_named_agent_from_all_repo_takes_only_its_files(self):
         """-n coder must take ONLY profiles/coder/** (prefix stripped) --
         never default's bare files."""
@@ -1405,7 +1405,7 @@ class TestDownload(unittest.TestCase):
         self.assertFalse((coder / "skills" / "daily-ai-news").exists())
         self.assertFalse((coder / "optional-skills").exists())
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _HermesAllStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _HermesAllStub)
     def test_download_default_from_all_repo_excludes_named_agents(self):
         """Default download from an all repo: bare files only, no profiles/."""
         rc = cmd_download(
@@ -1418,7 +1418,7 @@ class TestDownload(unittest.TestCase):
         self.assertTrue((self.out / "memories" / "2026-07-20.md").is_file())
         self.assertFalse((self.out / "profiles").exists())
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _HermesAllStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _HermesAllStub)
     def test_download_missing_agent_from_all_repo_fails(self):
         """An all repo without the requested agent must error, not silently
         fill the agent with default's content."""
@@ -1430,7 +1430,7 @@ class TestDownload(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse((self.out / "profiles" / "writer").exists())
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _QwenpawAllStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _QwenpawAllStub)
     def test_download_named_agent_from_qwenpaw_all_repo(self):
         """Same family bug on qwenpaw: -n bot-a takes only bot-a/**."""
         rc = cmd_download(
@@ -1448,7 +1448,7 @@ class TestDownload(unittest.TestCase):
             "no nested workspaces dir expected")
         self.assertNotEqual((ws / "AGENTS.md").read_text(), "# default agents")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _DownloadStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _DownloadStub)
     def test_download_single_agent_repo_with_name_keeps_legacy_behavior(self):
         """A legacy bare (single-agent) repo downloaded with -n <name> still
         writes the bare files into that agent's directory."""
@@ -1507,12 +1507,12 @@ class TestConvert(unittest.TestCase):
         )
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._sync.cache_dir")
+    @mock.patch("poly_core.agenthub._sync.cache_dir")
     def test_convert_twice_is_idempotent(self, mock_sync_cache):
         """Regression (BUG-027): re-running convert into the same out-dir
         must neither duplicate the '## Imported from' overflow block nor
         wipe the previously migrated user content down to zero."""
-        from ms_agent.agent_hub._defaults import get_defaults
+        from poly_core.agenthub._defaults import get_defaults
         cache = Path(self.tmp.name) / "cache"
         cache.mkdir(exist_ok=True)
         mock_sync_cache.return_value = cache
@@ -1553,7 +1553,7 @@ class TestFrameworkUploadCoverage(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def _upload(self, framework, files):
         root = Path(self.tmp.name) / framework
         ws = build_spec(framework, "default", str(root)).workspace_root
@@ -1618,7 +1618,7 @@ class TestUploadSanitization(unittest.TestCase):
             fp.write_text(content)
         return root
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_scrubs_hermes_config_secrets(self):
         """config.yaml api_key + mcp_servers.*.env values are blanked on push;
         structure / non-secret content survives."""
@@ -1651,7 +1651,7 @@ class TestUploadSanitization(unittest.TestCase):
         self.assertIn("mcp_servers:", pushed)
         self.assertIn("api_key:", pushed)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_scrubs_qwenpaw_agent_json_secrets(self):
         """agent.json channel secrets + MCP env are blanked on push, while local
         identity (id / workspace_dir) is kept (rebound only on download)."""
@@ -1693,7 +1693,7 @@ class TestUploadSanitization(unittest.TestCase):
         # Local identity is NOT rebound/stripped on upload (kept as-is).
         self.assertEqual(pushed["id"], "default")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_scrubs_ms_agent_mcp_json_secrets(self):
         """ms-agent mcp.json server ``env`` blocks are blanked on push; the
         non-secret server definition (command / args) survives.
@@ -1733,7 +1733,7 @@ class TestUploadSanitization(unittest.TestCase):
         self.assertEqual(server["args"], ["--port", "8080"])
         self.assertEqual(server["env"]["FETCH_TOKEN"], "")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_scrubs_ms_agent_settings_json_secrets(self):
         """ms-agent settings.json secret keys + mcpServers env are blanked on
         push; non-secret values survive."""
@@ -1824,7 +1824,7 @@ class TestUploadSanitization(unittest.TestCase):
                 "```\n"),
         }
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _StubClient)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _StubClient)
     def test_upload_scrubs_skill_tree_and_persona(self):
         root = self._write_ws("ms-agent", self._skill_tree_files())
         buf = io.StringIO()
@@ -1899,7 +1899,7 @@ class TestFrameworkDownloadCoverage(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _OpenclawStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _OpenclawStub)
     def test_download_openclaw_writes_content(self):
         rc = cmd_download(
             framework="openclaw", repo="oc", local_dir=str(self.out),
@@ -1909,7 +1909,7 @@ class TestFrameworkDownloadCoverage(unittest.TestCase):
         self.assertEqual((self.out / "workspace" / "SOUL.md").read_text(), "# Soul\noc identity\n")
         self.assertEqual((self.out / "workspace" / "USER.md").read_text(), "# User\noc user\n")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _HermesStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _HermesStub)
     def test_download_hermes_writes_content(self):
         rc = cmd_download(
             framework="hermes", repo="hm", local_dir=str(self.out),
@@ -1920,7 +1920,7 @@ class TestFrameworkDownloadCoverage(unittest.TestCase):
         self.assertEqual(
             (self.out / "memories" / "USER.md").read_text(), "# User\nhermes user\n")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _MsAgentStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _MsAgentStub)
     def test_download_ms_agent_writes_content(self):
         rc = cmd_download(
             framework="ms-agent", repo="msa", local_dir=str(self.out),
@@ -1930,7 +1930,7 @@ class TestFrameworkDownloadCoverage(unittest.TestCase):
         self.assertEqual((self.out / "SOUL.md").read_text(), "# Soul\nms persona\n")
         self.assertEqual((self.out / "PROFILE.md").read_text(), "# Profile\nms profile\n")
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _MsAgentStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _MsAgentStub)
     def test_download_backs_up_existing_files(self):
         """Download overwrites in place, so it must leave a restore point first
         -- the same safety net convert / restore / watch --pull provide. The
@@ -1938,7 +1938,7 @@ class TestFrameworkDownloadCoverage(unittest.TestCase):
         shared ``{fw}_{name}_...`` convention so ``backups -f <fw>`` finds it.
         """
         import zipfile
-        from ms_agent.agent_hub._cache import cache_dir
+        from poly_core.agenthub._cache import cache_dir
         self.out.mkdir(parents=True)
         (self.out / "SOUL.md").write_text("# Soul\nLOCAL-EDIT-KEEPME\n")
         before = set(cache_dir().glob("ms-agent_*.zip"))
@@ -1962,12 +1962,12 @@ class TestFrameworkDownloadCoverage(unittest.TestCase):
         finally:
             zip_path.unlink(missing_ok=True)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _MsAgentStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _MsAgentStub)
     def test_download_into_empty_dir_skips_backup(self):
         """Nothing on disk means nothing to lose: a first-time download must not
         litter the cache with an empty restore point.
         """
-        from ms_agent.agent_hub._cache import cache_dir
+        from poly_core.agenthub._cache import cache_dir
         before = set(cache_dir().glob("ms-agent_*.zip"))
         rc = cmd_download(
             framework="ms-agent", repo="msa", local_dir=str(self.out),
@@ -2014,7 +2014,7 @@ class TestListCmd(unittest.TestCase):
         rc = cmd_list(endpoint=None, token=None)
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _ListStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _ListStub)
     def test_list_passes_owner_and_pagination(self):
         rc = cmd_list(
             owner="alice", page_number=3, page_size=25,
@@ -2027,7 +2027,7 @@ class TestListCmd(unittest.TestCase):
             {"owner": "alice", "page_number": 3, "page_size": 25},
         )
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi", _ListStub)
+    @mock.patch("poly_core.agenthub._commands.AgentApi", _ListStub)
     def test_list_defaults_pagination(self):
         rc = cmd_list(endpoint="http://s", token="tok")
         self.assertEqual(rc, 0)
@@ -2036,7 +2036,7 @@ class TestListCmd(unittest.TestCase):
             {"owner": None, "page_number": 1, "page_size": 10},
         )
 
-    @mock.patch("ms_agent.agent_hub._commands.AgentApi")
+    @mock.patch("poly_core.agenthub._commands.AgentApi")
     def test_list_empty_result(self, mock_api):
         inst = mock_api.return_value
         inst.list_agents.return_value = {"items": [], "total_count": 0}
@@ -2050,14 +2050,14 @@ class TestListCmd(unittest.TestCase):
 
 
 class TestStopCmd(unittest.TestCase):
-    @mock.patch("ms_agent.agent_hub._watcher.stop_daemon")
+    @mock.patch("poly_core.agenthub._watcher.stop_daemon")
     def test_stop_reports_stopped(self, mock_stop):
         mock_stop.return_value = True
         rc = cmd_stop()
         self.assertEqual(rc, 0)
         mock_stop.assert_called_once()
 
-    @mock.patch("ms_agent.agent_hub._watcher.stop_daemon")
+    @mock.patch("poly_core.agenthub._watcher.stop_daemon")
     def test_stop_reports_none_running(self, mock_stop):
         mock_stop.return_value = False
         rc = cmd_stop()
@@ -2088,7 +2088,7 @@ class TestWatchCmdEntry(unittest.TestCase):
                        endpoint="http://s", token="tok", username=None)
         self.assertEqual(rc, 1)
 
-    @mock.patch("ms_agent.agent_hub._watcher.stop_daemon")
+    @mock.patch("poly_core.agenthub._watcher.stop_daemon")
     def test_watch_individual_on_shared_framework_rejected(self, mock_stop):
         # qoder shares files across sub-agents; a named individual watch is
         # rejected (--pull / -n path) before any daemon is launched.

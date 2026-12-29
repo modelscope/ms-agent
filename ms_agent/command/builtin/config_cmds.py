@@ -1072,8 +1072,8 @@ def _mask_config_secrets(node) -> None:
     replaced in place and the rest of the value stays. Upload scrubbing still
     blanks the whole bag; this is display only.
     """
-    from ms_agent.agent_hub._secrets import redact_text
-    from ms_agent.agent_hub._workspace import SECRET_BAG_KEYS, is_secret_key
+    from ms_agent.utils.secret_redaction import redact_text
+    from ms_agent.utils.secret_redaction import SECRET_BAG_KEYS, is_secret_key
     from ms_agent.command.usage import contains_secret
 
     if isinstance(node, dict):
