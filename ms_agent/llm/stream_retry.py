@@ -58,7 +58,14 @@ def retry_on_first_chunk(result: Any, repair: Callable[[BaseException],
                 yield from replacement
             return
         # Past this point the caller has seen output; a failure now is real.
-        yield first
+        try:
+            yield first
+        except GeneratorExit:
+            # Delegation has not started, so close the source explicitly.
+            close = getattr(source, 'close', None)
+            if callable(close):
+                close()
+            raise
         yield from source
 
     return _guarded()
