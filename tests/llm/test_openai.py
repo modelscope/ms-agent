@@ -71,6 +71,15 @@ class OpenaiLLM(unittest.TestCase):
             })
     ]
 
+    def test_client_timeouts(self):
+        config = OmegaConf.create({
+            'llm': {'model': 'test', 'timeout': 45, 'connect_timeout': 3}
+        })
+        llm = OpenAI(config, api_key='test', base_url='https://example.test/v1')
+        self.addCleanup(llm.client.close)
+        self.assertEqual(llm.client.timeout.read, 45)
+        self.assertEqual(llm.client.timeout.connect, 3)
+
     @unittest.skipUnless(test_level() >= 0, 'skip test in current test level')
     def test_call_no_stream(self):
         llm = OpenAI(self.conf)
