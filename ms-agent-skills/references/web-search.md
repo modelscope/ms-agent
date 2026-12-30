@@ -33,6 +33,9 @@ search engines and optional full-page content fetching.
 | `exa` | — | General web, semantic search | `EXA_API_KEY` or `EXA_API_KEYS` (comma-separated key pool) |
 | `serpapi` | `serp`, `google`, `bing`, `baidu` | Google/Bing/Baidu results via SerpAPI | `SERPAPI_API_KEY` |
 | `tavily` | — | AI-oriented web search | `TAVILY_API_KEY` |
+| `webrouter` | — | General web search with provider fallback | No. Requires Python 3.11+ and `pip install 'ms-agent[webrouter]'` |
+
+The WebRouter engine starts keylessly and may send a query to multiple providers while trying to find results. It ignores ambient provider credentials.
 
 ### Examples
 

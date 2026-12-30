@@ -1764,10 +1764,12 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], marker = "extra == 'webui'", specifier = ">=0.50.2" },
     { name = "watchfiles", marker = "extra == 'all'", specifier = ">=1.2.0" },
     { name = "watchfiles", marker = "extra == 'webui'", specifier = ">=1.2.0" },
+    { name = "webrouter", marker = "python_full_version >= '3.11' and extra == 'all'", specifier = ">=0.17" },
+    { name = "webrouter", marker = "python_full_version >= '3.11' and extra == 'webrouter'", specifier = ">=0.17" },
     { name = "websocket-client", marker = "extra == 'all'" },
     { name = "websocket-client", marker = "extra == 'code'" },
 ]
-provides-extras = ["research", "code", "acp", "a2a", "retrieval", "cinema", "docs", "webui", "all"]
+provides-extras = ["research", "code", "acp", "a2a", "retrieval", "cinema", "docs", "webui", "webrouter", "all"]
 
 [[package]]
 name = "ms-agent-webui-backend"

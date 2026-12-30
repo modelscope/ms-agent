@@ -22,6 +22,7 @@ from the page either. So the settings page describes exactly what it manages.
 """
 from __future__ import annotations
 
+from importlib.util import find_spec
 from pathlib import Path
 
 from app.backends.ms_agent.common import home
@@ -31,9 +32,10 @@ from app.schemas.search import SearchProvider, SearchSettings, SearchSettingsUpd
 
 # id -> (display label, config field for its key)
 # Field names mirror WebSearchTool.__init__'s config lookup; `None` = the engine
-# takes no credential.
+# has no credential field in these settings.
 _PROVIDER_META: dict[str, tuple[str, str | None]] = {
     "tavily": ("Tavily Search", "tavily_api_key"),
+    "webrouter": ("WebRouter", None),
     "exa": ("Exa Search", "exa_api_key"),
     "serpapi": ("SerpAPI", "serpapi_api_key"),
     # Public arXiv API — the SDK builds ArxivSearch() with no arguments.
@@ -43,8 +45,8 @@ _PROVIDER_META: dict[str, tuple[str, str | None]] = {
 # Engines that answer without credentials. Tavily serves a keyless tier (SDK:
 # tavily/search.py KEYLESS_HEADER) on a small sliding hourly quota, which is
 # what lets a fresh install search before anything is configured; arxiv needs no
-# credential at all. Everything else genuinely cannot run unconfigured.
-_KEYLESS_CAPABLE = frozenset({"tavily", "arxiv"})
+# credential at all. WebRouter can use its keyless provider chain.
+_KEYLESS_CAPABLE = frozenset({"tavily", "arxiv", "webrouter"})
 
 
 def _supports_keyless(provider: str) -> bool:
@@ -66,6 +68,8 @@ def _supported_ids() -> list[str]:
         # Import failures must not take the settings page down; fall back to the
         # set this adapter was written against.
         ids = list(_FALLBACK_ORDER)
+    if 'webrouter' in ids and find_spec('web_router') is None:
+        ids.remove('webrouter')
     known = [i for i in _FALLBACK_ORDER if i in ids]
     extra = sorted(i for i in ids if i not in _FALLBACK_ORDER)
     return known + extra
