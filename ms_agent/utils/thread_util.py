@@ -11,9 +11,23 @@ from ms_agent.utils.logger import get_logger
 
 logger = get_logger()
 
-DEFAULT_MAX_WORKERS = int(
-    os.getenv('DEFAULT_MAX_WORKERS', min(8,
-                                         os.cpu_count() + 4)))
+def _default_max_workers() -> int:
+    fallback = min(8, (os.cpu_count() or 1) + 4)
+    setting = os.getenv('DEFAULT_MAX_WORKERS')
+    if setting is None:
+        return fallback
+    try:
+        workers = int(setting)
+        if workers > 0:
+            return workers
+    except ValueError:
+        pass
+    logger.warning('DEFAULT_MAX_WORKERS must be a positive integer; using %d.',
+                   fallback)
+    return fallback
+
+
+DEFAULT_MAX_WORKERS = _default_max_workers()
 
 
 def thread_executor(max_workers: int = DEFAULT_MAX_WORKERS,
