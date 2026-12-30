@@ -38,8 +38,31 @@ def test_rejects_cycles_when_a_root_exists(build_workflow, draft_next):
         })
 
 
+@pytest.mark.parametrize('has_root, error', [(True, 'cycle'),
+                                             (False, 'No root task found')])
+def test_self_loop_error_depends_on_root(build_workflow, has_root, error):
+    tasks = {'review': {'next': 'review'}}
+    if has_root:
+        tasks['draft'] = {'next': 'review'}
+
+    with pytest.raises(ValueError, match=error):
+        build_workflow(tasks)
+
+
 @pytest.mark.asyncio
 async def test_acyclic_workflow_returns_terminal_output(build_workflow):
     workflow = build_workflow({'draft': {'next': 'publish'}, 'publish': {}})
 
     assert await workflow.run('draft content') == {'publish': 'draft content'}
+
+
+@pytest.mark.asyncio
+async def test_diamond_joins_both_branches(build_workflow):
+    workflow = build_workflow({
+        'draft': {'next': ['review', 'edit']},
+        'review': {'next': 'publish'},
+        'edit': {'next': 'publish'},
+        'publish': {},
+    })
+
+    assert await workflow.run('draft') == {'publish': ['draft', 'draft']}
