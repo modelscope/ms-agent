@@ -13,8 +13,9 @@ from enum import Enum
 from typing import Callable
 
 from ms_agent.utils import get_logger
-from ms_agent.utils.llm_utils import (exception_summary, raise_if_cancelled,
-                                      request_cancellation, wait_before_retry)
+from ms_agent.utils.llm_utils import (exception_summary, is_insufficient_quota,
+                                      raise_if_cancelled, request_cancellation,
+                                      wait_before_retry)
 
 logger = get_logger()
 
@@ -31,6 +32,8 @@ def classify_error(error: Exception) -> ErrorCategory:
     error_str = str(error).lower()
     status_code = getattr(error, 'status_code', None)
 
+    if is_insufficient_quota(error):
+        return ErrorCategory.QUOTA
     if status_code == 429 or 'rate limit' in error_str or 'too many requests' \
             in error_str:
         return ErrorCategory.TRANSIENT
