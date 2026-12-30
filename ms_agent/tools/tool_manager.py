@@ -687,7 +687,13 @@ class ToolManager:
                     try:
                         tool_args = json.loads(tool_args)
                     except Exception:  # noqa
-                        return f'The input {tool_args} is not a valid JSON, fix your arguments and try again'
+                        return {
+                            'result':
+                            (f'The input {tool_args} is not a valid JSON, '
+                             'fix your arguments and try again'),
+                            'is_error':
+                            True,
+                        }
                 resolved_name, resolution_note = self._resolve_tool_name(
                     tool_name)
                 if resolved_name is None:
