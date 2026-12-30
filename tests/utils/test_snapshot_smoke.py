@@ -57,6 +57,18 @@ class TestTakeSnapshot(unittest.TestCase):
             self.assertIsInstance(h, str)
             self.assertGreater(len(h), 0)
 
+    def test_unicode_subject_round_trips(self):
+        subject = 'snapshot \u4f60\u597d \U0001f680'
+        with tempfile.TemporaryDirectory() as td:
+            _write(os.path.join(td, 'f.txt'), 'x')
+            commit = take_snapshot(td, subject, message_count=3)
+            self.assertIsNotNone(commit)
+            snapshots = list_snapshots(td)
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual(snapshots[0]['hash'], commit)
+            self.assertEqual(snapshots[0]['message'], subject)
+            self.assertEqual(snapshots[0]['message_count'], 3)
+
     def test_no_change_after_snapshot_returns_none(self):
         """Second snapshot with no changes → None."""
         with tempfile.TemporaryDirectory() as td:
