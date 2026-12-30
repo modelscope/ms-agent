@@ -99,7 +99,7 @@ def get_logger(log_file: Optional[str] = None,
 
     # File handler only when opt-in (see _resolve_log_file); console otherwise.
     if log_file:
-        handlers.append(logging.FileHandler(log_file, file_mode))
+        handlers.append(logging.FileHandler(log_file, file_mode, encoding='utf-8'))
 
     for handler in handlers:
         handler.setFormatter(logger_format)
@@ -147,7 +147,7 @@ def add_file_handler_if_needed(logger, log_file, file_mode, log_level):
         # File logging is opt-in; no CWD default.
         if log_file is None:
             return
-        file_handler = logging.FileHandler(log_file, file_mode)
+        file_handler = logging.FileHandler(log_file, file_mode, encoding='utf-8')
         file_handler.setFormatter(logger_format)
         file_handler.setLevel(log_level)
         logger.addHandler(file_handler)
