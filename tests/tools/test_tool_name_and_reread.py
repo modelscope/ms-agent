@@ -74,6 +74,49 @@ def test_unknown_name_reports_candidates_not_a_traceback():
 
 
 @pytest.mark.asyncio
+async def test_malformed_tool_arguments_are_errors(tmp_path, monkeypatch):
+    """Malformed JSON must report an error without invoking the tool."""
+    from unittest.mock import AsyncMock
+
+    from ms_agent.llm.utils import ToolResult
+    from ms_agent.tools.filesystem_tool import FileSystemTool
+
+    (tmp_path / 'rules.md').write_text('v1 rules\n', encoding='utf-8')
+    manager = ToolManager(_fs_config(tmp_path), mcp_config={})
+
+    async def call(arguments, name='file_system---read_file'):
+        raw = await manager.single_call_tool(
+            dict(tool_name=name, arguments=arguments))
+        return ToolResult.from_raw(raw)
+
+    try:
+        await manager.connect()
+        fs = next(tool for tool in manager.extra_tools
+                  if isinstance(tool, FileSystemTool))
+        spy = AsyncMock(wraps=fs.call_tool)
+        monkeypatch.setattr(fs, 'call_tool', spy)
+        for arguments, invalid in (('{', '{'), (json.dumps('{'), '{'),
+                                   ('"unterminated', '"unterminated')):
+            result = await call(arguments)
+            assert result.is_error
+            assert result.text == (
+                f'The input {invalid} is not a valid JSON, '
+                'fix your arguments and try again')
+        spy.assert_not_called()
+
+        result = await call('{"path": "rules.md"}')
+        spy.assert_awaited_once()
+        assert not result.is_error
+        assert 'v1 rules' in json.loads(result.text)['rules.md']
+
+        missing = await call('{}', 'missing')
+        assert missing.is_error
+        assert 'Tool "missing" is not available.' in missing.text
+    finally:
+        await manager.cleanup()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('override, expected', [(None, True), (False, False)])
 async def test_read_image_respects_catalog_and_explicit_switch(
         tmp_path, monkeypatch, override, expected):
