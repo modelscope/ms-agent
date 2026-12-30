@@ -30,21 +30,12 @@ logger = get_logger()
 httpx = httpx_for_sdk(openai)
 
 
-class _DashScopeResponsesTransport(httpx.HTTPTransport):
-    """Rewrite /v1/responses -> /v1/chat/completions for DashScope proxy.
-
-    DashScope serves the OpenAI Responses protocol on the chat/completions
-    path rather than the standard /v1/responses path.  This transport
-    transparently rewrites the SDK's outgoing request so that
-    ``client.responses.create()`` hits the correct DashScope endpoint.
-    """
-
-    def handle_request(self, request):
-        if b'/v1/responses' in request.url.raw_path:
-            new_path = request.url.raw_path.replace(b'/v1/responses',
-                                                    b'/v1/chat/completions')
-            request.url = request.url.copy_with(raw_path=new_path)
-        return super().handle_request(request)
+def _rewrite_dashscope_responses_path(request):
+    """Send DashScope Responses requests to its chat/completions endpoint."""
+    if b'/v1/responses' in request.url.raw_path:
+        new_path = request.url.raw_path.replace(b'/v1/responses',
+                                                b'/v1/chat/completions')
+        request.url = request.url.copy_with(raw_path=new_path)
 
 
 class OpenAI(LLM):
@@ -103,10 +94,12 @@ class OpenAI(LLM):
         # config.llm.timeout / config.llm.connect_timeout.
         _read_timeout = getattr(config.llm, 'timeout', None) or 300.0
         _connect_timeout = getattr(config.llm, 'connect_timeout', None) or 20.0
+        # The SDK exports the Timeout type for its own HTTP backend (httpx in
+        # OpenAI 2.x, httpx2 in 3.x). Do not pass a timeout from a different one.
         self.client = openai.OpenAI(
             api_key=api_key,
             base_url=base_url,
-            timeout=httpx.Timeout(
+            timeout=openai.Timeout(
                 float(_read_timeout), connect=float(_connect_timeout)),
         )
         self.base_url = base_url or ''
@@ -141,9 +134,20 @@ class OpenAI(LLM):
             self._is_dashscope = bool(base_url
                                       and 'dashscope' in base_url.lower())
             if self._is_dashscope:
-                http_client = httpx.Client(
-                    transport=_DashScopeResponsesTransport(),
-                    timeout=httpx.Timeout(300.0, connect=60.0),
+                # Match the SDK's HTTP backend, preserving the explicit
+                # transport (which, unlike an implicit transport, does not
+                # inherit proxies from the environment).
+                timeout = openai.Timeout(300.0, connect=60.0)
+                if isinstance(timeout, httpx.Timeout):
+                    http_backend = httpx
+                else:
+                    import httpx2 as http_backend
+                http_client = http_backend.Client(
+                    transport=http_backend.HTTPTransport(),
+                    event_hooks={
+                        'request': [_rewrite_dashscope_responses_path]
+                    },
+                    timeout=timeout,
                 )
                 self._responses_client = openai.OpenAI(
                     api_key=api_key,
