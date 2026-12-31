@@ -163,6 +163,55 @@ def test_bad_provider_responses_are_not_silent_negatives(invalid):
     assert 'do-not-log' not in str(exc.value)
 
 
+@pytest.mark.parametrize('protocol',
+                         ['systemone', 'openai_decisions', 'gemini_decisions'])
+@pytest.mark.parametrize('field', ['probability', 'score'])
+def test_large_integer_in_decision_batch_isolated(protocol, field):
+    from ms_agent.decision.batch import DecisionBatchRunner
+
+    async def run():
+        calls = 0
+
+        def handler(req):
+            nonlocal calls
+            calls += 1
+            payload = fixture(protocol)
+            if calls == 1:
+                if protocol == 'openai_decisions':
+                    if field == 'probability':
+                        payload['answers'][1]['probability'] = 10**400
+                    else:
+                        payload['answers'][2]['score'] = 10**400
+                elif field == 'probability':
+                    payload['answers']['done']['noul'] = 10**400
+                else:
+                    payload['answers']['quality']['score'] = 10**400
+            return httpx.Response(200, json=payload)
+
+        client = DecisionHTTPClient(
+            base_url='https://example.test/v1',
+            api_key='dummy-test',
+            model='test',
+            protocol=protocol,
+            transport=httpx.MockTransport(handler))
+        try:
+            runner = DecisionBatchRunner(client, concurrency=1)
+            results, usage = await runner.run_requests([REQUEST, REQUEST])
+            assert results[0] == {
+                'status': 'unprocessed',
+                'reason': 'decision_unavailable'
+            }
+            assert results[1]['status'] == 'processed'
+            assert results[1]['answers']['quality']['score'] == .75
+            assert usage['requests'] == 2
+            assert usage['completed_requests'] == 1
+            assert usage['unprocessed'] == 1
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize('body', [
     '{"answers":{"q":{"type":"noul","noul":NaN}}}',
     '{"answers":{"q":{"type":"noul","noul":2}}}',

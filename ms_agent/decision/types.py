@@ -95,8 +95,10 @@ class DecisionRequest:
 
 
 def _prob(value: Any) -> float:
+    # Bounds must be checked before math.isfinite, which converts integers to
+    # float and can raise OverflowError on a malformed provider response.
     if (isinstance(value, bool) or not isinstance(value, (int, float))
-            or not math.isfinite(value) or not 0 <= value <= 1):
+            or not 0 <= value <= 1 or not math.isfinite(value)):
         raise DecisionError('Invalid decision probability')
     return float(value)
 
@@ -168,8 +170,8 @@ class DecisionResponse:
                     tolerance = 0.005 * sum(range(len(values))) + 0.01
                     if (isinstance(score, bool)
                             or not isinstance(score, (int, float))
-                            or not math.isfinite(score)
                             or not 0 <= score <= len(values) - 1
+                            or not math.isfinite(score)
                             or abs(score - mean) > tolerance):
                         raise DecisionError('Invalid decision score')
             usage = raw.get('usage', {})
