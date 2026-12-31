@@ -97,3 +97,37 @@ def test_real_shell_and_background_use_selected_python(tmp_path, monkeypatch):
     asyncio.run(run())
     assert sys.prefix != expected
     assert os.environ.get('PATH') == parent_path
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX command quoting')
+def test_repeated_shell_call_spills_distinct_stream_partitions(tmp_path):
+    async def run():
+        tool = LocalCodeExecutionTool(config(
+            tmp_path, include=['shell_executor'], shell={'max_output_kb': 1}))
+        await tool.connect()
+        try:
+            combined = shlex.quote(
+                "import sys; sys.stdout.write('a'*600 + 'b'*600)")
+            split = shlex.quote(
+                "import sys; sys.stdout.write('a'*600); sys.stderr.write('b'*600)")
+            first = json.loads(await tool.shell_executor(
+                'python -c ' + combined, call_id='history'))
+            assert first['success'] and first['truncated']
+            first_path = tmp_path / first['artifact_path']
+            original = first_path.read_bytes()
+            second = json.loads(await tool.shell_executor(
+                'python -c ' + split, call_id='history'))
+            assert second['success'] and second['truncated']
+            second_path = tmp_path / second['artifact_path']
+            assert first_path != second_path
+            assert first_path.read_bytes() == original
+            assert second_path.read_text() == (
+                '=== STDOUT ===\n' + 'a' * 600 + '\n\n=== STDERR ===\n' +
+                'b' * 600 + '\n')
+            replayed = json.loads(await tool.shell_executor(
+                'python -c ' + split, call_id='history'))
+            assert replayed['artifact_path'] == second['artifact_path']
+        finally:
+            await tool.cleanup()
+
+    asyncio.run(run())

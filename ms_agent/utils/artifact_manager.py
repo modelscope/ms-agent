@@ -127,7 +127,10 @@ class ArtifactManager:
         out_dir = self._artifact_root / rel_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         body = f'=== STDOUT ===\n{stdout}\n\n=== STDERR ===\n{stderr}\n'
-        digest = hashlib.sha256(enc).hexdigest()[:16]
+        # Include stream boundaries: identical concatenations can have
+        # different stdout/stderr partitions and thus different artifacts.
+        body_bytes = body.encode('utf-8', errors='replace')
+        digest = hashlib.sha256(body_bytes).hexdigest()[:16]
         fname = f'combined-{digest}.txt'
         fpath = out_dir / fname
         fpath.write_text(body, encoding='utf-8', errors='replace')
