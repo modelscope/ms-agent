@@ -30,13 +30,41 @@ class SkillSource:
 _MODELSCOPE_URI_RE = re.compile(
     r'^modelscope://(?P<repo>[^@#]+)(?:@(?P<rev>[^#]+))?(?:#(?P<sub>.+))?$')
 
+# Skill pages are served from these hosts; the Skill repo is the first two
+# path segments after ``/skills/``.
 _MODELSCOPE_SKILL_URL_RE = re.compile(
-    r'^https?://(?:www\.)?modelscope\.(?:cn|ai)/skills/'
-    r'(?P<repo>[^/]+/[^/]+)(?:/.*)?$')
+    r'^https?://(?:www\.)?(?P<host>modelscope\.(?:cn|ai))/skills(?P<path>/.*)?$'
+)
 
+# A Skill repo identifier as accepted by the hub.
 _OWNER_REPO_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 
 _AT_PREFIX_RE = re.compile(r'^@(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$')
+
+
+def _skill_url_repo_id(raw: str) -> Optional[str]:
+    """Return the Skill repo id addressed by a ModelScope Skill page URL.
+
+    The repo id is ``owner/repo``; the trailing route (``/files``,
+    ``/tree/<rev>``, ...), the query string and the fragment describe the web
+    page, not the repository, so they are ignored. The two segments after
+    ``/skills/`` are read as written, so an address with an empty segment,
+    such as ``/skills//owner/repo/files``, is not mistaken for the repo
+    ``repo/files``. Returns ``None`` when *raw* is not a Skill page URL or
+    does not carry a well-formed repo id.
+    """
+    m = _MODELSCOPE_SKILL_URL_RE.match(raw)
+    if not m:
+        return None
+    # Cut the query string and the fragment first; ``urlsplit`` cannot be used
+    # here because it reads a leading ``//`` as a network location and would
+    # turn ``//owner/repo`` into ``/repo``.
+    path = (m.group('path') or '/').split('#', 1)[0].split('?', 1)[0]
+    segments = path[1:].split('/', 2)[:2]
+    if len(segments) < 2:
+        return None
+    repo_id = '/'.join(segments)
+    return repo_id if _OWNER_REPO_RE.match(repo_id) else None
 
 
 def _looks_like_path(raw: str) -> bool:
@@ -72,11 +100,11 @@ def parse_skill_source(raw: str) -> SkillSource:
             subdir=m.group('sub'),
         )
 
-    m = _MODELSCOPE_SKILL_URL_RE.match(raw)
-    if m:
+    repo_id = _skill_url_repo_id(raw)
+    if repo_id:
         return SkillSource(
             type=SkillSourceType.MODELSCOPE,
-            repo_id=m.group('repo'),
+            repo_id=repo_id,
         )
 
     m = _AT_PREFIX_RE.match(raw)

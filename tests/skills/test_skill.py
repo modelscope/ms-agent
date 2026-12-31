@@ -114,11 +114,56 @@ class TestSkillSource(unittest.TestCase):
         self.assertEqual(src.type.value, "modelscope")
         self.assertEqual(src.repo_id, "BaiduDrive/baidu-drive")
 
+    def test_modelscope_skill_url_drops_query_and_fragment(self):
+        from ms_agent.skill.sources import parse_skill_source
+        cases = [
+            "https://modelscope.cn/skills/BaiduDrive/baidu-drive?",
+            "https://modelscope.cn/skills/BaiduDrive/baidu-drive?utm_source=share",
+            "https://www.modelscope.cn/skills/BaiduDrive/baidu-drive/files?tab=files",
+            "https://modelscope.cn/skills/BaiduDrive/baidu-drive#readme",
+            "https://www.modelscope.cn/skills/BaiduDrive/baidu-drive/files#skills",
+            "https://modelscope.ai/skills/BaiduDrive/baidu-drive?tab=readme#top",
+        ]
+        for raw in cases:
+            with self.subTest(raw=raw):
+                src = parse_skill_source(raw)
+                self.assertEqual(src.type.value, "modelscope")
+                self.assertEqual(src.repo_id, "BaiduDrive/baidu-drive")
+                self.assertIsNone(src.revision)
+                self.assertIsNone(src.subdir)
+
+    def test_modelscope_skill_url_rejects_invalid_owner_or_repo(self):
+        from ms_agent.skill.sources import parse_skill_source
+        for raw in (
+                "https://modelscope.cn/skills//baidu-drive",
+                "https://modelscope.cn/skills/BaiduDrive/?q=1",
+        ):
+            with self.subTest(raw=raw):
+                src = parse_skill_source(raw)
+                self.assertEqual(src.type.value, "git")
+                self.assertEqual(src.url, raw)
+
     def test_at_prefix_shorthand(self):
         from ms_agent.skill.sources import parse_skill_source
         src = parse_skill_source("@MiniMax-AI/minimax-pdf")
         self.assertEqual(src.type.value, "modelscope")
         self.assertEqual(src.repo_id, "MiniMax-AI/minimax-pdf")
+
+    def test_modelscope_skill_url_with_empty_segment_falls_back_to_git(self):
+        from ms_agent.skill.sources import parse_skill_source
+        for raw in (
+                "https://modelscope.cn/skills//owner/repo",
+                "https://modelscope.cn/skills//owner/repo/files",
+                "https://www.modelscope.cn/skills//owner/repo/files?tab=files",
+                "https://modelscope.cn/skills/owner//files",
+                "https://modelscope.ai/skills/owner//files#readme",
+                "http://modelscope.cn/skills//",
+        ):
+            with self.subTest(raw=raw):
+                src = parse_skill_source(raw)
+                self.assertEqual(src.type.value, "git")
+                self.assertIsNone(src.repo_id)
+                self.assertEqual(src.url, raw)
 
     def test_git_url(self):
         from ms_agent.skill.sources import parse_skill_source
