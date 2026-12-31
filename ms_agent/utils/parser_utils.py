@@ -615,6 +615,13 @@ class JavaScriptImportParser(BaseImportParser):
 
         # File doesn't exist - add default extension based on current file type
         if not os.path.exists(abs_resolved):
+            # TypeScript ESM imports can name the emitted .js file.
+            if self.current_file.endswith(
+                ('.ts', '.tsx')) and resolved.endswith('.js'):
+                for ext in ('.ts', '.tsx'):
+                    if os.path.isfile(abs_resolved[:-3] + ext):
+                        return to_relative(resolved[:-3] + ext)
+
             # Check if path already has an extension (e.g., .css, .json)
             if '.' in os.path.basename(resolved):
                 # Already has extension, return as-is

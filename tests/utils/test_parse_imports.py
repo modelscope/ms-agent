@@ -263,6 +263,15 @@ class TestJavaScriptProjectFileImports(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    def test_js_specifier_resolves_typescript_source(self):
+        content = "import { Button } from './Button.js'"
+        imports = parse_imports(self.test_file, content, self.temp_dir)
+        self.assertEqual(imports[0].source_file, os.path.join('src', 'Button.tsx'))
+
+        Path(self.src_dir, 'Button.js').touch()
+        imports = parse_imports(self.test_file, content, self.temp_dir)
+        self.assertEqual(imports[0].source_file, os.path.join('src', 'Button.js'))
+
     def test_relative_import_with_extension(self):
         """Test that relative imports with extension are kept"""
         content = "import { Button } from './Button.tsx'"
