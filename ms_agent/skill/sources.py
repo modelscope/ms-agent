@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlsplit
 
 
 class SkillSourceType(Enum):
@@ -48,17 +47,23 @@ def _skill_url_repo_id(raw: str) -> Optional[str]:
 
     The repo id is ``owner/repo``; the trailing route (``/files``,
     ``/tree/<rev>``, ...), the query string and the fragment describe the web
-    page, not the repository, so they are ignored. Returns ``None`` when *raw*
-    is not a Skill page URL or does not carry a well-formed repo id.
+    page, not the repository, so they are ignored. The two segments after
+    ``/skills/`` are read as written, so an address with an empty segment,
+    such as ``/skills//owner/repo/files``, is not mistaken for the repo
+    ``repo/files``. Returns ``None`` when *raw* is not a Skill page URL or
+    does not carry a well-formed repo id.
     """
     m = _MODELSCOPE_SKILL_URL_RE.match(raw)
     if not m:
         return None
-    path = urlsplit(m.group('path') or '/').path
-    segments = [segment for segment in path.split('/') if segment]
+    # Cut the query string and the fragment first; ``urlsplit`` cannot be used
+    # here because it reads a leading ``//`` as a network location and would
+    # turn ``//owner/repo`` into ``/repo``.
+    path = (m.group('path') or '/').split('#', 1)[0].split('?', 1)[0]
+    segments = path[1:].split('/', 2)[:2]
     if len(segments) < 2:
         return None
-    repo_id = '/'.join(segments[:2])
+    repo_id = '/'.join(segments)
     return repo_id if _OWNER_REPO_RE.match(repo_id) else None
 
 

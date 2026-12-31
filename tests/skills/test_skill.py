@@ -149,6 +149,22 @@ class TestSkillSource(unittest.TestCase):
         self.assertEqual(src.type.value, "modelscope")
         self.assertEqual(src.repo_id, "MiniMax-AI/minimax-pdf")
 
+    def test_modelscope_skill_url_with_empty_segment_falls_back_to_git(self):
+        from ms_agent.skill.sources import parse_skill_source
+        for raw in (
+                "https://modelscope.cn/skills//owner/repo",
+                "https://modelscope.cn/skills//owner/repo/files",
+                "https://www.modelscope.cn/skills//owner/repo/files?tab=files",
+                "https://modelscope.cn/skills/owner//files",
+                "https://modelscope.ai/skills/owner//files#readme",
+                "http://modelscope.cn/skills//",
+        ):
+            with self.subTest(raw=raw):
+                src = parse_skill_source(raw)
+                self.assertEqual(src.type.value, "git")
+                self.assertIsNone(src.repo_id)
+                self.assertEqual(src.url, raw)
+
     def test_git_url(self):
         from ms_agent.skill.sources import parse_skill_source
         src = parse_skill_source("https://github.com/user/repo.git")
