@@ -1,0 +1,63 @@
+name: Stable wheel to OSS
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      image_digest:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Backfill an already published stable version (X.Y.Z) from PyPI and ACR'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-agent-stable-oss
+  queue: max
+
+jobs:
+  mirror:
+    if: >-
+      github.repository == 'modelscope/ms-agent' &&
+      ((github.event_name == 'push' && github.ref == format('refs/tags/v{0}', inputs.version)) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ms-agent-image
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.12.8'
+          enable-cache: false
+      - name: Verify the published artifacts and mirror the stable wheel
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          REPOSITORY_OSS_ROOT: ${{ vars.MS_AGENT_OSS_ROOT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d "$RUNNER_TEMP/ms-agent-stable.XXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          export MS_AGENT_OSS_ROOT="${REPOSITORY_OSS_ROOT:-${MS_AGENT_OSS_ROOT:-}}"
+          export DOCKER_CONFIG="$work/docker" UV_PYTHON_INSTALL_DIR="$work/python"
+          mkdir "$DOCKER_CONFIG"
+          # Use only public registry reads. Never pass PyPI or ACR write credentials.
+          for ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do
+            if [[ -z "${SSL_CERT_FILE:-}" && -f "$ca" ]]; then export SSL_CERT_FILE="$ca"; fi
+          done
+          args=(--commit "$GITHUB_SHA" --image-digest "$IMAGE_DIGEST")
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then args=(--backfill); fi
+          uv --no-config run --no-project --no-cache --managed-python --python 3.12 \
+            .dev_scripts/webui/stable_oss.py "${args[@]}" -- "$VERSION"

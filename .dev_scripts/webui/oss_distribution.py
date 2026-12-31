@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Deliver verified development wheels using private, runner-local OSS settings."""
+"""Deliver verified wheels using private, runner-local OSS settings."""
 import argparse
 import configparser
 import contextlib
@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from development_version import DEVELOPMENT
+from development_version import DEVELOPMENT, RELEASE
 import publish_webui_release as publish
 
 
@@ -234,7 +234,10 @@ class OssStore:
             file = Path(temporary) / 'record.json'
             self.download(relative, file)
             try:
-                return json.loads(file.read_text())
+                record = json.loads(file.read_text())
+                if not isinstance(record, dict):
+                    raise ValueError
+                return record
             except ValueError:
                 raise ValueError('Existing OSS delivery record is invalid') from None
 
@@ -266,18 +269,27 @@ def wheel_input(directory):
 
 def upload_wheel(store, directory):
     release, wheel, build_id = wheel_input(directory)
-    relative = f'builds/{release["version"]}/{wheel.name}'
+    return store_wheel(store, wheel, release['version'], release['sdk_commit'],
+                       release['files'][wheel.name], build_id)
+
+
+def store_wheel(store, wheel, version, commit, digest, build_id=None):
+    relative = f'builds/{version}/{wheel.name}'
     store.ensure_object(relative, wheel, public=True)
-    receipt = {'format': 1, 'version': release['version'], 'build_id': build_id,
-               'sdk_commit': release['sdk_commit'], 'wheel': wheel.name,
-               'wheel_sha256': release['files'][wheel.name], 'wheel_url': store.url(relative)}
-    store.local_record(release['version'] + '.wheel.json', receipt)
-    print('Development wheel uploaded and anonymous download verified: ' + release['version'])
+    # Preserve the original development manifest field order for byte-identical retries.
+    receipt = {'format': 1, 'version': version}
+    if build_id is not None:
+        receipt['build_id'] = build_id
+    receipt.update(sdk_commit=commit, wheel=wheel.name, wheel_sha256=digest,
+                   wheel_url=store.url(relative))
+    store.local_record(version + '.wheel.json', receipt)
+    kind = 'Development' if build_id is not None else 'Stable'
+    print(f'{kind} wheel uploaded and anonymous download verified: {version}')
     return receipt
 
 
 def complete_delivery(store, directory, image_record, image_receipt):
-    release, wheel, build_id = wheel_input(directory)
+    release, wheel, _ = wheel_input(directory)
     image = publish.image_metadata(release, image_record)
     receipt = json.loads(image_receipt.read_text())
     expected = {'version': release['version'], 'sdk_commit': release['sdk_commit'],
@@ -289,26 +301,42 @@ def complete_delivery(store, directory, image_record, image_receipt):
     # Recheck wheel access before making a matching pair discoverable.
     record = dict(upload_wheel(store, directory), image=receipt['image'],
                   image_digest=receipt['image_digest'], image_id=image['image_id'])
-    with store.locked():
-        with tempfile.TemporaryDirectory(prefix='.complete-', dir=store.state) as temporary:
-            file = Path(temporary) / 'manifest.json'
-            file.write_text(json.dumps(record, indent=2) + '\n')
-            store.ensure_object(f'builds/{release["version"]}/manifest.json', file)
-            current = store.read_json('channels/dev/latest.json')
-            if current:
-                version = DEVELOPMENT.fullmatch(str(current.get('version', '')))
-                if not version or current.get('build_id') != int(version[4]):
-                    raise ValueError('Existing latest delivery record has an invalid build identity')
-                if current['build_id'] == build_id and current != record:
-                    raise ValueError('This build ID already identifies a different completed delivery')
-            if not current or current['build_id'] < build_id:
-                store.put('channels/dev/latest.json', file, immutable=False)
-                if not store.matches('channels/dev/latest.json', sha256(file)):
-                    raise ValueError('Latest delivery verification failed')
-                current = record
-            store.local_record('latest.json', current)
-            store.local_record(release['version'] + '.json', record)
+    record_delivery(store, record)
     print('Matching development wheel/image delivery completed: ' + release['version'])
+
+
+def delivery_order(record, channel):
+    version = str(record.get('version', ''))
+    if channel == 'dev':
+        match = DEVELOPMENT.fullmatch(version)
+        if match and record.get('build_id') == int(match[4]):
+            return int(match[4])
+    elif re.fullmatch(RELEASE, version) and 'build_id' not in record:
+        return tuple(map(int, version.split('.')))
+    raise ValueError('Invalid delivery identity for the selected channel')
+
+
+def record_delivery(store, record):
+    """Store an immutable manifest and advance only the matching channel."""
+    version = record['version']
+    channel = 'dev' if DEVELOPMENT.fullmatch(version) else 'stable'
+    order = delivery_order(record, channel)
+    latest = f'channels/{channel}/latest.json'
+    with store.locked(), tempfile.TemporaryDirectory(prefix='.complete-', dir=store.state) as tmp:
+        file = Path(tmp) / 'manifest.json'
+        file.write_text(json.dumps(record, indent=2) + '\n')
+        store.ensure_object(f'builds/{version}/manifest.json', file)
+        current = store.read_json(latest)
+        previous = delivery_order(current, channel) if current is not None else None
+        if previous == order and current != record:
+            raise ValueError('This version already identifies a different completed delivery')
+        if previous is None or previous < order:
+            store.put(latest, file, immutable=False)
+            if not store.matches(latest, sha256(file)):
+                raise ValueError('Latest delivery verification failed')
+            current = record
+        store.local_record('latest.json' if channel == 'dev' else 'stable-latest.json', current)
+        store.local_record(version + '.json', record)
 
 
 def main():

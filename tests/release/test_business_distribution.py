@@ -1,11 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Development delivery identity, privacy, conflicts and interrupted publication."""
+"""Wheel delivery identity, privacy, conflicts and interrupted publication."""
 import hashlib
 import io
 import json
 import os
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ import check_webui_release as check
 import development_version as versions
 import oss_distribution as delivery
 import publish_webui_release as publish
+import stable_oss as stable
 
 
 def test_retry_keeps_version_but_a_new_run_gets_a_new_version():
@@ -69,7 +71,7 @@ class MemoryStore(delivery.OssStore):
         return relative in self.objects
 
     def put(self, relative, file, *, public=False, immutable=True):
-        if self.fail_latest and relative == 'channels/dev/latest.json':
+        if self.fail_latest and relative.endswith('/latest.json'):
             raise delivery.OssError('put-object', 503, 'ServiceUnavailable')
         if immutable and relative in self.objects:
             raise delivery.OssError('put-object', 409, 'FileAlreadyExists')
@@ -433,3 +435,136 @@ def test_transfer_endpoint_rejects_credential_redirection(tmp_path, endpoint):
     destination.chmod(0o600)
     with pytest.raises(ValueError, match='endpoint'):
         delivery.OssStore(tmp_path)
+
+
+@pytest.fixture
+def published_release(monkeypatch):
+    """Expose only Git tag lookup, ACR metadata and PyPI downloads, without writes."""
+    def setup(version, fault=None):
+        commit = 'a' * 40
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as wheel:
+            wheel.writestr('ms_agent/webui/RESOURCE-MANIFEST.json', json.dumps({
+                'sdk_version': version, 'sdk_commit': 'b' * 40 if fault == 'wheel' else commit}))
+        checksum = hashlib.sha256(data.getvalue()).hexdigest()
+        manifest = json.dumps({'config': {'digest': 'sha256:' + 'c' * 64}}).encode()
+        digest = publish.REGISTRY_IMAGE + '@sha256:' + hashlib.sha256(manifest).hexdigest()
+        labels = {'org.opencontainers.image.revision': 'b' * 40 if fault == 'image' else commit,
+                  'org.opencontainers.image.version': version,
+                  'com.modelscope.ms-agent.wheel-sha256': checksum}
+        package = {'filename': f'ms_agent-{version}-py3-none-any.whl',
+                   'url': 'https://files.pythonhosted.org/packages/test.whl',
+                   'yanked': fault == 'yanked',
+                   'digests': {'sha256': 'e' * 64 if fault == 'pypi' else checksum}}
+
+        def read(command, **kwargs):
+            if command[:2] == ['git', 'ls-remote']:
+                ref = 'refs/tags/v' + version
+                return f'{"f" * 40}\t{ref}\n{commit}\t{ref}^{{}}\n'
+            assert command[:4] == ['docker', 'buildx', 'imagetools', 'inspect']
+            if command[-1] == publish.REGISTRY_IMAGE + ':' + version:
+                return manifest
+            assert command[-1] == digest
+            return json.dumps({'config': {'Labels': labels}}).encode()
+
+        def download(url, **kwargs):
+            if url == f'https://pypi.org/pypi/ms-agent/{version}/json':
+                return io.BytesIO(json.dumps({'urls': [package]}).encode())
+            assert url == package['url']
+            return io.BytesIO(b'truncated' if fault == 'download' else data.getvalue())
+
+        monkeypatch.setattr(subprocess, 'check_output', read)
+        monkeypatch.setattr(stable.urllib.request, 'urlopen', download)
+        return {'commit': commit, 'image_digest': digest + ('0' if fault == 'receipt' else '')}
+    return setup
+
+
+def test_stable_retry_and_backfill_keep_channels_independent(tmp_path, published_release):
+    store = MemoryStore(tmp_path)
+    delivery.complete_delivery(store, *release_files(tmp_path))
+    dev = store.read_json('channels/dev/latest.json')
+    latest = 'channels/stable/latest.json'
+    expected = published_release('1.10.0')
+    store.fail_latest = True
+    with pytest.raises(delivery.OssError):
+        stable.mirror(store, '1.10.0', **expected)
+    assert latest not in store.objects
+    store.fail_latest = False
+    stable.mirror(store, '1.10.0', **expected)
+    stable.mirror(store, '1.10.0')
+    published_release('1.9.12')
+    stable.mirror(store, '1.9.12')
+    assert store.puts.count(latest) == 1
+    assert store.acls[latest] == 'private'
+    assert store.acls['builds/1.9.12/manifest.json'] == 'private'
+    record = store.read_json(latest)
+    assert record == store.read_json('builds/1.10.0/manifest.json')
+    assert record['sdk_commit'] == expected['commit']
+    assert record['image_digest'] == expected['image_digest']
+    assert store.acls['builds/1.10.0/' + record['wheel']] == 'public-read'
+    assert store.read_json('channels/dev/latest.json') == dev
+    assert json.loads((tmp_path / 'latest.json').read_text()) == dev
+    with pytest.raises(ValueError, match='refusing overwrite'):
+        delivery.record_delivery(store, dict(record, image_id='sha256:' + 'e' * 64))
+
+
+@pytest.mark.parametrize('fault', ['receipt', 'image', 'pypi', 'yanked', 'download', 'wheel'])
+def test_stable_provenance_failure_prevents_all_writes(tmp_path, published_release, fault):
+    store = MemoryStore(tmp_path)
+    with pytest.raises(ValueError):
+        stable.mirror(store, '1.8.0', **published_release('1.8.0', fault))
+    assert not store.puts
+
+
+@pytest.mark.parametrize('version', ['1.8.0rc0', '1.8.0.dev123', '1.08.0', '../1.8.0'])
+def test_only_final_versions_can_use_stable_delivery(tmp_path, version, monkeypatch):
+    monkeypatch.setattr(subprocess, 'check_output', lambda *a, **k: pytest.fail('No remote reads'))
+    with pytest.raises(ValueError, match='stable'):
+        stable.mirror(MemoryStore(tmp_path), version)
+
+
+def test_stable_workflow_requires_published_image_and_trusted_ref():
+    import yaml
+    root = ROOT / '.github/workflows'
+    release = yaml.load((root / 'publish.yaml').read_text(), Loader=yaml.BaseLoader)['jobs']
+    job = release['publish-stable-oss']
+    assert 'publish-image' in job['needs']
+    assert "!contains(github.ref_name, 'rc')" in job['if']
+    assert job['with']['image_digest'] == '${{ needs.publish-image.outputs.image_digest }}'
+    workflow = yaml.load((ROOT / job['uses']).read_text(), Loader=yaml.BaseLoader)
+    assert set(workflow['on']) == {'workflow_call', 'workflow_dispatch'}
+    assert set(workflow['on']['workflow_dispatch']['inputs']) == {'version'}
+    condition = workflow['jobs']['mirror']['if']
+    assert "github.repository == 'modelscope/ms-agent'" in condition
+    assert "github.ref == 'refs/heads/main'" in condition
+    assert "format('refs/tags/v{0}', inputs.version)" in condition
+    assert workflow['permissions'] == {'contents': 'read'}
+    assert 'secrets.' not in json.dumps(workflow)
+
+
+def test_stable_public_read_retries_delayed_pypi_only(tmp_path, published_release, monkeypatch):
+    store = MemoryStore(tmp_path)
+    expected = published_release('1.9.0')
+    download = stable.urllib.request.urlopen
+    calls = []
+
+    def delayed(url, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            raise stable.urllib.error.HTTPError(url, 404, 'Not yet visible', {}, None)
+        return download(url, **kwargs)
+
+    monkeypatch.setattr(stable.urllib.request, 'urlopen', delayed)
+    monkeypatch.setattr(stable.time, 'sleep', lambda _: None)
+    stable.mirror(store, '1.9.0', **expected)
+    assert calls[0] == calls[1]
+    assert store.read_json('channels/stable/latest.json')['version'] == '1.9.0'
+
+
+def test_stable_cli_never_falls_back_to_backfill_without_receipt(monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['stable_oss.py', '--commit', 'a' * 40, '--image-digest', '', '1.9.0'])
+    monkeypatch.setattr(delivery, 'OssStore', lambda _: pytest.fail('Unexpected OSS access'))
+    with pytest.raises(SystemExit) as error:
+        stable.main()
+    assert error.value.code == 2
+    assert '--image-digest' in capsys.readouterr().err

@@ -54,3 +54,11 @@ jobs:
     with:
       operation: publish
       image_tag: ${{ needs.build.outputs.version }}
+
+  publish-stable-oss:
+    if: ${{ !contains(github.ref_name, 'rc') }}
+    needs: [build, publish-image]
+    uses: ./.github/workflows/webui-stable-oss.yaml
+    with:
+      version: ${{ needs.build.outputs.version }}
+      image_digest: ${{ needs.publish-image.outputs.image_digest }}
