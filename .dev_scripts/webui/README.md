@@ -84,7 +84,8 @@ package contents are controlled separately by the build rules.
 | `webui_smoke.py` | Shared HTTP checks used by package and image validation |
 | `publish_webui_release.py` | Publish already validated artifacts and reject conflicting existing versions |
 | `development_version.py` | Assign a development version in an isolated package source without changing the working checkout |
-| `oss_distribution.py` | Deliver a verified development wheel and record its matching published image using runner-local settings |
+| `oss_distribution.py` | Verify OSS uploads, record matching wheel/image pairs and manage the two delivery channels |
+| `stable_oss.py` | Verify a published stable release against Git, PyPI and ACR before mirroring it to OSS |
 
 The installed-package check needs the Python interpreter from a fresh wheel
 environment. Run it from outside the checkout, passing its absolute script path
@@ -101,6 +102,9 @@ and [image workflow](../../.github/workflows/webui-image.yaml).
 - `webui-image-runner.yaml` runs image work on the dedicated `ms-agent-image` runner.
 - `publish.yaml` publishes PyPI on a GitHub-hosted runner after image validation,
   then asks the image runner to restore and publish the tested image.
+- [Stable wheel to OSS](../../.github/workflows/webui-stable-oss.yaml) runs after
+  image publication for stable tags only. Release candidates keep the PyPI and
+  ACR steps and skip OSS.
 
 Manual package and image runs use `X.Y.Z.devN`, where `N` is the GitHub run ID.
 The optional `dev_base_version` input selects `X.Y.Z`; leaving it blank uses the
@@ -113,7 +117,33 @@ Selecting `push_dev=true` also delivers the wheel and publishes the matching ima
 under the same development version. Release tags keep the existing release/RC
 flow, and the PyPI publisher rejects development versions.
 
-Business delivery uses an installed `ossutil` and the encrypted `ms-agent` profile
+## Stable releases and backfills
+
+For a stable tag `vX.Y.Z`, the OSS job reads the ACR manifest and checks it against
+the digest returned by the publish job. It downloads the original wheel from
+PyPI and checks the SHA-256 against both PyPI and the image label. The wheel and
+image must both identify the tagged commit and version. The job uses public
+registry reads and needs no PyPI or ACR write credentials.
+
+Retry a failed OSS job on the original run. To mirror a previously published
+release, run **Stable wheel to OSS** from **main** in the upstream repository
+and enter `X.Y.Z` without the leading `v`. This manual action resolves the
+existing tag, checks the matching PyPI and ACR artifacts, and writes only to
+OSS and local delivery records. It cannot recreate missing artifacts.
+
+| Channel | Latest record in OSS | Runner-local record | Ordering |
+| --- | --- | --- | --- |
+| Development | `channels/dev/latest.json` | `deliveries/latest.json` | Actions run ID |
+| Stable | `channels/stable/latest.json` | `deliveries/stable-latest.json` | Numeric major, minor and patch |
+
+Each version has an immutable wheel and a private `builds/<version>/manifest.json`.
+Only development manifests include `build_id`. An older backfill adds the
+versioned objects without rolling back the stable channel. Rerunning an
+identical delivery is safe. A conflicting wheel or manifest stops the job.
+
+## Runner configuration
+
+OSS delivery uses an installed `ossutil` and the encrypted `ms-agent` profile
 in runner-local `credentials.ini`, with a `destination.json` containing the target
 `uri`. Set `MS_AGENT_OSS_ROOT` to this directory. Keep both files
 private and outside the checkout. Upload only the verified wheel as public-read;
@@ -129,10 +159,8 @@ temporary object is then removed. Credentials need object upload, download, ACL,
 multipart upload and staging-object deletion permissions within the target prefix.
 
 The delivery helper checks uploaded bytes and anonymous downloads before recording
-success. A versioned delivery manifest and `channels/dev/latest.json` are written
-after the matching image is published. Older retries cannot replace a newer latest
-record. Download URLs are recorded in the runner-local `deliveries/` directory;
-they are not printed in workflow logs or included in workflow artifacts.
+success. Download URLs stay in private OSS manifests and the runner-local
+`deliveries/` directory. Keep them out of workflow logs and artifacts.
 
 `release_artifacts.py` saves images by immutable image ID, checks the archive
 checksum before loading, and finds the original artifacts when a job is retried.
@@ -150,7 +178,7 @@ Set these paths in repository Actions variables or the runner service environmen
 | Variable | Required for | Value |
 | --- | --- | --- |
 | `MS_AGENT_ACR_AUTH_FILE` | ACR checks and image publication | Absolute path to a readable Docker credential file |
-| `MS_AGENT_OSS_ROOT` | Business wheel delivery | Absolute path to the private OSS configuration directory |
+| `MS_AGENT_OSS_ROOT` | Development and stable wheel delivery | Absolute path to the private OSS configuration directory |
 
 Repository variables take precedence over the runner environment. There are no
 default paths; a missing setting stops the relevant job before building or
